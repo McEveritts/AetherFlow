@@ -295,8 +295,34 @@ pub fn SettingsTab() -> impl IntoView {
         context.toast(tt(context, "UI preferences saved"), false);
     });
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
-            <h2 class="text-2xl font-semibold">{move || tt(context, "Settings.title")}</h2>
+        <section class="af-page">
+            <header class="af-page-intro af-page-intro-plain">
+                <div class="min-w-0">
+                    <h2 class="af-page-title">{move || tt(context, "Settings.title")}</h2>
+                </div>
+                <nav aria-label=move || tt(context, "Related settings") class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        on:click=move |_| context.select_tab(TabId::Notifications)
+                    >
+                        {move || tt(context, "Navigation.notifications")}
+                    </button>
+                    <button
+                        type="button"
+                        class="af-btn"
+                        on:click=move |_| {
+                            if context.is_admin() {
+                                context.navigate_to_subtab(TabId::McBrowser, "policy");
+                            } else {
+                                context.select_tab(TabId::McBrowser);
+                            }
+                        }
+                    >
+                        {move || tt(context, "Settings.mcbrowserPolicy")}
+                    </button>
+                </nav>
+            </header>
             <TabsBar
                 id_prefix="settings"
                 active
@@ -331,11 +357,13 @@ pub fn SettingsTab() -> impl IntoView {
                             context,
                             "Settings.navigationLocalization",
                         ))>
-                            <div class="grid sm:grid-cols-2 gap-5">
-                                <label class="text-sm space-y-2">
-                                    <span>{move || tt(context, "Settings.displayTheme")}</span>
+                            <div class="grid sm:grid-cols-2 gap-x-5 gap-y-4">
+                                <label class="block min-w-0">
+                                    <span class="block text-xs text-slate-400 mb-1.5">
+                                        {move || tt(context, "Settings.displayTheme")}
+                                    </span>
                                     <select
-                                        class="af-input px-3 py-2 block w-full"
+                                        class="af-input w-full min-w-0"
                                         prop:value=move || context.theme.get()
                                         on:change=move |event| {
                                             context.set_theme(&event_target_value(&event));
@@ -352,10 +380,12 @@ pub fn SettingsTab() -> impl IntoView {
                                         </option>
                                     </select>
                                 </label>
-                                <label class="text-sm space-y-2">
-                                    <span>{move || tt(context, "Settings.language")}</span>
+                                <label class="block min-w-0">
+                                    <span class="block text-xs text-slate-400 mb-1.5">
+                                        {move || tt(context, "Settings.language")}
+                                    </span>
                                     <select
-                                        class="af-input px-3 py-2 block w-full"
+                                        class="af-input w-full min-w-0"
                                         prop:value=move || context.locale.get()
                                         on:change=move |event| {
                                             let locale = event_target_value(&event);
@@ -408,31 +438,6 @@ pub fn SettingsTab() -> impl IntoView {
                                     placeholder="example.com"
                                 />
                             </div>
-                            <nav
-                                aria-label=move || tt(context, "Related settings")
-                                class="af-actions mt-5"
-                            >
-                                <button
-                                    type="button"
-                                    class="af-btn px-3 py-2"
-                                    on:click=move |_| context.select_tab(TabId::Notifications)
-                                >
-                                    {move || tt(context, "Navigation.notifications")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="af-btn px-3 py-2"
-                                    on:click=move |_| {
-                                        if context.is_admin() {
-                                            context.navigate_to_subtab(TabId::McBrowser, "policy");
-                                        } else {
-                                            context.select_tab(TabId::McBrowser);
-                                        }
-                                    }
-                                >
-                                    {move || tt(context, "Settings.mcbrowserPolicy")}
-                                </button>
-                            </nav>
                             <Show when=move || !context.is_admin()>
                                 <p class="text-sm text-slate-400 mt-4">
                                     {move || tt(context, "Settings.nonAdminSettings")}
@@ -468,9 +473,9 @@ pub fn SettingsTab() -> impl IntoView {
                                         data-testid="settings-display-status"
                                         class=move || {
                                             if context.is_high_refresh_active() {
-                                                "af-tag af-tag-accent font-mono"
+                                                "af-tag af-tag-accent tabular-nums"
                                             } else {
-                                                "af-tag font-mono"
+                                                "af-tag tabular-nums"
                                             }
                                         }
                                     >
@@ -495,9 +500,9 @@ pub fn SettingsTab() -> impl IntoView {
                                         data-testid="settings-input-status"
                                         class=move || {
                                             if context.is_touch_mode_active() {
-                                                "af-tag af-tag-accent font-mono"
+                                                "af-tag af-tag-accent tabular-nums"
                                             } else {
-                                                "af-tag font-mono"
+                                                "af-tag tabular-nums"
                                             }
                                         }
                                     >
@@ -516,24 +521,18 @@ pub fn SettingsTab() -> impl IntoView {
                                 <h3 class="af-caps">
                                     {move || tt(context, "Settings.displayEngineTitle")}
                                 </h3>
-                                <div class="grid md:grid-cols-2 gap-x-5 gap-y-4">
-                                    <div class="space-y-1.5">
+                                <div class="grid sm:grid-cols-2 gap-x-5 gap-y-4 items-start">
+                                    <div class="min-w-0">
                                         <label
                                             for="settings-high-refresh-mode"
-                                            class="text-sm font-medium block"
+                                            class="block text-xs text-slate-400 mb-1.5"
                                         >
                                             {move || tt(context, "Settings.highRefreshCadence")}
                                         </label>
-                                        <p
-                                            id="settings-high-refresh-desc"
-                                            class="text-xs text-slate-400"
-                                        >
-                                            {move || tt(context, "Settings.highRefreshDescription")}
-                                        </p>
                                         <select
                                             id="settings-high-refresh-mode"
                                             aria-describedby="settings-high-refresh-desc"
-                                            class="af-input px-3 py-2 block w-full"
+                                            class="af-input w-full min-w-0"
                                             prop:value=move || context.high_refresh_mode.get()
                                             on:change=move |event| {
                                                 context.set_high_refresh_mode(&event_target_value(&event));
@@ -560,25 +559,25 @@ pub fn SettingsTab() -> impl IntoView {
                                                 {move || tt(context, "Settings.highRefresh120")}
                                             </option>
                                         </select>
+                                        <p
+                                            id="settings-high-refresh-desc"
+                                            class="text-xs text-slate-400 mt-1.5"
+                                        >
+                                            {move || tt(context, "Settings.highRefreshDescription")}
+                                        </p>
                                     </div>
 
-                                    <div class="space-y-1.5">
+                                    <div class="min-w-0">
                                         <label
                                             for="settings-touch-mode"
-                                            class="text-sm font-medium block"
+                                            class="block text-xs text-slate-400 mb-1.5"
                                         >
                                             {move || tt(context, "Settings.touchMode")}
                                         </label>
-                                        <p
-                                            id="settings-touch-mode-desc"
-                                            class="text-xs text-slate-400"
-                                        >
-                                            {move || tt(context, "Settings.touchModeDescription")}
-                                        </p>
                                         <select
                                             id="settings-touch-mode"
                                             aria-describedby="settings-touch-mode-desc"
-                                            class="af-input px-3 py-2 block w-full"
+                                            class="af-input w-full min-w-0"
                                             prop:value=move || context.touch_mode.get()
                                             on:change=move |event| {
                                                 context.set_touch_mode(&event_target_value(&event));
@@ -601,6 +600,12 @@ pub fn SettingsTab() -> impl IntoView {
                                                 {move || tt(context, "Settings.touchModeOff")}
                                             </option>
                                         </select>
+                                        <p
+                                            id="settings-touch-mode-desc"
+                                            class="text-xs text-slate-400 mt-1.5"
+                                        >
+                                            {move || tt(context, "Settings.touchModeDescription")}
+                                        </p>
                                     </div>
                                 </div>
                                 <Show when=move || context.effective_reduced_motion()>
@@ -623,7 +628,6 @@ pub fn SettingsTab() -> impl IntoView {
                                 <label class="flex items-center gap-3 text-sm py-2">
                                     <input
                                         type="checkbox"
-                                        class="obs-checkbox"
                                         prop:checked=move || context.haptic_feedback.get()
                                         on:change=move |event| {
                                             context.set_haptic_feedback(event_target_checked(&event))
@@ -635,7 +639,6 @@ pub fn SettingsTab() -> impl IntoView {
                                     <input
                                         id="settings-reduced-motion"
                                         type="checkbox"
-                                        class="obs-checkbox"
                                         prop:checked=move || context.reduced_motion.get()
                                         on:change=move |event| {
                                             context.set_reduced_motion(event_target_checked(&event))
@@ -646,7 +649,6 @@ pub fn SettingsTab() -> impl IntoView {
                                 <label class="flex items-center gap-3 text-sm py-2">
                                     <input
                                         type="checkbox"
-                                        class="obs-checkbox"
                                         prop:checked=move || context.immersive_overview.get()
                                         on:change=move |event| context.set_immersive_overview(event_target_checked(&event))
                                     />
@@ -655,7 +657,6 @@ pub fn SettingsTab() -> impl IntoView {
                                 <label class="flex items-center gap-3 text-sm py-2">
                                     <input
                                         type="checkbox"
-                                        class="obs-checkbox"
                                         prop:checked=move || context.show_gpu.get()
                                         on:change=move |event| context.set_show_gpu(event_target_checked(&event))
                                     />
@@ -664,14 +665,24 @@ pub fn SettingsTab() -> impl IntoView {
                                 <label class="flex items-center gap-3 text-sm py-2">
                                     <input
                                         type="checkbox"
-                                        class="obs-checkbox"
                                         prop:checked=move || context.show_transfer_history.get()
                                         on:change=move |event| context.set_show_transfer_history(event_target_checked(&event))
                                     />
                                     <span>{move || tt(context, "Show transfer history")}</span>
                                 </label>
                             </div>
-                            <DraftButtons draft=preferences busy=pref_busy on_save=save_preferences />
+                            // Saving the server settings is this screen's filled
+                            // button when it is offered; otherwise this one is.
+                            {move || {
+                                view! {
+                                    <DraftButtons
+                                        draft=preferences
+                                        busy=pref_busy
+                                        on_save=save_preferences
+                                        quiet=context.is_admin()
+                                    />
+                                }
+                            }}
                         </Section>
                     </Show>
                     <Show when=move || active.get() == "providers" && context.is_admin()>
@@ -758,11 +769,11 @@ mod tests {
     fn translated_update_heading_keeps_the_navigation_contract() {
         assert_eq!(
             af_web_core::i18n::translate("en", "Settings.systemUpdates"),
-            "System Updates"
+            "System updates"
         );
         assert_ne!(
             af_web_core::i18n::translate("de", "Settings.systemUpdates"),
-            "System Updates"
+            "System updates"
         );
         assert_eq!(bytes(1_048_576.0), "1.0 MiB");
         assert_eq!(bytes(-1.0), "Unknown");

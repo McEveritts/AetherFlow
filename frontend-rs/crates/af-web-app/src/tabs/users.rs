@@ -264,7 +264,7 @@ fn UsersAdminContent() -> impl IntoView {
         });
     });
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
+        <section class="af-page">
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -273,9 +273,9 @@ fn UsersAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <header class="af-canvas-section pb-4 flex flex-wrap items-center justify-between gap-4">
-                    <div class="space-y-2">
-                        <h2 class="text-2xl font-semibold">
+                <header class="af-page-intro">
+                    <div class="min-w-0">
+                        <h2 class="af-page-title">
                             {move || tt(context, "Tabs.usersHeading")}
                         </h2>
                         <div class="flex flex-wrap gap-3 items-center">
@@ -291,10 +291,10 @@ fn UsersAdminContent() -> impl IntoView {
                             </span>
                         </div>
                     </div>
-                    <div class="flex gap-1">
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || !can_read_users.get()
                             title=move || {
                                 context
@@ -327,11 +327,11 @@ fn UsersAdminContent() -> impl IntoView {
                         label="User directory"
                         rows
                         columns=vec![
-                            GridColumn::numeric("id", "ID"),
-                            GridColumn::new("username", "Username"),
-                            GridColumn::new("email", "Email"),
-                            GridColumn::new("role_label", "Role"),
-                            GridColumn::new("two_factor_label", "2FA"),
+                            GridColumn::numeric("id", "ID").narrow(),
+                            GridColumn::new("username", "Username").medium(),
+                            GridColumn::new("email", "Email").wide(),
+                            GridColumn::label("role_label", "Role"),
+                            GridColumn::new("two_factor_label", "2FA").narrow(),
                             GridColumn::new("oauth_label", "Authentication"),
                             GridColumn::new("created_label", "Created"),
                         ]
@@ -359,7 +359,7 @@ fn UsersAdminContent() -> impl IntoView {
                 </Section>
             </Show>
             <Drawer open=inspector title="Manage user">
-                <p class="text-lg font-semibold break-all">
+                <p class="text-[15px] font-semibold leading-snug break-all">
                     {move || selected.with(|v| text(v, "username"))}
                 </p>
                 <p class="text-sm text-slate-400 break-all mb-5">
@@ -403,7 +403,7 @@ fn UsersAdminContent() -> impl IntoView {
                     />
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 mt-5 -ml-3"
+                        class="af-btn af-flush-start mt-5"
                         data-tone="danger"
                         disabled=move || {
                             busy.get()

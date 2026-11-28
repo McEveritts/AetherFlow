@@ -158,7 +158,7 @@ test('accepted user deletion refreshes the directory and reports pending storage
   await expect(row).toBeVisible();
   await row.click();
   await page.getByRole('dialog', { name: 'Manage user' })
-    .getByRole('button', { name: 'Delete User', exact: true }).click();
+    .getByRole('button', { name: 'Delete user', exact: true }).click();
   const confirm = page.getByRole('dialog', { name: 'Permanently delete this user?' });
   await confirm.getByRole('button', { name: 'Confirm', exact: true }).click();
   await expect(page.getByRole('alert').filter({

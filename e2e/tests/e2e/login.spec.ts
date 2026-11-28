@@ -6,11 +6,11 @@ test('creates the first admin account from the setup login flow', async ({ page 
   await stabilizeVisuals(page);
 
   await page.goto('/login');
-  await expect(page.getByRole('heading', { name: 'Create Admin Account' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Create admin account' })).toBeVisible();
 
-  await page.getByPlaceholder('Choose a Username').fill('admin');
-  await page.getByPlaceholder('Choose a Password (min 8 chars)').fill('supersafepassword');
-  await page.getByRole('button', { name: 'Create Account & Enter' }).click();
+  await page.getByPlaceholder('Choose a username').fill('admin');
+  await page.getByPlaceholder('Choose a password (min 8 chars)').fill('supersafepassword');
+  await page.getByRole('button', { name: 'Create account & enter' }).click();
 
   await expect(page).toHaveURL('/');
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
@@ -40,10 +40,10 @@ for (const password of ['密码ab', 'éééé', '🔐🔐']) {
       await route.fallback();
     });
     await page.goto('/login');
-    await expect(page.getByRole('heading', { name: 'Create Admin Account' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Create admin account' })).toBeVisible();
     await page.locator('#username').fill('admin');
     await page.locator('#password').pressSequentially(password);
-    await page.getByRole('button', { name: 'Create Account & Enter' }).click();
+    await page.getByRole('button', { name: 'Create account & enter' }).click();
     await expect.poll(() => submitted).toEqual([{ username: 'admin', password }]);
     await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   });

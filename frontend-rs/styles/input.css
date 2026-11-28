@@ -411,8 +411,8 @@ html[data-theme="light"] {
     cursor: not-allowed;
   }
 
-  :disabled:not(.af-btn):not(.af-btn-primary):not(.af-input):not(.obs-checkbox),
-  [aria-disabled="true"]:not(.af-btn):not(.af-btn-primary):not(.af-input):not(.obs-checkbox) {
+  :disabled:not(.af-btn):not(.af-btn-primary):not(.af-input):not(.obs-checkbox):not(input[type="checkbox"]),
+  [aria-disabled="true"]:not(.af-btn):not(.af-btn-primary):not(.af-input):not(.obs-checkbox):not(input[type="checkbox"]) {
     opacity: 0.55;
   }
 }
@@ -451,16 +451,30 @@ html[data-theme="light"] {
     border-bottom: 1px solid var(--af-border-hairline);
   }
 
+  /* Each tile draws its trailing edges; the grid clips the outermost ones. A
+     short last row therefore still closes its last tile, and the rule above
+     it runs the full width. */
   .af-hairline-grid > * {
     min-width: 0;
-    margin-top: -1px;
-    margin-left: -1px;
-    border-top: 1px solid var(--af-border-hairline);
-    border-left: 1px solid var(--af-border-hairline);
-    border-right: 0;
-    border-bottom: 0;
+    margin-right: -1px;
+    margin-bottom: -1px;
+    border-top: 0;
+    border-left: 0;
+    border-right: 1px solid var(--af-border-hairline);
+    border-bottom: 1px solid var(--af-border-hairline);
     border-radius: 0;
     box-shadow: none;
+  }
+
+  /* Under a section header the grid hangs from the header's rule, so its
+     dividers meet a rule at both ends. */
+  :is(.af-section-title, .af-section-head) + .af-hairline-grid {
+    margin-top: -1rem;
+  }
+
+  /* A grid with nothing in it draws nothing. */
+  .af-hairline-grid:empty {
+    display: none;
   }
 
   .af-hairline-grid > :focus-visible {
@@ -539,10 +553,135 @@ html[data-theme="light"] {
     margin-inline-start: -0.75rem;
   }
 
-  /* A filled button has a visible edge, so when it leads the run it sits on the
-     content edge instead of hanging one padding to the left of it. */
-  .af-actions > .af-btn-primary:first-child {
+  /* Anything with a visible edge (a filled button, a field) sits on the content
+     edge instead of hanging one padding outside it. */
+  .af-actions > :first-child:not(.af-btn, .af-menu-anchor) {
     margin-inline-start: 0.75rem;
+  }
+
+  /* A run that ends a row hangs from the far edge instead: its last label
+     finishes on the content edge. On phones the run wraps under the title and
+     is flush left again, so this only applies once there is room for a row. */
+  @media (min-width: 640px) {
+    .af-actions-end,
+    .af-section-head > .af-actions:last-child,
+    .af-page-intro > .af-actions:last-child {
+      justify-content: flex-end;
+      margin-inline: auto -0.75rem;
+    }
+
+    :is(.af-actions-end, .af-section-head > .af-actions:last-child, .af-page-intro > .af-actions:last-child)
+      > :first-child:not(.af-btn, .af-menu-anchor) {
+      margin-inline-start: 0;
+    }
+
+    :is(.af-actions-end, .af-section-head > .af-actions:last-child, .af-page-intro > .af-actions:last-child)
+      > :last-child:not(.af-btn, .af-menu-anchor) {
+      margin-inline-end: 0.75rem;
+    }
+  }
+
+  /* A fold-out line ("show the full payload"). Every one is the same size and
+     has the same tap height, wherever it appears. */
+  .af-disclosure {
+    cursor: pointer;
+    padding-block: 0.5rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    font-weight: 500;
+    color: var(--af-fg-secondary);
+  }
+
+  .af-disclosure:hover,
+  details[open] > .af-disclosure {
+    color: var(--af-fg-primary);
+  }
+
+  /* A lone text action: its label, not its padding, lines up with the edge. */
+  .af-flush-start {
+    margin-inline-start: -0.75rem;
+  }
+
+  .af-flush-end {
+    margin-inline-end: -0.75rem;
+  }
+
+  /* Page introduction. Every tab opens the same way: an optional eyebrow, the
+     title, one line of context, and the page's actions at the far edge, closed
+     by a hairline. */
+  .af-page-intro {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: end;
+    gap: 0.75rem 1.5rem;
+    min-width: 0;
+    padding-bottom: 1.25rem;
+    border-bottom: 1px solid var(--af-border-hairline);
+  }
+
+  @media (min-width: 640px) {
+    .af-page-intro {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+  }
+
+  /* When the tab strip follows directly, its baseline is the rule. */
+  .af-page-intro-plain {
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  /* A tab's root: one vertical rhythm between its top-level blocks. */
+  .af-page {
+    min-width: 0;
+    max-width: 100%;
+    padding-block: 1.25rem;
+  }
+
+  .af-page > * + * {
+    margin-top: 1.5rem;
+  }
+
+  .af-page-eyebrow {
+    margin-bottom: 0.5rem;
+    font-size: 12px;
+    line-height: 1rem;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--af-accent-fg);
+  }
+
+  .af-page-title {
+    font-size: 1.5rem;
+    line-height: 2rem;
+    font-weight: 600;
+    color: var(--af-fg-primary);
+    text-wrap: balance;
+  }
+
+  .af-page-lede {
+    max-width: 76ch;
+    margin-top: 0.375rem;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--af-fg-muted);
+    text-wrap: pretty;
+  }
+
+  /* The title of a dialog or drawer, one step below a page title. */
+  .af-dialog-title {
+    font-size: 1.125rem;
+    line-height: 1.5rem;
+    font-weight: 600;
+    color: var(--af-fg-primary);
+  }
+
+  /* A named item inside a section: a tile's name, a row's title, a sub-heading. */
+  .af-item-title {
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    font-weight: 600;
+    color: var(--af-fg-primary);
   }
 
   /* Tile: one item in an .af-hairline-grid. The grid draws the dividers. */
@@ -701,7 +840,7 @@ html[data-theme="light"] {
     width: min(650px, calc(100% - 32px));
     max-height: calc(100dvh - 64px);
     margin: auto;
-    padding: 24px;
+    padding: var(--af-modal-pad, 24px);
     border: 1px solid var(--af-border-overlay);
     border-radius: var(--obs-radius-control);
     background-color: var(--af-surface-overlay);
@@ -714,6 +853,20 @@ html[data-theme="light"] {
 
   .af-modal::after {
     content: none;
+  }
+
+  /* The title and close button stay in view while a long dialog scrolls. */
+  .af-modal-head {
+    position: sticky;
+    top: calc(-1 * var(--af-modal-pad, 24px));
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    margin: calc(-1 * var(--af-modal-pad, 24px)) calc(-1 * var(--af-modal-pad, 24px)) 0.75rem;
+    padding: 1rem var(--af-modal-pad, 24px) 0.5rem;
+    background-color: var(--af-surface-overlay);
   }
 
   .af-modal::backdrop {
@@ -896,8 +1049,10 @@ html[data-theme="light"] {
     display: flex;
     align-items: center;
     gap: 15px;
-    padding: 12px 17px;
-    min-height: 68px;
+    /* Same height as the header, so the two rules meet in one line. */
+    height: 56px;
+    min-height: 56px;
+    padding: 0 17px;
     text-align: left;
     color: var(--af-fg-primary);
     border-bottom: 1px solid var(--af-border-hairline);
@@ -1012,6 +1167,18 @@ html[data-theme="light"] {
     flex-shrink: 0;
   }
 
+  /* The header's two switchers read as text with a chevron; their outline
+     appears when they are pointed at or focused, so nothing in the top bar is
+     boxed at rest. */
+  .af-header :is(.af-server-select, .af-locale-select),
+  .af-public-toolbar .af-locale-select {
+    border-color: transparent;
+  }
+
+  :is(.af-header, .af-public-toolbar) :is(.af-server-select, .af-locale-select):is(:hover, :focus-visible) {
+    border-color: var(--af-border-control);
+  }
+
   /* Which server is being managed is a safety cue, so it is a full-width strip
      under the header in that server's colour: a rule and tinted text, no box. */
   .af-server-bar {
@@ -1076,7 +1243,7 @@ html[data-theme="light"] {
   .af-connection {
     display: inline-flex;
     align-items: center;
-    gap: 9px;
+    gap: 0.4rem;
     padding: 8px 10px;
     font-size: 12px;
     white-space: nowrap;
@@ -1095,10 +1262,6 @@ html[data-theme="light"] {
     color: var(--af-fg-primary);
   }
 
-  .af-overview-intro {
-    padding-block: 8px 2px;
-  }
-
   /* Controls. A button is a text action: no border, no fill, a tint on hover.
      Only the primary button is filled, and a section gets one of those. */
   .af-btn {
@@ -1108,6 +1271,9 @@ html[data-theme="light"] {
     border: 1px solid transparent;
     border-radius: var(--obs-radius-control);
     min-height: 40px;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
     font-weight: 500;
     box-shadow: none;
     touch-action: manipulation;
@@ -1183,6 +1349,9 @@ html[data-theme="light"] {
     border: 1px solid var(--af-accent-border);
     border-radius: var(--obs-radius-control);
     min-height: 40px;
+    padding: 0.5rem 1rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
     font-weight: 500;
     box-shadow: none;
     touch-action: manipulation;
@@ -1206,7 +1375,7 @@ html[data-theme="light"] {
   .af-btn-primary[aria-disabled="true"] {
     background-color: var(--af-control-disabled-bg);
     color: var(--af-control-disabled-fg);
-    border-color: var(--af-control-disabled-border);
+    border-color: transparent;
     opacity: 1;
     cursor: not-allowed;
   }
@@ -1218,8 +1387,15 @@ html[data-theme="light"] {
     border-radius: var(--obs-radius-control);
     color: var(--af-fg-primary);
     min-height: 40px;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
     box-shadow: none;
     transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+  }
+
+  textarea.af-input {
+    resize: vertical;
   }
 
   .af-input::placeholder {
@@ -1317,7 +1493,7 @@ html[data-theme="light"] {
     box-shadow: inset 0 -2px 0 var(--af-selection);
   }
 
-  .obs-checkbox {
+  :is(.obs-checkbox, input[type="checkbox"]) {
     appearance: none;
     width: 1.125rem;
     height: 1.125rem;
@@ -1329,18 +1505,18 @@ html[data-theme="light"] {
     cursor: pointer;
   }
 
-  .obs-checkbox:checked {
+  :is(.obs-checkbox, input[type="checkbox"]):checked {
     background-color: var(--af-accent-bg);
     border-color: var(--af-accent-border);
     background-image: url("data:image/svg+xml,%3csvg viewBox='0 0 16 16' fill='none' xmlns='http://www.w3.org/2000/svg'%3e%3cpath d='M4 8l3 3 5-6' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3e%3c/svg%3e");
   }
 
-  .obs-checkbox:focus-visible {
+  :is(.obs-checkbox, input[type="checkbox"]):focus-visible {
     outline: 2px solid var(--af-focus-ring);
     outline-offset: 2px;
   }
 
-  .obs-checkbox:disabled {
+  :is(.obs-checkbox, input[type="checkbox"]):disabled {
     background-color: var(--af-control-disabled-bg);
     border-color: var(--af-control-disabled-border);
     opacity: 1;
@@ -1390,38 +1566,34 @@ html[data-theme="light"] {
 
   .obs-beacon-live,
   .beacon-live {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background-color: #10b981;
-    box-shadow: 0 0 0 2px var(--af-bg-chrome);
+    background-color: var(--af-status-ok);
   }
 
   .obs-beacon-reconnecting,
   .beacon-reconnecting {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background-color: #f59e0b;
-    box-shadow: 0 0 0 2px var(--af-bg-chrome);
+    background-color: var(--af-status-warn);
   }
 
   .obs-beacon-danger,
   .beacon-danger {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background-color: #ef4444;
-    box-shadow: 0 0 0 2px var(--af-bg-chrome);
+    background-color: var(--af-status-bad);
   }
 
   .obs-beacon-offline,
   .beacon-offline {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background-color: #64748b;
-    box-shadow: 0 0 0 2px var(--af-bg-chrome);
+    background-color: var(--af-fg-muted);
   }
 
   /* Status and tags. A status is a dot and a word in the status colour, and each
@@ -1648,13 +1820,88 @@ html[data-theme="light"] {
   }
 
   /* The table bleeds one cell-padding into the gutter so its first column lines
-     up with the section title above it. */
+     up with the section title above it and a row tint has room around the
+     text. */
   .af-grid {
     max-width: calc(100% + 1.5rem);
     margin-inline: -0.75rem;
   }
 
+  /* Its rules do not bleed: in the outer cells the rule is drawn as a line that
+     stops at the content edge, in place of the cell border. */
+  .af-grid th {
+    --af-grid-rule: var(--af-border-hairline);
+  }
+
+  .af-grid td {
+    --af-grid-rule: var(--af-rule-soft);
+  }
+
+  .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):is(:first-child, :last-child) {
+    border-bottom-color: transparent;
+    background-image: linear-gradient(var(--af-grid-rule), var(--af-grid-rule));
+    background-origin: border-box;
+    background-repeat: no-repeat;
+    background-size: calc(100% - 0.75rem) 1px;
+    background-position: 100% 100%;
+  }
+
+  .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):last-child {
+    background-position: 0 100%;
+  }
+
+  .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):first-child:last-child {
+    background-size: calc(100% - 1.5rem) 1px;
+    background-position: 50% 100%;
+  }
+
+  .af-grid-empty {
+    padding-inline: 0.75rem;
+  }
+
+  .af-grid-empty-cell {
+    color: var(--af-fg-muted);
+  }
+
+  /* The sort mark shows on the sorted column, and on the others only while
+     they are pointed at or focused, so headers read as labels. */
+  .af-grid-sort {
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block-start: 50%;
+    translate: 0 -50%;
+    opacity: 0;
+    transition: opacity var(--obs-duration-fast) var(--obs-ease-out-120);
+  }
+
+  .af-grid th:is([aria-sort="ascending"], [aria-sort="descending"]) .af-grid-sort {
+    opacity: 1;
+    color: var(--af-fg-primary);
+  }
+
+  .af-grid th button:focus-visible .af-grid-sort {
+    opacity: 0.7;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .af-grid th button:hover .af-grid-sort {
+      opacity: 0.7;
+    }
+  }
+
+  @media (hover: none) {
+    .af-grid th:not([aria-sort="ascending"], [aria-sort="descending"]) .af-grid-sort {
+      opacity: 0.45;
+    }
+  }
+
+  /* The header button reaches into the cell's own padding and the sort mark
+     hangs there, so the mark never takes room from the label. */
   .af-grid th button {
+    position: relative;
+    max-width: calc(100% + 0.75rem);
+    margin-inline-end: -0.75rem;
+    padding-inline-end: 0.75rem;
     font: inherit;
     letter-spacing: inherit;
     text-transform: inherit;
@@ -2466,10 +2713,6 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
 
 /* Keep every desktop navigation target visible on shorter landscape screens (1024x768). */
 @media (max-height: 860px) {
-  .af-logo-button {
-    min-height: 52px;
-    padding: 8px 17px;
-  }
   .af-sidebar-logo {
     height: 34px;
   }

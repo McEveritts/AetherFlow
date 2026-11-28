@@ -186,45 +186,47 @@ pub fn MediaflowTab() -> impl IntoView {
     )));
     on_cleanup(move || refresh.set_value(None));
     view! {
-        <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div class="flex flex-wrap justify-between gap-3 items-center">
+        <section class="af-page">
+            <header class="af-page-intro">
                 <div>
-                    <h2 class="text-xl font-semibold">
+                    <h2 class="af-page-title">
                         {move || tt(context, "Tabs.mediaflowHeading")}
                     </h2>
-                    <p class="text-sm text-slate-400">
+                    <p class="af-page-lede">
                         {move || tt(
                             context,
                             "Request → Indexer → Downloader → Automation → Media Server",
                         )}
                     </p>
                 </div>
-                <button
-                    class="af-btn px-3 py-2"
-                    disabled=move || {
-                        resource.loading.get()
-                            || (!can_read_services.get() && !can_read_blueprints.get())
-                    }
-                    title=move || {
-                        if !can_read_services.get() && !can_read_blueprints.get() {
-                            context
-                                .area_block_reason(PeerArea::Services, false)
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
+                <div class="af-actions">
+                    <button
+                        class="af-btn"
+                        disabled=move || {
+                            resource.loading.get()
+                                || (!can_read_services.get() && !can_read_blueprints.get())
                         }
-                    }
-                    on:click=move |_| {
-                        if context.can_read_area_untracked(PeerArea::Services) {
-                            resource.refresh();
+                        title=move || {
+                            if !can_read_services.get() && !can_read_blueprints.get() {
+                                context
+                                    .area_block_reason(PeerArea::Services, false)
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
                         }
-                        refresh_blueprints();
-                    }
-                    aria-label=move || tt(context, "Refresh pipeline")
-                >
-                    {move || tt(context, "Common.refresh")}
-                </button>
-            </div>
+                        on:click=move |_| {
+                            if context.can_read_area_untracked(PeerArea::Services) {
+                                resource.refresh();
+                            }
+                            refresh_blueprints();
+                        }
+                        aria-label=move || tt(context, "Refresh pipeline")
+                    >
+                        {move || tt(context, "Common.refresh")}
+                    </button>
+                </div>
+            </header>
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
@@ -306,7 +308,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                                     <p class="text-xs text-slate-500">{ids.join(" / ")}</p>
                                                     <div class="af-actions">
                                                         <button
-                                                            class="af-btn px-3 py-2 text-sm"
+                                                            class="af-btn"
                                                             data-tone="accent"
                                                             on:click=move |_| context.select_tab(TabId::Marketplace)
                                                         >
@@ -386,7 +388,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                                                 .map(|url| {
                                                                     view! {
                                                                         <a
-                                                                            class="af-btn inline-flex items-center px-3 py-2 text-sm"
+                                                                            class="af-btn inline-flex items-center"
                                                                             data-tone="accent"
                                                                             href=url
                                                                             target="_blank"
@@ -400,7 +402,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                                                 .then(|| {
                                                                     view! {
                                                                         <button
-                                                                            class="af-btn px-3 py-2 text-sm"
+                                                                            class="af-btn"
                                                                             on:click=move |_| context.select_tab(TabId::Services)
                                                                         >
                                                                             {move || tt(context, "Configure in Services")}
@@ -488,7 +490,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                     <p class="af-caps">
                                         {move || tt(context, label)}
                                     </p>
-                                    <p class="text-xl font-semibold mt-1">
+                                    <p class="text-base font-semibold mt-1">
                                         {move || {
                                             let (active, installed_count) =
                                                 pipeline_service_counts(&rows.get(), ids);
@@ -514,7 +516,7 @@ pub fn MediaflowTab() -> impl IntoView {
                         <p class="af-caps">
                             {move || tt(context, "Transcode queue")}
                         </p>
-                        <p class="text-xl font-semibold mt-1">
+                        <p class="text-base font-semibold mt-1">
                             {move || {
                                 if !context.is_admin() {
                                     tt(context, "Common.adminRequired")
@@ -869,23 +871,23 @@ fn MediaflowQueue(
                     </p>
                 </Show>
                 <form
-                    class="flex flex-wrap gap-3"
+                    class="flex flex-wrap items-end gap-3"
                     on:submit=move |e| {
                         e.prevent_default();
                         scan.run(());
                     }
                 >
-                    <label class="flex-1 min-w-0 text-sm">
+                    <label class="flex-1 min-w-0 text-xs text-slate-400">
                         {move || tt(context, "Scan directory")}
                         <input
-                            class="af-input p-3 w-full"
+                            class="af-input w-full mt-1.5"
                             prop:value=move || directory.get()
                             on:input=move |e| directory.set(event_target_value(&e))
                         />
                     </label>
                     <button
                         type="submit"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             busy.get() || !context.can_write_area(PeerArea::Transcoding)
                         }
@@ -916,7 +918,7 @@ fn MediaflowQueue(
                     </p>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             connected.get() || stream_requested.get() || !can_open_stream.get()
                         }
@@ -1007,7 +1009,7 @@ fn MediaflowQueue(
                                                 bytes(row["originalSize"].as_f64().unwrap_or(0.0)),
                                                 text(&row, "newCodec"),
                                                 bytes(row["newSize"].as_f64().unwrap_or(0.0)),
-                                                text(&row, "createdAt"),
+                                                crate::tabs::l10n::fmt_time(context, &text(&row, "createdAt")),
                                             )}
                                         </p>
                                         {fp_short.map(|fp| {
@@ -1025,7 +1027,7 @@ fn MediaflowQueue(
                                                 view! {
                                                     <div class="af-actions">
                                                         <button
-                                                            class="af-btn px-3 py-2"
+                                                            class="af-btn"
                                                             data-tone="accent"
                                                             disabled=move || {
                                                                 busy.get()
@@ -1046,7 +1048,7 @@ fn MediaflowQueue(
                                                             {move || tt(context, "Approve transcode")}
                                                         </button>
                                                         <button
-                                                            class="af-btn px-3 py-2"
+                                                            class="af-btn"
                                                             data-tone="danger"
                                                             disabled=move || {
                                                                 busy.get()
@@ -1076,7 +1078,7 @@ fn MediaflowQueue(
                                                 view! {
                                                     <div class="af-actions">
                                                         <button
-                                                            class="af-btn px-3 py-2"
+                                                            class="af-btn"
                                                             data-tone="danger"
                                                             disabled=move || {
                                                                 busy.get()

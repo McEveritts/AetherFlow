@@ -1,12 +1,12 @@
 use super::settings::{
-    bytes, download_text, draft_value, edit, encode, poll_resource_when, text, DraftButtons,
-    DraftCheck, DraftInput, DraftSelect, JsonDraft, ResourceFeedback,
+    download_text, draft_value, edit, encode, poll_resource_when, text, DraftButtons, DraftCheck,
+    DraftInput, DraftSelect, JsonDraft, ResourceFeedback,
 };
 use crate::state::{
     app, json_rows, owned_resource_reads, run_resource_read, use_api, use_api_when, ApiResource,
     PeerArea, ResourceReads,
 };
-use crate::tabs::l10n::{tt, tt_with};
+use crate::tabs::l10n::{fmt_or_dash, fmt_time, tt, tt_with};
 use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, Section};
 use af_web_core::{api::ApiClient, draft::FormDraft, models::AppIngressConfig};
 use af_web_ui::{GridColumn, QrCodeSvg};
@@ -49,7 +49,7 @@ fn NetworkAdminContent() -> impl IntoView {
         context.can_read_area_untracked(PeerArea::Network)
     });
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
+        <section class="af-page">
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -58,29 +58,51 @@ fn NetworkAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <header class="af-canvas-section pb-4 space-y-2">
-                    <div class="flex flex-wrap items-start justify-between gap-4">
-                        <div class="min-w-0">
-                        <h2 class="text-2xl font-semibold">
+                <header class="af-page-intro">
+                    <div class="min-w-0">
+                        <h2 class="af-page-title">
                             {move || tt(context, "Tabs.networkHeading")}
                         </h2>
-                        <p class="text-sm text-slate-400 mt-2">
+                        <p
+                            class="af-page-lede"
+                            title=move || status.data.with(|v| text(v, "checked_at"))
+                        >
                             {move || {
                                 status
                                     .data
                                     .with(|v| {
-                                        tt_with(context, "{platform} · Runner: {runner} · Observed: {observed}", &[("platform", &(text(v, "platform")).to_string()), ("runner", &(tt(context, match v["runner_available"].as_bool() {
-                                                Some(true) => "Available",
-                                                Some(false) => "Unavailable",
-                                                None => "Not reported",
-                                            })).to_string()), ("observed", &(text(v, "checked_at")).to_string())])
+                                        tt_with(
+                                            context,
+                                            "{platform} · Runner: {runner} · Observed: {observed}",
+                                            &[
+                                                ("platform", &fmt_or_dash(&text(v, "platform"))),
+                                                (
+                                                    "runner",
+                                                    &tt(
+                                                        context,
+                                                        match v["runner_available"].as_bool() {
+                                                            Some(true) => "Available",
+                                                            Some(false) => "Unavailable",
+                                                            None => "Not reported",
+                                                        },
+                                                    ),
+                                                ),
+                                                (
+                                                    "observed",
+                                                    &fmt_or_dash(
+                                                        &fmt_time(context, &text(v, "checked_at")),
+                                                    ),
+                                                ),
+                                            ],
+                                        )
                                     })
                             }}
                         </p>
-                        </div>
+                    </div>
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || status.loading.get() || !can_read_network.get()
                             title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
                             on:click=move |_| status.refresh()
@@ -89,8 +111,8 @@ fn NetworkAdminContent() -> impl IntoView {
                             {move || tt(context, "Common.refresh")}
                         </button>
                     </div>
-                    <ResourceFeedback resource=status />
                 </header>
+                <ResourceFeedback resource=status />
                 <WireGuardSettings status />
                 <TailscaleSettings status />
                 <ExternalAccessSettings />
@@ -194,11 +216,13 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
     });
     view! {
         <Section title="Interfaces, firewall & DNS diagnostics">
-            <div class="flex flex-wrap gap-3 items-end mb-5">
-                <label class="text-sm space-y-2">
-                    <span>{move || tt(context, "VPN diagnostic provider")}</span>
+            <div class="af-actions items-end mb-5">
+                <label class="block min-w-0">
+                    <span class="block text-xs text-slate-400 mb-1.5">
+                        {move || tt(context, "VPN diagnostic provider")}
+                    </span>
                     <select
-                        class="af-input px-3 py-2 block"
+                        class="af-input block"
                         prop:value=move || provider.get()
                         on:change=move |event| provider.set(event_target_value(&event))
                     >
@@ -208,7 +232,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                 </label>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="accent"
                     disabled=move || diagnostics.loading.get() || !context.can_read_area(PeerArea::Network)
                     title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
@@ -249,7 +273,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     GridColumn::new("name", "Interface"),
                     GridColumn::new("mac", "MAC"),
                     GridColumn::new("vendor", "Vendor"),
-                    GridColumn::new("product", "Adapter"),
+                    GridColumn::new("product", "Adapter").wide(),
                 ]
             />
             <DataGrid
@@ -259,8 +283,8 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                 })
                 columns=vec![
                     GridColumn::new("name", "Check"),
-                    GridColumn::new("ok", "Passed"),
-                    GridColumn::new("detail", "Result"),
+                    GridColumn::new("ok", "Passed").narrow(),
+                    GridColumn::new("detail", "Result").wide(),
                 ]
             />
             </div>
@@ -269,7 +293,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     status
                         .data
                         .with(|v| {
-                            tt_with(context, "WireGuard UDP binding: {port} · Client DNS resolvers are configured in the one-time peer configuration.", &[("port", &(text(&v["wireguard"], "listen_port")).to_string())])
+                            tt_with(context, "WireGuard UDP binding: {port} · Client DNS resolvers are configured in the one-time peer configuration.", &[("port", &fmt_or_dash(&text(&v["wireguard"], "listen_port")))])
                         })
                 }}
             </p>

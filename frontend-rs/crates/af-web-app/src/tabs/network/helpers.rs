@@ -34,6 +34,23 @@ pub(super) fn wireguard_public_key(value: &Value) -> String {
         key
     }
 }
+/// A backend boolean as the viewer's "Yes"/"No"; an unreported value is a dash.
+pub(super) fn yes_no(context: crate::state::AppContext, value: &Value) -> String {
+    match value.as_bool() {
+        Some(true) => tt(context, "Grid.yes"),
+        Some(false) => tt(context, "Grid.no"),
+        None => fmt_or_dash(""),
+    }
+}
+/// A backend state word through the catalog, or a dash when nothing is reported.
+pub(super) fn state_word(context: crate::state::AppContext, value: &Value, key: &str) -> String {
+    let raw = text(value, key);
+    if raw.trim().is_empty() {
+        fmt_or_dash("")
+    } else {
+        tt(context, &raw)
+    }
+}
 pub(super) fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= 253

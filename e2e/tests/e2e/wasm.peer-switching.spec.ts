@@ -560,7 +560,7 @@ test('enforces read-only, multi-area, local-only security, OIDC read-only, and u
     json(route, { blueprints: [{ id: 'sonarr', app_name: 'sonarr', name: 'Sonarr' }] }),
   );
 
-  // Open local Plugin Sandbox first, then switch to peer-limited -> sandbox must auto-close and unmount iframe.
+  // Open local Plugin sandbox first, then switch to peer-limited -> sandbox must auto-close and unmount iframe.
   await page.goto('/?tab=marketplace');
   await page.getByTestId('open-plugin-ui-demo-plugin').click();
   await expect(page.getByTestId('close-plugin-sandbox')).toBeVisible();
@@ -585,7 +585,7 @@ test('enforces read-only, multi-area, local-only security, OIDC read-only, and u
   const restartBtn = card.getByRole('button', { name: /^Restart$/i, includeHidden: true });
   await expect(restartBtn).toBeDisabled();
   await expect(restartBtn).toHaveAttribute('title', /Gamma Limited/);
-  await expect(card.getByRole('link', { name: /Open App|Launch/i })).toHaveCount(0);
+  await expect(card.getByRole('link', { name: /Open app|Launch/i })).toHaveCount(0);
 
   // MediaFlow Blueprint Sync requires Marketplace:Write + Network:Write (peer-limited only has Network:Read).
   await page.getByRole('button', { name: 'MediaFlow', exact: true }).first().click();
@@ -683,7 +683,7 @@ test('streams peer live logs over WebSocket and surfaces close code 4403 revocat
   await expect(card).toBeVisible();
   await card.getByRole('button', { name: /^Logs$/i }).click();
 
-  const dialog = page.getByRole('dialog', { name: /Service Logs/i });
+  const dialog = page.getByRole('dialog', { name: /Service logs/i });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByTestId('logs-stream-status')).toContainText('Live stream');
   await expect.poll(() => receivedFilters.length).toBeGreaterThanOrEqual(1);
@@ -1236,7 +1236,7 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
   // 1. Remote server with validated public baseDomain: Fileshare + McBrowser generate remote HTTPS link & QR.
   await page.goto('/?tab=fileshare');
   await page.getByTestId('server-switcher').selectOption('peer-origin');
-  await page.getByRole('tab', { name: /Public Share Links/i }).click();
+  await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toHaveCount(0);
   await page.getByRole('button', { name: /^Create share$/i }).click();
   const createDialog = page.getByRole('dialog', { name: /Create public share/i });
@@ -1268,7 +1268,7 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
   await expect(mcShareBtn).toHaveAttribute('title', /Gamma Private/);
 
   await page.getByRole('button', { name: 'File Share', exact: true }).first().click();
-  await page.getByRole('tab', { name: /Public Share Links/i }).click();
+  await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toBeVisible();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toContainText('Gamma Private');
   await expect(page.getByRole('button', { name: /^Create share$/i })).toBeDisabled();
@@ -1277,7 +1277,7 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
 
   // 3. Local server preserves local origin share links.
   await page.getByTestId('server-switcher').selectOption('');
-  await page.getByRole('tab', { name: /Public Share Links/i }).click();
+  await page.getByRole('tab', { name: /Public share links/i }).click();
   await page.getByRole('button', { name: /^Create share$/i }).click();
   const localDialog = page.getByRole('dialog', { name: /Create public share/i });
   await localDialog.getByLabel(/File or folder path/i).fill('local-file.txt');
@@ -1404,7 +1404,7 @@ test('enforces least-privilege settings and network fetches, McBrowser checksums
   await expect(userDrawer).toBeVisible();
   await expect(userDrawer.getByText(/Your own account cannot be demoted or deleted here/i)).toHaveCount(0);
   await expect(userDrawer.getByRole('button', { name: /Update role/i })).toBeVisible();
-  await expect(userDrawer.getByRole('button', { name: /Delete User/i })).toBeEnabled();
+  await expect(userDrawer.getByRole('button', { name: /Delete user/i })).toBeEnabled();
   await page.keyboard.press('Escape');
 
   await page.getByTestId('server-switcher').selectOption('');
@@ -1659,7 +1659,7 @@ test('clears stale peer Settings on revisit and live grant revocation, re-fetche
   // 1. Initial visit uses origin-v1.
   await page.goto('/?tab=fileshare');
   await page.getByTestId('server-switcher').selectOption('peer-dyn');
-  await page.getByRole('tab', { name: /Public Share Links/i }).click();
+  await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toHaveCount(0);
   await page.getByRole('button', { name: /^Create share$/i }).click();
   const dialog = page.getByRole('dialog', { name: /Create public share/i });
@@ -1672,7 +1672,7 @@ test('clears stale peer Settings on revisit and live grant revocation, re-fetche
   await page.getByTestId('server-switcher').selectOption('');
   peerBaseDomain = '';
   await page.getByTestId('server-switcher').selectOption('peer-dyn');
-  await page.getByRole('tab', { name: /Public Share Links/i }).click();
+  await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toBeVisible();
   await expect(page.getByRole('button', { name: /^Create share$/i })).toBeDisabled();
 
@@ -1680,7 +1680,7 @@ test('clears stale peer Settings on revisit and live grant revocation, re-fetche
   await page.getByTestId('server-switcher').selectOption('');
   peerBaseDomain = 'origin-v2.example.com';
   await page.getByTestId('server-switcher').selectOption('peer-dyn');
-  await page.getByRole('tab', { name: /Public Share Links/i }).click();
+  await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toHaveCount(0);
   await page.getByRole('button', { name: /^Create share$/i }).click();
   await dialog.getByLabel(/File or folder path/i).fill('report.txt');
@@ -1880,13 +1880,13 @@ test('keeps remote McBrowser PolicyAdmin empty without local-ID auto-load, clear
 
   // 1. Local McBrowser PolicyAdmin preserves self-ID default ("1") and auto-load.
   await page.goto('/?tab=mcbrowser');
-  await page.getByRole('tab', { name: /Storage Policy/i }).click();
+  await page.getByRole('tab', { name: /Storage policy/i }).click();
   await expect(page.getByLabel(/Target user ID/i)).toHaveValue('1');
   await expect(page.getByLabel(/Storage scope/i)).toHaveValue('local-admin-scope');
 
   // 2. Remote McBrowser PolicyAdmin starts empty and NEVER auto-loads /policy/1.
   await page.getByTestId('server-switcher').selectOption('peer-pol');
-  await page.getByRole('tab', { name: /Storage Policy/i }).click();
+  await page.getByRole('tab', { name: /Storage policy/i }).click();
   await expect(page.getByLabel(/Target user ID/i)).toHaveValue('');
   await expect(page.getByLabel(/Storage scope/i)).toHaveCount(0);
   expect(remotePolicyGets).toEqual([]);
@@ -1909,11 +1909,11 @@ test('keeps remote McBrowser PolicyAdmin empty without local-ID auto-load, clear
   const svcRadarr = page.locator('article.af-service-tile').filter({ has: page.getByRole('heading', { name: 'Radarr', exact: true }) });
   const svcBazarr = page.locator('article.af-service-tile').filter({ has: page.getByRole('heading', { name: 'Bazarr', exact: true }) });
   const svcLidarr = page.locator('article.af-service-tile').filter({ has: page.getByRole('heading', { name: 'Lidarr', exact: true }) });
-  await expect(svcJellyfin.getByRole('link', { name: /Open App|Launch/i })).toHaveAttribute('href', 'https://jellyfin.launch-peer.example.com');
-  await expect(svcSonarr.getByRole('link', { name: /Open App|Launch/i })).toHaveCount(0);
-  await expect(svcRadarr.getByRole('link', { name: /Open App|Launch/i })).toHaveCount(0);
-  await expect(svcBazarr.getByRole('link', { name: /Open App|Launch/i })).toHaveCount(0);
-  await expect(svcLidarr.getByRole('link', { name: /Open App|Launch/i })).toHaveCount(0);
+  await expect(svcJellyfin.getByRole('link', { name: /Open app|Launch/i })).toHaveAttribute('href', 'https://jellyfin.launch-peer.example.com');
+  await expect(svcSonarr.getByRole('link', { name: /Open app|Launch/i })).toHaveCount(0);
+  await expect(svcRadarr.getByRole('link', { name: /Open app|Launch/i })).toHaveCount(0);
+  await expect(svcBazarr.getByRole('link', { name: /Open app|Launch/i })).toHaveCount(0);
+  await expect(svcLidarr.getByRole('link', { name: /Open app|Launch/i })).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Marketplace', exact: true }).first().click();
   const mktJellyfin = page.locator('article[aria-label="Jellyfin application"]');
@@ -1996,7 +1996,7 @@ test('handles live grant revocation, Write-to-Read-to-Write busy release, and sa
     });
   });
 
-  // 1. Open remote Service Logs modal, then revoke Services read -> modal auto-closes.
+  // 1. Open remote Service logs modal, then revoke Services read -> modal auto-closes.
   await page.goto('/?tab=services');
   await page.getByTestId('server-switcher').selectOption('peer-live');
   const card = page.locator('article.af-service-tile').filter({
@@ -2004,10 +2004,10 @@ test('handles live grant revocation, Write-to-Read-to-Write busy release, and sa
   });
   await expect(card).toBeVisible();
   await card.getByRole('button', { name: /^Logs$/i }).click();
-  await expect(page.getByRole('dialog', { name: /Service Logs/i })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: /Service logs/i })).toBeVisible();
   servicesGrant = 'none';
   await page.clock.fastForward('00:16');
-  await expect(page.getByRole('dialog', { name: /Service Logs/i })).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: /Service logs/i })).toHaveCount(0);
 
   // 2. Write -> Read -> Write while Overview Analyze bandwidth is in flight must NOT strand button busy and must drop stale completion.
   servicesGrant = 'read';
@@ -2139,11 +2139,11 @@ test('gates secondary reads across MediaFlow, Marketplace plugins, Streaming Adm
   await page.getByRole('tab', { name: /History administration/i }).click();
   await expect.poll(() => partialPaths.includes('/api/v1/peers/peer-partial/admin/streaming/policies')).toBe(true);
 
-  // 4. Settings -> General (Updates:None & Network:None skip update/check, update/status, network/status) & Metadata (Files:None disables Browse Directories and skips /auth/fs).
+  // 4. Settings -> General (Updates:None & Network:None skip update/check, update/status, network/status) & Metadata (Files:None disables Browse directories and skips /auth/fs).
   await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
   await page.getByRole('tab', { name: /Metadata/i }).click();
   await expect.poll(() => partialPaths.includes('/api/v1/peers/peer-partial/admin/ai/metadata/status')).toBe(true);
-  await expect(page.getByRole('button', { name: /Browse Directories/i })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /Browse directories/i })).toBeDisabled();
 
   // 5. Audit Trail: Settings:Read loads audit log, clicking pending_action row does NOT fetch /admin/actions/505 when Services:None.
   await page.getByRole('button', { name: 'Audit Trail', exact: true }).first().click();
@@ -2727,7 +2727,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   await page.getByRole('button', { name: 'Inspect action', exact: true }).click();
   const detailModal = page.getByRole('dialog', { name: /Action details/i });
   await expect(detailModal).toBeVisible();
-  await detailModal.getByRole('button', { name: /Approve & Execute/i }).click();
+  await detailModal.getByRole('button', { name: /Approve & execute/i }).click();
   await page.getByRole('dialog', { name: /Approve and execute high-risk action/i })
     .getByRole('button', { name: 'Confirm', exact: true })
     .click();
@@ -2738,12 +2738,12 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   // Confirm closes, busy releases, read-only detail modal stays open.
   await expect(page.getByRole('dialog', { name: /Approve and execute high-risk action/i })).toHaveCount(0);
   await expect(detailModal).toBeVisible();
-  await expect(detailModal.getByRole('button', { name: /Approve & Execute/i })).toBeDisabled();
-  await expect(detailModal.getByRole('button', { name: /Approve & Execute/i })).toHaveAttribute('title', /.+/);
+  await expect(detailModal.getByRole('button', { name: /Approve & execute/i })).toBeDisabled();
+  await expect(detailModal.getByRole('button', { name: /Approve & execute/i })).toHaveAttribute('title', /.+/);
 
   servicesGrant = 'write';
   await syncPeers();
-  await expect(detailModal.getByRole('button', { name: /Approve & Execute/i })).toBeEnabled();
+  await expect(detailModal.getByRole('button', { name: /Approve & execute/i })).toBeEnabled();
 
   releaseApprove.resolve();
   await expect.poll(() => approveOutcome).not.toBe('pending');
@@ -2831,7 +2831,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   // --- 5. Settings ProviderSettings Test API: Settings Write -> Read -> Write ---
   await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
-  await page.getByRole('tab', { name: /FlowAI Providers/i }).click();
+  await page.getByRole('tab', { name: /FlowAI providers/i }).click();
   const testApiBtn = page.getByRole('button', { name: 'Test API', exact: true });
   await expect(testApiBtn).toBeEnabled();
   await testApiBtn.click();
@@ -2878,7 +2878,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   // --- 7. Network Tailscale connect: Network Write -> Read -> Write releases busy and drops stale auth URL/toast ---
   await page.getByRole('button', { name: 'Network', exact: true }).first().click();
-  const tsConnectBtn = page.getByRole('button', { name: 'Up / Interactive login', exact: true });
+  const tsConnectBtn = page.getByRole('button', { name: 'Up / interactive login', exact: true });
   await expect(tsConnectBtn).toBeEnabled();
   await tsConnectBtn.click();
   await tsConnectHeld.promise;

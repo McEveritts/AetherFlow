@@ -689,7 +689,7 @@ const GUIDE_STEPS = [
 
         const sidebarNav = page.locator('aside nav').first();
         const switcher = page.locator('select[data-testid="server-switcher"]');
-        const apiPill = page.getByText('API Connected').locator('..');
+        const apiPill = page.getByText('API connected').locator('..');
         const searchBtn = page.locator('header button', { hasText: /Search/i }).first();
         const themeBtn = page.locator('header button[aria-label*="theme" i], header button[title*="theme" i], header button[aria-label*="mode" i]').first();
 
@@ -1255,7 +1255,7 @@ const GUIDE_STEPS = [
         unmockedLog,
         consoleErrors,
         async (p, fx) => {
-          // Keep remote peer WebSocket open so the header shows emerald "API Connected" cleanly.
+          // Keep remote peer WebSocket open so the header shows emerald "API connected" cleanly.
           await p.routeWebSocket(/\/api\/v1\/peers\/peer-nova\/.*ws/, (ws) => {
             ws.onMessage((message) => {
               try {
@@ -1448,14 +1448,14 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
-        const checkBtn = page.getByRole('button', { name: 'Check for Updates', exact: true });
+        const checkBtn = page.getByRole('button', { name: 'Check for updates', exact: true });
         await checkBtn.waitFor({ state: 'visible', timeout: 20_000 });
         await checkBtn.scrollIntoViewIfNeeded();
         await waitForSettle(page);
 
         const card = checkBtn.locator(SECTION_ANCESTOR).first();
         const channelSelect = card.locator('select').first();
-        const applyBtn = card.getByRole('button', { name: 'Apply Self-Update', exact: true });
+        const applyBtn = card.getByRole('button', { name: 'Apply self-update', exact: true });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
@@ -1549,7 +1549,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('tab', { name: /FlowAI Providers/i }).click();
+        await page.getByRole('tab', { name: /FlowAI providers/i }).click();
         const modelInput = page.locator('#main-content input[list="settings-model-presets"]').first();
         await modelInput.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
@@ -1604,7 +1604,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, conciseFx, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=ai`, { waitUntil: 'domcontentloaded' });
-        const quickBtn = page.getByRole('button', { name: /Analyze CPU & Memory Pressure/i }).first();
+        const quickBtn = page.getByRole('button', { name: /Analyze CPU & memory pressure/i }).first();
         await quickBtn.waitFor({ state: 'visible', timeout: 20_000 });
         const promptInput = page.locator('#main-content textarea').first();
         await promptInput.fill('Should we prune stale HLS transcode segments older than 48h on /mnt/nvme-cache?');
@@ -1673,7 +1673,7 @@ const GUIDE_STEPS = [
 
         const dialog = page.getByRole('dialog').first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });
-        const approveBtn = dialog.getByRole('button', { name: /Approve & Execute/i }).first();
+        const approveBtn = dialog.getByRole('button', { name: /Approve & execute/i }).first();
         const rejectBtn = dialog.getByRole('button', { name: 'Reject', exact: true }).first();
         await approveBtn.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
@@ -1866,7 +1866,7 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=network`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('button', { name: 'Create Peer', exact: true }).click();
+        await page.getByRole('button', { name: 'Create peer', exact: true }).click();
 
         const dialog = page.getByRole('dialog').filter({ hasText: 'Create WireGuard peer' }).first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });
@@ -1948,7 +1948,7 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=network`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('button', { name: 'Create Peer', exact: true }).click();
+        await page.getByRole('button', { name: 'Create peer', exact: true }).click();
 
         const createDialog = page.getByRole('dialog').filter({ hasText: 'Create WireGuard peer' }).first();
         await createDialog.waitFor({ state: 'visible', timeout: 15_000 });
@@ -1995,7 +1995,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=network`, { waitUntil: 'domcontentloaded' });
-        const tsHeading = page.getByText('Tailscale Mesh VPN', { exact: true }).first();
+        const tsHeading = page.getByText('Tailscale mesh VPN', { exact: true }).first();
         await tsHeading.waitFor({ state: 'visible', timeout: 20_000 });
         await page.evaluate(() => {
           const main = document.querySelector('#main-content');
@@ -2129,7 +2129,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('tab', { name: /Backups & Restore/i }).click();
+        await page.getByRole('tab', { name: /Backups & restore/i }).click();
         const snapBtn = page.getByRole('button', { name: /Create database snapshot|Create snapshot|Create Backup/i }).first();
         await snapBtn.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);

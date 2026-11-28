@@ -65,7 +65,7 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
     });
 
     // Only server-confirmed client identity and scopes appear on the consent screen.
-    await expect(page.getByRole('heading', { name: 'Authorize Device', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Authorize device', exact: true })).toBeVisible();
     await expect(page.getByText('Living Room Jellyfin TV', { exact: true })).toBeVisible();
     await expect(page.getByText('tv-jellyfin-01', { exact: true })).toBeVisible();
     await expect(page.getByText('SpoofedPhishingClient')).toHaveCount(0);
@@ -74,7 +74,7 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
     await expect(page.getByText('email', { exact: true })).toBeVisible();
     expect(consentRequests).toHaveLength(0);
 
-    await page.getByRole('button', { name: 'Allow Access', exact: true }).click();
+    await page.getByRole('button', { name: 'Allow access', exact: true }).click();
     await expect.poll(() => consentRequests.length).toBe(1);
     expect(consentRequests[0]).toEqual({
       csrf: 'mock-csrf-token',
@@ -85,7 +85,7 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
         approved: true,
       },
     });
-    await expect(page.getByRole('status')).toContainText('Device Authorized');
+    await expect(page.getByRole('status')).toContainText('Device authorized');
     await expect(page.getByRole('status')).toContainText('Living Room Jellyfin TV has been granted access.');
     await expect(page).toHaveURL(/\/oauth\/device$/);
   });
@@ -127,24 +127,24 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
     await page.goto('/oauth/device');
     const codeField = page.getByLabel('Device verification code');
     await codeField.fill('BAD!');
-    await page.getByRole('button', { name: 'Verify Code', exact: true }).click();
+    await page.getByRole('button', { name: 'Verify code', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('Enter a valid 8-character device code');
     expect(verifyCount).toBe(0);
 
     await codeField.fill('expd-2345');
-    await page.getByRole('button', { name: 'Verify Code', exact: true }).click();
+    await page.getByRole('button', { name: 'Verify code', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('This device code has expired.');
     expect(verifyCount).toBe(1);
 
     await codeField.fill('dead2345');
-    await page.getByRole('button', { name: 'Verify Code', exact: true }).click();
+    await page.getByRole('button', { name: 'Verify code', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('Invalid or already-used device code.');
     expect(verifyCount).toBe(2);
 
     await codeField.fill('wxyz6789');
-    await page.getByRole('button', { name: 'Verify Code', exact: true }).click();
+    await page.getByRole('button', { name: 'Verify code', exact: true }).click();
     await expect(page.getByText('AetherFlow CLI', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Deny Access', exact: true }).click();
+    await page.getByRole('button', { name: 'Deny access', exact: true }).click();
     await expect.poll(() => consentBodies.length).toBe(1);
     expect(consentBodies[0]).toMatchObject({
       user_code: 'WXYZ-6789',
@@ -152,7 +152,7 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
       scope: 'openid',
       approved: false,
     });
-    await expect(page.getByRole('status')).toContainText('Device Access Denied');
+    await expect(page.getByRole('status')).toContainText('Device access denied');
   });
 
   test('renders Approval Inbox risk summary, structured command breakdown, action parameters, core impact warning, and execution log', async ({ page }) => {
@@ -209,37 +209,37 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
 
     await page.goto('/?tab=inbox');
     const summary = page.getByRole('region', { name: 'Approval queue summary' });
-    await expect(summary).toContainText('Matching Records');
-    await expect(summary).toContainText('Critical & High');
-    await expect(summary).toContainText('Medium / Warning');
-    await expect(summary).toContainText('Low / Safe');
+    await expect(summary).toContainText('Matching records');
+    await expect(summary).toContainText('Critical & high');
+    await expect(summary).toContainText('Medium / warning');
+    await expect(summary).toContainText('Low / safe');
 
     // Inline execution log preview renders on cards when present.
     await expect(page.getByText('tc qdisc replace dev eth0 root handle 1: htb default 30')).toBeVisible();
 
-    // Inspect core restart action: shows Command & Blast Radius + Core Control-Plane Impact alert.
+    // Inspect core restart action: shows Command & blast radius + Core Control-Plane Impact alert.
     await page.locator('section.af-row', { hasText: 'restart_service:aetherflow-api:systemd' })
       .getByRole('button', { name: 'Inspect action', exact: true })
       .click();
     const detailDialog = page.getByRole('dialog', { name: 'Action details' });
     await expect(detailDialog).toBeVisible();
     await expect(detailDialog.getByRole('alert')).toContainText('Core Control-Plane Impact');
-    await expect(detailDialog).toContainText('Executable Service Gate');
-    await expect(detailDialog).toContainText('Command & Blast Radius');
+    await expect(detailDialog).toContainText('Executable service gate');
+    await expect(detailDialog).toContainText('Command & blast radius');
     await expect(detailDialog).toContainText('aetherflow-api');
     await expect(detailDialog).toContainText('systemd');
     await detailDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
 
-    // Inspect parameterized action: shows structured Action Parameters and Execution Log.
+    // Inspect parameterized action: shows structured Action parameters and Execution log.
     await page.locator('section.af-row', { hasText: 'Apply egress bandwidth throttle' })
       .getByRole('button', { name: 'Inspect action', exact: true })
       .click();
     await expect(detailDialog).toBeVisible();
-    await expect(detailDialog).toContainText('Action Parameters');
+    await expect(detailDialog).toContainText('Action parameters');
     await expect(detailDialog).toContainText('eth0');
     await expect(detailDialog).toContainText('250');
     await expect(detailDialog).toContainText('198.51.100.82, 198.51.100.99');
-    await expect(detailDialog).toContainText('Execution Log');
+    await expect(detailDialog).toContainText('Execution log');
     await expect(detailDialog).toContainText('tc qdisc replace dev eth0 root handle 1: htb default 30');
   });
 });

@@ -315,7 +315,7 @@ pub fn LoginPage() -> impl IntoView {
                             </Show>
                             <button
                                 type="submit"
-                                class="af-btn-primary w-full py-3 font-semibold"
+                                class="af-btn-primary w-full py-3"
                                 disabled=move || busy.get()
                             >
                                 {move || context.t(if busy.get() {

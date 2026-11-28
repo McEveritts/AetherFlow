@@ -147,7 +147,7 @@ test.describe('Rust WASM appliance parity', () => {
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
     await page.keyboard.press('Control+k');
 
-    const palette = page.getByRole('dialog', { name: 'Command Palette', exact: true });
+    const palette = page.getByRole('dialog', { name: 'Command palette', exact: true });
     await expect(palette).toBeVisible();
     const search = palette.locator('input[type="search"]');
     await expect(search).toBeFocused();
@@ -172,7 +172,7 @@ test.describe('Rust WASM appliance parity', () => {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
     await page.keyboard.press('Control+k');
-    const dialog = page.getByRole('dialog', { name: 'Command Palette', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Command palette', exact: true });
     await expect(dialog).toBeVisible();
     await dialog.evaluate((element) => {
       const target = window as Window & { __closeHeld?: boolean; __releaseClose?: () => void };
@@ -200,7 +200,7 @@ test.describe('Rust WASM appliance parity', () => {
   });
 
   for (const { tab, restricted, fallback } of [
-    { tab: 'fileshare', restricted: 'Audit log', fallback: 'Local Storage' },
+    { tab: 'fileshare', restricted: 'Audit log', fallback: 'Local storage' },
     { tab: 'streaming', restricted: 'History administration', fallback: 'Active playback sessions' },
   ]) {
     test(`keeps ${tab} keyboard navigation valid after administrator demotion`, async ({ page }) => {
@@ -419,7 +419,7 @@ test.describe('Rust WASM appliance parity', () => {
     const bounds = await header.boundingBox();
     expect(bounds).not.toBeNull();
     expect(bounds!.height).toBeLessThanOrEqual(104);
-    for (const name of ['Open navigation', 'Open Command Palette', 'Toggle theme', 'Notifications', 'Account menu']) {
+    for (const name of ['Open navigation', 'Open command palette', 'Toggle theme', 'Notifications', 'Account menu']) {
       await expect(header.getByRole('button', { name, exact: true })).toBeVisible();
     }
     await expect(header.getByRole('combobox', { name: 'Locale', exact: true })).toBeVisible();
@@ -487,9 +487,9 @@ test.describe('Rust WASM appliance parity', () => {
         await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
       }
 
-      // Modal (Command Palette)
+      // Modal (Command palette)
       await page.keyboard.press('Control+k');
-      const palette = page.getByRole('dialog', { name: 'Command Palette', exact: true });
+      const palette = page.getByRole('dialog', { name: 'Command palette', exact: true });
       await expectOpaqueOverlay(palette, background);
       await page.keyboard.press('Escape');
       await expect(palette).toBeHidden();

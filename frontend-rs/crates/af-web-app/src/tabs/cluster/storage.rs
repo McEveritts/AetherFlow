@@ -740,7 +740,7 @@ pub fn PeerRowStorageSummary(
                             <h4 class="af-caps">
                                 {move || tt(context, "Cluster.storageRowHeading")}
                             </h4>
-                            <span class="text-xs font-mono text-slate-400">{summary_text}</span>
+                            <span class="text-xs text-slate-400 tabular-nums">{summary_text}</span>
                         </div>
 
                         {latency_banner.map(|warning| {
@@ -810,7 +810,7 @@ pub fn PeerRowStorageSummary(
                                                                     </div>
                                                                     <button
                                                                         type="button"
-                                                                        class="af-btn px-2 py-1 text-xs shrink-0"
+                                                                        class="af-btn af-flush-start af-flush-end shrink-0"
                                                                         aria-label=move || {
                                                                             tt_with(
                                                                                 context,
@@ -1574,7 +1574,7 @@ pub fn StorageManagerModal(
                     <div class="space-y-1">
                         <h3
                             id="cluster-storage-exports-heading"
-                            class="text-base font-semibold text-slate-200 break-words"
+                            class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
                         >
                             {move || {
                                 let peer = peer_name_memo.get();
@@ -1606,7 +1606,7 @@ pub fn StorageManagerModal(
                             <button
                                 id="cluster-storage-exports-retry"
                                 type="button"
-                                class="af-btn px-3 py-1.5 text-xs"
+                                class="af-btn"
                                 on:click=move |_| retry_exports()
                             >
                                 {move || tt(context, "Common.retry")}
@@ -1729,7 +1729,7 @@ pub fn StorageManagerModal(
                                                                         <button
                                                                             id=format!("cluster-storage-export-keep-{safe_id}")
                                                                             type="button"
-                                                                            class="af-btn px-2.5 py-1 text-xs"
+                                                                            class="af-btn"
                                                                             disabled=move || gate.is_busy()
                                                                             on:click=move |_| {
                                                                                 state.update(|s| s.confirm_remove_export_id = None);
@@ -1748,7 +1748,7 @@ pub fn StorageManagerModal(
                                                                         <button
                                                                             id=format!("cluster-storage-export-confirm-{safe_id}")
                                                                             type="button"
-                                                                            class="af-btn px-2.5 py-1 text-xs"
+                                                                            class="af-btn"
                                                                             data-tone="danger"
                                                                             disabled=move || gate.is_busy()
                                                                             on:click=move |_| {
@@ -1776,7 +1776,7 @@ pub fn StorageManagerModal(
                                                                 <button
                                                                     id=format!("cluster-storage-export-remove-{safe_id}")
                                                                     type="button"
-                                                                    class="af-btn px-2.5 py-1 text-xs shrink-0"
+                                                                    class="af-btn shrink-0"
                                                                     data-tone="danger"
                                                                     disabled=move || gate.is_busy()
                                                                     aria-label=move || tt_with(
@@ -1828,14 +1828,14 @@ pub fn StorageManagerModal(
                             >
                                 {move || tt(context, "Cluster.storageExportPathLabel")}
                             </label>
-                            <div class="flex flex-wrap gap-2">
+                            <div class="flex flex-wrap gap-x-5 gap-y-1">
                                 <input
                                     id="cluster-storage-export-path"
                                     type="text"
                                     data-af-autofocus="true"
                                     autocomplete="off"
                                     aria-describedby="cluster-storage-export-path-hint"
-                                    class="af-input px-3 py-2 flex-1 min-w-48 font-mono text-sm"
+                                    class="af-input flex-1 min-w-48 font-mono text-sm"
                                     placeholder=move || tt(context, "Cluster.storageExportPathPlaceholder")
                                     disabled=move || gate.is_busy() || !storage_supported.get()
                                     prop:value=move || state.with(|s| s.export_path.clone())
@@ -1848,7 +1848,7 @@ pub fn StorageManagerModal(
                                 <button
                                     id="cluster-storage-browse-toggle"
                                     type="button"
-                                    class="af-btn px-3 py-2 text-xs shrink-0"
+                                    class="af-btn af-flush-start af-flush-end shrink-0"
                                     disabled=move || gate.is_busy() || !storage_supported.get()
                                     aria-expanded=move || browser_open.get().to_string()
                                     on:click=move |_| {
@@ -1895,7 +1895,7 @@ pub fn StorageManagerModal(
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class="af-btn px-2 py-1 text-xs font-mono"
+                                                        class="af-btn text-xs font-mono"
                                                         disabled=move || browser_loading.get()
                                                         on:click=move |_| fetch_local_dir(root.to_string())
                                                     >
@@ -1922,11 +1922,11 @@ pub fn StorageManagerModal(
                                                         &[("path", &current)],
                                                     )}
                                                 </p>
-                                                <div class="flex flex-wrap gap-2 shrink-0">
+                                                <div class="af-actions af-actions-end shrink-0">
                                                     <button
                                                         id="cluster-storage-browser-up"
                                                         type="button"
-                                                        class="af-btn px-2.5 py-1 text-xs"
+                                                        class="af-btn"
                                                         disabled=move || {
                                                             browser_loading.get() || !has_parent
                                                         }
@@ -1941,7 +1941,7 @@ pub fn StorageManagerModal(
                                                     <button
                                                         id="cluster-storage-browser-use"
                                                         type="button"
-                                                        class="af-btn px-2.5 py-1 text-xs"
+                                                        class="af-btn"
                                                         data-tone="accent"
                                                         disabled=move || browser_loading.get()
                                                         on:click=move |_| {
@@ -1990,7 +1990,7 @@ pub fn StorageManagerModal(
                                                         view! {
                                                             <button
                                                                 type="button"
-                                                                class="block w-full text-left af-btn px-2.5 py-1.5 text-xs font-mono break-all"
+                                                                class="block w-full text-left af-btn text-xs font-mono break-all"
                                                                 on:click=move |_| {
                                                                     match join_local_child_dir(&base_for_click, &name) {
                                                                         Ok(child) => fetch_local_dir(child),
@@ -2079,7 +2079,7 @@ pub fn StorageManagerModal(
                             <button
                                 id="cluster-storage-export-submit"
                                 type="submit"
-                                class="af-btn-primary px-4 py-2 text-sm"
+                                class="af-btn-primary"
                                 disabled=move || gate.is_busy() || !storage_supported.get()
                             >
                                 {move || {
@@ -2102,7 +2102,7 @@ pub fn StorageManagerModal(
                     <div class="space-y-1">
                         <h3
                             id="cluster-storage-mounts-heading"
-                            class="text-base font-semibold text-slate-200 break-words"
+                            class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
                         >
                             {move || {
                                 let peer = peer_name_memo.get();
@@ -2141,7 +2141,7 @@ pub fn StorageManagerModal(
                             <button
                                 id="cluster-storage-mounts-retry"
                                 type="button"
-                                class="af-btn px-3 py-1.5 text-xs"
+                                class="af-btn"
                                 on:click=move |_| retry_mounts()
                             >
                                 {move || tt(context, "Common.retry")}
@@ -2240,7 +2240,7 @@ pub fn StorageManagerModal(
                                                                         <button
                                                                             id=format!("cluster-storage-mount-keep-{safe_id}")
                                                                             type="button"
-                                                                            class="af-btn px-2.5 py-1 text-xs"
+                                                                            class="af-btn"
                                                                             disabled=move || gate.is_busy()
                                                                             on:click=move |_| {
                                                                                 state.update(|s| s.confirm_remove_mount_id = None);
@@ -2259,7 +2259,7 @@ pub fn StorageManagerModal(
                                                                         <button
                                                                             id=format!("cluster-storage-mount-confirm-{safe_id}")
                                                                             type="button"
-                                                                            class="af-btn px-2.5 py-1 text-xs"
+                                                                            class="af-btn"
                                                                             data-tone="danger"
                                                                             disabled=move || gate.is_busy()
                                                                             on:click=move |_| {
@@ -2287,7 +2287,7 @@ pub fn StorageManagerModal(
                                                                 <button
                                                                     id=format!("cluster-storage-mount-remove-{safe_id}")
                                                                     type="button"
-                                                                    class="af-btn px-2.5 py-1 text-xs shrink-0"
+                                                                    class="af-btn shrink-0"
                                                                     data-tone="danger"
                                                                     disabled=move || gate.is_busy()
                                                                     aria-label=move || tt_with(
@@ -2334,7 +2334,7 @@ pub fn StorageManagerModal(
                                                                 view! {
                                                                     <button
                                                                         type="button"
-                                                                        class="af-btn px-2.5 py-1 text-xs shrink-0"
+                                                                        class="af-btn shrink-0"
                                                                         aria-label=move || tt_with(
                                                                             context,
                                                                             "Cluster.storageCopyLibraryPathAria",
@@ -2419,7 +2419,7 @@ pub fn StorageManagerModal(
                                     <button
                                         id="cluster-storage-retry-catalog"
                                         type="button"
-                                        class="af-btn px-3 py-1.5 text-xs"
+                                        class="af-btn"
                                         disabled=move || {
                                             gate.is_busy()
                                                 || mounts_load_state.get() == SectionLoadState::Loading
@@ -2469,7 +2469,7 @@ pub fn StorageManagerModal(
                                         </label>
                                         <select
                                             id="cluster-storage-mount-export"
-                                            class="af-input px-3 py-2 w-full text-sm font-mono"
+                                            class="af-input w-full text-sm font-mono"
                                             disabled=move || {
                                                 gate.is_busy()
                                                     || !storage_supported.get()
@@ -2592,7 +2592,7 @@ pub fn StorageManagerModal(
                                         <button
                                             id="cluster-storage-mount-submit"
                                             type="submit"
-                                            class="af-btn-primary px-4 py-2 text-sm"
+                                            class="af-btn-primary"
                                             disabled=move || {
                                                 gate.is_busy()
                                                     || !storage_supported.get()
@@ -2622,7 +2622,7 @@ pub fn StorageManagerModal(
                     <button
                         id="cluster-storage-refresh"
                         type="button"
-                        class="af-btn px-3 py-2 text-sm"
+                        class="af-btn af-flush-start"
                         disabled=move || {
                             gate.is_busy()
                                 || exports_load_state.get() == SectionLoadState::Loading
@@ -2635,7 +2635,7 @@ pub fn StorageManagerModal(
                     <button
                         id="cluster-storage-close"
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn af-flush-end"
                         on:click=move |_| open.set(false)
                     >
                         {move || tt(context, "Cluster.storageCloseAction")}

@@ -9,6 +9,8 @@ pub mod charts;
 #[cfg(feature = "ui")]
 pub mod draft;
 #[cfg(feature = "ui")]
+pub mod format;
+#[cfg(feature = "ui")]
 pub mod i18n;
 pub mod markdown;
 #[cfg(feature = "ui")]

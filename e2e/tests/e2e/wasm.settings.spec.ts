@@ -207,8 +207,8 @@ test('selects a metadata scan directory from server listings without starting a 
   });
   await page.goto('/?tab=settings');
   await page.getByRole('tab', { name: /metadata/i }).click();
-  await page.getByRole('button', { name: 'Browse Directories' }).click();
-  const picker = page.getByRole('dialog', { name: 'Browse Directories' });
+  await page.getByRole('button', { name: 'Browse directories' }).click();
+  const picker = page.getByRole('dialog', { name: 'Browse directories' });
   await picker.getByRole('button', { name: 'media', exact: true }).click();
   await picker.getByRole('button', { name: 'series', exact: true }).click();
   await picker.getByRole('button', { name: 'Use this directory' }).click();

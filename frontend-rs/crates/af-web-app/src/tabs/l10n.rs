@@ -18,6 +18,27 @@ pub fn tt_with(context: AppContext, key: &str, params: &[(&str, &str)]) -> Strin
     context.t_with(key, params)
 }
 
+/// A machine timestamp in the viewer's language and time zone. Text that is
+/// not a timestamp is returned unchanged, so this is safe on mixed values.
+pub fn fmt_time(context: AppContext, raw: &str) -> String {
+    af_web_core::format::humanize_value(raw, &locale(context))
+}
+
+/// A byte count in binary units (`1.2 GiB`).
+pub fn fmt_bytes(context: AppContext, bytes: f64) -> String {
+    af_web_core::format::format_bytes(bytes, &locale(context))
+}
+
+/// A machine identifier as words: `PENDING_APPROVAL` reads `Pending approval`.
+pub fn fmt_label(raw: &str) -> String {
+    af_web_core::format::humanize_identifier(raw)
+}
+
+/// The value, or an em dash when there is nothing to show.
+pub fn fmt_or_dash(raw: &str) -> String {
+    af_web_core::format::or_empty_mark(raw)
+}
+
 pub use af_web_ui::{
     ActionMenu, Badge, DataGrid, Drawer, EmptyState, Modal, SearchInput, Section, TabPanel, TabsBar,
 };
@@ -150,10 +171,10 @@ pub fn ConfirmDialog(
                     })
             }}
             <p class="text-slate-300 text-sm mb-6">{move || tt(context, &message.get())}</p>
-            <div class="flex justify-end gap-3">
+            <div class="af-actions af-actions-end">
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn"
                     disabled=move || busy.get()
                     on:click=move |_| open.set(false)
                 >
@@ -162,11 +183,12 @@ pub fn ConfirmDialog(
                 <button
                     type="button"
                     class=if danger {
-                        "af-btn px-4 py-2"
+                        "af-btn"
                     } else {
-                        "af-btn-primary px-4 py-2"
+                        "af-btn-primary"
                     }
                     data-tone=danger.then_some("danger")
+                    data-confirm=danger.then_some("true")
                     disabled=move || busy.get()
                     on:click=move |_| {
                         let valid = captured
@@ -260,7 +282,7 @@ mod tests {
                 )
             });
             for (locale, expected_heading) in [
-                ("en", "Peer Clustering"),
+                ("en", "Peer clustering"),
                 ("de", "Peer-Clustering"),
                 ("dk", "Peer-klyngedrift"),
                 ("es", "Clúster entre pares"),

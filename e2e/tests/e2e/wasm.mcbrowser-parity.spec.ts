@@ -41,7 +41,7 @@ async function mountMcBrowserBaseRoutes(page: Page, entries: Array<Record<string
   );
 }
 
-test('deep-links Settings to McBrowser Policy, renders lazy grid thumbnails, and navigates inert image/EPUB/CSV previews with encoding switch', async ({ page }) => {
+test('deep-links Settings to McBrowser policy, renders lazy grid thumbnails, and navigates inert image/EPUB/CSV previews with encoding switch', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
 
   const prefPuts: Array<Record<string, unknown>> = [];
@@ -130,10 +130,10 @@ test('deep-links Settings to McBrowser Policy, renders lazy grid thumbnails, and
     }),
   );
 
-  // 1. Settings -> McBrowser Policy deep-link opens the Policy admin subtab directly.
+  // 1. Settings -> McBrowser policy deep-link opens the Policy admin subtab directly.
   await page.goto('/?tab=settings');
-  await page.getByRole('button', { name: 'McBrowser Policy', exact: true }).click();
-  await expect(page.getByRole('tab', { name: 'Storage Policy', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('button', { name: 'McBrowser policy', exact: true }).click();
+  await expect(page.getByRole('tab', { name: 'Storage policy', exact: true })).toHaveAttribute('aria-selected', 'true');
 
   // 2. Switch to Workspace, toggle Grid view -> persists preference preserving unrelated fields & renders lazy image thumbnail.
   await page.getByRole('tab', { name: 'Workspace', exact: true }).click();
@@ -420,7 +420,7 @@ test('supports >256 KiB plain-text Find/Replace with word wrap and ETag CAS conf
   await wrapToggle.click();
   await expect(wrapToggle).toHaveAttribute('aria-pressed', 'true');
 
-  await editorDialog.getByRole('button', { name: 'Find / Replace', exact: true }).click();
+  await editorDialog.getByRole('button', { name: 'Find / replace', exact: true }).click();
   await editorDialog.getByLabel('Find', { exact: true }).fill('FINDME');
   await editorDialog.getByRole('button', { name: 'Find next', exact: true }).click();
   const firstSel = await editorDialog.getByLabel('Editor text').evaluate((el: HTMLTextAreaElement) => el.selectionStart);

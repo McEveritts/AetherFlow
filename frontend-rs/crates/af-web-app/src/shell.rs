@@ -875,7 +875,7 @@ pub fn ActiveServerBar() -> impl IntoView {
                         </div>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 text-xs font-medium shrink-0"
+                            class="af-btn font-medium shrink-0"
                             data-testid="exit-active-server"
                             on:click=move |_| context.exit_to_local_server()
                         >
@@ -941,7 +941,7 @@ pub fn Header() -> impl IntoView {
                     <select
                         data-testid="server-switcher"
                         aria-label=move || context.t("PeerSwitch.switchServerLabel")
-                        class="af-server-select af-input px-2.5 py-1.5 text-sm max-w-44"
+                        class="af-server-select af-input max-w-44"
                         prop:value=move || context.active_server_id.get().unwrap_or_default()
                         on:change=move |event| {
                             let val = event_target_value(&event);
@@ -1005,7 +1005,7 @@ pub fn Header() -> impl IntoView {
                     <div class="af-header-popover-anchor relative">
                         <button
                             type="button"
-                            class="af-btn px-3 text-xs inline-flex items-center gap-1.5"
+                            class="af-btn inline-flex items-center gap-1.5"
                             data-testid="header-transfers-trigger"
                             aria-haspopup="true"
                             aria-expanded=move || transfers_open.get().to_string()
@@ -1031,12 +1031,13 @@ pub fn Header() -> impl IntoView {
                                 class="af-popover absolute right-0 mt-2 w-80 max-w-[90vw] p-3 z-40 space-y-2"
                             >
                                 <div class="flex items-center justify-between gap-2">
-                                    <p class="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                                    <p class="af-caps">
                                         {move || context.t("Background transfers")}
                                     </p>
                                     <button
                                         type="button"
-                                        class="text-xs text-cyan-300 underline"
+                                        class="af-btn af-flush-end"
+                                        data-tone="accent"
                                         on:click=move |_| {
                                             transfers_open.set(false);
                                             context.select_tab(TabId::McBrowser);
@@ -1068,7 +1069,7 @@ pub fn Header() -> impl IntoView {
                     </div>
                 </Show>
                 <button
-                    class="af-btn px-3 relative"
+                    class="af-btn relative"
                     aria-label=move || context.t("Shell.notifications")
                     on:click=move |_| {
                         account_open.set(false);
@@ -1284,7 +1285,7 @@ pub fn OnboardingWizard() -> impl IntoView {
             <Show when=move || step.get() == 2>
                 <label for="onboarding-domain" class="text-sm">{move || context.t("Onboarding.baseDomain")}</label>
                 <input
-                    id="onboarding-domain" class="af-input w-full px-3 py-3 my-4"
+                    id="onboarding-domain" class="af-input w-full my-4"
                     placeholder="example.com" prop:value=move || domain.get()
                     on:input=move |event| {
                         dirty.set(true);
@@ -1294,7 +1295,7 @@ pub fn OnboardingWizard() -> impl IntoView {
             </Show>
             <div class="flex justify-end">
                 <button
-                    class="af-btn-primary px-5 py-3" disabled=move || busy.get()
+                    class="af-btn-primary" disabled=move || busy.get()
                     on:click=move |_| if step.get_untracked() == 1 { step.set(2); } else { finish(); }
                 >
                     {move || context.t(if busy.get() { "Common.saving" } else if step.get() == 1 {
@@ -1384,7 +1385,7 @@ pub fn GlobalCommandPalette() -> impl IntoView {
             }>
                 <input
                     node_ref=search_input type="search"
-                    class="af-input w-full px-3 py-3"
+                    class="af-input w-full"
                     aria-label=move || context.t("Shell.searchCommands")
                     placeholder=move || context.t("Shell.searchPlaceholder")
                     role="combobox" aria-expanded="true" aria-controls="af-command-results"
@@ -1424,7 +1425,7 @@ pub fn NotificationDrawer() -> impl IntoView {
     view! {
         <Drawer open=context.notifications_open title=Signal::derive(move || context.t("Shell.notifications"))>
             <button
-                class="af-btn px-3 py-2 mb-4"
+                class="af-btn af-flush-start mb-4"
                 disabled=move || !can_write_settings()
                 title=write_reason
                 on:click=move |_| {

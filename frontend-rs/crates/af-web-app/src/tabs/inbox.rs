@@ -689,38 +689,40 @@ fn ApprovalInbox() -> impl IntoView {
         }
     });
     view! {
-        <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div class="af-canvas-section pb-4 flex flex-wrap items-start justify-between gap-3">
+        <section class="af-page">
+            <header class="af-page-intro">
                 <div>
-                    <h2 class="text-2xl font-semibold">
+                    <h2 class="af-page-title">
                         {move || tt(context, "Tabs.inboxHeading")}
                     </h2>
-                    <p class="text-sm text-slate-400 mt-2">
+                    <p class="af-page-lede">
                         {move || tt(
                             context,
                             "Review scope and risk before authorizing an infrastructure change.",
                         )}
                     </p>
                 </div>
-                <button
-                    class="af-btn px-3 py-2"
-                    disabled=move || resource.loading.get() || !can_read_services.get()
-                    title=move || {
-                        context
-                            .area_block_reason(PeerArea::Services, false)
-                            .unwrap_or_default()
-                    }
-                    on:click=move |_| {
-                        if context.can_read_area_untracked(PeerArea::Services) {
-                            resource.refresh();
-                            pending.refresh();
+                <div class="af-actions">
+                    <button
+                        class="af-btn"
+                        disabled=move || resource.loading.get() || !can_read_services.get()
+                        title=move || {
+                            context
+                                .area_block_reason(PeerArea::Services, false)
+                                .unwrap_or_default()
                         }
-                    }
-                    aria-label=move || tt(context, "Refresh")
-                >
-                    {move || tt(context, "Common.refresh")}
-                </button>
-            </div>
+                        on:click=move |_| {
+                            if context.can_read_area_untracked(PeerArea::Services) {
+                                resource.refresh();
+                                pending.refresh();
+                            }
+                        }
+                        aria-label=move || tt(context, "Refresh")
+                    >
+                        {move || tt(context, "Common.refresh")}
+                    </button>
+                </div>
+            </header>
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
@@ -745,7 +747,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryMatching")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
+                    <div class="text-2xl font-semibold tabular-nums mt-1">
                         {move || total.get()}
                     </div>
                 </div>
@@ -753,7 +755,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryCriticalHigh")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
+                    <div class="text-2xl font-semibold tabular-nums mt-1">
                         {move || risk_counts.get().0}
                     </div>
                 </div>
@@ -761,7 +763,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryMedium")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
+                    <div class="text-2xl font-semibold tabular-nums mt-1">
                         {move || risk_counts.get().1}
                     </div>
                 </div>
@@ -769,7 +771,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryLow")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
+                    <div class="text-2xl font-semibold tabular-nums mt-1">
                         {move || risk_counts.get().2}
                     </div>
                 </div>
@@ -878,7 +880,7 @@ fn ApprovalInbox() -> impl IntoView {
                                                 })}
                                             </div>
                                             <button
-                                                class="af-btn px-3 py-2 shrink-0"
+                                                class="af-btn af-flush-start af-flush-end shrink-0"
                                                 data-tone="accent"
                                                 on:click=move |_| inspect.run(review.clone())
                                             >
@@ -898,7 +900,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <nav class="flex flex-wrap items-center justify-between gap-3" aria-label=move || tt(context, "Approval inbox pagination")>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn af-flush-start"
                             disabled=move || page.get() == 0 || resource.loading.get()
                             on:click=move |_| page.update(|page| *page = page.saturating_sub(1))
                         >
@@ -909,7 +911,7 @@ fn ApprovalInbox() -> impl IntoView {
                         </span>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn af-flush-end"
                             disabled=move || { (page.get() + 1) * PAGE_SIZE >= total.get() || resource.loading.get() }
                             on:click=move |_| page.update(|page| *page += 1)
                         >
@@ -1133,7 +1135,7 @@ fn ActionDetailModal(
                             }
                         })
                 }}
-                <h3 class="text-lg font-semibold break-words">
+                <h3 class="text-[15px] font-semibold leading-snug break-words">
                     {move || text(&action.get(), "action")}
                 </h3>
                 {move || {
@@ -1218,18 +1220,6 @@ fn ActionDetailModal(
                                 </div>
                             })}
 
-                            <p class="text-sm text-amber-300">
-                                {tt_with(
-                                    context,
-                                    "{risk} RISK · {source} · Target / blast radius: {target}",
-                                    &[
-                                        ("risk", &tt(context, breakdown.risk_level)),
-                                        ("source", &tt(context, &text(&current, "source"))),
-                                        ("target", &tt(context, &breakdown.target)),
-                                    ],
-                                )}
-                            </p>
-
                             <div class="space-y-3">
                                 <h4 class="af-caps">
                                     {tt(context, "Inbox.commandBreakdownHeading")}
@@ -1278,19 +1268,19 @@ fn ActionDetailModal(
 
                             <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm pt-4 border-t border-[var(--af-rule-soft)]">
                                 <div>
-                                    <dt class="text-slate-400">{tt(context, "Status")}</dt>
-                                    <dd class="break-words">{tt(context, &status_str)}</dd>
+                                    <dt class="text-xs text-slate-400">{tt(context, "Status")}</dt>
+                                    <dd class="break-words">{crate::tabs::l10n::fmt_label(&tt(context, &status_str))}</dd>
                                 </div>
                                 <div>
-                                    <dt class="text-slate-400">{tt(context, "Source")}</dt>
+                                    <dt class="text-xs text-slate-400">{tt(context, "Source")}</dt>
                                     <dd class="break-words">{tt(context, &text(&current, "source"))}</dd>
                                 </div>
                                 <div>
-                                    <dt class="text-slate-400">{tt(context, "Created at")}</dt>
-                                    <dd class="break-words">{text(&current, "created_at")}</dd>
+                                    <dt class="text-xs text-slate-400">{tt(context, "Created at")}</dt>
+                                    <dd class="break-words">{crate::tabs::l10n::fmt_time(context, &text(&current, "created_at"))}</dd>
                                 </div>
                                 <div>
-                                    <dt class="text-slate-400">{tt(context, "Resolved by")}</dt>
+                                    <dt class="text-xs text-slate-400">{tt(context, "Resolved by")}</dt>
                                     <dd class="break-words">
                                         {if resolved_by.trim().is_empty() {
                                             tt(context, "Inbox.unresolved")
@@ -1301,13 +1291,13 @@ fn ActionDetailModal(
                                 </div>
                                 {(!resolved_at.trim().is_empty()).then(|| view! {
                                     <div>
-                                        <dt class="text-slate-400">{tt(context, "Resolved at")}</dt>
-                                        <dd class="break-words">{resolved_at}</dd>
+                                        <dt class="text-xs text-slate-400">{tt(context, "Resolved at")}</dt>
+                                        <dd class="break-words">{crate::tabs::l10n::fmt_time(context, &resolved_at)}</dd>
                                     </div>
                                 })}
                                 {(!job_unit.trim().is_empty()).then(|| view! {
                                     <div class="sm:col-span-2">
-                                        <dt class="text-slate-400">{tt(context, "Inbox.receiptLabel")}</dt>
+                                        <dt class="text-xs text-slate-400">{tt(context, "Inbox.receiptLabel")}</dt>
                                         <dd class="font-mono text-xs text-slate-200 break-all">{job_unit}</dd>
                                     </div>
                                 })}
@@ -1336,7 +1326,7 @@ fn ActionDetailModal(
                     }
                 }}
                 <details>
-                    <summary class="cursor-pointer font-medium text-sm text-slate-300 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                    <summary class="af-disclosure">
                         {move || tt(context, "Full payload and command parameters")}
                     </summary>
                     <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
@@ -1344,12 +1334,12 @@ fn ActionDetailModal(
                     </pre>
                 </details>
                 <Show when=move || action.with(|a| a["status"] == "pending")>
-                    <label class="block text-sm space-y-2">
-                        {move || tt(context, "Operator reason note (local draft)")}
+                    <label class="block text-xs text-slate-400 space-y-1.5">
+                        <span class="block">{move || tt(context, "Operator reason note (local draft)")}</span>
                         <textarea
                             rows="3"
                             maxlength="2000"
-                            class="af-input p-3 w-full"
+                            class="af-input w-full"
                             prop:value=move || {
                                 draft
                                     .with(|d| {
@@ -1371,9 +1361,9 @@ fn ActionDetailModal(
                             "The current decision API records the operator and timestamp, but does not persist reason notes.",
                         )}
                     </p>
-                    <div class="flex flex-wrap gap-3">
+                    <div class="af-actions">
                         <button
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             disabled=move || {
                                 busy.get()
                                     || loading.get()
@@ -1396,7 +1386,7 @@ fn ActionDetailModal(
                             }}
                         </button>
                         <button
-                            class="af-btn px-4 py-2"
+                            class="af-btn"
                             data-tone="danger"
                             disabled=move || {
                                 busy.get()

@@ -205,7 +205,7 @@ pub fn AppTopologyMap(
                         <Show when=move || matching_ids.get().is_some()>
                             <button
                                 type="button"
-                                class="af-btn px-2.5 py-1 text-xs min-h-8"
+                                class="af-btn"
                                 on:click=move |_| search.set(String::new())
                             >
                                 {move || ui_t("Show all")}
@@ -255,7 +255,7 @@ pub fn AppTopologyMap(
                                                     <Show when=move || !search.get().is_empty()>
                                                         <button
                                                             type="button"
-                                                            class="af-btn px-3.5 py-1.5 text-xs min-h-9"
+                                                            class="af-btn"
                                                             on:click=move |_| search.set(String::new())
                                                         >
                                                             {move || ui_t("Show all")}
@@ -285,7 +285,7 @@ pub fn AppTopologyMap(
                                                         })
                                                     }>
                                                         <section class="space-y-2">
-                                                            <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--af-topo-subtitle-fg)]">
+                                                            <h3 class="af-caps text-[var(--af-topo-subtitle-fg)]">
                                                                 {move || ui_t(tier.label_key())}
                                                             </h3>
                                                             <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -1034,7 +1034,7 @@ pub fn AppTopologyMap(
                             </div>
 
                             <div class="space-y-2">
-                                <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--af-fg-muted)]">
+                                <h3 class="af-caps">
                                     {move || ui_t("Connections")}
                                 </h3>
                                 {if !has_connections {
@@ -1059,7 +1059,7 @@ pub fn AppTopologyMap(
                                                                 view! {
                                                                     <button
                                                                         type="button"
-                                                                        class="af-btn px-2.5 py-1 text-xs min-h-7"
+                                                                        class="af-btn"
                                                                         on:click=move |_| {
                                                                             selected_id.set(Some(peer_id.clone()));
                                                                         }
@@ -1084,7 +1084,7 @@ pub fn AppTopologyMap(
                                                                 view! {
                                                                     <button
                                                                         type="button"
-                                                                        class="af-btn px-2.5 py-1 text-xs min-h-7"
+                                                                        class="af-btn"
                                                                         on:click=move |_| {
                                                                             selected_id.set(Some(peer_id.clone()));
                                                                         }
@@ -1104,7 +1104,7 @@ pub fn AppTopologyMap(
                             </div>
 
                             <div class="space-y-1.5">
-                                <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--af-fg-muted)]">
+                                <h3 class="af-caps">
                                     {move || ui_t("Payload")}
                                 </h3>
                                 <pre class="af-code obs-scroller text-xs p-3">

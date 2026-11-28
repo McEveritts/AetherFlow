@@ -5,7 +5,7 @@ const json = (route: Route, value: unknown, status = 200) => route.fulfill({
   status, contentType: 'application/json', body: JSON.stringify(value),
 });
 
-async function settings(page: Page, tab: 'Backups & Restore' | 'Security & 2FA') {
+async function settings(page: Page, tab: 'Backups & restore' | 'Security & 2FA') {
   await page.goto('/?tab=settings');
   await page.getByRole('tab', { name: tab, exact: true }).click();
 }
@@ -34,13 +34,15 @@ test.describe('WASM restored workflows', () => {
       mode = body.mode;
       await json(route, { mode, running: mode === 'smart', next_backup_at: mode === 'smart' ? '2026-11-18T04:00:00Z' : '' });
     });
-    await settings(page, 'Backups & Restore');
+    await settings(page, 'Backups & restore');
     const schedule = page.getByRole('region', { name: 'Automatic backup schedule' });
     await expect(schedule).toContainText('Schedule mode: Smart');
     await expect(schedule).toContainText('Sunday 04:00 UTC');
     await expect(schedule).toContainText('Window duration: 90 minutes');
     await expect(schedule).toContainText('Confidence: 80%');
-    await expect(schedule).toContainText('2026-11-18T04:00:00Z');
+    // The next run is shown in the viewer's language and time zone, never as a raw timestamp.
+    await expect(schedule).toContainText(/Next backup: Nov 1[78](, 2026)?, \d{1,2}:\d{2}\s[AP]M/);
+    await expect(schedule).not.toContainText('2026-11-18T04:00:00Z');
     await page.getByRole('grid', { name: 'Verified backup manifests' }).getByText('snapshot.sqlite').click();
     const dialog = page.getByRole('dialog', { name: 'Download verified backup' });
     const password = dialog.getByLabel('Current password');
@@ -61,7 +63,7 @@ test.describe('WASM restored workflows', () => {
     await expect.poll(() => reads).toBeGreaterThan(readsBeforeDisable);
     await expect(schedule.getByRole('button', { name: 'Enable automatic backups' })).toBeEnabled();
     await page.reload({ waitUntil: 'domcontentloaded' });
-    const backupsTab = page.getByRole('tab', { name: 'Backups & Restore', exact: true });
+    const backupsTab = page.getByRole('tab', { name: 'Backups & restore', exact: true });
     await expect(backupsTab).toBeVisible();
     await backupsTab.press('Enter');
     await expect(backupsTab).toHaveAttribute('aria-selected', 'true');

@@ -327,7 +327,7 @@ pub(super) fn ProfileSecurity() -> impl IntoView {
                             </p>
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2 -ml-3"
+                                class="af-btn af-flush-start"
                                 data-tone="accent"
                                 on:click=move |_| context.exit_to_local_server()
                             >
@@ -670,7 +670,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                                 input.set_value("");
                             } />
                     </label>
-                    <button type="button" class="af-btn px-3 py-2" disabled=move || avatar_busy.get() || context.user.with(|user| user.as_ref().is_none_or(|user| text(user, "avatar_url").is_empty()))
+                    <button type="button" class="af-btn af-flush-start" disabled=move || avatar_busy.get() || context.user.with(|user| user.as_ref().is_none_or(|user| text(user, "avatar_url").is_empty()))
                         on:click=move |_| update_avatar(None)>{move || tt(context, "Remove avatar")}</button>
                 </div>
             </div>
@@ -680,7 +680,13 @@ fn LocalProfileSecurity() -> impl IntoView {
                         .user
                         .with(|u| {
                             u.as_ref()
-                                .map(|u| format!("{} · {}", text(u, "username"), text(u, "role")))
+                                .map(|u| {
+                                    format!(
+                                        "{} · {}",
+                                        text(u, "username"),
+                                        crate::tabs::l10n::fmt_label(&text(u, "role"))
+                                    )
+                                })
                                 .unwrap_or_default()
                         })
                 }}
@@ -695,7 +701,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                 <DraftInput draft field="email" label="Email address" kind="email" required=true />
                 <button
                     type="submit"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     disabled=move || busy.get()
                 >
                     {move || tt(context, "Update profile")}
@@ -731,7 +737,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                 />
                 <button
                     type="submit"
-                    class="af-btn px-3 py-2 -ml-3 justify-self-start sm:col-span-3"
+                    class="af-btn af-flush-start justify-self-start sm:col-span-3"
                     data-tone="accent"
                     disabled=move || busy.get()
                 >
@@ -756,10 +762,11 @@ fn LocalProfileSecurity() -> impl IntoView {
                     </p>
                 }
             }}
-            <div class="flex flex-wrap items-center gap-1">
+            <div class="af-actions">
                 <button
                     type="button"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn"
+                    data-tone="accent"
                     disabled=move || busy.get()
                     on:click=move |_| mutate("setup")
                 >
@@ -767,7 +774,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="danger"
                     on:click=move |_| disable.set(true)
                 >
@@ -785,7 +792,7 @@ fn LocalProfileSecurity() -> impl IntoView {
             </div>
             <button
                 type="button"
-                class="af-btn px-3 py-2 mt-4 -ml-3"
+                class="af-btn af-flush-start mt-4"
                 disabled=move || busy.get()
                 on:click=move |_| mutate("regenerate")
             >
@@ -890,7 +897,7 @@ fn LocalProfileSecurity() -> impl IntoView {
         </section>
         <Section title=Signal::derive(move || tt(context, "Settings.sessionFamilies"))>
             <ResourceFeedback resource=sessions />
-            <button type="button" class="af-btn px-3 py-2 -ml-3 mb-2" data-tone="danger" disabled=move || busy.get() || other_sessions.with(Vec::is_empty)
+            <button type="button" class="af-btn af-flush-start mb-2" data-tone="danger" disabled=move || busy.get() || other_sessions.with(Vec::is_empty)
                 on:click=revoke_others>{move || tt(context, "Revoke all other sessions")}</button>
             {move || {
                 sessions
@@ -915,7 +922,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                                 </div>
                                 <button
                                     type="button"
-                                    class="af-btn px-3 py-2 text-xs"
+                                    class="af-btn af-flush-start af-flush-end"
                                     data-tone="danger"
                                     disabled=move || busy.get()
                                     on:click=move |_| revoke(session.clone())
@@ -942,7 +949,7 @@ fn LocalProfileSecurity() -> impl IntoView {
             <code class="af-code block break-all my-4 p-3 text-sm">
                 {move || enrollment.with(|v| text(v, "secret"))}
             </code>
-            <button type="button" class="af-btn px-3 py-2 -ml-3 mb-4" on:click=move |_| {
+            <button type="button" class="af-btn af-flush-start mb-4" on:click=move |_| {
                 let secret = enrollment.with_untracked(|v| text(v, "secret"));
                 if let Some(window) = web_sys::window() {
                     let write = window.navigator().clipboard().write_text(&secret);
@@ -960,7 +967,7 @@ fn LocalProfileSecurity() -> impl IntoView {
             >
                 <DraftInput draft field="code" label="Six-digit verification code" required=true />
                 <button
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     type="submit"
                     disabled=move || busy.get()
                 >
@@ -982,7 +989,7 @@ fn LocalProfileSecurity() -> impl IntoView {
             </pre>
             <button
                 type="button"
-                class="af-btn px-3 py-2 mt-4 -ml-3"
+                class="af-btn af-flush-start mt-4"
                 data-tone="accent"
                 on:click=move |_| {
                     let content = recovery

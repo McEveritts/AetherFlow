@@ -29,6 +29,26 @@ fn quota_percentage(value: &Value) -> f64 {
     }
 }
 
+/// One line per distinct failure, naming everyone it happened to, so the same
+/// message is never repeated once per tenant.
+fn group_failures(failures: &[(String, String)]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (name, message) in failures {
+        match groups
+            .iter_mut()
+            .find(|(seen, _)| *seen == message.as_str())
+        {
+            Some((_, names)) => names.push(name),
+            None => groups.push((message, vec![name])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(message, names)| format!("{}: {message}", names.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn refresh_quota_draft(draft: &mut FormDraft<Value>, value: &Value) {
     let quota = super::contracts::decode::<super::contracts::UserQuota>(value);
     let amount = quota.quota_bytes.unwrap_or(0);
@@ -218,7 +238,7 @@ fn QuotasAdminContent() -> impl IntoView {
                     return;
                 }
                 if let Err(error) = result {
-                    failures.push(format!("{}: {}", text(&user, "username"), error.message));
+                    failures.push((text(&user, "username"), error.message));
                 }
             }
             if !fence.is_current(alive.load(Ordering::SeqCst)) {
@@ -233,7 +253,7 @@ fn QuotasAdminContent() -> impl IntoView {
                     tt_with(
                         context,
                         "Quota reconciliation errors: {errors}",
-                        &[("errors", &(failures.join("; ")).to_string())],
+                        &[("errors", &group_failures(&failures))],
                     ),
                     true,
                 );
@@ -241,7 +261,7 @@ fn QuotasAdminContent() -> impl IntoView {
         });
     };
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
+        <section class="af-page">
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -250,22 +270,22 @@ fn QuotasAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <header class="af-canvas-section pb-4 flex flex-wrap items-start justify-between gap-4">
-                    <div class="min-w-0 max-w-3xl">
-                        <h2 class="text-2xl font-semibold">
+                <header class="af-page-intro">
+                    <div class="min-w-0">
+                        <h2 class="af-page-title">
                             {move || tt(context, "Tabs.quotasHeading")}
                         </h2>
-                        <p class="text-sm text-slate-400 mt-2">
+                        <p class="af-page-lede">
                             {move || tt(
                                 context,
                                 "Linux setdisk limits and McBrowser storage accounting. Limits round up to the nearest KiB. Soft limits and grace periods appear when reported by the host.",
                             )}
                         </p>
                     </div>
-                    <div class="flex flex-wrap items-center gap-1">
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || !can_read_users.get()
                             title=move || {
                                 context
@@ -283,7 +303,7 @@ fn QuotasAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             disabled=move || {
                                 sync_busy.get()
                                     || quotas.loading.get()
@@ -317,7 +337,7 @@ fn QuotasAdminContent() -> impl IntoView {
                     <div class="grid sm:grid-cols-3 gap-x-8 gap-y-4 mb-6">
                         <div class="min-w-0">
                             <p class="af-caps">{move || tt(context, "Allocated")}</p>
-                            <p class="text-xl font-semibold mt-1">
+                            <p class="text-2xl font-semibold tabular-nums mt-1">
                                 {move || bytes(
                                     rows
                                         .get()
@@ -330,7 +350,7 @@ fn QuotasAdminContent() -> impl IntoView {
                         </div>
                         <div class="min-w-0">
                             <p class="af-caps">{move || tt(context, "Used")}</p>
-                            <p class="text-xl font-semibold text-cyan-300 mt-1">
+                            <p class="text-2xl font-semibold tabular-nums text-cyan-300 mt-1">
                                 {move || bytes(
                                     rows.get().iter().filter_map(|v| super::contracts::decode::<super::contracts::UserQuota>(v).used_bytes).map(i128::from).sum::<i128>() as f64,
                                 )}
@@ -340,7 +360,7 @@ fn QuotasAdminContent() -> impl IntoView {
                             <p class="af-caps">
                                 {move || tt(context, "Configured tenants")}
                             </p>
-                            <p class="text-xl font-semibold mt-1">
+                            <p class="text-2xl font-semibold tabular-nums mt-1">
                                 {move || {
                                     rows.get()
                                         .iter()
@@ -387,10 +407,10 @@ fn QuotasAdminContent() -> impl IntoView {
                             " · "
                             {move || tt_with(context, "{count} matching records", &[("count", &matching.with(Vec::len).to_string())])}
                         </p>
-                        <div class="flex gap-1">
+                        <div class="af-actions af-actions-end">
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 disabled=move || current_page.get() == 0
                                 on:click=move |_| page.set(current_page.get_untracked().saturating_sub(1))
                             >
@@ -398,7 +418,7 @@ fn QuotasAdminContent() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 disabled=move || { current_page.get() + 1 >= page_count.get() }
                                 on:click=move |_| page.set((current_page.get_untracked() + 1).min(page_count.get_untracked() - 1))
                             >
@@ -597,8 +617,8 @@ fn QuotaRow(
                                         .map(bytes)
                                         .unwrap_or_else(|| tt(context, "Not reported"))),
                                     ("grace", &tt(context, v["grace_status"].as_str().unwrap_or("Not reported"))),
-                                    ("status", &tt(context, &text(v, "status"))),
-                                    ("source", &tt(context, &text(v, "source"))),
+                                    ("status", &crate::tabs::l10n::fmt_label(&tt(context, &text(v, "status")))),
+                                    ("source", &crate::tabs::l10n::fmt_label(&tt(context, &text(v, "source")))),
                                 ],
                             )
                         })
@@ -613,7 +633,7 @@ fn QuotaRow(
                 </p>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2 -ml-3"
+                    class="af-btn af-flush-start"
                     disabled=move || {
                         busy.get()
                             || sync_busy.get()
@@ -663,6 +683,20 @@ fn QuotaRow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_failures_are_reported_once_with_everyone_affected() {
+        let failures = [
+            ("alex".to_string(), "Quota backend unavailable".to_string()),
+            ("maya".to_string(), "Quota backend unavailable".to_string()),
+            ("sam".to_string(), "Disk scan timed out".to_string()),
+        ];
+        assert_eq!(
+            group_failures(&failures),
+            "alex, maya: Quota backend unavailable; sam: Disk scan timed out"
+        );
+        assert_eq!(group_failures(&[]), "");
+    }
 
     #[test]
     fn thousand_tenant_snapshot_is_read_once_per_refresh_not_per_row() {

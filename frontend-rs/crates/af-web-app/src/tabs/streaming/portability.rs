@@ -476,7 +476,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         <div class="space-y-4 pt-3">
             <div class="af-actions">
                 <button
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                     }
@@ -515,10 +515,10 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     }
                 })
             }}
-            <label class="block text-sm">
+            <label class="block text-xs text-slate-400">
                 {move || tt(context, "Restore mode")}
                 <select
-                    class="af-input p-2"
+                    class="af-input"
                     disabled=move || busy.get()
                     prop:value=move || mode.get()
                     on:change=move |e| {
@@ -559,11 +559,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     }
                 />
             </label>
-            <label class="block text-sm">
+            <label class="block text-xs text-slate-400">
                 {move || tt(context, "Archive JSON")}
                 <textarea
                     rows="5"
-                    class="af-input p-3 w-full text-xs font-mono"
+                    class="af-input w-full text-xs font-mono"
                     disabled=move || busy.get()
                     prop:value=move || raw.get()
                     on:input=move |e| {
@@ -574,7 +574,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             </label>
             <div class="af-actions">
                 <button
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="accent"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
@@ -630,7 +630,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                         )}
                     </label>
                     <button
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             busy.get()
                                 || !approved.get()

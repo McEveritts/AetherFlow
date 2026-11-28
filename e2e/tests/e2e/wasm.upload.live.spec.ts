@@ -51,7 +51,7 @@ async function signIn(page: Page) {
   const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
   if (await onboarding.isVisible()) {
     await page.getByRole('button', { name: /Continue/i }).click();
-    await page.getByRole('button', { name: /Enter Dashboard/i }).click();
+    await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);
   }
 }

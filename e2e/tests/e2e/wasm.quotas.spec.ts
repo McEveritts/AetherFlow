@@ -32,7 +32,7 @@ test('a thousand tenants stay reachable with bounded editors and keyed drafts th
   const rows = page.locator('[data-quota-row="true"]');
   // CSS locators count hidden inputs too, so an invisible full-list DOM fails.
   const editors = page.locator('input[placeholder="100GB, 2TB or exact bytes"]');
-  const pager = page.getByRole('navigation', { name: 'Storage Quotas', exact: true });
+  const pager = page.getByRole('navigation', { name: 'Storage quotas', exact: true });
   const status = pager.getByRole('status');
   const previous = pager.getByRole('button', { name: 'Previous', exact: true });
   const next = pager.getByRole('button', { name: 'Next', exact: true });
@@ -121,7 +121,7 @@ test('a thousand tenants stay reachable with bounded editors and keyed drafts th
   expect(await originalInput!.evaluate(input => input.isConnected)).toBe(true);
   await first.getByRole('button', { name: 'Discard changes', exact: true }).click();
   await expect(allocation).toHaveValue('4000B');
-  await expect(first.getByRole('button', { name: 'Apply Quota', exact: true })).toBeDisabled();
+  await expect(first.getByRole('button', { name: 'Apply quota', exact: true })).toBeDisabled();
 
   await search.fill('second-draft');
   await expect(status).toHaveText('Page 1 of 1 · 1 matching records');
@@ -166,12 +166,12 @@ test('a quota save keeps newer edits when its row leaves the page and is filtere
   try {
     await page.goto('/?tab=quotas');
     const rows = page.locator('[data-quota-row="true"]');
-    const pager = page.getByRole('navigation', { name: 'Storage Quotas', exact: true });
+    const pager = page.getByRole('navigation', { name: 'Storage quotas', exact: true });
     await expect(rows).toHaveCount(PAGE_SIZE);
     const edited = rows.filter({ has: page.getByRole('heading', { name: 'pending-tenant · #1', exact: true }) });
     const allocation = edited.getByLabel('Allocated disk space', { exact: true });
     await allocation.fill('2GB');
-    await edited.getByRole('button', { name: 'Apply Quota', exact: true }).click();
+    await edited.getByRole('button', { name: 'Apply quota', exact: true }).click();
     await saveStarted;
     await allocation.fill('3GB');
     await pager.getByRole('button', { name: 'Next', exact: true }).click();
@@ -196,7 +196,7 @@ test('a quota save keeps newer edits when its row leaves the page and is filtere
     await search.fill('');
     await expect(rows).toHaveCount(PAGE_SIZE);
     await expect(allocation).toHaveValue('3GB');
-    await expect(edited.getByRole('button', { name: 'Apply Quota', exact: true })).toBeEnabled();
+    await expect(edited.getByRole('button', { name: 'Apply quota', exact: true })).toBeEnabled();
     await edited.getByRole('button', { name: 'Discard changes', exact: true }).click();
     await expect(allocation).toHaveValue('2000000000B');
   } finally {
@@ -212,7 +212,7 @@ test('quota pages clamp after shrink and remain clamped if the dataset grows aga
   await page.route('**/api/v1/admin/quotas', route => route.fulfill({ json: { quotas: quotaRows(count) } }));
   await page.goto('/?tab=quotas');
   const rows = page.locator('[data-quota-row="true"]');
-  const pager = page.getByRole('navigation', { name: 'Storage Quotas', exact: true });
+  const pager = page.getByRole('navigation', { name: 'Storage quotas', exact: true });
   const status = pager.getByRole('status');
   const next = pager.getByRole('button', { name: 'Next', exact: true });
   const previous = pager.getByRole('button', { name: 'Previous', exact: true });
@@ -299,7 +299,7 @@ test('removed tenants and disposed quota views do not retain drafts or accept an
     const refresh = page.getByRole('button', { name: 'Refresh quotas', exact: true });
     await expect(allocation).toHaveValue('1000B');
     await allocation.fill('2GB');
-    await rows.getByRole('button', { name: 'Apply Quota', exact: true }).click();
+    await rows.getByRole('button', { name: 'Apply quota', exact: true }).click();
     await saveStarted;
     present = false;
     await refresh.click();
@@ -312,7 +312,7 @@ test('removed tenants and disposed quota views do not retain drafts or accept an
     release();
     await response;
     await expect(allocation).toHaveValue('4000B');
-    await expect(rows.getByRole('button', { name: 'Apply Quota', exact: true })).toBeDisabled();
+    await expect(rows.getByRole('button', { name: 'Apply quota', exact: true })).toBeDisabled();
 
     await allocation.fill('5GB');
     await page.getByRole('button', { name: 'Overview', exact: true }).first().click();

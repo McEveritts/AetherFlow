@@ -564,7 +564,7 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                                             view! {
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-3 py-2"
+                                                    class="af-btn"
                                                     disabled=move || !context.can_write_area(PeerArea::Files)
                                                     title=move || {
                                                         context
@@ -582,7 +582,7 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                                             view! {
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-3 py-2"
+                                                    class="af-btn"
                                                     data-tone="accent"
                                                     disabled=move || !context.can_write_area(PeerArea::Files)
                                                     title=move || {
@@ -615,7 +615,7 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                                                 }
                                                 .into_any()
                                             } else {
-                                                cancel_button("af-btn px-3 py-2").into_any()
+                                                cancel_button("af-btn").into_any()
                                             }
                                         })}
                                 </div>
@@ -632,7 +632,7 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
             </div>
             <button
                 type="button"
-                class="af-btn px-3 py-2 mt-4 -ml-3"
+                class="af-btn af-flush-start mt-4"
                 on:click=move |_| {
                     queue
                         .inner

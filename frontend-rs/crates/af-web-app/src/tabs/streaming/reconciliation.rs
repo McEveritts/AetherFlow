@@ -189,10 +189,10 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                     "A suspected legacy classification is a proposal, not proof of fabricated evidence. Review upstream records and each before/after change. Apply is bound to the exact preview hash, actor, revision and expiring token.",
                 )}
             </p>
-            <label class="block text-sm">
+            <label class="block text-xs text-slate-400">
                 {move || tt(context, "Candidate IDs (empty selects the bounded legacy cohort)")}
                 <input
-                    class="af-input p-2 w-full"
+                    class="af-input w-full"
                     disabled=move || busy.get()
                     prop:value=move || ids.get()
                     on:input=move |e| {
@@ -201,13 +201,13 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                     }
                 />
             </label>
-            <label class="block text-sm">
+            <label class="block text-xs text-slate-400">
                 {move || tt(context, "Maximum candidates")}
                 <input
                     type="number"
                     min="1"
                     max="1000"
-                    class="af-input p-2"
+                    class="af-input"
                     disabled=move || busy.get()
                     prop:value=move || limit.get()
                     on:input=move |e| {
@@ -218,7 +218,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
             </label>
             <div class="af-actions">
                 <button
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="accent"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
@@ -269,7 +269,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                         )}
                     </label>
                     <button
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             busy.get()
                                 || !approved.get()

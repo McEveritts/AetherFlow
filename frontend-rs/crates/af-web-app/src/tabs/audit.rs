@@ -304,7 +304,7 @@ fn AuditAdminContent() -> impl IntoView {
         });
     };
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
+        <section class="af-page">
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -313,16 +313,18 @@ fn AuditAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <header class="af-canvas-section pb-4 space-y-2">
-                    <h2 class="text-2xl font-semibold">
-                        {move || tt(context, "Tabs.auditHeading")}
-                    </h2>
-                    <p class="text-sm text-slate-400">
-                        {move || tt(
-                            context,
-                            "Operator actions are read-only. Actor and action filters search the server; category, severity, time, and worker search narrow the current page. Exports contain the filtered page.",
-                        )}
-                    </p>
+                <header class="af-page-intro">
+                    <div class="min-w-0">
+                        <h2 class="af-page-title">
+                            {move || tt(context, "Tabs.auditHeading")}
+                        </h2>
+                        <p class="af-page-lede">
+                            {move || tt(
+                                context,
+                                "Operator actions are read-only. Actor and action filters search the server; category, severity, time, and worker search narrow the current page. Exports contain the filtered page.",
+                            )}
+                        </p>
+                    </div>
                 </header>
                 <section
                     aria-label=move || tt(context, "Audit summary")
@@ -332,57 +334,57 @@ fn AuditAdminContent() -> impl IntoView {
                         <h3 class="af-caps">
                             {move || tt(context, "Total Events")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().total}</p>
+                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().total}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Recorded audit entries")}</p>
                     </div>
                     <div class="af-tile">
                         <h3 class="af-caps">
                             {move || tt(context, "Operator Approvals")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().operator_approvals}</p>
+                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().operator_approvals}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Manual operator authorizations")}</p>
                     </div>
                     <div class="af-tile">
                         <h3 class="af-caps">
                             {move || tt(context, "AI Proposed")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().ai_proposed}</p>
+                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().ai_proposed}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "FlowAI action proposals")}</p>
                     </div>
                     <div class="af-tile">
                         <h3 class="af-caps">
                             {move || tt(context, "System & Auth")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().system_and_auth}</p>
+                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().system_and_auth}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Service, user, and system changes")}</p>
                     </div>
                 </section>
                 <Section>
                     <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-4 mb-5">
-                        <label class="text-sm space-y-2">
-                            <span>{move || tt(context, "Actor")}</span>
+                        <label class="text-xs text-slate-400 space-y-1.5">
+                            <span class="block">{move || tt(context, "Actor")}</span>
                             <input
-                                class="af-input w-full px-3 py-2"
+                                class="af-input w-full"
                                 type="search"
                                 placeholder=move || tt(context, "Filter by actor")
                                 prop:value=move || actor.get()
                                 on:input=move |event| actor.set(event_target_value(&event))
                             />
                         </label>
-                        <label class="text-sm space-y-2">
-                            <span>{move || tt(context, "Action")}</span>
+                        <label class="text-xs text-slate-400 space-y-1.5">
+                            <span class="block">{move || tt(context, "Action")}</span>
                             <input
-                                class="af-input w-full px-3 py-2"
+                                class="af-input w-full"
                                 type="search"
                                 placeholder=move || tt(context, "Filter by action")
                                 prop:value=move || action.get()
                                 on:input=move |event| action.set(event_target_value(&event))
                             />
                         </label>
-                        <label class="text-sm space-y-2">
-                            <span>{move || tt(context, "Category")}</span>
+                        <label class="text-xs text-slate-400 space-y-1.5">
+                            <span class="block">{move || tt(context, "Category")}</span>
                             <select
-                                class="af-input w-full px-3 py-2"
+                                class="af-input w-full"
                                 prop:value=move || category.get()
                                 on:change=move |event| category.set(event_target_value(&event))
                             >
@@ -408,10 +410,10 @@ fn AuditAdminContent() -> impl IntoView {
                                 }}
                             </select>
                         </label>
-                        <label class="text-sm space-y-2">
-                            <span>{move || tt(context, "Severity")}</span>
+                        <label class="text-xs text-slate-400 space-y-1.5">
+                            <span class="block">{move || tt(context, "Severity")}</span>
                             <select
-                                class="af-input w-full px-3 py-2"
+                                class="af-input w-full"
                                 prop:value=move || severity.get()
                                 on:change=move |event| severity.set(event_target_value(&event))
                             >
@@ -424,21 +426,21 @@ fn AuditAdminContent() -> impl IntoView {
                                 </option>
                             </select>
                         </label>
-                        <label class="text-sm space-y-2">
-                            <span>{move || tt(context, "From (local time)")}</span>
+                        <label class="text-xs text-slate-400 space-y-1.5">
+                            <span class="block">{move || tt(context, "From (local time)")}</span>
                             <input
                                 type="datetime-local"
-                                class="af-input w-full px-3 py-2"
+                                class="af-input w-full"
                                 placeholder=move || tt(context, "Start date and time")
                                 prop:value=move || start.get()
                                 on:change=move |event| start.set(event_target_value(&event))
                             />
                         </label>
-                        <label class="text-sm space-y-2">
-                            <span>{move || tt(context, "Until (local time)")}</span>
+                        <label class="text-xs text-slate-400 space-y-1.5">
+                            <span class="block">{move || tt(context, "Until (local time)")}</span>
                             <input
                                 type="datetime-local"
-                                class="af-input w-full px-3 py-2"
+                                class="af-input w-full"
                                 placeholder=move || tt(context, "End date and time")
                                 prop:value=move || end.get()
                                 on:change=move |event| end.set(event_target_value(&event))
@@ -464,7 +466,7 @@ fn AuditAdminContent() -> impl IntoView {
                     <div class="af-actions my-4">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || !can_read_settings.get()
                             title=move || {
                                 context
@@ -482,7 +484,7 @@ fn AuditAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || export_busy.get()
                             on:click=move |_| export("csv")
                         >
@@ -490,7 +492,7 @@ fn AuditAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || export_busy.get()
                             on:click=move |_| export("json")
                         >
@@ -512,12 +514,12 @@ fn AuditAdminContent() -> impl IntoView {
                             }).collect::<Vec<_>>()
                         })
                         columns=vec![
-                            GridColumn::new("created_at", "Timestamp"),
+                            GridColumn::new("created_at", "Timestamp").medium(),
                             GridColumn::new("username", "Actor"),
-                            GridColumn::new("action_label", "Action"),
-                            GridColumn::new("target_type_label", "Category"),
-                            GridColumn::new("target_id", "Target"),
-                            GridColumn::new("detail", "Detail"),
+                            GridColumn::label("action_label", "Action").medium(),
+                            GridColumn::label("target_type_label", "Category"),
+                            GridColumn::new("target_id", "Target").medium(),
+                            GridColumn::new("detail", "Detail").wide(),
                             GridColumn::new("ip_address", "IP address"),
                         ]
                         on_select=Callback::new(move |row: Value| {
@@ -556,10 +558,10 @@ fn AuditAdminContent() -> impl IntoView {
                                 )
                             }}
                         </span>
-                        <div class="flex gap-1">
+                        <div class="af-actions af-actions-end">
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 disabled=move || page.get() == 0 || audit.loading.get()
                                 on:click=move |_| page.update(|p| *p = p.saturating_sub(1))
                             >
@@ -567,7 +569,7 @@ fn AuditAdminContent() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 disabled=move || {
                                     audit.loading.get()
                                         || ((page.get() + 1) * 200)
@@ -588,7 +590,7 @@ fn AuditAdminContent() -> impl IntoView {
                     <Show when=move || selected.with(|v| text(v, "target_type") == "service" && !text(v, "target_id").is_empty())>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             disabled=move || !context.can_read_area(PeerArea::Services)
                             title=move || {
                                 context

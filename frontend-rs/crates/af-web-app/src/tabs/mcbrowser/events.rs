@@ -245,7 +245,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     </label>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 self-end"
+                        class="af-btn af-flush-start af-flush-end self-end"
                         disabled=move || !can_read_files.get()
                         title=move || {
                             context
@@ -281,14 +281,14 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                 <DataGrid
                     label="McBrowser audit events"
                     columns=vec![
-                        GridColumn::new("timestamp", "Time"),
+                        GridColumn::new("timestamp", "Time").medium(),
                         GridColumn::new("username", "User"),
                         GridColumn::new("trigger", "Trigger"),
-                        GridColumn::new("relative_path", "Path"),
-                        GridColumn::new("destination_path", "Destination"),
-                        GridColumn::numeric("byte_delta", "Byte delta"),
-                        GridColumn::new("status", "Status"),
-                        GridColumn::new("error_code", "Error"),
+                        GridColumn::new("relative_path", "Path").wide(),
+                        GridColumn::new("destination_path", "Destination").wide(),
+                        GridColumn::bytes("byte_delta", "Byte delta"),
+                        GridColumn::label("status", "Status"),
+                        GridColumn::label("error_code", "Error"),
                     ]
                     rows=Signal::derive(move || {
                         audit.data.get()["events"].as_array().cloned().unwrap_or_default()
@@ -296,7 +296,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                 />
             </Section>
             <Section title="Event delivery queue">
-                <div class="flex flex-wrap gap-3 items-center mb-4">
+                <div class="flex flex-wrap gap-x-5 gap-y-2 items-center mb-4">
                     <label class="flex gap-2 text-sm">
                         <input
                             type="checkbox"
@@ -314,41 +314,43 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                         />
                         {move || tt(context, "Enable event queue")}
                     </label>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
-                        disabled=move || {
-                            busy.get()
-                                || !context.can_write_area(crate::state::PeerArea::Files)
-                                || !settings_draft
-                                    .with(|draft| draft.as_ref().is_some_and(FormDraft::is_dirty))
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Files, true)
-                                .unwrap_or_default()
-                        }
-                        on:click=save
-                    >
-                        {move || tt(context, "Save event settings")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
-                        disabled=move || {
-                            busy.get()
-                                || selected.get()["status"] != "queued"
-                                || !context.can_write_area(crate::state::PeerArea::Files)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Files, true)
-                                .unwrap_or_default()
-                        }
-                        on:click=acknowledge
-                    >
-                        {move || tt(context, "Acknowledge selected task")}
-                    </button>
+                    <div class="af-actions">
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || {
+                                busy.get()
+                                    || !context.can_write_area(crate::state::PeerArea::Files)
+                                    || !settings_draft
+                                        .with(|draft| draft.as_ref().is_some_and(FormDraft::is_dirty))
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Files, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=save
+                        >
+                            {move || tt(context, "Save event settings")}
+                        </button>
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || {
+                                busy.get()
+                                    || selected.get()["status"] != "queued"
+                                    || !context.can_write_area(crate::state::PeerArea::Files)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Files, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=acknowledge
+                        >
+                            {move || tt(context, "Acknowledge selected task")}
+                        </button>
+                    </div>
                 </div>
                 <p role="alert" class="text-sm text-rose-300">
                     {move || tt(context, &failure.get())}
@@ -367,8 +369,8 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     columns=vec![
                         GridColumn::new("event_id", "Event"),
                         GridColumn::new("trigger", "Trigger"),
-                        GridColumn::new("relative_path", "Path"),
-                        GridColumn::new("status", "Status"),
+                        GridColumn::new("relative_path", "Path").wide(),
+                        GridColumn::label("status", "Status"),
                         GridColumn::new("enqueued_at", "Queued at"),
                     ]
                     rows=queue_rows

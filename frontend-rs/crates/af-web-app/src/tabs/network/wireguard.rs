@@ -81,7 +81,7 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
                     view! {
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || {
                                 busy.get()
                                     || !context.can_write_area(crate::state::PeerArea::Network)
@@ -124,6 +124,7 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
             title="Change VPN daemon state?"
             message="Stopping or restarting this VPN may interrupt your connection to this host."
             busy
+            danger=true
             on_confirm=execute
         />
     }
@@ -460,30 +461,69 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             .into_iter()
             .map(|mut peer| {
                 peer["handshake_age"] = json!(handshake_age(context, &peer));
+                // Counters arrive as numbers or digit strings; the grid needs a
+                // number to format and sort a byte count.
                 for (field, display) in [("transfer_rx", "rx"), ("transfer_tx", "tx")] {
                     let raw = text(&peer, field);
-                    peer[display] =
-                        json!(raw.parse::<f64>().map(bytes).unwrap_or_else(
-                            |_| if raw.is_empty() {
-                                tt(context, "Not reported")
-                            } else {
-                                raw
-                            }
-                        ));
+                    peer[display] = match raw.trim().parse::<f64>() {
+                        Ok(count) if count.is_finite() && count >= 0.0 => json!(count),
+                        _ if raw.trim().is_empty() => Value::Null,
+                        _ => json!(raw),
+                    };
                 }
                 peer
             })
             .collect::<Vec<_>>()
     });
     view! {
-        <Section title="WireGuard (wg0) VPN">
-            <div class="grid sm:grid-cols-2 gap-4 text-sm">
+        <section class="af-section min-w-0 max-w-full">
+            <div class="af-section-head">
+                <h2>{move || tt(context, "WireGuard (wg0) VPN")}</h2>
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn-primary"
+                        disabled=move || {
+                            busy.get()
+                                || status.data.get()["wireguard"]["state"] != "running"
+                                || !context.can_write_area(crate::state::PeerArea::Network)
+                        }
+                        title=move || {
+                            context
+                                .area_block_reason(crate::state::PeerArea::Network, true)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| {
+                            editing.set(false);
+                            form.update(|d| d.mark_saved(peer_form(&status.data.get_untracked())));
+                            private_key.set(String::new());
+                            generated_public.set(String::new());
+                            generation.update(|g| *g += 1);
+                            create.set(true);
+                        }
+                    >
+                        {move || tt(context, "Create Peer")}
+                    </button>
+                </div>
+            </div>
+            <div class="grid sm:grid-cols-2 gap-x-10 gap-y-2 text-sm">
                 <p>
                     {move || {
                         status
                             .data
                             .with(|v| {
-                                tt_with(context, "Interface: {iface} · State: {state} · Service: {service}", &[("iface", &(text(&v["wireguard"], "interface")).to_string()), ("state", &(tt(context, &(text(&v["wireguard"], "state")).to_string())).to_string()), ("service", &(tt(context, &(text(&v["wireguard"], "service_state")).to_string())).to_string())])
+                                tt_with(
+                                    context,
+                                    "Interface: {iface} · State: {state} · Service: {service}",
+                                    &[
+                                        ("iface", &fmt_or_dash(&text(&v["wireguard"], "interface"))),
+                                        ("state", &state_word(context, &v["wireguard"], "state")),
+                                        (
+                                            "service",
+                                            &state_word(context, &v["wireguard"], "service_state"),
+                                        ),
+                                    ],
+                                )
                             })
                     }}
                 </p>
@@ -505,46 +545,22 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                             })
                     }}
                 </p>
-                <p role="alert" class="text-rose-300 sm:col-span-2">
+                <p role="alert" class="text-rose-300 sm:col-span-2 empty:hidden">
                     {move || status.data.with(|v| text(&v["wireguard"], "error"))}
                 </p>
             </div>
             <ProviderControl provider="wireguard" status />
-            <button
-                type="button"
-                class="af-btn-primary px-4 py-2 mb-5"
-                disabled=move || {
-                    busy.get()
-                        || status.data.get()["wireguard"]["state"] != "running"
-                        || !context.can_write_area(crate::state::PeerArea::Network)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Network, true)
-                        .unwrap_or_default()
-                }
-                on:click=move |_| {
-                    editing.set(false);
-                    form.update(|d| d.mark_saved(peer_form(&status.data.get_untracked())));
-                    private_key.set(String::new());
-                    generated_public.set(String::new());
-                    generation.update(|g| *g += 1);
-                    create.set(true);
-                }
-            >
-                {move || tt(context, "Create Peer")}
-            </button>
             <DataGrid
                 label="WireGuard peers"
                 rows=peer_rows
                 columns=vec![
-                    GridColumn::new("name", "Peer"),
+                    GridColumn::new("name", "Peer").medium(),
                     GridColumn::new("public_key", "Public key"),
-                    GridColumn::new("allowed_ips", "Client IPs"),
-                    GridColumn::new("endpoint", "Remote endpoint"),
-                    GridColumn::new("handshake_age", "Handshake age"),
-                    GridColumn::new("rx", "RX"),
-                    GridColumn::new("tx", "TX"),
+                    GridColumn::new("allowed_ips", "Client IPs").wide(),
+                    GridColumn::new("endpoint", "Remote endpoint").medium(),
+                    GridColumn::new("handshake_age", "Handshake age").medium(),
+                    GridColumn::bytes("rx", "RX"),
+                    GridColumn::bytes("tx", "TX"),
                 ]
                 on_select=Callback::new(move |peer: Value| {
                     if busy.get_untracked() {
@@ -562,14 +578,16 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     editing.set(true);
                 })
             />
-        </Section>
+        </section>
         <Modal open=create title="Create WireGuard peer">
             <div class="grid sm:grid-cols-2 gap-4">
                 <DraftInput draft=form field="name" label="Peer name" />
-                <label class="text-sm space-y-2">
-                    <span>{move || tt(context, "Client public key")}</span>
+                <label class="block min-w-0">
+                    <span class="block text-xs text-slate-400 mb-1.5">
+                        {move || tt(context, "Client public key")}
+                    </span>
                     <input
-                        class="af-input w-full px-3 py-2"
+                        class="af-input w-full min-w-0"
                         disabled=move || busy.get() || !enrolled_key.get().is_empty()
                         prop:value=move || text(&draft_value(form), "public_key")
                         on:input=move |event| {
@@ -615,49 +633,61 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     />
                 </Show>
             </div>
-            <p class="text-sm text-amber-300 my-4">
+            <p class="af-notice af-notice-warn my-4">
                 {move || tt(
                     context,
                     "Generated private keys stay in this browser view. Download the configuration or scan the QR code after enrollment; it cannot be retrieved later.",
                 )}
             </p>
-            <div class="flex flex-wrap gap-3">
-                <button
-                    type="button"
-                    class="af-btn px-4 py-2"
-                    disabled=move || {
-                        busy.get()
-                            || !enrolled_key.get().is_empty()
-                            || !context.can_write_area(crate::state::PeerArea::Network)
-                    }
-                    title=move || {
-                        context
-                            .area_block_reason(crate::state::PeerArea::Network, true)
-                            .unwrap_or_default()
-                    }
-                    on:click=move |_| generate()
-                >
-                    {move || tt(context, "Generate client keypair")}
-                </button>
-                <button
-                    type="button"
-                    class="af-btn-primary px-4 py-2"
-                    disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
-                    }
-                    title=move || {
-                        context
-                            .area_block_reason(crate::state::PeerArea::Network, true)
-                            .unwrap_or_default()
-                    }
-                    on:click=move |_| save()
-                >
-                    {move || tt(context, if enrolled_key.get().is_empty() {
-                            "Enroll peer"
-                        } else {
-                            "Retry client export"
-                        })}
-                </button>
+            <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        disabled=move || {
+                            busy.get()
+                                || !enrolled_key.get().is_empty()
+                                || !context.can_write_area(crate::state::PeerArea::Network)
+                        }
+                        title=move || {
+                            context
+                                .area_block_reason(crate::state::PeerArea::Network, true)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| generate()
+                    >
+                        {move || tt(context, "Generate client keypair")}
+                    </button>
+                </div>
+                <div class="af-actions af-actions-end">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        disabled=move || busy.get()
+                        on:click=move |_| create.set(false)
+                    >
+                        {move || tt(context, "Cancel")}
+                    </button>
+                    <button
+                        type="button"
+                        class="af-btn-primary"
+                        disabled=move || {
+                            busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
+                        }
+                        title=move || {
+                            context
+                                .area_block_reason(crate::state::PeerArea::Network, true)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| save()
+                    >
+                        {move || tt(context, if enrolled_key.get().is_empty() {
+                                "Enroll peer"
+                            } else {
+                                "Retry client export"
+                            })}
+                    </button>
+                </div>
             </div>
         </Modal>
         <Modal open=editing title="Edit WireGuard peer">
@@ -675,39 +705,60 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     kind="number"
                 />
             </div>
-            <DraftButtons
-                draft=form
-                busy
-                on_save=Callback::new(move |()| save())
-                label="Update peer"
-                disabled=Signal::derive(move || {
-                    !context.can_write_area(crate::state::PeerArea::Network)
-                })
-                title=Signal::derive(move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Network, true)
-                        .unwrap_or_default()
-                })
-            />
-            <button
-                type="button"
-                class="af-btn px-4 py-2 mt-4"
-                data-tone="danger"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Network, true)
-                        .unwrap_or_default()
-                }
-                on:click=move |_| revoke.set(true)
-            >
-                {move || tt(context, "Revoke Peer")}
-            </button>
+            <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 mt-5">
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        data-tone="danger"
+                        disabled=move || {
+                            busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
+                        }
+                        title=move || {
+                            context
+                                .area_block_reason(crate::state::PeerArea::Network, true)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| revoke.set(true)
+                    >
+                        {move || tt(context, "Revoke Peer")}
+                    </button>
+                </div>
+                <div class="af-actions af-actions-end">
+                    <span role="status" class="text-xs text-slate-400 mr-2">
+                        {move || {
+                            if form.with(FormDraft::is_dirty) {
+                                tt(context, "Common.unsavedChanges")
+                            } else {
+                                tt(context, "Common.upToDate")
+                            }
+                        }}
+                    </span>
+                    <button type="button" class="af-btn" on:click=move |_| editing.set(false)>
+                        {move || tt(context, "Cancel")}
+                    </button>
+                    <button
+                        type="button"
+                        class="af-btn-primary"
+                        disabled=move || {
+                            busy.get()
+                                || !form.with(FormDraft::is_dirty)
+                                || !context.can_write_area(crate::state::PeerArea::Network)
+                        }
+                        title=move || {
+                            context
+                                .area_block_reason(crate::state::PeerArea::Network, true)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| save()
+                    >
+                        {move || tt(context, if busy.get() { "Common.saving" } else { "Update peer" })}
+                    </button>
+                </div>
+            </div>
         </Modal>
         <Modal open=export_open title="One-time WireGuard client configuration">
-            <p class="text-sm text-amber-300 mb-4">
+            <p class="af-notice af-notice-warn mb-4">
                 {move || tt(
                     context,
                     "Save this configuration securely. Closing the dialog clears its private key from this view.",
@@ -722,27 +773,30 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto my-4">
                 {move || exported.get()}
             </pre>
-            <button
-                type="button"
-                class="af-btn-primary px-4 py-2"
-                on:click=move |_| {
-                    if let Err(error) = download_text(
-                        &exported.get_untracked(),
-                        &filename.get_untracked(),
-                        "text/plain",
-                    ) {
-                        context.toast(tt(context, &error), true);
+            <div class="af-actions af-actions-end">
+                <button
+                    type="button"
+                    class="af-btn-primary"
+                    on:click=move |_| {
+                        if let Err(error) = download_text(
+                            &exported.get_untracked(),
+                            &filename.get_untracked(),
+                            "text/plain",
+                        ) {
+                            context.toast(tt(context, &error), true);
+                        }
                     }
-                }
-            >
-                {move || tt(context, "Download .conf")}
-            </button>
+                >
+                    {move || tt(context, "Download .conf")}
+                </button>
+            </div>
         </Modal>
         <ConfirmDialog
             open=revoke
             title="Revoke this WireGuard peer?"
             message="The selected peer will immediately lose VPN access and its persistent configuration will be removed."
             busy
+            danger=true
             on_confirm=remove
         />
     }

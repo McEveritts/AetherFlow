@@ -304,7 +304,7 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.goto('/?tab=settings');
     await page.getByRole('tab', { name: 'Security & 2FA', exact: true }).click();
-    const region = page.getByRole('region', { name: 'Account Storage Quota' });
+    const region = page.getByRole('region', { name: 'Account storage quota' });
     await expect(region).toBeVisible();
     await expect(region).toContainText('2.0 GiB used');
     await expect(region).toContainText('10.0 GiB');
@@ -438,7 +438,7 @@ test.describe('WASM operator parity workflows', () => {
     await page.getByLabel('Media type').selectOption('Movie');
     await expect.poll(() => dashboardUrls.some(url => url.includes('playMethod=Transcode') && url.includes('mediaType=Movie'))).toBe(true);
 
-    await page.getByRole('button', { name: 'Load Demo Telemetry', exact: true }).click();
+    await page.getByRole('button', { name: 'Load demo telemetry', exact: true }).click();
     const seedModal = page.getByRole('dialog', { name: 'Load streaming demo telemetry?' });
     const confirmSeed = seedModal.getByRole('button', { name: 'Confirm', exact: true });
     await expect(confirmSeed).toBeDisabled();
@@ -447,7 +447,7 @@ test.describe('WASM operator parity workflows', () => {
     await confirmSeed.click();
     await expect.poll(() => demoActions).toEqual(['seed']);
 
-    await page.getByRole('button', { name: 'Clear Demo Data', exact: true }).click();
+    await page.getByRole('button', { name: 'Clear demo data', exact: true }).click();
     const clearModal = page.getByRole('dialog', { name: 'Clear streaming demo telemetry?' });
     await clearModal.getByRole('textbox').fill('CLEAR');
     await clearModal.getByRole('button', { name: 'Confirm', exact: true }).click();
@@ -490,7 +490,7 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=streaming');
-    await page.getByRole('button', { name: 'Load Demo Telemetry', exact: true }).click();
+    await page.getByRole('button', { name: 'Load demo telemetry', exact: true }).click();
     const modal = page.getByRole('dialog', { name: 'Load streaming demo telemetry?' });
     await modal.getByRole('textbox').fill('SEED');
     const confirm = modal.getByRole('button', { name: 'Confirm', exact: true });
@@ -563,7 +563,7 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByRole('button', { name: 'Install', exact: true })).toBeEnabled();
   });
 
-  test('never fabricates baseDomain Open App links for headless or loopback-only services in Services and Marketplace', async ({ page, baseURL }) => {
+  test('never fabricates baseDomain Open app links for headless or loopback-only services in Services and Marketplace', async ({ page, baseURL }) => {
     const localOrigin = baseURL ?? 'http://127.0.0.1:18763';
     const localHost = new URL(localOrigin).hostname;
 
@@ -642,7 +642,7 @@ test.describe('WASM operator parity workflows', () => {
           id: 'fail2ban',
           name: 'Fail2Ban',
           desc: 'Intrusion prevention daemon.',
-          category: 'Monitoring & Security',
+          category: 'Monitoring & security',
           status: 'installed',
           default_port: 0,
           inventory_known: true,
@@ -652,7 +652,7 @@ test.describe('WASM operator parity workflows', () => {
           id: 'rutorrent',
           name: 'ruTorrent',
           desc: 'Loopback torrent UI.',
-          category: 'Download Clients',
+          category: 'Download clients',
           status: 'installed',
           default_port: 8087,
           active_port: 8087,
@@ -665,7 +665,7 @@ test.describe('WASM operator parity workflows', () => {
           id: 'sonarr',
           name: 'Sonarr',
           desc: 'TV automation.',
-          category: 'Arr Stack',
+          category: 'Arr stack',
           status: 'installed',
           default_port: 8989,
           active_port: 8989,
@@ -678,32 +678,32 @@ test.describe('WASM operator parity workflows', () => {
       ]),
     );
 
-    // Local loopback origin: headless services have no Open App link, loopback-only ruTorrent opens locally, and Sonarr uses baseDomain.
+    // Local loopback origin: headless services have no Open app link, loopback-only ruTorrent opens locally, and Sonarr uses baseDomain.
     await page.goto('/?tab=services');
-    await expect(page.getByRole('link', { name: 'Open App' })).toHaveCount(2);
-    await expect(page.locator('article').filter({ hasText: 'Fail2Ban' }).getByRole('link', { name: 'Open App' })).toHaveCount(0);
-    await expect(page.locator('article').filter({ hasText: 'AetherFlow Runner' }).getByRole('link', { name: 'Open App' })).toHaveCount(0);
-    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open App' })).toHaveAttribute('href', `http://${localHost}:8087`);
-    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open App' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
+    await expect(page.getByRole('link', { name: 'Open app' })).toHaveCount(2);
+    await expect(page.locator('article').filter({ hasText: 'Fail2Ban' }).getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(page.locator('article').filter({ hasText: 'AetherFlow Runner' }).getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', `http://${localHost}:8087`);
+    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
 
     await page.goto('/?tab=marketplace');
-    await expect(page.getByRole('link', { name: 'Open App' })).toHaveCount(2);
-    await expect(page.locator('article').filter({ hasText: 'Fail2Ban' }).getByRole('link', { name: 'Open App' })).toHaveCount(0);
-    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open App' })).toHaveAttribute('href', `http://${localHost}:8087`);
-    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open App' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
+    await expect(page.getByRole('link', { name: 'Open app' })).toHaveCount(2);
+    await expect(page.locator('article').filter({ hasText: 'Fail2Ban' }).getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', `http://${localHost}:8087`);
+    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
 
     // Remote origin: loopback-only ruTorrent must NOT open remotely or fabricate https://rutorrent.apps.example.com.
     await page.goto('https://panel.example.com/?tab=services');
     await expect(page.getByRole('heading', { name: 'Sonarr', exact: true })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole('link', { name: 'Open App' })).toHaveCount(1);
-    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open App' })).toHaveCount(0);
-    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open App' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
+    await expect(page.getByRole('link', { name: 'Open app' })).toHaveCount(1);
+    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
 
     await page.goto('https://panel.example.com/?tab=marketplace');
     await expect(page.getByRole('heading', { name: 'Sonarr', exact: true })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole('link', { name: 'Open App' })).toHaveCount(1);
-    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open App' })).toHaveCount(0);
-    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open App' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
+    await expect(page.getByRole('link', { name: 'Open app' })).toHaveCount(1);
+    await expect(page.locator('article').filter({ hasText: 'ruTorrent' }).getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
   });
 
   test('launches direct and ticket-protected public apps without cross-realm popup closure', async ({ page }) => {
@@ -785,7 +785,7 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByRole('heading', { name: 'LibreSpeed', exact: true })).toBeVisible({ timeout: 15_000 });
 
     const directPopupPromise = page.waitForEvent('popup');
-    await page.locator('article').filter({ hasText: 'LibreSpeed' }).getByRole('link', { name: 'Open App' }).click();
+    await page.locator('article').filter({ hasText: 'LibreSpeed' }).getByRole('link', { name: 'Open app' }).click();
     const directPopup = await directPopupPromise;
     await expect(directPopup.getByRole('heading', { name: 'LibreSpeed Ready' })).toBeVisible({ timeout: 10_000 });
     expect(directPopup.isClosed()).toBe(false);
@@ -795,7 +795,7 @@ test.describe('WASM operator parity workflows', () => {
     await directPopup.close();
 
     const ticketPopupPromise = page.waitForEvent('popup');
-    await page.locator('article').filter({ hasText: 'Netdata' }).getByRole('link', { name: 'Open App' }).click();
+    await page.locator('article').filter({ hasText: 'Netdata' }).getByRole('link', { name: 'Open app' }).click();
     const ticketPopup = await ticketPopupPromise;
     await expect(ticketPopup.getByRole('heading', { name: 'Netdata Exchanged' })).toBeVisible({ timeout: 10_000 });
     expect(ticketPopup.isClosed()).toBe(false);
@@ -890,14 +890,14 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.goto('/?tab=services');
     await page.locator('article', { hasText: 'Sonarr' }).locator('ul').getByRole('button', { name: 'Logs', exact: true }).nth(1).click();
-    const logsModal = page.getByRole('dialog', { name: 'Service Logs' });
+    const logsModal = page.getByRole('dialog', { name: 'Service logs' });
     await expect(logsModal).toBeVisible();
     await expect(logsModal.getByLabel('Journal unit')).toHaveValue('sonarr-worker.service');
-    await logsModal.getByRole('button', { name: 'AI Auto-Debug', exact: true }).click();
+    await logsModal.getByRole('button', { name: 'AI auto-debug', exact: true }).click();
     await expect.poll(() => aiSupportBodies.length).toBe(1);
     expect(aiSupportBodies[0]).toMatchObject({ context_mode: 'logs' });
     await expect(logsModal.getByText('SQLite WAL lock contention detected.')).toBeVisible();
-    await logsModal.getByRole('button', { name: 'Review Proposed Remediation', exact: true }).click();
+    await logsModal.getByRole('button', { name: 'Review proposed remediation', exact: true }).click();
     const remediationDialog = page.getByRole('dialog', { name: 'Remediation proposed' });
     await expect(remediationDialog).toBeVisible();
     await remediationDialog.getByRole('button', { name: 'Acknowledge', exact: true }).click();
@@ -948,8 +948,8 @@ test.describe('WASM operator parity workflows', () => {
     await page.getByRole('tab', { name: 'History administration', exact: true }).click();
 
     await page.getByText('Tracking policy and exclusions', { exact: true }).click();
-    await page.getByLabel('Minimum Watch (secs)').fill('60');
-    await page.getByRole('button', { name: 'Save Tracking Policy', exact: true }).click();
+    await page.getByLabel('Minimum watch (secs)').fill('60');
+    await page.getByRole('button', { name: 'Save tracking policy', exact: true }).click();
     const policyReview = page.getByRole('dialog', { name: 'Review exact administrative request' });
     await policyReview.getByRole('button', { name: 'Apply reviewed change', exact: true }).click();
     await expect.poll(() => policyUpdates).toEqual([
@@ -1056,11 +1056,11 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.goto('/?tab=audit');
     const summary = page.getByRole('region', { name: 'Audit summary' });
-    await expect(summary).toContainText('Total Events');
+    await expect(summary).toContainText('Total events');
     await expect(summary).toContainText('3');
-    await expect(summary).toContainText('Operator Approvals');
-    await expect(summary).toContainText('AI Proposed');
-    await expect(summary).toContainText('System & Auth');
+    await expect(summary).toContainText('Operator approvals');
+    await expect(summary).toContainText('AI proposed');
+    await expect(summary).toContainText('System & auth');
 
     await page.getByRole('row', { name: /Approved action 77/ }).click();
     const auditDrawer = page.getByRole('dialog', { name: 'Audit event details' });
@@ -1070,7 +1070,7 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.getByRole('row', { name: /Restarted sonarr/ }).click();
     await auditDrawer.getByRole('button', { name: 'Open service logs', exact: true }).click();
-    const logsModal = page.getByRole('dialog', { name: 'Service Logs' });
+    const logsModal = page.getByRole('dialog', { name: 'Service logs' });
     await expect(logsModal).toBeVisible();
     await expect(logsModal.getByText('Sonarr started cleanly')).toBeVisible();
   });
@@ -1124,7 +1124,7 @@ test.describe('WASM operator parity workflows', () => {
           id: 'fail2ban',
           name: 'Fail2Ban',
           desc: 'Intrusion prevention daemon.',
-          category: 'Monitoring & Security',
+          category: 'Monitoring & security',
           status: 'installed',
           default_port: 0,
           inventory_known: true,
@@ -1134,7 +1134,7 @@ test.describe('WASM operator parity workflows', () => {
           id: 'sonarr',
           name: 'Sonarr',
           desc: 'TV automation.',
-          category: 'Arr Stack',
+          category: 'Arr stack',
           status: 'installed',
           default_port: 8989,
           active_port: 8989,
@@ -1148,7 +1148,7 @@ test.describe('WASM operator parity workflows', () => {
           id: 'radarr',
           name: 'Radarr',
           desc: 'Movie automation.',
-          category: 'Arr Stack',
+          category: 'Arr stack',
           status: 'installed',
           default_port: 7878,
           active_port: 7878,
@@ -1294,9 +1294,9 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=streaming');
-    await expect(page.getByText('Distribution & Trends')).toBeVisible();
+    await expect(page.getByText('Distribution & trends')).toBeVisible();
     const methodRegion = page.getByRole('region', { name: 'Playback method breakdown' });
-    await expect(methodRegion).toContainText('Direct Play: 7 (58.3%)');
+    await expect(methodRegion).toContainText('Direct play: 7 (58.3%)');
     await expect(methodRegion.getByRole('img', { name: 'Playback method breakdown' })).toBeVisible();
     const formatRegion = page.getByRole('region', { name: 'Media format distribution' });
     await expect(formatRegion).toContainText('Movie');

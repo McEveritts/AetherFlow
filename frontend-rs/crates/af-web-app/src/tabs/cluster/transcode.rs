@@ -1415,7 +1415,7 @@ pub fn TranscodeSection(
                     </div>
                     <button
                         type="button"
-                        class="af-btn px-3 py-1.5 text-sm shrink-0"
+                        class="af-btn af-flush-start af-flush-end shrink-0"
                         disabled=move || loading.get() || is_mutating.get()
                         aria-label=move || tt(context, "Cluster.transcodeRefreshAction")
                         on:click=move |_| trigger_local_refresh.run(())
@@ -1436,7 +1436,7 @@ pub fn TranscodeSection(
                         <div>
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2 text-sm"
+                                class="af-btn"
                                 on:click=move |_| trigger_local_refresh.run(())
                             >
                                 {move || tt(context, "Common.retry")}
@@ -1472,7 +1472,7 @@ pub fn TranscodeSection(
                                     <p class="break-words">{message}</p>
                                     <button
                                         type="button"
-                                        class="af-btn px-2 py-0.5 text-xs shrink-0"
+                                        class="af-btn shrink-0"
                                         aria-label=move || tt(context, "Cluster.dismissError")
                                         on:click=move |_| status_notice.set(None)
                                     >
@@ -1509,7 +1509,7 @@ pub fn TranscodeSection(
                                 }
                                 aria-label=move || tt(context, "Cluster.transcodeGlobalEnableLabel")
                                 disabled=move || is_mutating.get()
-                                class="af-btn px-3 py-1.5 text-xs shrink-0"
+                                class="af-btn shrink-0"
                                 data-tone=move || {
                                     config_memo
                                         .with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled))
@@ -1551,7 +1551,7 @@ pub fn TranscodeSection(
                                 }
                                 aria-label=move || tt(context, "Cluster.transcodeWorkerServiceLabel")
                                 disabled=move || is_mutating.get()
-                                class="af-btn px-3 py-1.5 text-xs shrink-0"
+                                class="af-btn shrink-0"
                                 data-tone=move || {
                                     config_memo
                                         .with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled))
@@ -1628,7 +1628,7 @@ pub fn TranscodeSection(
                                         <select
                                             id="cluster-transcode-dispatch-policy"
                                             data-testid="transcode-dispatch-policy-select"
-                                            class="af-input px-2.5 py-1.5 text-xs"
+                                            class="af-input"
                                             disabled=move || is_mutating.get()
                                             prop:value=move || dispatch_draft.get().dispatch_policy
                                             on:change=move |event| {
@@ -1666,7 +1666,7 @@ pub fn TranscodeSection(
                                             min=LOCAL_MAX_JOBS_MIN.to_string()
                                             max=LOCAL_MAX_JOBS_MAX.to_string()
                                             inputmode="numeric"
-                                            class="af-input px-2.5 py-1.5 w-24 text-sm font-mono"
+                                            class="af-input w-24 text-sm font-mono"
                                             disabled=move || is_mutating.get()
                                             prop:value=move || dispatch_draft.get().local_max_jobs_input
                                             on:input=move |event| {
@@ -1684,7 +1684,8 @@ pub fn TranscodeSection(
                                 <button
                                     type="submit"
                                     data-testid="transcode-dispatch-policy-save"
-                                    class="af-btn-primary px-3 py-1.5 text-xs shrink-0"
+                                    class="af-btn af-flush-start af-flush-end shrink-0"
+                                    data-tone="accent"
                                     disabled=move || is_mutating.get()
                                 >
                                     {move || {
@@ -1886,7 +1887,7 @@ pub fn TranscodeSection(
                         class="border-t border-[var(--af-border-hairline)] pt-5 space-y-3 min-w-0"
                     >
                         <div class="space-y-1">
-                            <h3 class="text-base font-semibold">
+                            <h3 class="text-[15px] font-semibold leading-snug">
                                 {move || tt(context, "Cluster.transcodeVersionHeading")}
                             </h3>
                             <p class="text-xs text-slate-400">
@@ -2019,7 +2020,7 @@ pub fn TranscodeSection(
                                                                 <button
                                                                     type="button"
                                                                     data-testid="transcode-align-local-button"
-                                                                    class="af-btn px-2.5 py-1 text-xs"
+                                                                    class="af-btn"
                                                                     data-tone="accent"
                                                                     aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
                                                                     disabled=move || align_busy.with(|set| set.contains("local"))
@@ -2114,7 +2115,7 @@ pub fn TranscodeSection(
                                                                                 <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
                                                                                 <button
                                                                                     type="button"
-                                                                                    class="af-btn px-2.5 py-1 text-xs"
+                                                                                    class="af-btn"
                                                                                     data-tone="accent"
                                                                                     aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
                                                                                     disabled=move || align_busy.with(|set| set.contains("local"))
@@ -2150,7 +2151,7 @@ pub fn TranscodeSection(
                                                                                 <button
                                                                                     type="button"
                                                                                     data-testid=test_id
-                                                                                    class="af-btn px-2.5 py-1 text-xs"
+                                                                                    class="af-btn"
                                                                                     data-tone="accent"
                                                                                     aria-label=move || {
                                                                                         tt_with(
@@ -2196,7 +2197,7 @@ pub fn TranscodeSection(
                                                                                     <button
                                                                                         type="button"
                                                                                         data-testid=format!("transcode-align-disabled-{row_link_id}")
-                                                                                        class="af-btn px-2.5 py-1 text-xs"
+                                                                                        class="af-btn"
                                                                                         disabled=true
                                                                                         title=move || tt(context, reason_key)
                                                                                         aria-describedby=reason_id_ref
@@ -2237,7 +2238,7 @@ pub fn TranscodeSection(
                                                                                     <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
                                                                                     <button
                                                                                         type="button"
-                                                                                        class="af-btn px-2.5 py-1 text-xs"
+                                                                                        class="af-btn"
                                                                                         disabled=true
                                                                                         title=move || {
                                                                                             tt_with(
@@ -2300,7 +2301,7 @@ pub fn TranscodeSection(
                         class="border-t border-[var(--af-border-hairline)] pt-5 space-y-3 min-w-0"
                     >
                         <div class="space-y-1">
-                            <h3 class="text-base font-semibold">
+                            <h3 class="text-[15px] font-semibold leading-snug">
                                 {move || tt(context, "Cluster.transcodeWorkersHeading")}
                             </h3>
                             <p class="text-xs text-slate-400">
@@ -2346,7 +2347,7 @@ pub fn TranscodeSection(
                         class="border-t border-[var(--af-border-hairline)] pt-5 space-y-3 min-w-0"
                     >
                         <div class="space-y-1">
-                            <h3 class="text-base font-semibold">
+                            <h3 class="text-[15px] font-semibold leading-snug">
                                 {move || tt(context, "Cluster.transcodeJobsHeading")}
                             </h3>
                             <p class="text-xs text-slate-400">
@@ -2402,13 +2403,13 @@ pub fn TranscodeSection(
                                                 .map(|job| {
                                                     let job_id = job.id.clone();
                                                     let target_label = format_job_target(&locale, &job);
-                                                    let started = job.started_at.clone();
+                                                    let started = af_web_core::format::humanize_value(&job.started_at, &locale);
                                                     let ended = job
                                                         .ended_at
                                                         .as_deref()
                                                         .map(str::trim)
                                                         .filter(|s| !s.is_empty())
-                                                        .map(str::to_string)
+                                                        .map(|ended| af_web_core::format::humanize_value(ended, &locale))
                                                         .unwrap_or_else(|| "—".to_string());
                                                     let duration = format_job_duration(
                                                         &locale,
@@ -2441,10 +2442,10 @@ pub fn TranscodeSection(
                                                                     {target_label}
                                                                 </span>
                                                             </td>
-                                                            <td class="py-2.5 px-3 font-mono text-slate-300 whitespace-nowrap">
+                                                            <td class="py-2.5 px-3 text-slate-300 tabular-nums whitespace-nowrap">
                                                                 {started}
                                                             </td>
-                                                            <td class="py-2.5 px-3 font-mono text-slate-300 whitespace-nowrap">
+                                                            <td class="py-2.5 px-3 text-slate-300 tabular-nums whitespace-nowrap">
                                                                 {ended}
                                                             </td>
                                                             <td class="py-2.5 px-3 font-mono text-slate-200 whitespace-nowrap">
@@ -2645,7 +2646,7 @@ fn TranscodeWorkerCard(
                     <div class="flex flex-wrap items-start justify-between gap-3">
                         <div class="space-y-1.5 min-w-0">
                             <div class="flex flex-wrap items-center gap-2">
-                                <h4 class="text-base font-semibold break-all">{peer_name}</h4>
+                                <h4 class="text-[15px] font-semibold leading-snug break-all">{peer_name}</h4>
                                 <Badge label=status_key tone=status_tone />
                                 <Badge label=compat_key tone=compat_tone />
                                 <Badge label=grant_badge.0 tone=grant_badge.1 />
@@ -2929,7 +2930,7 @@ fn TranscodeWorkerCard(
                                     min=WORKER_WEIGHT_MIN.to_string()
                                     max=WORKER_WEIGHT_MAX.to_string()
                                     inputmode="numeric"
-                                    class="af-input px-2.5 py-1.5 w-24 text-sm font-mono"
+                                    class="af-input w-24 text-sm font-mono"
                                     disabled=move || {
                                         busy_action.get() != TranscodeAction::Idle || !can_save.get()
                                     }
@@ -2958,7 +2959,7 @@ fn TranscodeWorkerCard(
                                     min=WORKER_MAX_JOBS_MIN.to_string()
                                     max=WORKER_MAX_JOBS_MAX.to_string()
                                     inputmode="numeric"
-                                    class="af-input px-2.5 py-1.5 w-24 text-sm font-mono"
+                                    class="af-input w-24 text-sm font-mono"
                                     disabled=move || {
                                         busy_action.get() != TranscodeAction::Idle || !can_save.get()
                                     }
@@ -2975,10 +2976,10 @@ fn TranscodeWorkerCard(
                             </div>
                         </div>
 
-                        <div class="flex flex-wrap items-center gap-1 shrink-0">
+                        <div class="af-actions af-actions-end shrink-0">
                             <button
                                 type="submit"
-                                class="af-btn px-3 py-1.5 text-xs"
+                                class="af-btn"
                                 data-tone="accent"
                                 aria-label=move || {
                                     tt_with(

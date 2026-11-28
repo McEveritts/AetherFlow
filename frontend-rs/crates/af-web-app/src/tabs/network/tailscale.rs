@@ -8,6 +8,23 @@ pub(super) fn tailscale_logout_message(value: &Value) -> &str {
         .unwrap_or("Logged out from Tailscale.")
 }
 
+/// Tailscale reports health as a list of warnings (older runners sent one
+/// string). Nothing reported renders nothing rather than `[]`.
+pub(super) fn tailscale_health(context: crate::state::AppContext, health: &Value) -> String {
+    match health {
+        Value::String(message) => tt(context, message.trim()),
+        Value::Array(messages) => messages
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(|message| tt(context, message))
+            .collect::<Vec<_>>()
+            .join(" · "),
+        _ => String::new(),
+    }
+}
+
 #[component]
 pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
     let context = app();
@@ -241,7 +258,15 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                         status
                             .data
                             .with(|v| {
-                                tt_with(context, "Daemon: {daemon} · Tailnet: {tailnet} · State: {state}", &[("daemon", &(tt(context, &(text(&v["tailscale"], "service_state")).to_string())).to_string()), ("tailnet", &(text(&v["tailscale"], "tailnet_name")).to_string()), ("state", &(tt(context, &(text(&v["tailscale"], "backend_state")).to_string())).to_string())])
+                                tt_with(
+                                    context,
+                                    "Daemon: {daemon} · Tailnet: {tailnet} · State: {state}",
+                                    &[
+                                        ("daemon", &state_word(context, &v["tailscale"], "service_state")),
+                                        ("tailnet", &fmt_or_dash(&text(&v["tailscale"], "tailnet_name"))),
+                                        ("state", &state_word(context, &v["tailscale"], "backend_state")),
+                                    ],
+                                )
                             })
                     }}
                 </p>
@@ -250,22 +275,31 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                         status
                             .data
                             .with(|v| {
-                                tt_with(context, "Node IP: {ip} · MagicDNS: {dns} · Name: {name}", &[("ip", &(text(&v["tailscale"]["self"], "tailscale_ip")).to_string()), ("dns", &(tt(context, &(text(&v["tailscale"], "magic_dns")).to_string())).to_string()), ("name", &(text(&v["tailscale"]["self"], "dns_name")).to_string())])
+                                tt_with(
+                                    context,
+                                    "Node IP: {ip} · MagicDNS: {dns} · Name: {name}",
+                                    &[
+                                        ("ip", &fmt_or_dash(&text(&v["tailscale"]["self"], "tailscale_ip"))),
+                                        ("dns", &yes_no(context, &v["tailscale"]["magic_dns"])),
+                                        ("name", &fmt_or_dash(&text(&v["tailscale"]["self"], "dns_name"))),
+                                    ],
+                                )
                             })
                     }}
                 </p>
-                <p role="alert" class="text-rose-300">
+                <p role="alert" class="text-rose-300 empty:hidden">
                     {move || status.data.with(|v| tt(context, &text(&v["tailscale"], "error")))}
                 </p>
-                <p class="text-amber-300">
-                    {move || status.data.with(|v| tt(context, &text(&v["tailscale"], "health")))}
+                <p class="text-amber-300 empty:hidden">
+                    {move || status.data.with(|v| tailscale_health(context, &v["tailscale"]["health"]))}
                 </p>
             </div>
             <ProviderControl provider="tailscale" status />
-            <div class="flex flex-wrap items-center gap-1 mb-5">
+            <div class="af-actions mb-5">
                 <button
                     type="button"
-                    class="af-btn-primary px-4 py-2 mr-2"
+                    class="af-btn"
+                    data-tone="accent"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
                     }
@@ -280,7 +314,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
                     }
@@ -295,7 +329,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
                     }
@@ -316,7 +350,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="danger"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
@@ -345,7 +379,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             </Show>
             <Show when=move || !auth_url.get().is_empty()>
                 <a
-                    class="af-btn inline-flex px-3 py-2 mb-4 -ml-3 underline"
+                    class="af-btn af-flush-start inline-flex mb-4"
                     data-tone="accent"
                     href=move || auth_url.get()
                     target="_blank"
@@ -373,6 +407,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                         busy
                         on_save=save_routes
                         label="Save advertised routes"
+                        quiet=true
                         disabled=Signal::derive(move || {
                             !context.can_write_area(crate::state::PeerArea::Network)
                         })
@@ -415,6 +450,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                         draft
                         busy
                         on_save=save_settings
+                        quiet=true
                         disabled=Signal::derive(move || {
                             !context.can_write_area(crate::state::PeerArea::Network)
                         })
@@ -432,14 +468,14 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     status.data.get()["tailscale"]["peers"].as_array().cloned().unwrap_or_default()
                 })
                 columns=vec![
-                    GridColumn::new("hostname", "Node"),
-                    GridColumn::new("dns_name", "MagicDNS"),
+                    GridColumn::new("hostname", "Node").medium(),
+                    GridColumn::new("dns_name", "MagicDNS").wide(),
                     GridColumn::new("tailscale_ip", "IP"),
-                    GridColumn::new("online", "Online"),
-                    GridColumn::new("os", "OS"),
+                    GridColumn::new("online", "Online").narrow(),
+                    GridColumn::new("os", "OS").narrow(),
                     GridColumn::new("exit_node", "Exit node"),
-                    GridColumn::numeric("rx_bytes", "RX bytes"),
-                    GridColumn::numeric("tx_bytes", "TX bytes"),
+                    GridColumn::bytes("rx_bytes", "RX"),
+                    GridColumn::bytes("tx_bytes", "TX"),
                 ]
             />
         </Section>
@@ -448,6 +484,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             title="Disconnect Tailscale?"
             message="This host will leave the active mesh connection. Your current connection may be interrupted."
             busy
+            danger=true
             on_confirm=Callback::new(move |()| {
                 if busy.get_untracked()
                     || !context.is_admin_untracked()
@@ -495,6 +532,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             title="Log out Tailscale node?"
             message="Logging out expires this node key and removes active tailnet connectivity until you re-authenticate."
             busy
+            danger=true
             on_confirm=Callback::new(move |()| {
                 if busy.get_untracked()
                     || !context.is_admin_untracked()

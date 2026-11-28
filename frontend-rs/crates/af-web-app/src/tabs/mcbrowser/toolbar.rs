@@ -91,7 +91,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             <label class="inline-flex items-center gap-2 text-xs text-slate-400">
                 {move || tt(context, "Sort")}
                 <select
-                    class="af-input px-3 py-2"
+                    class="af-input"
                     prop:value=move || sort.get()
                     on:change=move |event| sort.set(event_target_value(&event))
                 >
@@ -103,7 +103,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             </label>
             <button
                 type="button"
-                class="af-btn px-3 py-2"
+                class="af-btn af-flush-end"
                 on:click=move |_| descending.update(|value| *value = !*value)
             >
                 {move || {
@@ -124,7 +124,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             </div>
             <select
                 aria-label=move || tt(context, "Search entry type")
-                class="af-input px-3 py-2"
+                class="af-input"
                 prop:value=move || search_type.get()
                 on:change=move |event| search_type.set(event_target_value(&event))
             >
@@ -132,34 +132,36 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                 <option value="file">{move || tt(context, "Files")}</option>
                 <option value="directory">{move || tt(context, "Directories")}</option>
             </select>
-            <button
-                type="submit"
-                class="af-btn px-3 py-2"
-                data-tone="accent"
-                disabled=move || {
-                    search_busy.get() || search_query.get().trim().is_empty() || !can("read")
-                }
-            >
-                {move || {
-                    if search_busy.get() {
-                        tt(context, "McBrowser.searching")
-                    } else {
-                        tt(context, "McBrowser.searchRecursively")
+            <div class="af-actions af-actions-end basis-full sm:basis-auto sm:ml-3">
+                <button
+                    type="submit"
+                    class="af-btn"
+                    data-tone="accent"
+                    disabled=move || {
+                        search_busy.get() || search_query.get().trim().is_empty() || !can("read")
                     }
-                }}
-            </button>
-            <button
-                type="button"
-                class="af-btn px-3 py-2"
-                on:click=move |_| {
-                    search_generation.update(|generation| *generation += 1);
-                    search_busy.set(false);
-                    search_data.set(None);
-                    selected.set(BTreeSet::new());
-                }
-            >
-                {move || tt(context, "McBrowser.clearSearch")}
-            </button>
+                >
+                    {move || {
+                        if search_busy.get() {
+                            tt(context, "McBrowser.searching")
+                        } else {
+                            tt(context, "McBrowser.searchRecursively")
+                        }
+                    }}
+                </button>
+                <button
+                    type="button"
+                    class="af-btn"
+                    on:click=move |_| {
+                        search_generation.update(|generation| *generation += 1);
+                        search_busy.set(false);
+                        search_data.set(None);
+                        selected.set(BTreeSet::new());
+                    }
+                >
+                    {move || tt(context, "McBrowser.clearSearch")}
+                </button>
+            </div>
         </form>
         <p class="text-xs text-slate-300 mb-3">
             {move || {
@@ -179,7 +181,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
         <div class="af-actions my-4">
             <button
                 type="button"
-                class="af-btn px-3 py-2"
+                class="af-btn"
                 disabled=move || {
                     !can("create")
                         || actions.busy.get()
@@ -196,7 +198,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             </button>
             <button
                 type="button"
-                class="af-btn px-3 py-2"
+                class="af-btn"
                 disabled=move || {
                     !can("create")
                         || actions.busy.get()
@@ -213,7 +215,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             </button>
             <button
                 type="button"
-                class="af-btn-primary px-4 py-2"
+                class="af-btn-primary"
                 disabled=move || {
                     !can("create") || !context.can_write_area(crate::state::PeerArea::Files)
                 }
@@ -247,7 +249,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             <label class="text-xs self-center ml-2">
                 {move || tt(context, "Large upload conflicts")}
                 <select
-                    class="af-input px-2 py-1 ml-2"
+                    class="af-input ml-2"
                     prop:value=move || conflict.get()
                     on:change=move |event| conflict.set(event_target_value(&event))
                 >
@@ -290,62 +292,64 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                 />
                 {move || tt(context, "Select visible")}
             </label>
-            <span class="text-xs text-slate-400 mr-2">
+            <span class="text-xs text-slate-400 tabular-nums mr-6">
                 {move || tt_with(
                     context,
                     "{count} selected",
                     &[("count", &selected.with(BTreeSet::len).to_string())],
                 )}
             </span>
-            {["rename", "move", "copy", "delete", "archive", "extract", "checksums", "info"]
-                .into_iter()
-                .map(|kind| {
-                    let requires_write = actions::action_requires_files_write(kind);
-                    view! {
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-2 capitalize"
-                            data-tone=(kind == "delete").then_some("danger")
-                            disabled=move || {
-                                let count = selected.with(BTreeSet::len);
-                                count == 0 || actions.busy.get()
-                                    || (requires_write
-                                        && !context.can_write_area(crate::state::PeerArea::Files))
-                                    || (!requires_write
-                                        && !context.can_read_area(crate::state::PeerArea::Files))
-                                    || (matches!(kind, "rename" | "extract" | "checksums" | "info")
-                                        && count != 1)
-                                    || !match kind {
-                                        "rename" | "move" => can("rename"),
-                                        "copy" => can("read") && can("create"),
-                                        "delete" => can("delete"),
-                                        "archive" => {
-                                            can("execute") && can("read") && can("create")
-                                                && can("download")
+            <div class="af-actions">
+                {["rename", "move", "copy", "delete", "archive", "extract", "checksums", "info"]
+                    .into_iter()
+                    .map(|kind| {
+                        let requires_write = actions::action_requires_files_write(kind);
+                        view! {
+                            <button
+                                type="button"
+                                class="af-btn"
+                                data-tone=(kind == "delete").then_some("danger")
+                                disabled=move || {
+                                    let count = selected.with(BTreeSet::len);
+                                    count == 0 || actions.busy.get()
+                                        || (requires_write
+                                            && !context.can_write_area(crate::state::PeerArea::Files))
+                                        || (!requires_write
+                                            && !context.can_read_area(crate::state::PeerArea::Files))
+                                        || (matches!(kind, "rename" | "extract" | "checksums" | "info")
+                                            && count != 1)
+                                        || !match kind {
+                                            "rename" | "move" => can("rename"),
+                                            "copy" => can("read") && can("create"),
+                                            "delete" => can("delete"),
+                                            "archive" => {
+                                                can("execute") && can("read") && can("create")
+                                                    && can("download")
+                                            }
+                                            "extract" => can("execute") && can("read") && can("create"),
+                                            "checksums" => can("execute") && can("read"),
+                                            _ => can("read"),
                                         }
-                                        "extract" => can("execute") && can("read") && can("create"),
-                                        "checksums" => can("execute") && can("read"),
-                                        _ => can("read"),
-                                    }
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(
-                                        crate::state::PeerArea::Files,
-                                        requires_write,
-                                    )
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| run_selected(kind)
-                        >
-                            {move || action_label(context, kind)}
-                        </button>
-                    }
-                })
-                .collect_view()}
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(
+                                            crate::state::PeerArea::Files,
+                                            requires_write,
+                                        )
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| run_selected(kind)
+                            >
+                                {move || action_label(context, kind)}
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
             <button
                 type="button"
-                class="af-btn px-3 py-2"
+                class="af-btn"
                 disabled=move || {
                     selected.with(BTreeSet::len) != 1
                         || !can("share")

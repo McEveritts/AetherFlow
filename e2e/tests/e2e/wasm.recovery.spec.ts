@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const sessionPath = '/api/v1/auth/session';
-const connected = (page: Page) => page.getByText('API Connected', { exact: true });
+const connected = (page: Page) => page.getByText('API connected', { exact: true });
 
 function deferred() {
   let resolve!: () => void;

@@ -241,7 +241,7 @@ pub(super) fn PackageIcon(package: Signal<Value>) -> impl IntoView {
                 when=move || !failed.get()
                 fallback=move || {
                     view! {
-                        <span class="text-indigo-300 font-bold text-lg">
+                        <span class="text-indigo-300 font-semibold text-lg">
                             {move || name.get().chars().take(2).collect::<String>().to_uppercase()}
                         </span>
                     }
@@ -360,6 +360,14 @@ pub(super) fn PackageCard(
         }
     });
     let package_name = move || package.with(|p| field(p, &["name", "id"]));
+    let progress = Signal::derive(move || {
+        job.with(|j| j.as_ref().map(|j| j.progress).unwrap_or(0.0))
+            .clamp(0.0, 100.0)
+    });
+    let last_log = move || {
+        job.with(|j| j.as_ref().and_then(|j| j.logs.last().cloned()))
+            .unwrap_or_default()
+    };
     let admin_inventory = move || {
         context.is_admin()
             && package
@@ -412,10 +420,10 @@ pub(super) fn PackageCard(
             <div class="flex items-center gap-3">
                 <PackageIcon package />
                 <div class="min-w-0">
-                    <h3 class="font-semibold break-words">
+                    <h3 class="af-item-title break-words">
                         {move || package.with(|p| field(p, &["name", "id"]))}
                     </h3>
-                    <p class="text-xs text-slate-500 mt-1">{move || package.with(|p| tt(context, domain(p)))}</p>
+                    <p class="text-xs text-slate-400 mt-0.5">{move || package.with(|p| tt(context, domain(p)))}</p>
                 </div>
             </div>
             <p class="text-sm text-slate-400 flex-1">
@@ -458,7 +466,7 @@ pub(super) fn PackageCard(
                                             target="_blank"
                                             rel="noopener noreferrer"
                                             title=move || tt(context, "View release notes")
-                                            class="text-xs font-semibold text-amber-300 underline hover:text-amber-200"
+                                            class="af-tag underline underline-offset-2"
                                         >
                                             {label}
                                         </a>
@@ -467,7 +475,7 @@ pub(super) fn PackageCard(
                                     None => view! {
                                         <Badge
                                             label=Signal::stored(label)
-                                            tone="warning"
+                                            tone="muted"
                                         />
                                     }
                                     .into_any(),
@@ -506,25 +514,33 @@ pub(super) fn PackageCard(
                     })}
                 </p>
             </Show>
-            <Show when=move || busy.get()>
-                <div class="space-y-2">
-                    <progress
-                        class="w-full"
-                        max="100"
-                        value=move || job.with(|j| j.as_ref().map(|j| j.progress).unwrap_or(0.0))
-                        aria-label=move || tt_with(context, "Installation progress for {name}", &[("name", &(id.get_value()).to_string())])
-                    ></progress>
-                    <p class="text-xs text-slate-500 break-words">
-                        {move || job.with(|j| j.as_ref().and_then(|j| j.logs.last().cloned()))}
-                    </p>
-                </div>
-            </Show>
             <Show when=move || job.with(|j| j.as_ref().is_some_and(|j| j.error.is_some()))>
                 <p role="status" class="text-xs text-amber-300 break-words">
                     {move || job.with(|j| j.as_ref().and_then(|j| j.error.as_ref().map(|message| tt(context, message))))}
                 </p>
             </Show>
-            <div class="af-actions">
+            // The action row keeps one height: while a job runs, its progress takes the
+            // place of the actions, so the tile and its row never jump.
+            <div class="af-actions mt-auto">
+                <Show when=move || busy.get()>
+                    <div class="flex-1 min-w-0 min-h-10 flex flex-col justify-center gap-1.5">
+                        <div class="flex items-baseline justify-between gap-3 text-xs text-slate-400">
+                            <span class="truncate" title=last_log>{last_log}</span>
+                            <span class="shrink-0 tabular-nums">
+                                {move || format!("{:.0}%", progress.get())}
+                            </span>
+                        </div>
+                        // A job that has only just started reports 0%; a sliver keeps the
+                        // line readable as progress. The exact value stays in the text.
+                        <progress
+                            max="100"
+                            value=move || progress.get().max(3.0)
+                            aria-valuetext=move || format!("{:.0}%", progress.get())
+                            aria-label=move || tt_with(context, "Installation progress for {name}", &[("name", &(id.get_value()).to_string())])
+                        ></progress>
+                    </div>
+                </Show>
+                <Show when=move || !busy.get()>
                 <Show when=move || package.with(installed)>
                     {move || {
                         link.get()
@@ -532,7 +548,7 @@ pub(super) fn PackageCard(
                                 let destination = url.clone();
                                 view! {
                                     <a
-                                        class="af-btn px-3 py-2 text-xs inline-flex items-center"
+                                        class="af-btn inline-flex items-center"
                                         data-tone="accent"
                                         href=url
                                         on:click=move |event| package.with_untracked(|service| {
@@ -551,7 +567,7 @@ pub(super) fn PackageCard(
                     <Show when=move || package.with(|p| action_state(p) == PackageActionState::Installable)>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 text-xs"
+                            class="af-btn"
                             data-tone="accent"
                             disabled=move || busy.get() || !can_write_marketplace()
                             title=marketplace_write_reason
@@ -575,7 +591,7 @@ pub(super) fn PackageCard(
                     <Show when=move || package.with(|p| action_state(p) == PackageActionState::RetiredUpstream)>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 text-xs"
+                            class="af-btn"
                             disabled=true
                             aria-disabled="true"
                             title=move || tt(
@@ -589,7 +605,8 @@ pub(super) fn PackageCard(
                     <Show when=move || package.with(|p| installed(p) && p["update_available"] == true)>
                         <button
                             type="button"
-                            class="af-btn-primary px-3 py-2 text-xs"
+                            class="af-btn"
+                            data-tone="accent"
                             disabled=move || {
                                 busy.get()
                                     || !can_write_marketplace()
@@ -603,8 +620,9 @@ pub(super) fn PackageCard(
                         </button>
                     </Show>
                     <Show when=move || package.with(installed) && link.with(Option::is_none)>
-                        {check_update_button("af-btn px-3 py-2 text-xs")}
+                        {check_update_button("af-btn")}
                     </Show>
+                </Show>
                 </Show>
                 <Show when=show_menu>
                     <ActionMenu label=Signal::derive(move || {
@@ -711,11 +729,17 @@ pub(super) fn DeploymentStatus(ops: MarketplaceOps) -> impl IntoView {
             aria-label=move || tt(context, "Deployment status")
             class="min-w-0 space-y-4"
         >
-            <h3 class="font-semibold break-all">{move || ops.deployment.get()}</h3>
+            <h3 class="af-item-title font-mono break-all">{move || ops.deployment.get()}</h3>
             <p class="text-sm text-slate-400">
                 {move || {
                     job.with(|job| {
-                        job.as_ref().map(|job| format!("{} · {}", tt(context, &job.action), tt(context, &job.status)))
+                        job.as_ref().map(|job| {
+                            format!(
+                                "{} · {}",
+                                fmt_label(&tt(context, &job.action)),
+                                fmt_label(&tt(context, &job.status)),
+                            )
+                        })
                     })
                 }}
             </p>

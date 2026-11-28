@@ -41,7 +41,7 @@ for (const initialInventory of [true, false]) {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Snapshot Probe', exact: true })).toBeVisible();
-    await expect(page.getByText('API Connected', { exact: true })).toBeVisible();
+    await expect(page.getByText('API connected', { exact: true })).toBeVisible();
     await expect.poll(() => Boolean(publish)).toBe(true);
     hold = initialInventory;
     await page.getByRole('button', { name: 'Services', exact: true }).first().click();
@@ -103,13 +103,13 @@ for (const liveServices of [false, true]) {
       await route.fulfill({ json: { actions: [], total: 0 } });
       refreshCompleted.resolve();
     });
-    const cpu = page.getByRole('heading', { name: 'CPU Utilization', exact: true }).locator('..').locator('p').first();
+    const cpu = page.getByRole('heading', { name: 'CPU utilization', exact: true }).locator('..').locator('p').first();
     const topology = page.getByRole('group', { name: 'Service topology graph', exact: true });
     try {
       await page.goto('/');
       await metricsReturned.promise;
       await servicesStarted.promise;
-      await expect(page.getByText('API Connected', { exact: true })).toBeVisible();
+      await expect(page.getByText('API connected', { exact: true })).toBeVisible();
       await expect.poll(() => Boolean(publish)).toBe(true);
       publish!({ system: { cpu_usage: 90, memory_usage: 80 },
         ...(liveServices ? { services: { live_probe: { status: 'running' } } } : {}) });

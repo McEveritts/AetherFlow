@@ -42,8 +42,8 @@ test('OIDC consent page forwards nonce query parameter in consent JSON request',
     '/oauth/consent?client_id=test-oidc-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&response_type=code&scope=openid%20profile&state=st-1&nonce=nonce-e2e-777&code_challenge=cc-1&code_challenge_method=S256'
   );
 
-  await expect(page.getByRole('button', { name: 'Grant Authorization' })).toBeVisible();
-  await page.getByRole('button', { name: 'Grant Authorization' }).click();
+  await expect(page.getByRole('button', { name: 'Grant authorization' })).toBeVisible();
+  await page.getByRole('button', { name: 'Grant authorization' }).click();
 
   await expect.poll(() => capturedBody).toMatchObject({
     client_id: 'test-oidc-client',
@@ -82,8 +82,8 @@ for (const outcome of ['authenticated grant', 'unauthenticated grant', 'unauthen
     try {
       await page.goto(consentPath);
       await started;
-      const grant = page.getByRole('button', { name: 'Grant Authorization', exact: true });
-      const deny = page.getByRole('button', { name: 'Deny Access', exact: true });
+      const grant = page.getByRole('button', { name: 'Grant authorization', exact: true });
+      const deny = page.getByRole('button', { name: 'Deny access', exact: true });
       await expect(grant).toBeVisible();
       // An early queued activation must not infer that a pending session is signed out.
       await grant.evaluate(button => {

@@ -105,15 +105,17 @@ pub fn FileshareTab() -> impl IntoView {
     });
     let active = RwSignal::new("local".to_owned());
     view! {
-        <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div>
-                <h2 class="text-xl font-semibold">
-                    {move || tt(context, "Tabs.fileshareHeading")}
-                </h2>
-                <p class="text-sm text-slate-400 mt-1">
-                    {move || tt(context, "Fileshare.subtitle")}
-                </p>
-            </div>
+        <section class="af-page">
+            <header class="af-page-intro af-page-intro-plain">
+                <div class="min-w-0">
+                    <h2 class="af-page-title">
+                        {move || tt(context, "Tabs.fileshareHeading")}
+                    </h2>
+                    <p class="af-page-lede">
+                        {move || tt(context, "Fileshare.subtitle")}
+                    </p>
+                </div>
+            </header>
             <TabsBar
                 id_prefix="fileshare"
                 active

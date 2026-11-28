@@ -82,7 +82,7 @@ test('repeated Services disposal aborts held inventories in the same session', a
   try {
     await page.goto('/?tab=overview');
     await expect(page.locator('#desktop-sidebar-navigation')).toBeVisible();
-    await expect(page.getByText('API Connected', { exact: true })).toBeVisible();
+    await expect(page.getByText('API connected', { exact: true })).toBeVisible();
     await resetSettledReads(page, servicesPath);
     holdInventory = true;
     for (let visit = 0; visit < 3; visit += 1) {
@@ -133,7 +133,7 @@ test('shell coalesces slow polls through pending actions, then resumes and abort
   try {
     await page.goto('/?tab=overview');
     await expect(page.locator('#desktop-sidebar-navigation')).toBeVisible();
-    await expect(page.getByText('API Connected', { exact: true })).toBeVisible();
+    await expect(page.getByText('API connected', { exact: true })).toBeVisible();
     // Observe one committed shell after its bootstrap reads finish. Transient
     // startup mounts are outside this controlled 30-second polling interval.
     for (const path of [metricsPath, servicesPath, notificationsPath, settingsPath, pendingPath]) {

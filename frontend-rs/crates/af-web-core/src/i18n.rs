@@ -128,11 +128,17 @@ pub fn translate(locale: &str, key: &str) -> String {
             .into()
     }
 }
+/// Interpolated values that are machine timestamps are shown in the viewer's
+/// language and time zone, so no sentence carries a raw ISO string.
 pub fn translate_with(locale: &str, key: &str, params: &[(&str, &str)]) -> String {
     params
         .iter()
         .fold(translate(locale, key), |text, (key, value)| {
-            text.replace(&format!("{{{key}}}"), value)
+            let placeholder = format!("{{{key}}}");
+            match crate::format::format_timestamp(value, locale) {
+                Some(readable) => text.replace(&placeholder, &readable),
+                None => text.replace(&placeholder, value),
+            }
         })
 }
 
@@ -155,19 +161,19 @@ mod tests {
     fn public_routes_and_onboarding_preserve_english_acceptance_selectors() {
         for (key, expected) in [
             ("Login.accessNexus", "Access Nexus"),
-            ("Login.createAdmin", "Create Admin Account"),
-            ("Login.chooseUsername", "Choose a Username"),
-            ("Login.choosePassword", "Choose a Password (min 8 chars)"),
-            ("Login.createEnter", "Create Account & Enter"),
+            ("Login.createAdmin", "Create admin account"),
+            ("Login.chooseUsername", "Choose a username"),
+            ("Login.choosePassword", "Choose a password (min 8 chars)"),
+            ("Login.createEnter", "Create account & enter"),
             ("Login.username", "Username"),
             ("Login.password", "Password"),
             ("Login.unlock", "Unlock the Aether"),
             ("Login.google", "Continue with Google OAuth"),
-            ("Routes.consentHeading", "Operator Action Required"),
-            ("Consent.scopes", "Requested Scopes"),
-            ("Consent.grant", "Grant Authorization"),
-            ("Consent.deny", "Deny Access"),
-            ("Routes.shareHeading", "Shared Resource"),
+            ("Routes.consentHeading", "Operator action required"),
+            ("Consent.scopes", "Requested scopes"),
+            ("Consent.grant", "Grant authorization"),
+            ("Consent.deny", "Deny access"),
+            ("Routes.shareHeading", "Shared resource"),
             ("Share.passwordRequired", "Password required"),
             ("Share.password", "Share password"),
             ("Share.unlock", "Unlock share"),
@@ -175,7 +181,7 @@ mod tests {
             ("Common.download", "Download"),
             ("Onboarding.title", "Welcome to AetherFlow"),
             ("Onboarding.continue", "Continue"),
-            ("Onboarding.enterDashboard", "Enter Dashboard"),
+            ("Onboarding.enterDashboard", "Enter dashboard"),
             ("Shell.skipToContent", "Skip to content"),
             ("Common.closeDialog", "Close dialog"),
             ("Common.cancel", "Cancel"),
@@ -257,13 +263,13 @@ mod tests {
         for (key, label) in [
             (
                 "Settings.navigationLocalization",
-                "Navigation & Localization",
+                "Navigation & localization",
             ),
-            ("Settings.systemUpdates", "System Updates"),
-            ("Overview.liveTelemetry", "Live Telemetry"),
-            ("Services.corePlatform", "Core Platform"),
-            ("Fileshare.localStorage", "Local Storage"),
-            ("Fileshare.publicShareLinks", "Public Share Links"),
+            ("Settings.systemUpdates", "System updates"),
+            ("Overview.liveTelemetry", "Live telemetry"),
+            ("Services.corePlatform", "Core platform"),
+            ("Fileshare.localStorage", "Local storage"),
+            ("Fileshare.publicShareLinks", "Public share links"),
             ("Common.saveChanges", "Save changes"),
         ] {
             assert_eq!(translate("en", key), label);

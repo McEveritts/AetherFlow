@@ -160,8 +160,16 @@ pub fn ConsentPage() -> impl IntoView {
                 })}
                 <af_web_ui::Section title=Signal::derive(move || context.t("Consent.scopes"))>
                     <ul class="divide-y divide-[var(--af-rule-soft)]">
-                        {scopes.into_iter().map(|scope| view! {
-                            <li class="py-3 font-mono text-sm break-all">{scope}</li>
+                        {scopes.into_iter().map(|scope| {
+                            let description = super::device::scope_description_key(&scope);
+                            view! {
+                                <li class="py-3 flex flex-col gap-1">
+                                    <span class="font-mono text-sm text-slate-100 break-all">{scope}</span>
+                                    {description.map(|key| view! {
+                                        <span class="text-xs text-slate-400">{move || context.t(key)}</span>
+                                    })}
+                                </li>
+                            }
                         }).collect_view()}
                     </ul>
                     <label class="block text-xs text-slate-400 mt-5" for="oauth-redirect-uri">

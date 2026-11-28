@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast;
 #[derive(Clone, Copy)]
 pub struct UiLocale(pub Signal<String>);
 
-fn ui_locale() -> Signal<String> {
+pub(crate) fn ui_locale() -> Signal<String> {
     use_context::<UiLocale>()
         .map(|locale| locale.0)
         .unwrap_or_else(|| "en".to_string().into())
@@ -106,14 +106,14 @@ fn section_class() -> &'static str {
 fn button_appearance(primary: bool, tone: &str) -> (&'static str, Option<&'static str>) {
     let normalized = tone.trim().to_ascii_lowercase();
     if primary || normalized == "primary" {
-        ("af-btn-primary px-4 py-2", None)
+        ("af-btn-primary", None)
     } else {
         let data_tone = match normalized.as_str() {
             "danger" => Some("danger"),
             "success" => Some("success"),
             _ => None,
         };
-        ("af-btn px-4 py-2", data_tone)
+        ("af-btn", data_tone)
     }
 }
 
@@ -122,14 +122,14 @@ fn modal_dialog_class() -> &'static str {
 }
 
 fn modal_close_button_class() -> &'static str {
-    "af-btn px-3 min-w-10 min-h-10"
+    "af-btn af-flush-end min-w-10 shrink-0"
 }
 
 fn confirm_button_appearance(danger: bool) -> (&'static str, Option<&'static str>) {
     if danger {
-        ("af-btn px-4 py-2", Some("danger"))
+        ("af-btn", Some("danger"))
     } else {
-        ("af-btn-primary px-4 py-2", None)
+        ("af-btn-primary", None)
     }
 }
 
@@ -261,7 +261,13 @@ pub fn Badge(
     #[prop(into)] label: Signal<String>,
     #[prop(optional, into)] tone: String,
 ) -> impl IntoView {
-    view! { <span class=badge_class(&tone)>{move || ui_t(&label.get())}</span> }
+    // A raw state such as `running` or `PENDING_APPROVAL` reads as words; text
+    // that is already a phrase or a translation passes through unchanged.
+    view! {
+        <span class=badge_class(&tone)>
+            {move || af_web_core::format::humanize_identifier(&ui_t(&label.get()))}
+        </span>
+    }
 }
 
 #[component]
@@ -462,8 +468,8 @@ pub fn Modal(
                 }
             }
         >
-            <div class="flex justify-between items-center gap-4 mb-4">
-                <h2 class="text-xl font-semibold">{move || ui_t(&title.get())}</h2>
+            <div class="af-modal-head">
+                <h2 class="af-dialog-title min-w-0">{move || ui_t(&title.get())}</h2>
                 <button
                     type="button"
                     class=modal_close_button_class()
@@ -503,11 +509,11 @@ pub fn ConfirmDialog(
     let (confirm_class, confirm_tone) = confirm_button_appearance(danger);
     view! {
         <Modal open title>
-            <p class="text-slate-300 mb-5">{move || ui_t(&message.get())}</p>
-            <div class="flex gap-3 justify-end">
+            <p class="text-sm text-slate-300 mb-5">{move || ui_t(&message.get())}</p>
+            <div class="af-actions af-actions-end">
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn"
                     disabled=move || busy.get()
                     on:click=move |_| open.set(false)
                 >
@@ -651,7 +657,7 @@ pub fn SearchInput(
                 type="search"
                 aria-label=move || search_accessible_label(&placeholder.get())
                 placeholder=move || ui_t(&placeholder.get())
-                class="af-input obs-search-input pl-9 pr-3 py-2 min-w-0 w-full"
+                class="af-input obs-search-input pl-9 pr-3 min-w-0 w-full"
                 prop:value=move || value.get()
                 on:input=move |event| value.set(event_target_value(&event))
             />
@@ -686,7 +692,9 @@ pub fn EmptyState(
     view! {
         <div class="af-empty py-6 min-w-0 max-w-full">
             <h3 class="text-sm font-medium text-slate-300">{move || ui_t(&title.get())}</h3>
-            <p class="text-sm text-slate-400 mt-1">{move || ui_t(&description.get())}</p>
+            <Show when=move || !description.with(String::is_empty)>
+                <p class="text-sm text-slate-400 mt-1">{move || ui_t(&description.get())}</p>
+            </Show>
         </div>
     }
 }
@@ -797,8 +805,8 @@ mod tests {
     #[test]
     fn connection_labels_preserve_english_defaults_and_translate_all_states() {
         for (state, english) in [
-            (ConnectionState::Connected, "API Connected"),
-            (ConnectionState::Fallback, "Degraded Polling"),
+            (ConnectionState::Connected, "API connected"),
+            (ConnectionState::Fallback, "Degraded polling"),
             (ConnectionState::Reconnecting, "Retrying"),
             (ConnectionState::Offline, "Offline"),
             (ConnectionState::Connecting, "Reconnecting"),
@@ -828,41 +836,32 @@ mod tests {
 
     #[test]
     fn button_tones_map_to_flat_classes_and_data_tones() {
-        assert_eq!(
-            button_appearance(true, ""),
-            ("af-btn-primary px-4 py-2", None)
-        );
+        assert_eq!(button_appearance(true, ""), ("af-btn-primary", None));
         assert_eq!(
             button_appearance(false, "primary"),
-            ("af-btn-primary px-4 py-2", None)
+            ("af-btn-primary", None)
         );
         assert_eq!(
             button_appearance(false, " PRIMARY "),
-            ("af-btn-primary px-4 py-2", None)
+            ("af-btn-primary", None)
         );
         assert_eq!(
             button_appearance(false, "danger"),
-            ("af-btn px-4 py-2", Some("danger"))
+            ("af-btn", Some("danger"))
         );
         assert_eq!(
             button_appearance(false, " SUCCESS "),
-            ("af-btn px-4 py-2", Some("success"))
+            ("af-btn", Some("success"))
         );
         for neutral in ["", "neutral", "unknown", "fixed inset-0"] {
             assert_eq!(
                 button_appearance(false, neutral),
-                ("af-btn px-4 py-2", None),
+                ("af-btn", None),
                 "{neutral:?}"
             );
         }
-        assert_eq!(
-            confirm_button_appearance(false),
-            ("af-btn-primary px-4 py-2", None)
-        );
-        assert_eq!(
-            confirm_button_appearance(true),
-            ("af-btn px-4 py-2", Some("danger"))
-        );
+        assert_eq!(confirm_button_appearance(false), ("af-btn-primary", None));
+        assert_eq!(confirm_button_appearance(true), ("af-btn", Some("danger")));
     }
 
     #[test]
@@ -883,6 +882,9 @@ mod tests {
                 .any(|cls| cls.starts_with("glass-") || cls == "af-section"),
             "modal overlay must never combine with section or legacy glass classes: {dialog_class}"
         );
-        assert_eq!(modal_close_button_class(), "af-btn px-3 min-w-10 min-h-10");
+        assert_eq!(
+            modal_close_button_class(),
+            "af-btn af-flush-end min-w-10 shrink-0"
+        );
     }
 }

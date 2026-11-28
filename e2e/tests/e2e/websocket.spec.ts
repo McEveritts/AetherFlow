@@ -28,7 +28,7 @@ test('validates WebSocket connection drops and automatic reconnection UI durabil
   await page.goto('/');
 
   // Wait for the UI to represent CONNECTED
-  await expect(page.getByText('API Connected')).toBeVisible({ timeout: 10000 });
+  await expect(page.getByText('API connected')).toBeVisible({ timeout: 10000 });
 
   // Simulate network disruption
   mockSocket?.close();

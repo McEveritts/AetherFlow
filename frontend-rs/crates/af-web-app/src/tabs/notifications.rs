@@ -99,19 +99,23 @@ pub fn NotificationsTab() -> impl IntoView {
             .collect::<Vec<_>>()
     });
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
-            <header class="af-canvas-section pb-4 flex flex-wrap items-start justify-between gap-4">
-                <h2 class="text-2xl font-semibold">
-                    {move || tt(context, "Tabs.notificationsHeading")}
-                </h2>
-                <button
-                    type="button"
-                    class="af-btn px-3 py-2"
-                    on:click=move |_| events.refresh()
-                    aria-label=move || tt(context, "Refresh activity")
-                >
-                    {move || tt(context, "Common.refresh")}
-                </button>
+        <section class="af-page">
+            <header class="af-page-intro">
+                <div class="min-w-0">
+                    <h2 class="af-page-title">
+                        {move || tt(context, "Tabs.notificationsHeading")}
+                    </h2>
+                </div>
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        on:click=move |_| events.refresh()
+                        aria-label=move || tt(context, "Refresh activity")
+                    >
+                        {move || tt(context, "Common.refresh")}
+                    </button>
+                </div>
             </header>
             <Section>
                 <ResourceFeedback resource=events />
@@ -119,11 +123,11 @@ pub fn NotificationsTab() -> impl IntoView {
                 <DataGrid
                     label="Recent notifications"
                     columns=vec![
-                        GridColumn::new("created_at", "Time"),
-                        GridColumn::new("title", "Title"),
-                        GridColumn::new("message", "Message"),
-                        GridColumn::new("level_label", "Severity"),
-                        GridColumn::new("read_label", "Read"),
+                        GridColumn::new("created_at", "Time").medium(),
+                        GridColumn::new("title", "Title").medium(),
+                        GridColumn::new("message", "Message").wide(),
+                        GridColumn::new("level_label", "Severity").narrow(),
+                        GridColumn::new("read_label", "Read").narrow(),
                     ]
                     rows=Signal::derive(move || activity.get())
                 />
@@ -516,7 +520,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
         });
     });
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
+        <section class="space-y-6 min-w-0 max-w-full">
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -535,10 +539,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             }}
                         </p>
                     </Show>
-                    <div class="flex flex-wrap items-center gap-1 mb-5">
+                    <div class="af-actions mb-5">
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             disabled=move || {
                                 busy.get()
                                     || !context.can_write_area(crate::state::PeerArea::Settings)
@@ -554,7 +558,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             on:click=move |_| {
                                 if can_read_settings.get_untracked() {
                                     channels.refresh();
@@ -603,10 +607,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                     )}
                                                 </p>
                                             </div>
-                                            <div class="af-actions">
+                                            <div class="af-actions af-actions-end">
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-3 py-2 text-xs"
+                                                    class="af-btn"
                                                     disabled=move || {
                                                         busy.get()
                                                             || !context.can_write_area(
@@ -707,7 +711,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     </div>
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2 mb-5"
+                        class="af-btn af-flush-start mb-5"
+                        data-tone="accent"
                         disabled=move || {
                             busy.get()
                                 || !context.can_write_area(crate::state::PeerArea::Settings)
@@ -730,10 +735,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         label="Notification alert rules"
                         columns=vec![
                             GridColumn::new("name", "Rule"),
-                            GridColumn::new("condition_type", "Trigger"),
+                            GridColumn::label("condition_type", "Trigger"),
                             GridColumn::new("condition_value", "Threshold / service"),
-                            GridColumn::new("level", "Severity"),
-                            GridColumn::new("enabled", "Enabled"),
+                            GridColumn::label("level", "Severity").narrow(),
+                            GridColumn::new("enabled", "Enabled").narrow(),
                         ]
                         rows=Signal::derive(move || super::contracts::grid_rows::<
                             super::contracts::NotificationRule,
@@ -787,10 +792,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     <DataGrid
                         label="Notification test delivery log"
                         columns=vec![
-                            GridColumn::new("timestamp", "Time"),
+                            GridColumn::new("timestamp", "Time").medium(),
                             GridColumn::new("channel", "Channel"),
-                            GridColumn::new("status", "Delivery"),
-                            GridColumn::new("message", "Result"),
+                            GridColumn::label("status", "Delivery").narrow(),
+                            GridColumn::new("message", "Result").wide(),
                         ]
                         rows=Signal::derive(move || delivery.get().into_iter().map(|mut row| {
                             for field in ["status", "message"] {
@@ -858,7 +863,13 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     </Show>
                 </div>
                 <DraftCheck draft=channel field="enabled" label="Enable channel" />
-                <DraftButtons draft=channel busy on_save=create_channel label="Create channel" />
+                <DraftButtons
+                    draft=channel
+                    busy
+                    on_save=create_channel
+                    label="Create channel"
+                    dialog=true
+                />
             </Modal>
             <Modal open=rule_open title="Configure alert rule">
                 <div class="grid sm:grid-cols-2 gap-4">
@@ -899,6 +910,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     busy
                     on_save=save_rule
                     label="Save alert rule"
+                    dialog=true
                     disabled=Signal::derive(move || {
                         !context.can_write_area(crate::state::PeerArea::Settings)
                     })
@@ -911,7 +923,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                 <Show when=move || rule_id.get().is_some()>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 mt-5 -ml-3"
+                        class="af-btn af-flush-start mt-5"
                         data-tone="danger"
                         disabled=move || {
                             busy.get()

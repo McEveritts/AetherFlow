@@ -100,66 +100,36 @@ pub fn StreamingTab() -> impl IntoView {
             .with(|d| contracts::decode::<Dashboard>(d).servers)
     });
     view! {
-        <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                    <h2 class="text-xl font-semibold">
+        <section class="af-page">
+            <header class="af-page-intro af-page-intro-plain">
+                <div class="min-w-0">
+                    <h2 class="af-page-title">
                         {move || tt(context, "Tabs.streamingHeading")}
                     </h2>
-                    <p class="text-sm text-slate-400">
+                    <p class="af-page-lede">
                         {move || tt(context, "Live playback and canonical playback history.")}
                     </p>
                 </div>
-                <button
-                    class="af-btn px-3 py-2"
-                    disabled=move || dashboard.loading.get() || !can_read_services.get()
-                    title=move || {
-                        context
-                            .area_block_reason(PeerArea::Services, false)
-                            .unwrap_or_default()
-                    }
-                    on:click=move |_| {
-                        if context.can_read_area_untracked(PeerArea::Services) {
-                            dashboard.refresh();
+                <div class="af-actions">
+                    <button
+                        class="af-btn"
+                        disabled=move || dashboard.loading.get() || !can_read_services.get()
+                        title=move || {
+                            context
+                                .area_block_reason(PeerArea::Services, false)
+                                .unwrap_or_default()
                         }
-                    }
-                    aria-label=move || tt(context, "Refresh live sessions")
-                >
-                    {move || tt(context, "Common.refresh")}
-                </button>
-            </div>
-            <Show when=move || !can_read_services.get()>
-                <p
-                    role="status"
-                    class="af-notice af-notice-warn text-sm"
-                >
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Services, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
-            </Show>
-            {move || {
-                dashboard
-                    .error
-                    .get()
-                    .map(|e| {
-                        view! {
-                            <p role="alert" class="text-rose-300">
-                                {move || tt_with(context, "Live telemetry: {error}", &[("error", &(e.message).to_string())])}
-                            </p>
+                        on:click=move |_| {
+                            if context.can_read_area_untracked(PeerArea::Services) {
+                                dashboard.refresh();
+                            }
                         }
-                    })
-            }}
-            <Show when=move || {
-                active.with(|tab| tab == "live")
-                    && dashboard.loading.get()
-                    && dashboard.data.with(Value::is_null)
-                    && dashboard.error.with(Option::is_none)
-            }>
-                <SkeletonBox class="h-32" />
-            </Show>
+                        aria-label=move || tt(context, "Refresh live sessions")
+                    >
+                        {move || tt(context, "Common.refresh")}
+                    </button>
+                </div>
+            </header>
             <TabsBar
                 id_prefix="streaming"
                 active
@@ -174,15 +144,44 @@ pub fn StreamingTab() -> impl IntoView {
                     tabs
                 })
             />
+            <Show when=move || !can_read_services.get()>
+                <p role="status" class="af-notice af-notice-warn">
+                    {move || {
+                        context
+                            .area_block_reason(PeerArea::Services, false)
+                            .unwrap_or_default()
+                    }}
+                </p>
+            </Show>
+            {move || {
+                dashboard
+                    .error
+                    .get()
+                    .map(|e| {
+                        view! {
+                            <p role="alert" class="af-notice af-notice-danger">
+                                {move || tt_with(context, "Live telemetry: {error}", &[("error", &(e.message).to_string())])}
+                            </p>
+                        }
+                    })
+            }}
+            <Show when=move || {
+                active.with(|tab| tab == "live")
+                    && dashboard.loading.get()
+                    && dashboard.data.with(Value::is_null)
+                    && dashboard.error.with(Option::is_none)
+            }>
+                <SkeletonBox class="h-32" />
+            </Show>
             <TabPanel id_prefix="streaming" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "live">
-                    <div class="space-y-8">
+                    <div class="space-y-6">
                     <DemoTelemetryBanner dashboard servers on_changed=changed />
-                    <div class="grid sm:grid-cols-3 gap-x-6 gap-y-3" role="group" aria-label=move || tt(context, "Telemetry filters")>
-                        <label class="text-xs text-slate-400 space-y-1">
-                            <span class="block">{move || tt(context, "Estimate window ")}</span>
+                    <div class="grid sm:grid-cols-3 gap-x-6 gap-y-4" role="group" aria-label=move || tt(context, "Telemetry filters")>
+                        <label class="block min-w-0 text-xs text-slate-400">
+                            <span class="block mb-1.5">{move || tt(context, "Estimate window ")}</span>
                             <select
-                                class="af-input p-2 w-full"
+                                class="af-input w-full"
                                 prop:value=move || window.get()
                                 on:change=move |e| window.set(event_target_value(&e))
                             >
@@ -192,10 +191,10 @@ pub fn StreamingTab() -> impl IntoView {
                                 <option value="all">{move || tt(context, "All time")}</option>
                             </select>
                         </label>
-                        <label class="text-xs text-slate-400 space-y-1">
-                            <span class="block">{move || tt(context, "Play method")}</span>
+                        <label class="block min-w-0 text-xs text-slate-400">
+                            <span class="block mb-1.5">{move || tt(context, "Play method")}</span>
                             <select
-                                class="af-input p-2 w-full"
+                                class="af-input w-full"
                                 prop:value=move || play_method.get()
                                 on:change=move |e| play_method.set(event_target_value(&e))
                             >
@@ -206,10 +205,10 @@ pub fn StreamingTab() -> impl IntoView {
                                 <option value="Unknown">{move || tt(context, "Unknown")}</option>
                             </select>
                         </label>
-                        <label class="text-xs text-slate-400 space-y-1">
-                            <span class="block">{move || tt(context, "Media type")}</span>
+                        <label class="block min-w-0 text-xs text-slate-400">
+                            <span class="block mb-1.5">{move || tt(context, "Media type")}</span>
                             <select
-                                class="af-input p-2 w-full"
+                                class="af-input w-full"
                                 prop:value=move || media_type.get()
                                 on:change=move |e| media_type.set(event_target_value(&e))
                             >
@@ -226,7 +225,7 @@ pub fn StreamingTab() -> impl IntoView {
                     </div>
                 </Show>
                 <Show when=move || active.get() == "history">
-                    <div class="space-y-8">
+                    <div class="space-y-6">
                     <CanonicalHistory on_inspect=inspect />
                     <ImportedEstimates dashboard window />
                     </div>

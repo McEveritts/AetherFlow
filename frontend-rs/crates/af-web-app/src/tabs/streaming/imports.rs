@@ -464,10 +464,10 @@ pub(super) fn HistoryEventImport(
                 )}
             </p>
             <div class="grid sm:grid-cols-2 gap-3">
-                <label class="text-sm">
+                <label class="text-xs text-slate-400">
                     {move || tt(context, "Source format")}
                     <select
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || format.get()
                         on:change=move |e| {
@@ -486,10 +486,10 @@ pub(super) fn HistoryEventImport(
                         </option>
                     </select>
                 </label>
-                <label class="text-sm">
+                <label class="text-xs text-slate-400">
                     {move || tt(context, "Bind to verified server")}
                     <select
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || binding.get()
                         on:change=move |e| {
@@ -523,10 +523,10 @@ pub(super) fn HistoryEventImport(
                         }}
                     </select>
                 </label>
-                <label class="text-sm">
+                <label class="text-xs text-slate-400">
                     {move || tt(context, "Source / checkpoint namespace")}
                     <input
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || source.get()
                         on:input=move |e| {
@@ -535,10 +535,10 @@ pub(super) fn HistoryEventImport(
                         }
                     />
                 </label>
-                <label class="text-sm">
+                <label class="text-xs text-slate-400">
                     {move || tt(context, "New opaque checkpoint")}
                     <input
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || checkpoint.get()
                         on:input=move |e| {
@@ -577,11 +577,11 @@ pub(super) fn HistoryEventImport(
                     }
                 />
             </label>
-            <label class="block text-sm">
+            <label class="block text-xs text-slate-400">
                 {move || tt(context, "Source event JSON")}
                 <textarea
                     rows="7"
-                    class="af-input p-3 w-full text-xs font-mono"
+                    class="af-input w-full text-xs font-mono"
                     disabled=move || busy.get()
                     prop:value=move || raw.get()
                     on:input=move |e| {
@@ -592,7 +592,7 @@ pub(super) fn HistoryEventImport(
             </label>
             <div class="af-actions">
                 <button
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="accent"
                     disabled=move || busy.get()
                     on:click=move |_| validate.run(())
@@ -620,7 +620,7 @@ pub(super) fn HistoryEventImport(
                         {move || serde_json::to_string_pretty(&prepared.get()).unwrap_or_default()}
                     </pre>
                     <button
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
                         }
@@ -650,7 +650,7 @@ pub(super) fn HistoryEventImport(
                     })
             }}
             <details>
-                <summary class="cursor-pointer text-sm">
+                <summary class="af-disclosure">
                     {move || tt(context, "Current import capabilities and checkpoints")}
                 </summary>
                 <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
@@ -659,7 +659,7 @@ pub(super) fn HistoryEventImport(
             </details>
             <div class="af-actions">
                 <button
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
                     }

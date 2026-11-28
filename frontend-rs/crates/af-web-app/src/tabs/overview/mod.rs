@@ -115,7 +115,7 @@ pub fn OverviewTab() -> impl IntoView {
         "memory" => "#22d3ee".to_string(),
         "network" | "rx" => "#06b6d4".to_string(),
         "tx" => "#6366f1".to_string(),
-        "disk" | "read" => "#f59e0b".to_string(),
+        "disk" | "read" => "#a78bfa".to_string(),
         "write" => "#38bdf8".to_string(),
         _ => "var(--af-chart-stroke)".to_string(),
     });
@@ -123,7 +123,7 @@ pub fn OverviewTab() -> impl IntoView {
         "memory" => "rgba(34, 211, 238, 0.16)".to_string(),
         "network" | "rx" => "rgba(6, 182, 212, 0.16)".to_string(),
         "tx" => "rgba(99, 102, 241, 0.16)".to_string(),
-        "disk" | "read" => "rgba(245, 158, 11, 0.16)".to_string(),
+        "disk" | "read" => "rgba(167, 139, 250, 0.16)".to_string(),
         "write" => "rgba(56, 189, 248, 0.16)".to_string(),
         _ => "var(--af-chart-area-fill)".to_string(),
     });
@@ -193,28 +193,30 @@ pub fn OverviewTab() -> impl IntoView {
         rows
     });
     view! {
-        <section class="py-5 space-y-6 min-w-0 max-w-full">
-            <div class="af-canvas-section af-overview-intro pb-5 flex flex-wrap justify-between items-start gap-4">
+        <section class="af-page">
+            <header class="af-page-intro">
                 <div class="min-w-0">
                     <p class="text-xs uppercase tracking-[.2em] text-indigo-300">
                         {move || tt(context, "AetherNexus / System pulse")}
                     </p>
-                    <h2 class="text-2xl font-semibold mt-2">
+                    <h2 class="af-page-title">
                         {move || tt(context, "Tabs.overviewHeading")}
                     </h2>
-                    <p class="text-sm text-slate-400 mt-2 break-words">
+                    <p class="af-page-lede break-words">
                         {move || hardware_view.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/cpu/model"]))}
                     </p>
                 </div>
-                <button
-                    type="button"
-                    class="af-btn px-3 py-2 text-sm shrink-0"
-                    data-testid="overview-configure-button"
-                    on:click=move |_| context.navigate_to_subtab(TabId::Settings, "general")
-                >
-                    {move || tt(context, "Configure")}
-                </button>
-            </div>
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn shrink-0"
+                        data-testid="overview-configure-button"
+                        on:click=move |_| context.navigate_to_subtab(TabId::Settings, "general")
+                    >
+                        {move || tt(context, "Configure")}
+                    </button>
+                </div>
+            </header>
             <Show when=move || !service_exceptions.with(Vec::is_empty)>
                 <div
                     role="alert"
@@ -252,7 +254,7 @@ pub fn OverviewTab() -> impl IntoView {
                     </div>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 text-xs shrink-0"
+                        class="af-btn shrink-0"
                         data-testid="overview-triage-services-button"
                         on:click=move |_| context.navigate_to_subtab(TabId::Services, "attention")
                     >
@@ -282,7 +284,7 @@ pub fn OverviewTab() -> impl IntoView {
                 </div>
             </Show>
             <details class="af-canvas-section pb-2">
-                <summary class="cursor-pointer text-sm font-medium py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                <summary class="af-disclosure">
                     {move || tt(context, "Overview.hardwareProfile")}
                 </summary>
                 <Show when=move || hardware.loading.get()>
@@ -295,7 +297,7 @@ pub fn OverviewTab() -> impl IntoView {
                         {move || tt(context, "Hardware report unavailable.")}
                         <button
                             type="button"
-                            class="af-btn ml-2 px-2 py-1"
+                            class="af-btn ml-2"
                             data-tone="accent"
                             on:click=move |_| hardware.refresh()
                         >
@@ -517,7 +519,7 @@ pub fn OverviewTab() -> impl IntoView {
                             <span class="inline-flex items-center gap-1.5 text-slate-200 font-medium">
                                 <span class=move || {
                                     if series.get() == "disk" {
-                                        "inline-block w-2 h-2 rounded-full bg-amber-400"
+                                        "inline-block w-2 h-2 rounded-full bg-violet-400"
                                     } else {
                                         "inline-block w-2 h-2 rounded-full bg-cyan-400"
                                     }
@@ -613,7 +615,7 @@ pub fn OverviewTab() -> impl IntoView {
                         )}
                         <button
                             type="button"
-                            class="af-btn ml-2 px-2 py-1"
+                            class="af-btn ml-2"
                             data-tone="accent"
                             on:click=move |_| history.refresh()
                         >
@@ -709,7 +711,7 @@ pub fn OverviewTab() -> impl IntoView {
                                 </div>
                                 <button
                                     type="button"
-                                    class="af-btn px-3 py-1.5 text-sm"
+                                    class="af-btn af-flush-start af-flush-end"
                                     on:click=move |_| context.select_tab(TabId::Services)
                                 >
                                     {move || tt(context, "Inspect Units")}
@@ -742,10 +744,10 @@ pub fn OverviewTab() -> impl IntoView {
                     label="System processes"
                     rows=processes
                     columns=vec![
-                        GridColumn::numeric("pid", "PID"),
-                        GridColumn::new("name", "Process"),
-                        GridColumn::numeric("cpu", "CPU %"),
-                        GridColumn::numeric("mem", "Memory %"),
+                        GridColumn::numeric("pid", "PID").narrow(),
+                        GridColumn::new("name", "Process").wide(),
+                        GridColumn::numeric("cpu", "CPU %").narrow(),
+                        GridColumn::numeric("mem", "Memory %").narrow(),
                     ]
                 />
             </Section>

@@ -212,20 +212,20 @@ pub(crate) fn ShareLinkDetails(#[prop(into)] url: Signal<String>) -> impl IntoVi
                         "Save this URL now. It is only returned when the share is created.",
                     )}
                 </p>
-                <label class="block text-sm space-y-1">
-                    <span>{move || tt(context, "Share URL")}</span>
-                    <input class="af-input w-full px-3 py-2" readonly prop:value=move || url.get() />
+                <label class="block text-xs text-slate-400 space-y-1.5">
+                    <span class="block">{move || tt(context, "Share URL")}</span>
+                    <input class="af-input w-full" readonly prop:value=move || url.get() />
                 </label>
-                <div class="flex flex-wrap gap-2">
+                <div class="af-actions">
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         on:click=move |_| copy_url(url.get_untracked())
                     >
                         {move || tt(context, "Copy share URL")}
                     </button>
                     <a
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         href=move || url.get()
                         target="_blank"
                         rel="noopener noreferrer"
@@ -412,20 +412,20 @@ pub(crate) fn ShareCreateModal(
                             }
                         })
                     }}
-                    <label class="block text-sm space-y-1">
-                        <span>{move || tt(context, "File or folder path")}</span>
+                    <label class="block text-xs text-slate-400 space-y-1.5">
+                        <span class="block">{move || tt(context, "File or folder path")}</span>
                         <input
-                            class="af-input w-full px-3 py-2"
+                            class="af-input w-full"
                             required
                             prop:value=move || path.get()
                             disabled=move || busy.get()
                             on:input=move |event| path.set(event_target_value(&event))
                         />
                     </label>
-                    <label class="block text-sm space-y-1">
-                        <span>{move || tt(context, "Password (optional)")}</span>
+                    <label class="block text-xs text-slate-400 space-y-1.5">
+                        <span class="block">{move || tt(context, "Password (optional)")}</span>
                         <input
-                            class="af-input w-full px-3 py-2"
+                            class="af-input w-full"
                             type="password"
                             autocomplete="new-password"
                             prop:value=move || password.get()
@@ -433,10 +433,10 @@ pub(crate) fn ShareCreateModal(
                             on:input=move |event| password.set(event_target_value(&event))
                         />
                     </label>
-                    <label class="block text-sm space-y-1">
-                        <span>{move || tt(context, "Expires after")}</span>
+                    <label class="block text-xs text-slate-400 space-y-1.5">
+                        <span class="block">{move || tt(context, "Expires after")}</span>
                         <select
-                            class="af-input w-full px-3 py-2"
+                            class="af-input w-full"
                             prop:value=move || lifetime.get()
                             disabled=move || busy.get()
                             on:change=move |event| lifetime.set(event_target_value(&event))
@@ -457,26 +457,28 @@ pub(crate) fn ShareCreateModal(
                         />
                         <span>{move || tt(context, "Allow downloads")}</span>
                     </label>
-                    <button
-                        type="submit"
-                        class="af-btn-primary px-4 py-2"
-                        disabled=move || {
-                            busy.get()
-                                || !context.can_write_area(crate::state::PeerArea::Files)
-                                || origin_block_reason.with(Option::is_some)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Files, true)
-                                .or_else(|| origin_block_reason.get())
-                                .unwrap_or_default()
-                        }
-                    >
-                        {move || tt(
-                            context,
-                            if busy.get() { "Creating…" } else { "Create share" },
-                        )}
-                    </button>
+                    <div class="af-actions af-actions-end">
+                        <button
+                            type="submit"
+                            class="af-btn-primary"
+                            disabled=move || {
+                                busy.get()
+                                    || !context.can_write_area(crate::state::PeerArea::Files)
+                                    || origin_block_reason.with(Option::is_some)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Files, true)
+                                    .or_else(|| origin_block_reason.get())
+                                    .unwrap_or_default()
+                            }
+                        >
+                            {move || tt(
+                                context,
+                                if busy.get() { "Creating…" } else { "Create share" },
+                            )}
+                        </button>
+                    </div>
                 </form>
             </Show>
             <p role="alert" class="text-rose-300 text-sm mt-3">
@@ -674,19 +676,19 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
     });
     view! {
         <div class="space-y-5 min-w-0 max-w-full">
-            <div class="flex flex-wrap justify-between items-center gap-3">
-                <div>
-                    <h2 class="text-xl font-semibold">
+            <div class="af-section-head items-start">
+                <div class="space-y-1 min-w-0">
+                    <h2 class="text-[15px] font-semibold leading-snug">
                         {move || tt(context, "Fileshare.publicShareLinks")}
                     </h2>
                     <p class="text-sm text-slate-400">
                         {move || tt(context, "Control access to your public files and folders.")}
                     </p>
                 </div>
-                <div class="flex flex-wrap items-center gap-1">
+                <div class="af-actions">
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || !can_read_files.get()
                         title=move || {
                             context
@@ -704,7 +706,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                     </button>
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             !context.can_write_area(PeerArea::Files)
                                 || !share_origin_available(context)
@@ -806,7 +808,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         <SearchInput value=query placeholder="Filter by name, path or share ID" />
                     </div>
                     <select
-                        class="af-input px-3 py-2"
+                        class="af-input"
                         aria-label=move || tt(context, "Share status")
                         prop:value=move || filter.get()
                         on:change=move |event| filter.set(event_target_value(&event))
@@ -867,7 +869,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                         })
                                     };
                                     view! {
-                                        <tr class="border-t border-[var(--af-rule-soft)] align-top">
+                                        <tr class="border-b border-[var(--af-rule-soft)] align-top">
                                             <td class="py-3 pr-4">
                                                 <p class="font-medium break-all">
                                                     {row.with_value(|row| row.path.clone())}
@@ -880,10 +882,13 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                                 </Show>
                                             </td>
                                             <td class="py-3 pr-4 text-xs">
-                                                {row.with_value(|row| row.created_at.clone())}
+                                                {move || row.with_value(|row| crate::tabs::l10n::fmt_time(context, &row.created_at))}
                                             </td>
                                             <td class="py-3 pr-4 text-xs">
-                                                {move || row.with_value(|row| tt(context, row.expires_at.as_deref().unwrap_or("No expiry")))}
+                                                {move || row.with_value(|row| match row.expires_at.as_deref() {
+                                                    Some(expires) => crate::tabs::l10n::fmt_time(context, expires),
+                                                    None => tt(context, "No expiry"),
+                                                })}
                                             </td>
                                             <td class="py-3 pr-4 space-y-1">
                                                 {row
@@ -901,7 +906,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                                 <div class="af-actions flex-nowrap">
                                                     <button
                                                         type="button"
-                                                        class="af-btn px-3 py-2"
+                                                        class="af-btn whitespace-nowrap"
                                                         disabled=move || url().is_none() || expired()
                                                         on:click=move |_| {
                                                             if let Some(url) = url() {

@@ -134,7 +134,7 @@ test('real Users role and Notifications alert changes persist for their server i
         // A stand-alone live run starts with a disposable, unconfigured dashboard.
         const onboarding = page.getByRole('dialog', { name: 'Welcome to AetherFlow', exact: true });
         await onboarding.getByRole('button', { name: 'Continue', exact: true }).click();
-        await onboarding.getByRole('button', { name: 'Enter Dashboard', exact: true }).click();
+        await onboarding.getByRole('button', { name: 'Enter dashboard', exact: true }).click();
         await expect(onboarding).toBeHidden();
       }
       const grid = page.getByRole('grid', { name: 'User directory', exact: true });

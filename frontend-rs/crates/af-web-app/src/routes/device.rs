@@ -63,7 +63,8 @@ fn scope_is_critical(scope: &str) -> bool {
     )
 }
 
-fn scope_description_key(scope: &str) -> Option<&'static str> {
+/// What a well-known scope lets the client do, in plain words.
+pub(super) fn scope_description_key(scope: &str) -> Option<&'static str> {
     match scope {
         "openid" => Some("OidcDevice.scopeOpenid"),
         "profile" => Some("OidcDevice.scopeProfile"),
@@ -462,7 +463,7 @@ pub fn DevicePage() -> impl IntoView {
                                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                     <button
                                         type="button"
-                                        class="af-btn-primary px-5 py-3 font-semibold"
+                                        class="af-btn-primary px-5 py-3"
                                         disabled=move || submitting.get() || verifying.get()
                                         on:click=move |_| decide(true)
                                     >
@@ -507,7 +508,7 @@ pub fn DevicePage() -> impl IntoView {
                                         {move || context.t("OidcDevice.instructions")}
                                     </p>
                                     <div>
-                                        <label class="block text-sm text-slate-300 mb-2" for="device-user-code">
+                                        <label class="block text-xs text-slate-400 mb-2" for="device-user-code">
                                             {move || context.t("OidcDevice.codeLabel")}
                                         </label>
                                         <input
@@ -532,7 +533,7 @@ pub fn DevicePage() -> impl IntoView {
                                     </div>
                                     <button
                                         type="submit"
-                                        class="af-btn-primary w-full py-3 font-semibold"
+                                        class="af-btn-primary w-full py-3"
                                         disabled=move || verifying.get() || submitting.get()
                                     >
                                         {move || context.t(if verifying.get() {

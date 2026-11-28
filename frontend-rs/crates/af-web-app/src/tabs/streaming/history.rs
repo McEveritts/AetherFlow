@@ -230,10 +230,10 @@ fn HistoryField(
 ) -> impl IntoView {
     let context = app();
     view! {
-        <label class="text-xs text-slate-400 space-y-1 min-w-0">
+        <label class="text-xs text-slate-400 space-y-1.5 min-w-0">
             <span class="block">{move || tt(context, label)}</span>
             <input
-                class="af-input p-2 w-full min-w-0"
+                class="af-input w-full min-w-0"
                 type=kind
                 prop:value=move || query.with(|q| q.fields.get(field).cloned().unwrap_or_default())
                 on:change=move |e| query.update(|q| q.edit(field, event_target_value(&e)))
@@ -250,10 +250,10 @@ fn HistorySelect(
 ) -> impl IntoView {
     let context = app();
     view! {
-        <label class="text-xs text-slate-400 space-y-1">
+        <label class="text-xs text-slate-400 space-y-1.5">
             <span class="block">{move || tt(context, label)}</span>
             <select
-                class="af-input p-2 w-full"
+                class="af-input w-full"
                 prop:value=move || query.with(|q| q.fields.get(field).cloned().unwrap_or_default())
                 on:change=move |e| query.update(|q| q.edit(field, event_target_value(&e)))
             >
@@ -543,7 +543,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     </div>
                 </Show>
                 <details>
-                    <summary class="text-sm cursor-pointer py-2">
+                    <summary class="af-disclosure">
                         {move || tt(context, "Advanced archive filters")}
                     </summary>
                     <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
@@ -636,7 +636,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                                     </p>
                                     <div class="af-actions">
                                         <button
-                                            class="af-btn px-3 py-2"
+                                            class="af-btn"
                                             on:click=move |_| {
                                                 query.update(HistoryQuery::reset);
                                                 history.refresh();
@@ -653,7 +653,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     <div role="alert" class="af-notice af-notice-danger text-sm">
                         <p>{move || tt(context, "Analytics snapshot expired or changed. Restart history from page one.")}</p>
                         <div class="af-actions">
-                            <button type="button" class="af-btn px-3 py-2" on:click=move |_| {
+                            <button type="button" class="af-btn" on:click=move |_| {
                                 query.update(HistoryQuery::reset);
                                 history.refresh();
                                 snapshot_invalid.set(false);
@@ -666,33 +666,45 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "Loading history snapshot…")}
                     </p>
                 </Show>
-                <p class="text-sm text-slate-400">
-                    {move || {
-                        let counts = page.get().counts;
+                // Counts appear once the archive has reported at least one of them; an
+                // empty archive shows the table's own empty state instead of a row of
+                // "Unrecorded".
+                {move || {
+                    let counts = page.get().counts;
+                    let reported = counts.matching_records.is_some()
+                        || counts.available_records.is_some()
+                        || counts.confirmed_plays.is_some()
+                        || counts.watch_time_secs.is_some()
+                        || counts.undated_records.is_some();
+                    reported.then(|| {
                         let counter = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_else(|| tt(context, "Unrecorded"));
-                        tt_with(context, "{matching} matching / {available} available · {confirmed} confirmed plays · {watch_time} watch time · {undated} undated", &[("matching", &counter(counts.matching_records)), ("available", &counter(counts.available_records)), ("confirmed", &counter(counts.confirmed_plays)), ("watch_time", &duration(&crate::tabs::l10n::locale(context), counts.watch_time_secs)), ("undated", &counter(counts.undated_records))])
-                    }}
-                </p>
+                        view! {
+                            <p class="text-sm text-slate-400">
+                                {tt_with(context, "{matching} matching / {available} available · {confirmed} confirmed plays · {watch_time} watch time · {undated} undated", &[("matching", &counter(counts.matching_records)), ("available", &counter(counts.available_records)), ("confirmed", &counter(counts.confirmed_plays)), ("watch_time", &duration(&crate::tabs::l10n::locale(context), counts.watch_time_secs)), ("undated", &counter(counts.undated_records))])}
+                            </p>
+                        }
+                    })
+                }}
                 <DataGrid
                     rows
                     columns=vec![
-                        GridColumn::new("startedAt", "Started (UTC)"),
-                        GridColumn::new("itemName", "Media title"),
+                        GridColumn::new("startedAt", "Started (UTC)").medium(),
+                        GridColumn::new("itemName", "Media title").wide(),
                         GridColumn::new("seriesName", "Series"),
                         GridColumn::new("userName", "Viewer"),
                         GridColumn::new("provider", "Provider"),
                         GridColumn::new("itemType", "Media type"),
-                        GridColumn::new("playMethod", "Play method"),
-                        GridColumn::numeric("watchedSecs", "Watched seconds"),
+                        GridColumn::label("playMethod", "Play method"),
+                        GridColumn::duration("watchedSecs", "Watched seconds"),
                         GridColumn::new("provenance", "Evidence"),
-                        GridColumn::new("policyStatus", "Policy"),
+                        GridColumn::label("policyStatus", "Policy").narrow(),
                     ]
                     label="Canonical playback history; worker-backed page search"
                     on_select=on_inspect
                 />
                 <div class="af-actions">
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             snapshot_invalid.get() || history.loading.get() || history.error.with(Option::is_some)
                                 || query.with(|q| q.previous.is_empty())
@@ -712,7 +724,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt_with(context, "Page {page}", &[("page", &(query.with(|q| q.previous.len() + 1)).to_string())])}
                     </span>
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             snapshot_invalid.get() || history.loading.get() || history.error.with(Option::is_some)
                                 || page.get().next_cursor.is_none()
@@ -734,7 +746,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "Next")}
                     </button>
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || history.loading.get()
                         on:click=move |_| {
                             query.update(HistoryQuery::reset);
@@ -745,7 +757,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "New snapshot")}
                     </button>
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         data-tone="accent"
                         disabled=move || {
                             snapshot_invalid.get() || export_busy.get() || history.loading.get()
@@ -756,7 +768,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "Export CSV · all matches")}
                     </button>
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             snapshot_invalid.get() || export_busy.get() || history.loading.get()
                                 || history.error.with(Option::is_some)
@@ -766,12 +778,14 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "Export JSON · this page")}
                     </button>
                 </div>
-                <p class="text-xs text-slate-400 break-words">
-                    {move || {
-                        let scope = page.get().scope;
-                        tt_with(context, "As of {as_of} · expires {expires} · {snapshot} · {timezone}", &[("as_of", &scope.as_of), ("expires", &scope.expires_at), ("snapshot", &scope.permission_scope), ("timezone", &scope.date_semantics)])
-                    }}
-                </p>
+                <Show when=move || !page.with(|page| page.scope.as_of.trim().is_empty())>
+                    <p class="text-xs text-slate-400 break-words">
+                        {move || {
+                            let scope = page.get().scope;
+                            tt_with(context, "As of {as_of} · expires {expires} · {snapshot} · {timezone}", &[("as_of", &scope.as_of), ("expires", &scope.expires_at), ("snapshot", &scope.permission_scope), ("timezone", &scope.date_semantics)])
+                        }}
+                    </p>
+                </Show>
                 <p class="text-xs text-slate-400">
                     {move || tt(
                         context,

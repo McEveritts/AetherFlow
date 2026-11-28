@@ -287,7 +287,7 @@ pub(super) fn EditorPanel(
                             {move || tt(context, "Editor theme")}
                             <select
                                 id="mcbrowser-editor-theme"
-                                class="af-input px-2 py-1 text-xs font-mono"
+                                class="af-input text-xs font-mono"
                                 data-testid="editor-theme-select"
                                 aria-label=move || tt(context, "Editor theme")
                                 prop:value=move || editor_theme.get()
@@ -370,24 +370,10 @@ pub(super) fn EditorPanel(
                             }
                         })
                 }}
-                <div class="flex flex-wrap gap-2">
+                <div class="af-actions af-actions-end">
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
-                        disabled=move || {
-                            readonly.get() || editor.saving.get() || editor.loading.get()
-                                || !editor.dirty()
-                        }
-                        on:click=move |_| editor.save(false)
-                    >
-                        {move || tt(
-                            context,
-                            if editor.saving.get() { "Saving…" } else { "Save" },
-                        )}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             editor.saving.get() || editor.loading.get()
                                 || editor.path.get().is_empty()
@@ -402,11 +388,25 @@ pub(super) fn EditorPanel(
                     >
                         {move || tt(context, "Reload file")}
                     </button>
+                    <button
+                        type="button"
+                        class="af-btn-primary"
+                        disabled=move || {
+                            readonly.get() || editor.saving.get() || editor.loading.get()
+                                || !editor.dirty()
+                        }
+                        on:click=move |_| editor.save(false)
+                    >
+                        {move || tt(
+                            context,
+                            if editor.saving.get() { "Saving…" } else { "Save" },
+                        )}
+                    </button>
                 </div>
                 <Show when=move || language(&editor.path.get()) == "markdown">
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 -ml-3"
+                        class="af-btn af-flush-start"
                         on:click=move |_| markdown_preview.update(|open| *open = !*open)
                     >
                         {move || tt(context, "Markdown + MathML preview")}
@@ -428,7 +428,7 @@ pub(super) fn EditorPanel(
                         </p>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 -ml-3"
+                            class="af-btn af-flush-start"
                             disabled=move || readonly.get() || editor.saving.get()
                             on:click=move |_| overwrite.set(true)
                         >
@@ -818,7 +818,7 @@ pub(super) fn MediaPreview(
                     <div class="flex items-center gap-2 shrink-0">
                         <button
                             type="button"
-                            class="af-btn px-3 py-1.5 text-xs"
+                            class="af-btn"
                             data-testid="media-preview-prev"
                             disabled=move || nav_position.get().is_none_or(|(idx, _)| idx == 0)
                             on:click=move |_| {
@@ -843,7 +843,7 @@ pub(super) fn MediaPreview(
                         </span>
                         <button
                             type="button"
-                            class="af-btn px-3 py-1.5 text-xs"
+                            class="af-btn"
                             data-testid="media-preview-next"
                             disabled=move || {
                                 nav_position
@@ -884,7 +884,7 @@ pub(super) fn MediaPreview(
                                     <div class="flex flex-wrap items-center gap-2">
                                         <button
                                             type="button"
-                                            class="af-btn px-3 py-1 text-xs"
+                                            class="af-btn"
                                             data-testid="image-zoom-out"
                                             disabled=move || { zoom.get() <= ZOOM_STEPS[0] }
                                             on:click=move |_| zoom.update(|z| *z = next_zoom(*z, false))
@@ -896,7 +896,7 @@ pub(super) fn MediaPreview(
                                         </span>
                                         <button
                                             type="button"
-                                            class="af-btn px-3 py-1 text-xs"
+                                            class="af-btn"
                                             data-testid="image-zoom-in"
                                             disabled=move || { zoom.get() >= ZOOM_STEPS[ZOOM_STEPS.len() - 1] }
                                             on:click=move |_| zoom.update(|z| *z = next_zoom(*z, true))
@@ -905,7 +905,7 @@ pub(super) fn MediaPreview(
                                         </button>
                                         <button
                                             type="button"
-                                            class="af-btn px-3 py-1 text-xs"
+                                            class="af-btn"
                                             disabled=move || zoom.get() == 100
                                             on:click=move |_| zoom.set(100)
                                         >
@@ -969,7 +969,7 @@ pub(super) fn MediaPreview(
                                         <label class="inline-flex items-center gap-2">
                                             {move || tt(context, "Playback speed")}
                                             <select
-                                                class="af-input px-2 py-1 text-xs"
+                                                class="af-input"
                                                 data-testid="media-playback-speed"
                                                 prop:value=move || playback_rate.get()
                                                 on:change=move |event| {
@@ -1016,7 +1016,7 @@ pub(super) fn MediaPreview(
                                     <label class="inline-flex items-center gap-2 text-xs text-slate-400">
                                         {move || tt(context, "Playback speed")}
                                         <select
-                                            class="af-input px-2 py-1 text-xs"
+                                            class="af-input"
                                             data-testid="media-playback-speed"
                                             prop:value=move || playback_rate.get()
                                             on:change=move |event| {
@@ -1049,9 +1049,9 @@ pub(super) fn MediaPreview(
                                             {move || tt(context, "PDF document · application/pdf")}
                                         </p>
                                     </div>
-                                    <div class="flex flex-wrap gap-3">
+                                    <div class="af-actions">
                                         <a
-                                            class="af-btn-primary px-4 py-2"
+                                            class="af-btn-primary"
                                             href=src
                                             target="_blank"
                                             rel="noopener noreferrer"
@@ -1060,7 +1060,7 @@ pub(super) fn MediaPreview(
                                         </a>
                                         <Show when=move || can_download.get()>
                                             <a
-                                                class="af-btn px-3 py-2"
+                                                class="af-btn"
                                                 href=download_href.clone()
                                                 download=download_name.clone()
                                             >
@@ -1081,7 +1081,7 @@ pub(super) fn MediaPreview(
                                             <label class="inline-flex items-center gap-2 text-xs text-slate-400">
                                                 {move || tt(context, "Delimiter")}
                                                 <select
-                                                    class="af-input px-2 py-1 text-xs"
+                                                    class="af-input"
                                                     data-testid="csv-delimiter-select"
                                                     prop:value=move || csv_delim.get()
                                                     on:change=move |event| csv_delim.set(event_target_value(&event))
@@ -1096,7 +1096,7 @@ pub(super) fn MediaPreview(
                                             <label class="inline-flex items-center gap-2 text-xs text-slate-400">
                                                 {move || tt(context, "Encoding")}
                                                 <select
-                                                    class="af-input px-2 py-1 text-xs font-mono"
+                                                    class="af-input text-xs font-mono"
                                                     data-testid="csv-encoding-select"
                                                     aria-label=move || tt(context, "Encoding")
                                                     prop:value=move || csv_encoding.get()
@@ -1118,7 +1118,7 @@ pub(super) fn MediaPreview(
                                             view! {
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-3 py-1.5 text-xs"
+                                                    class="af-btn"
                                                     on:click=move |_| {
                                                         open.set(false);
                                                         cb.run(edit_path.clone());
@@ -1259,7 +1259,7 @@ pub(super) fn MediaPreview(
                                             view! {
                                                 <div class="space-y-3">
                                                     <div class="border-b border-[var(--af-border-hairline)] pb-3">
-                                                        <h3 class="font-semibold text-base break-words">{book.title}</h3>
+                                                        <h3 class="text-[15px] font-semibold leading-snug break-words">{book.title}</h3>
                                                         {(!byline.is_empty()).then(|| view! {
                                                             <p class="text-xs text-slate-400 mt-1">{byline}</p>
                                                         })}
@@ -1271,14 +1271,14 @@ pub(super) fn MediaPreview(
                                                         {(!chapter_titles.is_empty()).then(|| view! {
                                                             <button
                                                                 type="button"
-                                                                class="af-btn px-3 py-1 text-xs"
+                                                                class="af-btn"
                                                                 disabled=move || epub_chapter.get() == 0
                                                                 on:click=move |_| epub_chapter.update(|c| *c = c.saturating_sub(1))
                                                             >
                                                                 {move || tt(context, "Previous chapter")}
                                                             </button>
                                                             <select
-                                                                class="af-input px-2 py-1 text-xs flex-1 min-w-40"
+                                                                class="af-input flex-1 min-w-40"
                                                                 data-testid="epub-chapter-select"
                                                                 aria-label=move || tt(context, "EPUB chapter")
                                                                 prop:value=move || active_idx.to_string()
@@ -1297,7 +1297,7 @@ pub(super) fn MediaPreview(
                                                             </select>
                                                             <button
                                                                 type="button"
-                                                                class="af-btn px-3 py-1 text-xs"
+                                                                class="af-btn"
                                                                 disabled=move || {
                                                                     chapter_count == 0 || epub_chapter.get() + 1 >= chapter_count
                                                                 }
@@ -1314,7 +1314,7 @@ pub(super) fn MediaPreview(
                                                         })}
                                                         <button
                                                             type="button"
-                                                            class="af-btn px-2 py-1 text-xs"
+                                                            class="af-btn"
                                                             aria-label=move || tt(context, "Decrease font size")
                                                             disabled=move || { epub_font.get() <= 12 }
                                                             on:click=move |_| epub_font.update(|f| *f = f.saturating_sub(1).max(12))
@@ -1326,7 +1326,7 @@ pub(super) fn MediaPreview(
                                                         </span>
                                                         <button
                                                             type="button"
-                                                            class="af-btn px-2 py-1 text-xs"
+                                                            class="af-btn"
                                                             aria-label=move || tt(context, "Increase font size")
                                                             disabled=move || { epub_font.get() >= 24 }
                                                             on:click=move |_| epub_font.update(|f| *f = (*f + 1).min(24))
@@ -1407,7 +1407,7 @@ pub(super) fn MediaPreview(
             </Show>
             <Show when=move || can_download.get() && !path.with(String::is_empty)>
                 <a
-                    class="af-btn inline-block px-3 py-2 mt-3 -ml-3"
+                    class="af-btn af-flush-start inline-block mt-3"
                     href=move || {
                         context.server_epoch.track();
                         let server = context.active_server_id.get();

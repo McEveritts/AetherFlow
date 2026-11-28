@@ -62,7 +62,7 @@ af_prepare_logfile_path "$LOGFILE"
 | :--- | :--- | :--- |
 | `require_root` | `logging_archives.sh` | Exits immediately if not running as `root` (`UID 0`). |
 | `af_prepare_logfile_path` / `af_logged` | `logging_archives.sh` | Prepares and flock-coordinates `$LOGFILE` appends with `deploy/log-retention.py`. |
-| `report_progress <pct> "<msg>"` | `redaction_receipts.sh` | Emits `[PROGRESS:<pct>] <msg>` to update the UI progress bars, **Deployment Status** drawer, and `af` CLI in real time. |
+| `report_progress <pct> "<msg>"` | `redaction_receipts.sh` | Emits `[PROGRESS:<pct>] <msg>` to update the UI progress bars, **Deployment status** drawer, and `af` CLI in real time. |
 | `print_info` / `print_error` | `logging_archives.sh` | Writes timestamped messages to stdout (`print_info`) or stderr (`print_error`) and appends via `log()` to `$LOGFILE` (`install-<app>.log`, `remove-<app>.log`, or `install.log`). |
 | `af_github_curl` / `download_file` / `verify_download_sha256` | `logging_archives.sh` / `state_downloads.sh` | Authenticated HTTPS-only GitHub API calls (`logging_archives.sh`), hardened downloads, and fail-closed SHA-256/SHA-512 digest verification (`state_downloads.sh`). |
 | `af_validate_tar_archive` / `af_extract_zip_archive` | `logging_archives.sh` | Rejects symlinks, hardlinks, absolute paths, and `..` traversal before archive extraction. |

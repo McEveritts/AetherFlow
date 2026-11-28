@@ -81,11 +81,51 @@ fn use_worker_rows_with_fields(
     filtered
 }
 
+/// How a column's values are shown. Sorting always uses the stored value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridFormat {
+    /// Text as stored; machine timestamps are shown in the viewer's locale.
+    #[default]
+    Text,
+    /// A byte count, shown in binary units.
+    Bytes,
+    /// A machine identifier such as `peer_grant_updated`, shown as words.
+    Label,
+    /// A number of seconds, shown as `1h 12m`.
+    Duration,
+}
+
+/// A column's share of the table width relative to its neighbours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridWidth {
+    /// Identifiers, counts and short codes.
+    Narrow,
+    #[default]
+    Regular,
+    /// Names, hostnames and addresses that should not be cut short.
+    Medium,
+    /// Free text such as messages, paths and descriptions.
+    Wide,
+}
+
+impl GridWidth {
+    fn weight(self) -> f64 {
+        match self {
+            Self::Narrow => 0.7,
+            Self::Regular => 1.0,
+            Self::Medium => 1.5,
+            Self::Wide => 2.2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GridColumn {
     pub key: String,
     pub label: String,
     pub numeric: bool,
+    pub format: GridFormat,
+    pub width: GridWidth,
 }
 impl GridColumn {
     pub fn new(key: &str, label: &str) -> Self {
@@ -93,14 +133,83 @@ impl GridColumn {
             key: key.into(),
             label: label.into(),
             numeric: false,
+            format: GridFormat::Text,
+            width: GridWidth::Regular,
         }
     }
     pub fn numeric(key: &str, label: &str) -> Self {
         Self {
-            key: key.into(),
-            label: label.into(),
             numeric: true,
+            ..Self::new(key, label)
         }
+    }
+    /// A numeric byte count, sorted by size and shown as `1.2 GiB`.
+    pub fn bytes(key: &str, label: &str) -> Self {
+        Self {
+            numeric: true,
+            format: GridFormat::Bytes,
+            ..Self::new(key, label)
+        }
+    }
+    /// A number of seconds, sorted by length and shown as `1h 12m`.
+    pub fn duration(key: &str, label: &str) -> Self {
+        Self {
+            numeric: true,
+            format: GridFormat::Duration,
+            ..Self::new(key, label)
+        }
+    }
+    /// A machine identifier shown as words (`Peer grant updated`).
+    pub fn label(key: &str, label: &str) -> Self {
+        Self {
+            format: GridFormat::Label,
+            ..Self::new(key, label)
+        }
+    }
+    pub fn narrow(mut self) -> Self {
+        self.width = GridWidth::Narrow;
+        self
+    }
+    pub fn medium(mut self) -> Self {
+        self.width = GridWidth::Medium;
+        self
+    }
+    pub fn wide(mut self) -> Self {
+        self.width = GridWidth::Wide;
+        self
+    }
+}
+
+/// Each column's width as a percentage of the table, from its relative weight.
+pub fn column_width_percentages(columns: &[GridColumn]) -> Vec<f64> {
+    let total: f64 = columns.iter().map(|column| column.width.weight()).sum();
+    columns
+        .iter()
+        .map(|column| column.width.weight() / total * 100.0)
+        .collect()
+}
+
+/// What a cell shows. The stored value stays available through [`cell_text`]
+/// for search, sorting and the full-value tooltip.
+pub fn cell_display(row: &Value, column: &GridColumn, locale: &str) -> String {
+    match (column.format, row.get(&column.key)) {
+        (_, Some(Value::Null) | None) => String::new(),
+        (GridFormat::Bytes, Some(value)) => match value.as_f64() {
+            Some(bytes) => af_web_core::format::format_bytes(bytes, locale),
+            None => cell_text(row, &column.key),
+        },
+        (GridFormat::Duration, Some(value)) => match value.as_f64() {
+            Some(seconds) => af_web_core::format::format_duration_secs(seconds, locale),
+            None => cell_text(row, &column.key),
+        },
+        (GridFormat::Label, Some(Value::String(text))) => {
+            af_web_core::format::humanize_identifier(text)
+        }
+        (_, Some(Value::String(text))) => af_web_core::format::humanize_value(text, locale),
+        (_, Some(Value::Bool(flag))) => {
+            af_web_core::i18n::translate(locale, if *flag { "Grid.yes" } else { "Grid.no" })
+        }
+        (_, Some(value)) => value.to_string(),
     }
 }
 pub fn cell_text(row: &Value, key: &str) -> String {
@@ -137,6 +246,69 @@ mod tests {
         assert_eq!(cell_text(&row, "missing"), "");
         assert!(GridColumn::numeric("count", "Instances").numeric);
     }
+    #[test]
+    fn cells_show_people_readable_values_and_keep_the_stored_value_for_sorting() {
+        let row = serde_json::json!({
+            "at": "2025-07-31T18:38:21.316Z",
+            "size": 1_073_741_824u64,
+            "event": "peer_grant_updated",
+            "enabled": true,
+            "name": "Cluster alpha",
+            "none": null,
+        });
+        assert_eq!(
+            cell_display(&row, &GridColumn::new("at", "Created"), "en"),
+            "2025-07-31 18:38 UTC"
+        );
+        assert_eq!(cell_text(&row, "at"), "2025-07-31T18:38:21.316Z");
+        assert_eq!(
+            cell_display(&row, &GridColumn::bytes("size", "Size"), "en"),
+            "1.0 GiB"
+        );
+        assert!(GridColumn::bytes("size", "Size").numeric);
+        assert_eq!(
+            cell_display(
+                &serde_json::json!({"watched": 4320}),
+                &GridColumn::duration("watched", "Watched"),
+                "en"
+            ),
+            "1h 12m"
+        );
+        assert_eq!(
+            cell_display(&row, &GridColumn::label("event", "Event"), "en"),
+            "Peer grant updated"
+        );
+        assert_eq!(
+            cell_display(&row, &GridColumn::new("enabled", "Enabled"), "en"),
+            "Yes"
+        );
+        assert_eq!(
+            cell_display(&row, &GridColumn::new("name", "Name"), "en"),
+            "Cluster alpha"
+        );
+        assert_eq!(
+            cell_display(&row, &GridColumn::new("none", "None"), "en"),
+            ""
+        );
+        assert_eq!(
+            cell_display(&row, &GridColumn::new("missing", "Missing"), "en"),
+            ""
+        );
+    }
+    #[test]
+    fn column_widths_follow_their_weights_and_fill_the_table() {
+        let columns = [
+            GridColumn::numeric("id", "ID").narrow(),
+            GridColumn::new("name", "Name"),
+            GridColumn::new("message", "Message").wide(),
+        ];
+        let widths = column_width_percentages(&columns);
+        assert!((widths.iter().sum::<f64>() - 100.0).abs() < 1e-9);
+        assert!(widths[0] < widths[1] && widths[1] < widths[2]);
+        let even =
+            column_width_percentages(&[GridColumn::new("a", "A"), GridColumn::new("b", "B")]);
+        assert_eq!(even, vec![50.0, 50.0]);
+    }
 }
 #[component]
 pub fn DataGrid(
@@ -158,6 +330,8 @@ pub fn DataGrid(
             columns.with(|columns| columns.iter().map(|column| column.key.clone()).collect())
         }),
     );
+    let has_rows = Memo::new(move |_| rows.with(|rows| !rows.is_empty()));
+    let locale = crate::primitives::ui_locale();
     let viewport = NodeRef::<leptos::html::Div>::new();
     let keyboard_target = NodeRef::<leptos::html::Table>::new();
     let size = use_element_size(viewport, (800.0, 440.0));
@@ -209,7 +383,7 @@ pub fn DataGrid(
     });
     view! {
         <div class="min-w-0 max-w-full space-y-3">
-            <Show when=move || searchable>
+            <Show when=move || searchable && has_rows.get()>
                 <SearchInput value=query placeholder="Grid.filterRows"/>
             </Show>
             <div
@@ -221,7 +395,7 @@ pub fn DataGrid(
             >
                 <table
                     node_ref=keyboard_target
-                    class=move || format!("w-full text-sm border-collapse af-grid-cols-{}", columns.with(Vec::len).min(16))
+                    class=move || format!("w-full text-sm border-separate border-spacing-0 af-grid-cols-{}", columns.with(Vec::len).min(16))
                     role="grid"
                     aria-label=move || ui_t(&label.get())
                     aria-rowcount=move || sorted.with(Vec::len) + 1
@@ -269,10 +443,17 @@ pub fn DataGrid(
                         }
                     }
                 >
+                    <colgroup>{move || columns.with(|columns| {
+                        column_width_percentages(columns)
+                            .into_iter()
+                            .map(|width| view! { <col style=format!("width:{width:.3}%")/> })
+                            .collect_view()
+                    })}</colgroup>
                     <thead class="sticky top-0 z-10">
                         <tr role="row">{move || columns.get().into_iter().map(|column| {
                             let key = column.key.clone();
                             let sort_key = column.key.clone();
+                            let indicator_key = column.key.clone();
                             view! {
                                 <th
                                     role="columnheader"
@@ -284,14 +465,17 @@ pub fn DataGrid(
                                     }
                                 >
                                     <button
-                                        class="max-w-full overflow-hidden text-ellipsis flex items-center gap-1"
+                                        class="flex items-center"
                                         on:click=move |_| sort.update(|(current, descending)| {
                                             if *current == sort_key { *descending = !*descending; }
                                             else { *current = sort_key.clone(); *descending = false; }
                                         })
                                     >
                                         <span class="truncate">{move || ui_t(&column.label)}</span>
-                                        <span class="shrink-0" aria-hidden="true">"↕"</span>
+                                        <span class="af-grid-sort shrink-0" aria-hidden="true">{move || {
+                                            let (current, descending) = sort.get();
+                                            if current != indicator_key { "↕" } else if descending { "↓" } else { "↑" }
+                                        }}</span>
                                     </button>
                                 </th>
                             }
@@ -321,10 +505,20 @@ pub fn DataGrid(
                                             if let Some(callback) = on_select { callback.run(selected.clone()); }
                                         }
                                     >
-                                        {columns.get().into_iter().map(|column| view! {
-                                            <td role="gridcell" class="px-3 py-2 max-w-xs truncate" title=cell_text(&row, &column.key)>
-                                                {cell_text(&row, &column.key)}
-                                            </td>
+                                        {columns.get().into_iter().map(|column| {
+                                            let shown = cell_display(&row, &column, &locale.get());
+                                            let empty = shown.is_empty();
+                                            view! {
+                                                <td
+                                                    role="gridcell"
+                                                    class="px-3 py-2 truncate"
+                                                    class:af-grid-empty-cell=empty
+                                                    class:tabular-nums=column.numeric
+                                                    title=cell_text(&row, &column.key)
+                                                >
+                                                    {if empty { af_web_core::format::EMPTY_VALUE.to_owned() } else { shown }}
+                                                </td>
+                                            }
                                         }).collect_view()}
                                     </tr>
                                 }
@@ -338,12 +532,24 @@ pub fn DataGrid(
                     </tbody>
                 </table>
                 <Show when=move || sorted.with(Vec::is_empty)>
-                    <crate::EmptyState title="Grid.noMatchingRows"/>
+                    <div class="af-grid-empty">
+                        <crate::EmptyState title=Signal::derive(move || {
+                            if has_rows.get() { "Grid.noMatchingRows" } else { "Grid.noRows" }.to_string()
+                        }) />
+                    </div>
                 </Show>
             </div>
-            <p class="text-xs text-slate-400">
-                {move || ui_t_with("Grid.footerSummary", &[("count", &sorted.with(Vec::len).to_string())])}
-            </p>
+            <Show when=move || has_rows.get()>
+                <p class="text-xs text-slate-400">
+                    {move || {
+                        let count = sorted.with(Vec::len);
+                        ui_t_with(
+                            if count == 1 { "Grid.footerSummaryOne" } else { "Grid.footerSummary" },
+                            &[("count", &count.to_string())],
+                        )
+                    }}
+                </p>
+            </Show>
         </div>
     }
 }

@@ -563,7 +563,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                     {move || check.data.with(|v| {
                         let url = text(v, "url");
                         url.starts_with("https://github.com/McEveritts/AetherFlow/").then(|| view! {
-                            <a class="af-btn inline-flex items-center px-3 py-2 -ml-3" data-tone="accent" href=url target="_blank" rel="noopener noreferrer">{move || tt(context, "View release on GitHub")}</a>
+                            <a class="af-btn af-flush-start inline-flex items-center" data-tone="accent" href=url target="_blank" rel="noopener noreferrer">{move || tt(context, "View release on GitHub")}</a>
                         })
                     })}
                     <Show when=move || {
@@ -602,7 +602,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                     <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || {
                                 check.loading.get()
                                     || !context.can_read_area(crate::state::PeerArea::Updates)
@@ -629,7 +629,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                         </button>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             disabled=move || !can_launch.get()
                             title=move || {
                                 context

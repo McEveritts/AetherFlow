@@ -3,7 +3,9 @@ use super::common::*;
 use super::types::*;
 use crate::state::app;
 use crate::tabs::contracts;
-use crate::tabs::l10n::{tt, tt_with, Badge, ConfirmDialog, Drawer, EmptyState, Modal, Section};
+use crate::tabs::l10n::{
+    fmt_label, fmt_time, tt, tt_with, Badge, ConfirmDialog, Drawer, EmptyState, Modal, Section,
+};
 use af_web_core::api::{api_url, percent_encode_header_component, ApiClient};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -192,7 +194,7 @@ fn LiveSession(
         artwork_failed.set(false);
     });
     view! {
-        <article class="af-tile space-y-3">
+        <article class="af-tile flex flex-col gap-3">
             <div class="flex items-start gap-3">
                 <div class="af-thumb w-16 h-24 flex items-center justify-center">
                     {move || {
@@ -231,23 +233,23 @@ fn LiveSession(
                         }
                     }}
                 </div>
-                <div class="flex-1 min-w-0 space-y-2">
-            <div class="flex flex-wrap justify-between gap-2">
-                <h3 class="font-semibold break-words">
-                    {move || display(context, &session.get().item_name)}
-                </h3>
-                {move || {
-                    view! {
-                        <Badge
-                            label=display(context, &session.get().play_method)
-                            tone="muted"
-                        />
-                    }
-                }}
-            </div>
-            <p class="text-sm text-slate-400">
-                {move || session.with(|s| session_subtitle(&crate::tabs::l10n::locale(context), s))}
-            </p>
+                <div class="flex-1 min-w-0 space-y-1">
+                    <div class="flex items-start justify-between gap-3">
+                        <h3
+                            class="af-item-title min-w-0 line-clamp-2 break-words"
+                            title=move || session.with(|s| s.item_name.trim().to_string())
+                        >
+                            {move || display(context, &session.get().item_name)}
+                        </h3>
+                        {move || {
+                            let method = session.with(|s| play_method_label(context, &s.play_method));
+                            (!method.is_empty())
+                                .then(|| view! { <span class="af-tag shrink-0">{method}</span> })
+                        }}
+                    </div>
+                    <p class="text-sm text-slate-400 break-words">
+                        {move || session.with(|s| session_subtitle(&crate::tabs::l10n::locale(context), s))}
+                    </p>
                 </div>
             </div>
             <progress
@@ -258,25 +260,19 @@ fn LiveSession(
                 }
                 aria-label=move || tt(context, "Playback progress")
             ></progress>
-            <p class="text-xs text-slate-400">
-                {move || {
-                    session
-                        .with(|s| {
-                            tt_with(context, "{position} / {duration} · {resolution} · {video} · {audio} · {channels} channels · {container} · {bandwidth} Mbps", &[("position", &(duration(&crate::tabs::l10n::locale(context), s.position_secs)).to_string()), ("duration", &(duration(&crate::tabs::l10n::locale(context), s.duration_secs)).to_string()), ("resolution", &(display(context, &s.video_resolution)).to_string()), ("video", &(display(context, &s.video_codec)).to_string()), ("audio", &(display(context, &s.audio_codec)).to_string()), ("channels", &(display(context, &s.audio_channels)).to_string()), ("container", &(display(context, &s.container)).to_string()), ("bandwidth", &(display(context, &s.bandwidth_mbps)).to_string())])
-                        })
-                }}
-            </p>
-            <p class="text-xs text-slate-400">
-                {move || {
-                    session
-                        .with(|s| {
-                            tt_with(context, "{client} · {device} · {server} · {bitrate} bps", &[("client", &(display(context, &s.client_name)).to_string()), ("device", &(display(context, &s.device_name)).to_string()), ("server", &(display(context, &s.server_name)).to_string()), ("bitrate", &(display(context, &s.bitrate_bps)).to_string())])
-                        })
-                }}
-            </p>
-            <div class="af-actions">
+            {move || {
+                let (stream, origin) = session
+                    .with(|s| session_meta_lines(context, s));
+                view! {
+                    {(!stream.is_empty())
+                        .then(|| view! { <p class="text-xs text-slate-400 tabular-nums break-words">{stream}</p> })}
+                    {(!origin.is_empty())
+                        .then(|| view! { <p class="text-xs text-slate-400 break-words">{origin}</p> })}
+                }
+            }}
+            <div class="af-actions mt-auto">
                 <button
-                    class="af-btn px-3 py-2 text-sm"
+                    class="af-btn"
                     on:click=move |_| on_inspect.run(serde_json::to_value(session.get_untracked()).unwrap_or_default())
                 >
                     {move || tt(context, "Playback details")}
@@ -284,6 +280,205 @@ fn LiveSession(
             </div>
         </article>
     }
+}
+
+/// The two facts lines of a live tile: the stream (position, picture, sound,
+/// rate) and where it plays. Unknown values are left out, never spelled out.
+fn session_meta_lines(
+    context: crate::state::AppContext,
+    session: &PlaybackSession,
+) -> (String, String) {
+    let locale = crate::tabs::l10n::locale(context);
+    let known = |seconds: Option<f64>| seconds.is_some_and(|v| v.is_finite() && v >= 0.0);
+    let clock = |seconds: Option<f64>| {
+        if known(seconds) {
+            duration(&locale, seconds)
+        } else {
+            "—".to_string()
+        }
+    };
+    let (position, length) = if known(session.position_secs) || known(session.duration_secs) {
+        (clock(session.position_secs), clock(session.duration_secs))
+    } else {
+        (String::new(), String::new())
+    };
+    let megabits = session.bandwidth_mbps.trim().parse::<f64>().ok();
+    let bandwidth = match megabits {
+        Some(value) if value.is_finite() && value >= 0.0 => format!("{value:.1}"),
+        _ => session.bandwidth_mbps.trim().to_string(),
+    };
+    let stream = join_known(
+        &tt(
+            context,
+            "{position} / {duration} · {resolution} · {video} · {audio} · {channels} channels · {container} · {bandwidth} Mbps",
+        ),
+        &[
+            ("position", &position),
+            ("duration", &length),
+            ("resolution", &session.video_resolution),
+            ("video", &session.video_codec),
+            ("audio", &session.audio_codec),
+            ("channels", &session.audio_channels),
+            ("container", &session.container),
+            ("bandwidth", &bandwidth),
+        ],
+    );
+    let mut origin = join_known(
+        &tt(context, "{client} · {device} · {server} · {bitrate} bps"),
+        &[
+            ("client", &session.client_name),
+            ("device", &session.device_name),
+            ("server", &session.server_name),
+            // The raw bit count is replaced by a readable rate below.
+            ("bitrate", ""),
+        ],
+    );
+    // The media bit rate is worth a second figure only when it differs from
+    // the bandwidth already shown on the stream line.
+    let media_rate = session
+        .bitrate_bps
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(bitrate)
+        .unwrap_or_default();
+    let shown_rate = megabits.map(|value| bitrate(value * 1_000_000.0));
+    if !media_rate.is_empty() && shown_rate.as_deref() != Some(media_rate.as_str()) {
+        if !origin.is_empty() {
+            origin.push_str(" · ");
+        }
+        origin.push_str(&media_rate);
+    }
+    (stream, origin)
+}
+
+/// The playback fields a details drawer can show, in reading order. A live
+/// session and a history record each carry only part of this list.
+const DETAIL_FIELDS: [&str; 33] = [
+    "provider",
+    "serverName",
+    "serverId",
+    "userName",
+    "itemType",
+    "seriesName",
+    "seasonNumber",
+    "episodeNumber",
+    "clientName",
+    "deviceName",
+    "ipAddress",
+    "playMethod",
+    "container",
+    "targetContainer",
+    "videoCodec",
+    "targetVideoCodec",
+    "videoResolution",
+    "audioCodec",
+    "targetAudioCodec",
+    "audioChannels",
+    "audioLanguage",
+    "subtitleCodec",
+    "hwAccel",
+    "bitrateBps",
+    "bandwidthMbps",
+    "watchedSecs",
+    "durationSecs",
+    "startedAt",
+    "lastSeenAt",
+    "provenance",
+    "timestampCertainty",
+    "byteAccuracy",
+    "policyStatus",
+];
+
+/// The label for a playback field. Fields that the page already names
+/// elsewhere reuse that wording, and a value shown with its own unit gets a
+/// label without one; every other field uses the catalog entry for its name.
+fn detail_label(context: crate::state::AppContext, key: &str) -> String {
+    let named = match key {
+        "provider" => "Provider",
+        "serverId" => "Server ID",
+        "userName" => "Viewer",
+        "itemType" => "Media type",
+        "seriesName" => "Series",
+        "clientName" => "Client",
+        "deviceName" => "Device",
+        "ipAddress" => "IP address",
+        "playMethod" => "Play method",
+        "watchedSecs" => "Watch time",
+        "durationSecs" => "Duration",
+        "bitrateBps" => "Bitrate",
+        "bandwidthMbps" => "Bandwidth",
+        "hwAccel" => "Hardware acceleration",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return tt(context, named);
+    }
+    let translated = tt(context, key);
+    if translated == key {
+        fmt_label(key)
+    } else {
+        translated
+    }
+}
+
+/// A playback field's value for people: rates, durations, times and provider
+/// enums are formatted. Empty when nothing was recorded.
+fn detail_value(context: crate::state::AppContext, row: &Value, key: &str) -> String {
+    let stored = &row[key];
+    if let Value::Bool(flag) = stored {
+        return if *flag {
+            tt(context, "Grid.yes")
+        } else {
+            tt(context, "Grid.no")
+        };
+    }
+    let value = text(row, key);
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    let amount = stored
+        .as_f64()
+        .or_else(|| value.parse::<f64>().ok())
+        .filter(|amount| amount.is_finite() && *amount >= 0.0);
+    match (key, amount) {
+        ("bitrateBps", Some(bits)) => bitrate(bits),
+        ("bandwidthMbps", Some(megabits)) => bitrate(megabits * 1_000_000.0),
+        ("watchedSecs" | "durationSecs", Some(seconds)) => {
+            duration(&crate::tabs::l10n::locale(context), Some(seconds))
+        }
+        ("startedAt" | "lastSeenAt", _) => fmt_time(context, value),
+        ("playMethod", _) => play_method_label(context, value),
+        (
+            "provider" | "itemType" | "hwAccel" | "provenance" | "timestampCertainty"
+            | "byteAccuracy" | "policyStatus",
+            _,
+        ) => value_label(context, value),
+        _ => tt(context, value),
+    }
+}
+
+/// Transcode reasons as a sentence fragment, whether the provider sent a list
+/// or one comma-separated string. Empty when the stream is not transcoding.
+fn transcode_reasons(stored: &Value) -> String {
+    let parts: Vec<String> = match stored {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_owned)
+            })
+            .collect(),
+        Value::String(joined) => joined.split(',').map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    parts
+        .iter()
+        .map(|part| fmt_label(part.trim()))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[component]
@@ -383,10 +578,10 @@ pub(super) fn StreamingDetails(
     view! {
         <Drawer open title="Playback session details">
             <div class="space-y-4 min-w-0">
-                <h3 class="text-lg font-semibold break-words">
+                <h3 class="af-item-title break-words">
                     {move || recorded(&crate::tabs::l10n::locale(context), &session.get(), "itemName")}
                 </h3>
-                <p class="text-sm text-slate-300">
+                <p class="text-sm text-slate-400">
                     {move || {
                         let row = session.get();
                         let id = text(&row, "serverId");
@@ -408,62 +603,47 @@ pub(super) fn StreamingDetails(
                         }
                     }}
                 </p>
-                <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-                    {[
-                        "provider",
-                        "serverName",
-                        "serverId",
-                        "userName",
-                        "itemType",
-                        "seriesName",
-                        "seasonNumber",
-                        "episodeNumber",
-                        "clientName",
-                        "deviceName",
-                        "ipAddress",
-                        "playMethod",
-                        "container",
-                        "targetContainer",
-                        "videoCodec",
-                        "targetVideoCodec",
-                        "videoResolution",
-                        "audioCodec",
-                        "targetAudioCodec",
-                        "audioChannels",
-                        "audioLanguage",
-                        "subtitleCodec",
-                        "hwAccel",
-                        "bitrateBps",
-                        "bandwidthMbps",
-                        "watchedSecs",
-                        "durationSecs",
-                        "startedAt",
-                        "lastSeenAt",
-                        "provenance",
-                        "timestampCertainty",
-                        "byteAccuracy",
-                        "policyStatus",
-                    ]
-                        .into_iter()
-                        .map(|key| {
+                <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 text-sm">
+                    {move || {
+                        let row = session.get();
+                        DETAIL_FIELDS
+                            .iter()
+                            .filter_map(|&key| {
+                                // A field with nothing recorded is left out rather
+                                // than listed as a label with no value.
+                                let value = detail_value(context, &row, key);
+                                (!value.is_empty())
+                                    .then(|| {
+                                        let stored = text(&row, key);
+                                        let precise = (stored.trim() != value).then_some(stored);
+                                        view! {
+                                            <div class="min-w-0">
+                                                <dt class="text-xs text-slate-400">
+                                                    {detail_label(context, key)}
+                                                </dt>
+                                                <dd class="break-words" title=precise>
+                                                    {value}
+                                                </dd>
+                                            </div>
+                                        }
+                                    })
+                            })
+                            .collect_view()
+                    }}
+                </dl>
+                {move || {
+                    let reasons = session.with(|row| transcode_reasons(&row["transcodeReasons"]));
+                    (!reasons.is_empty())
+                        .then(|| {
                             view! {
-                                <div>
-                                    <dt class="text-slate-400">{move || tt(context, key)}</dt>
-                                    <dd class="break-words">
-                                        {move || recorded(&crate::tabs::l10n::locale(context), &session.get(), key)}
-                                    </dd>
-                                </div>
+                                <p class="text-sm text-slate-300 break-words">
+                                    {tt_with(context, "Transcode reasons: {reasons}", &[("reasons", &reasons)])}
+                                </p>
                             }
                         })
-                        .collect_view()}
-                </dl>
-                <p class="text-sm text-amber-300">
-                    {move || {
-                        tt_with(context, "Transcode reasons: {reasons}", &[("reasons", &(recorded(&crate::tabs::l10n::locale(context), &session.get(), "transcodeReasons")).to_string())])
-                    }}
-                </p>
+                }}
                 <details>
-                    <summary class="cursor-pointer">
+                    <summary class="af-disclosure">
                         {move || tt(context, "Full playback metadata")}
                     </summary>
                     <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
@@ -474,21 +654,21 @@ pub(super) fn StreamingDetails(
                     <div class="space-y-3">
                         <div class="af-actions">
                             <button
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 disabled=move || busy.get()
                                 on:click=move |_| command.run("pause".into())
                             >
                                 {move || tt(context, "Pause")}
                             </button>
                             <button
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 disabled=move || busy.get()
                                 on:click=move |_| command.run("resume".into())
                             >
                                 {move || tt(context, "Resume")}
                             </button>
                             <button
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 data-tone="danger"
                                 disabled=move || busy.get()
                                 on:click=move |_| stop_confirm.set(true)
@@ -497,17 +677,19 @@ pub(super) fn StreamingDetails(
                             </button>
                         </div>
                         <Show when=move || session.with(|s| s["canSendMessage"] == true)>
-                            <label class="text-sm">
-                                {move || tt(context, "Message viewer")}
+                            <label class="block text-xs text-slate-400">
+                                <span class="block mb-1.5">
+                                    {move || tt(context, "Message viewer")}
+                                </span>
                                 <input
-                                    class="af-input p-2 w-full"
+                                    class="af-input w-full"
                                     prop:value=move || message.get()
                                     on:input=move |e| message.set(event_target_value(&e))
                                 />
                             </label>
                             <div class="af-actions">
                                 <button
-                                    class="af-btn px-3 py-2"
+                                    class="af-btn"
                                     data-tone="accent"
                                     disabled=move || busy.get() || message.get().trim().is_empty()
                                     on:click=move |_| command.run("message".into())
@@ -547,33 +729,56 @@ pub(super) fn ProviderCards(
                             let selected = server.clone();
                             let server = StoredValue::new(server);
                             view! {
-                                <section class="af-tile">
-                                    <div class="space-y-2">
-                                        <div class="flex flex-wrap justify-between gap-2">
-                                            <h3 class="font-semibold">{move || server.with_value(|server| if server.name.trim().is_empty() { tt(context, "Unnamed server") } else { server.name.clone() })}</h3>
+                                <section class="af-tile flex flex-col gap-2">
+                                        <div class="flex items-start justify-between gap-3">
+                                            <h3 class="af-item-title min-w-0 break-words">{move || server.with_value(|server| if server.name.trim().is_empty() { tt(context, "Unnamed server") } else { server.name.clone() })}</h3>
                                             <Badge
                                                 label=Signal::derive(move || server.with_value(|server| tt(context, server.status_key())))
                                                 tone=server.with_value(|server| server.status_tone())
                                             />
                                         </div>
-                                        <p class="text-xs text-slate-400 break-all">
-                                            {move || server.with_value(|server| format!(
-                                                "{} · {} · {}",
-                                                server.provider.clone(),
-                                                display(context, &server.version),
-                                                display(context, &server.server_id),
-                                            ))}
-                                        </p>
-                                        <p role="status" class="text-xs text-amber-300">
-                                            {move || server.with_value(|server| tt(context, server.error_message.as_deref().unwrap_or_default()))}
-                                        </p>
+                                        {move || {
+                                            // Provider, version and identity: only the parts
+                                            // the server reported.
+                                            let facts = server
+                                                .with_value(|server| {
+                                                    [
+                                                        fmt_label(&server.provider),
+                                                        server.version.trim().to_string(),
+                                                        server.server_id.trim().to_string(),
+                                                    ]
+                                                })
+                                                .into_iter()
+                                                .filter(|part| !part.is_empty())
+                                                .collect::<Vec<_>>()
+                                                .join(" · ");
+                                            (!facts.is_empty())
+                                                .then(|| view! { <p class="text-xs text-slate-400 break-all">{facts}</p> })
+                                        }}
+                                        {move || {
+                                            // The explanation takes the colour of the status
+                                            // above it instead of adding a second signal.
+                                            let (message, tone) = server
+                                                .with_value(|server| {
+                                                    (
+                                                        server.error_message.clone().unwrap_or_default(),
+                                                        match server.status_tone() {
+                                                            "danger" => "text-xs break-words text-rose-300",
+                                                            "warning" => "text-xs break-words text-amber-300",
+                                                            _ => "text-xs break-words text-slate-400",
+                                                        },
+                                                    )
+                                                });
+                                            (!message.trim().is_empty())
+                                                .then(|| view! { <p role="status" class=tone>{tt(context, &message)}</p> })
+                                        }}
                                         {context
                                             .is_admin()
                                             .then(|| {
                                                 view! {
-                                                    <div class="af-actions">
+                                                    <div class="af-actions mt-auto">
                                                     <button
-                                                        class="af-btn px-3 py-2 text-sm"
+                                                        class="af-btn"
                                                         disabled=move || {
                                                             !context.can_write_area(
                                                                 crate::state::PeerArea::Settings,
@@ -604,7 +809,6 @@ pub(super) fn ProviderCards(
                                                     </div>
                                                 }
                                             })}
-                                    </div>
                                 </section>
                             }
                         })
@@ -795,9 +999,9 @@ pub(super) fn DemoTelemetryBanner(
     view! {
         <Show when=move || show_banner.get()>
             <section class="af-notice af-notice-info">
-                <div class="flex flex-wrap items-center justify-between gap-4">
+                <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
                     <div class="space-y-1 min-w-0">
-                        <h3 class="text-sm font-semibold text-[var(--af-fg-primary)]">
+                        <h3 class="af-item-title">
                             {move || {
                                 if is_demo_mode.get() {
                                     tt(
@@ -819,14 +1023,14 @@ pub(super) fn DemoTelemetryBanner(
                             )}
                         </p>
                     </div>
-                    <div class="flex flex-wrap gap-2">
+                    <div class="af-actions af-actions-end">
                         <Show
                             when=move || is_demo_mode.get()
                             fallback=move || {
                                 view! {
                                     <button
                                         type="button"
-                                        class="af-btn px-3 py-2 text-sm"
+                                        class="af-btn"
                                         data-tone="accent"
                                         disabled=move || {
                                             busy.get()
@@ -852,7 +1056,7 @@ pub(super) fn DemoTelemetryBanner(
                         >
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2 text-sm"
+                                class="af-btn"
                                 data-tone="danger"
                                 disabled=move || {
                                     busy.get()
@@ -910,14 +1114,14 @@ pub(super) fn DemoTelemetryBanner(
                         .or_else(|| stale_error.get())
                         .map(|reason| {
                             view! {
-                                <p role="alert" class="text-sm text-amber-300">
+                                <p role="alert" class="af-notice af-notice-warn">
                                     {move || tt(context, reason)}
                                 </p>
                             }
                         })
                 }}
-                <label class="block text-sm space-y-2">
-                    <span>
+                <label class="block text-xs text-slate-400">
+                    <span class="block mb-1.5">
                         {move || {
                             let act = pending_action.get();
                             tt_with(
@@ -929,7 +1133,7 @@ pub(super) fn DemoTelemetryBanner(
                     </span>
                     <input
                         type="text"
-                        class="af-input w-full px-3 py-2"
+                        class="af-input w-full"
                         autocomplete="off"
                         spellcheck="false"
                         disabled=move || busy.get()
@@ -937,10 +1141,10 @@ pub(super) fn DemoTelemetryBanner(
                         on:input=move |event| typed_confirmation.set(event_target_value(&event))
                     />
                 </label>
-                <div class="flex gap-3 justify-end">
+                <div class="af-actions af-actions-end">
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn"
                         disabled=move || busy.get()
                         on:click=move |_| confirm_open.set(false)
                     >
@@ -948,7 +1152,7 @@ pub(super) fn DemoTelemetryBanner(
                     </button>
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             busy.get()
                                 || !context.is_admin()
@@ -985,18 +1189,55 @@ pub(super) fn ActiveSessions(
     view! {
             <Section title="Active playback sessions">
                 <div class="space-y-4">
-                    <p class="text-sm text-slate-400" role="status">
-                        {move || {
-                            dashboard
-                                .data
-                                .with(|d| {
-                                    let record = contracts::decode::<Dashboard>(d);
-                                    let s = record.live_summary;
-                                    let counter = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_else(|| tt(context, "Unrecorded"));
-                                    tt_with(context, "{active} active · {direct_play} Direct Play · {direct_stream} Direct Stream · {transcode} Transcode · {bandwidth} Mbps · updated {updated}", &[("active", &counter(s.active_sessions)), ("direct_play", &counter(s.direct_play)), ("direct_stream", &counter(s.direct_stream)), ("transcode", &counter(s.transcode)), ("bandwidth", &counter(s.total_bandwidth_mbps)), ("updated", &if s.updated_at.is_empty() { record.updated_at } else { s.updated_at })])
-                                })
-                        }}
-                    </p>
+                    {move || {
+                        // A summary of nothing says nothing: it is shown only
+                        // while there are sessions to summarise.
+                        let line = dashboard
+                            .data
+                            .with(|d| {
+                                let record = contracts::decode::<Dashboard>(d);
+                                if record.active_sessions.is_empty() {
+                                    return String::new();
+                                }
+                                let s = record.live_summary;
+                                let counter = |value: Option<f64>| {
+                                    value.map(|v| v.to_string()).unwrap_or_default()
+                                };
+                                let updated = if s.updated_at.is_empty() {
+                                    record.updated_at
+                                } else {
+                                    s.updated_at
+                                };
+                                join_known(
+                                    &tt(
+                                        context,
+                                        "{active} active · {direct_play} Direct Play · {direct_stream} Direct Stream · {transcode} Transcode · {bandwidth} Mbps · updated {updated}",
+                                    ),
+                                    &[
+                                        ("active", &counter(s.active_sessions)),
+                                        ("direct_play", &counter(s.direct_play)),
+                                        ("direct_stream", &counter(s.direct_stream)),
+                                        ("transcode", &counter(s.transcode)),
+                                        (
+                                            "bandwidth",
+                                            &s
+                                                .total_bandwidth_mbps
+                                                .map(|v| format!("{v:.1}"))
+                                                .unwrap_or_default(),
+                                        ),
+                                        ("updated", &fmt_time(context, &updated)),
+                                    ],
+                                )
+                            });
+                        (!line.is_empty())
+                            .then(|| {
+                                view! {
+                                    <p class="text-sm text-slate-400 tabular-nums" role="status">
+                                        {line}
+                                    </p>
+                                }
+                            })
+                    }}
                     <div class="af-hairline-grid md:grid-cols-2 empty:hidden">
                         <For
                             each=move || {

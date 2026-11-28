@@ -5,7 +5,7 @@
  * Launches a local static HTTP server serving the compiled Leptos/WASM
  * `web/dist` bundle (either local or downloaded from a GitHub release) and
  * captures deterministic 2560x1440 PNG screenshots across all 16 dashboard
- * tabs plus Security & 2FA, Login, Command Palette, McBrowser Code Editor,
+ * tabs plus Security & 2FA, Login, Command palette, McBrowser Code Editor,
  * and Distributed Transcoding (21 views × dark & light = 42 PNGs) plus the
  * 1280x640 dark social-crop preview, using 100% synthetic fixture data
  * (RFC 5737/ULA IPs, example.com hostnames, fictional users).
@@ -2229,7 +2229,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     else window.addEventListener('DOMContentLoaded', installStyle, { once: true });
   }, { threads: fixtures.flowAiThreads, themeMode: theme });
 
-  // Keep WebSocket open so the header status pill displays "API Connected" (emerald).
+  // Keep WebSocket open so the header status pill displays "API connected" (emerald).
   await page.routeWebSocket(/\/api\/v1\/auth\/ws/, (ws) => {
     ws.onMessage((message) => {
       try {
@@ -2278,7 +2278,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     route.fulfill({ status: 200, contentType: 'image/svg+xml', body: buildAvatarSvg() }),
   );
 
-  // Settings & System Updates
+  // Settings & System updates
   await page.route(/\/api(\/v1)?(\/(auth|admin))?\/settings(?:\?.*)?$/, (route) =>
     json(route, fixtures.settings),
   );
@@ -2419,7 +2419,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     json(route, fixtures.backupWindow),
   );
 
-  // Peer Clustering + Distributed Transcoding
+  // Peer clustering + Distributed Transcoding
   await page.route(/\/api\/v1\/admin\/peers\/transcode(?:\?.*)?$/, (route) =>
     json(route, fixtures.transcodeConfig),
   );
@@ -2609,10 +2609,10 @@ const SHOTS = [
     ready: async (page) => {
       await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor({ timeout: 20_000 });
       await page.locator('.af-chart svg').first().waitFor({ timeout: 15_000 });
-      await page.getByText('API Connected').waitFor({ timeout: 10_000 }).catch((err) => {
+      await page.getByText('API connected').waitFor({ timeout: 10_000 }).catch((err) => {
         console.warn('[capture_screenshots] soft-wait timeout', {
           shot: 'overview',
-          target: 'API Connected',
+          target: 'API connected',
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -2661,7 +2661,7 @@ const SHOTS = [
     url: '/?tab=streaming',
     ready: async (page) => {
       await page.getByText('Interstellar Horizon').first().waitFor({ timeout: 20_000 });
-      await page.getByText('Distribution & Trends').waitFor({ timeout: 15_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
     },
   },
   {
@@ -2709,7 +2709,7 @@ const SHOTS = [
     url: '/?tab=audit',
     ready: async (page) => {
       await page.getByText('1284').first().waitFor({ timeout: 20_000 });
-      await page.getByText('action_approved').first().waitFor({ timeout: 15_000 });
+      await page.getByText('Action approved').first().waitFor({ timeout: 15_000 });
     },
   },
   {
@@ -2718,14 +2718,13 @@ const SHOTS = [
     ready: async (page) => {
       await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor({ timeout: 20_000 });
       await page
-        .getByText('atlas.example.com')
-        .or(page.locator('input[value="atlas.example.com"]'))
+        .getByRole('tab', { name: /General/i })
         .first()
         .waitFor({ timeout: 15_000 })
         .catch((err) => {
           console.warn('[capture_screenshots] soft-wait timeout', {
             shot: 'settings',
-            target: 'atlas.example.com',
+            target: 'General tab',
             error: err instanceof Error ? err.message : String(err),
           });
         });
@@ -2776,10 +2775,10 @@ const SHOTS = [
     ready: async (page) => {
       await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor({ timeout: 20_000 });
       await page.locator('.af-chart svg').first().waitFor({ timeout: 15_000 });
-      await page.getByText('API Connected').waitFor({ timeout: 10_000 }).catch((err) => {
+      await page.getByText('API connected').waitFor({ timeout: 10_000 }).catch((err) => {
         console.warn('[capture_screenshots] soft-wait timeout', {
           shot: 'command-palette',
-          target: 'API Connected',
+          target: 'API connected',
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -2846,6 +2845,36 @@ function commandExists(cmd) {
   return spawnSync('which', [cmd], { stdio: 'ignore' }).status === 0;
 }
 
+// `sharp` is optional. When it can be resolved (from the repo, from e2e/, or
+// from SHARP_MODULE_PATH) it stands in for ImageMagick, so hosts without the
+// native image tools can still crop and shrink the captures.
+let sharpModulePath;
+function resolveSharp() {
+  if (sharpModulePath !== undefined) return sharpModulePath;
+  sharpModulePath = null;
+  const candidates = [];
+  if (process.env.SHARP_MODULE_PATH) candidates.push(process.env.SHARP_MODULE_PATH);
+  for (const base of [import.meta.url, path.join(REPO_ROOT, 'e2e', 'package.json')]) {
+    try {
+      candidates.push(createRequire(base).resolve('sharp'));
+    } catch {
+      // Not installed next to this base; try the next one.
+    }
+  }
+  sharpModulePath = candidates.find((candidate) => candidate && fs.existsSync(candidate)) ?? null;
+  return sharpModulePath;
+}
+
+// sharp is promise-based and the optimisers here are synchronous, so each
+// operation runs as a short child process.
+function runSharp(body, args) {
+  const modulePath = resolveSharp();
+  if (!modulePath) return false;
+  const script = `const sharp = require(process.argv[1]); const args = process.argv.slice(2);
+(async () => { ${body} })().catch((error) => { console.error(error); process.exit(1); });`;
+  return spawnSync(process.execPath, ['-e', script, modulePath, ...args], { stdio: ['ignore', 'ignore', 'inherit'] }).status === 0;
+}
+
 function optimizePng(filePath) {
   if (commandExists('oxipng')) {
     spawnSync('oxipng', ['-o', '4', '--strip', 'safe', '-q', filePath], { stdio: 'inherit' });
@@ -2879,13 +2908,35 @@ function optimizePng(filePath) {
     }
     fs.rmSync(tmp, { force: true });
   }
+  if (resolveSharp()) {
+    const tmp = `${filePath}.opt.png`;
+    const ok = runSharp(
+      `await sharp(args[0]).png({ palette: true, colours: 256, quality: 100, effort: 10, dither: 1.0, compressionLevel: 9 }).toFile(args[1]);`,
+      [filePath, tmp],
+    );
+    if (ok && fs.existsSync(tmp) && fs.statSync(tmp).size < fs.statSync(filePath).size) {
+      fs.renameSync(tmp, filePath);
+      return 'sharp-png8';
+    }
+    fs.rmSync(tmp, { force: true });
+  }
   return 'none';
 }
 
 function createSocialCrop(overviewPath, socialPath, optimize) {
   if (!fs.existsSync(overviewPath)) return false;
   if (!commandExists('convert')) {
-    throw new Error('ImageMagick `convert` is required to generate social-crop.png (1280x640).');
+    const ok = runSharp(
+      `await sharp(args[0]).extract({ left: 0, top: 0, width: 2560, height: 1280 }).resize(${SOCIAL_CROP.width}, ${SOCIAL_CROP.height}, { kernel: 'lanczos3', fit: 'fill' }).png({ compressionLevel: 9 }).toFile(args[1]);`,
+      [overviewPath, socialPath],
+    );
+    if (!ok) {
+      throw new Error(
+        'social-crop.png (1280x640) needs ImageMagick `convert` or the `sharp` module (install it, or set SHARP_MODULE_PATH).',
+      );
+    }
+    if (optimize) optimizePng(socialPath);
+    return 'sharp';
   }
   execFileSync('convert', [
     overviewPath,
@@ -2900,7 +2951,7 @@ function createSocialCrop(overviewPath, socialPath, optimize) {
     socialPath,
   ]);
   if (optimize) optimizePng(socialPath);
-  return true;
+  return 'imagemagick';
 }
 
 async function main() {
@@ -3054,9 +3105,9 @@ async function main() {
       && (!opts.tabs || opts.tabs.includes('overview') || opts.tabs.includes('social-crop'))
     ) {
       const socialPath = path.join(opts.out, 'social-crop.png');
-      createSocialCrop(darkOverviewPath, socialPath, opts.optimize);
+      const cropper = createSocialCrop(darkOverviewPath, socialPath, opts.optimize);
       const bytes = fs.statSync(socialPath).size;
-      results.push({ name: 'social-crop.png', path: socialPath, bytes, optimizer: 'imagemagick' });
+      results.push({ name: 'social-crop.png', path: socialPath, bytes, optimizer: cropper });
       console.log(`Generated social-crop.png (${(bytes / 1024).toFixed(1)} KiB, 1280x640)`);
     }
   } finally {

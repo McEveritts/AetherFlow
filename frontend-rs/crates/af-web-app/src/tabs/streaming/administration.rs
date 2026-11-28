@@ -73,7 +73,7 @@ pub(super) fn HistoryAdministration(
                         })
                 }}
                 <details class="af-row">
-                    <summary class="cursor-pointer py-1 font-semibold">
+                    <summary class="af-disclosure font-semibold text-slate-100">
                         {move || tt(context, "Jellystat / Tautulli / JSON event import")}
                     </summary>
                     <Show when=move || !can_read_services.get()>
@@ -94,7 +94,7 @@ pub(super) fn HistoryAdministration(
                     </GrantInvalidationBoundary>
                 </details>
                 <details class="af-row">
-                    <summary class="cursor-pointer py-1 font-semibold">
+                    <summary class="af-disclosure font-semibold text-slate-100">
                         {move || tt(context, "Tracking policy and exclusions")}
                     </summary>
                     <Show when=move || !can_read_settings.get()>
@@ -129,7 +129,7 @@ pub(super) fn HistoryAdministration(
                     </p>
                 </details>
                 <details class="af-row">
-                    <summary class="cursor-pointer py-1 font-semibold">
+                    <summary class="af-disclosure font-semibold text-slate-100">
                         {move || tt(context, "Explicit provider user bindings")}
                     </summary>
                     <Show when=move || !can_read_users.get()>
@@ -164,7 +164,7 @@ pub(super) fn HistoryAdministration(
                     </GrantInvalidationBoundary>
                 </details>
                 <details class="af-row">
-                    <summary class="cursor-pointer py-1 font-semibold">
+                    <summary class="af-disclosure font-semibold text-slate-100">
                         {move || tt(context, "Legacy history reconciliation")}
                     </summary>
                     <GrantInvalidationBoundary areas=&[PeerArea::Services]>
@@ -172,7 +172,7 @@ pub(super) fn HistoryAdministration(
                     </GrantInvalidationBoundary>
                 </details>
                 <details class="af-row">
-                    <summary class="cursor-pointer py-1 font-semibold">
+                    <summary class="af-disclosure font-semibold text-slate-100">
                         {move || tt(context, "Portable archive export / restore")}
                     </summary>
                     <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
@@ -362,13 +362,13 @@ fn StructuredPolicyEditor(
     view! {
         <div class="space-y-4 pt-3">
             <div class="grid sm:grid-cols-2 gap-3">
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Minimum Watch (secs)")}</span>
                     <input
                         type="number"
                         min="0"
                         max="86400"
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || draft.with(|d| d.value().map(|v| text(&v, "minimumWatchSecs")).unwrap_or_default())
                         on:input=move |e| {
@@ -377,13 +377,13 @@ fn StructuredPolicyEditor(
                         }
                     />
                 </label>
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Reconnect Window (secs)")}</span>
                     <input
                         type="number"
                         min="0"
                         max="3600"
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || draft.with(|d| d.value().map(|v| text(&v, "reconnectWindowSecs")).unwrap_or_default())
                         on:input=move |e| {
@@ -392,11 +392,11 @@ fn StructuredPolicyEditor(
                         }
                     />
                 </label>
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Excluded Users JSON")}</span>
                     <textarea
                         rows="4"
-                        class="af-input p-2 w-full text-xs font-mono"
+                        class="af-input w-full text-xs font-mono"
                         disabled=move || busy.get()
                         prop:value=move || draft.with(|d| d.value().map(|v| text(&v, "excludedUsers")).unwrap_or_default())
                         on:input=move |e| {
@@ -405,11 +405,11 @@ fn StructuredPolicyEditor(
                         }
                     ></textarea>
                 </label>
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Excluded Libraries JSON")}</span>
                     <textarea
                         rows="4"
-                        class="af-input p-2 w-full text-xs font-mono"
+                        class="af-input w-full text-xs font-mono"
                         disabled=move || busy.get()
                         prop:value=move || draft.with(|d| d.value().map(|v| text(&v, "excludedLibraries")).unwrap_or_default())
                         on:input=move |e| {
@@ -427,7 +427,7 @@ fn StructuredPolicyEditor(
             <div class="af-actions">
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="accent"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
@@ -463,7 +463,7 @@ fn StructuredPolicyEditor(
                     </pre>
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || busy.get()
                         on:click=execute
                     >
@@ -628,21 +628,21 @@ fn StructuredUserBindingsEditor(
     view! {
         <div class="space-y-4 pt-3">
             <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "AF User ID")}</span>
                     <input
                         type="number"
                         min="1"
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || af_user_id.get()
                         on:input=move |e| af_user_id.set(event_target_value(&e))
                     />
                 </label>
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Provider")}</span>
                     <select
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || provider.get()
                         on:change=move |e| provider.set(event_target_value(&e))
@@ -652,12 +652,12 @@ fn StructuredUserBindingsEditor(
                         <option value="plex">{"plex"}</option>
                     </select>
                 </label>
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Server ID")}</span>
                     <input
                         type="text"
                         list="streaming-user-link-servers"
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || server_id.get()
                         on:input=move |e| server_id.set(event_target_value(&e))
@@ -673,11 +673,11 @@ fn StructuredUserBindingsEditor(
                         }}
                     </datalist>
                 </label>
-                <label class="text-xs text-slate-400 space-y-1">
+                <label class="text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Provider User ID")}</span>
                     <input
                         type="text"
-                        class="af-input p-2 w-full"
+                        class="af-input w-full"
                         disabled=move || busy.get()
                         prop:value=move || provider_user_id.get()
                         on:input=move |e| provider_user_id.set(event_target_value(&e))
@@ -692,7 +692,7 @@ fn StructuredUserBindingsEditor(
             <div class="af-actions">
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     data-tone="accent"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Users)
@@ -759,7 +759,7 @@ fn StructuredUserBindingsEditor(
                                                 <td class="py-2 text-right">
                                                     <button
                                                         type="button"
-                                                        class="af-btn px-2 py-1 text-xs"
+                                                        class="af-btn"
                                                         data-tone="danger"
                                                         aria-label=remove_label
                                                         disabled=move || {
@@ -827,7 +827,7 @@ fn StructuredUserBindingsEditor(
                     </pre>
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || busy.get()
                         on:click=execute
                     >

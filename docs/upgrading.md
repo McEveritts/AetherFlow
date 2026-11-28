@@ -4,7 +4,7 @@ This guide covers the release channels, atomic upgrade pipeline (`af-release`, t
 
 ## Upgrade Channels
 
-AetherFlow supports two release channels managed from **Settings → System Updates** or via the unified `af` CLI (`sudo af release deploy --channel <channel>`):
+AetherFlow supports two release channels managed from **Settings → System updates** or via the unified `af` CLI (`sudo af release deploy --channel <channel>`):
 
 | Channel | Source | Stability | Use Case |
 | :--- | :--- | :--- | :--- |
@@ -13,15 +13,15 @@ AetherFlow supports two release channels managed from **Settings → System Upda
 
 The experimental release track is retired. Existing `experimental` channel settings and CLI arguments alias to `nightly`; historical tags and releases remain available.
 
-Changing the update channel in **Settings → System Updates** does not deploy an update automatically until you click **Apply Self-Update** or run `af release deploy`.
+Changing the update channel in **Settings → System updates** does not deploy an update automatically until you click **Apply self-update** or run `af release deploy`.
 
 Nightly pre-releases use unique immutable tags such as `v4.0.0-nightly.85.1`, with the workflow run and attempt identifying the exact build and commit.
 
 ### Updating from the Dashboard
 
-1. Open **Settings → System Updates**, choose the release **channel (1)** (`stable` or `nightly`), click **Check for Updates (2)**, and click **Apply Self-Update (3)**.
+1. Open **Settings → System updates**, choose the release **channel (1)** (`stable` or `nightly`), click **Check for updates (2)**, and click **Apply self-update (3)**.
 
-   ![Step 1 — In Settings → System Updates, select the release channel (1), check for updates (2), and click Apply Self-Update (3)](assets/guides/self-update/01-system-updates.png)
+   ![Step 1 — In Settings → System updates, select the release channel (1), check for updates (2), and click Apply self-update (3)](assets/guides/self-update/01-system-updates.png)
 
 2. Monitor the restart-surviving update status and durable receipt (`operationId`, `state`, `status`) until `aetherflow-api` reconnects on the target version.
 
@@ -73,7 +73,7 @@ Before the atomic `/opt/AetherFlow/current` symlink swap, the release engine ver
 
 ### Running an Upgrade or Rollback via CLI
 
-On legacy **v3.2.x** hosts that do not yet have the Rust `af` CLI binary installed, trigger the initial jump to v4.0.0 from the Web UI (**Settings → System Updates**) or via `deploy/release-manager.sh` below. On **v4.0.0+** hosts, omitting `--local` dispatches through `aetherflow-runner.service`'s isolated transient systemd unit (`/v1/self-update`), while `--local` runs `af-release` directly in the invoking root shell (recommended for standalone recovery):
+On legacy **v3.2.x** hosts that do not yet have the Rust `af` CLI binary installed, trigger the initial jump to v4.0.0 from the Web UI (**Settings → System updates**) or via `deploy/release-manager.sh` below. On **v4.0.0+** hosts, omitting `--local` dispatches through `aetherflow-runner.service`'s isolated transient systemd unit (`/v1/self-update`), while `--local` runs `af-release` directly in the invoking root shell (recommended for standalone recovery):
 
 ```bash
 # v3.2.x initial jump (or shell release-manager escape hatch on v4.0.0+)

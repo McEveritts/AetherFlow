@@ -261,6 +261,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                         busy
                         on_save=save
                         label="Save base domain"
+                        quiet=true
                         disabled=Signal::derive(move || {
                             sync.busy.get() || !context.can_write_area(PeerArea::Settings)
                         })
@@ -294,7 +295,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     </p>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 -ml-3"
+                        class="af-btn af-flush-start"
                         disabled=move || {
                             busy.get() || sync.busy.get() || !context.can_write_area(PeerArea::Network)
                         }
@@ -382,7 +383,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     </span>
                     <button
                         type="button"
-                        class="af-btn px-3 py-1.5 text-xs"
+                        class="af-btn"
                         on:click=move |_| focused_app.set(None)
                     >
                         {move || tt(context, "Show all applications")}
@@ -517,7 +518,7 @@ pub(super) fn IngressRow(
     view! {
         <div role="row" class="py-5 grid lg:grid-cols-2 gap-x-10 gap-y-5 min-w-0">
             <div role="cell" class="space-y-3">
-                <h3 class="font-semibold break-all">{name.get_value()}</h3>
+                <h3 class="af-item-title break-all">{name.get_value()}</h3>
                 <p class="text-xs text-slate-400">
                     {move || tt_with(context, "LAN: {app}.aether.local", &[("app", &(name.get_value()).to_string())])}
                 </p>
@@ -526,7 +527,7 @@ pub(super) fn IngressRow(
                     {move || {
                         value
                             .with(|v| {
-                                tt_with(context, "Host binding: 127.0.0.1:{port} · TLS configured: {tls}", &[("port", &(text(v, "listenPort")).to_string()), ("tls", &(tt(context, &(text(v, "tlsEnabled")).to_string())).to_string())])
+                                tt_with(context, "Host binding: 127.0.0.1:{port} · TLS configured: {tls}", &[("port", &fmt_or_dash(&text(v, "listenPort"))), ("tls", &yes_no(context, &v["tlsEnabled"]))])
                             })
                     }}
                 </p>
@@ -539,6 +540,7 @@ pub(super) fn IngressRow(
                     busy
                     on_save=save
                     label="Save external access"
+                    quiet=true
                     disabled=Signal::derive(move || {
                         !context.can_write_area(crate::state::PeerArea::Network)
                     })

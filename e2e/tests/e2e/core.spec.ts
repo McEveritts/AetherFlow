@@ -23,8 +23,8 @@ test.describe('AetherFlow Auth & Consent Boundary Tests', () => {
         await expect(page.locator('text=system:reboot')).toBeVisible();
         await expect(page.locator('text=CRITICAL')).toBeVisible();
         
-        // Ensure "Deny Access" is fundamentally accessible
-        const denyBtn = page.locator('button', { hasText: 'Deny Access' });
+        // Ensure "Deny access" is fundamentally accessible
+        const denyBtn = page.locator('button', { hasText: 'Deny access' });
         await expect(denyBtn).toBeVisible();
         await expect(denyBtn).toBeEnabled();
     });

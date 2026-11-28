@@ -346,10 +346,10 @@ pub(super) fn HistoryAnalytics(
                         "Worker-accelerated analytics · complete filtered snapshot",
                     )}
                 </h3>
-                <label class="text-sm">
+                <label class="text-xs text-slate-400">
                     {move || tt(context, "Rollup ")}
                     <select
-                        class="af-input p-2"
+                        class="af-input"
                         prop:value=move || bucket_ms.get().to_string()
                         on:change=move |e| {
                             if let Ok(value) = event_target_value(&e).parse() {
@@ -412,7 +412,7 @@ pub(super) fn HistoryAnalytics(
                 )}
             </p>
             <details>
-                <summary class="cursor-pointer text-sm">
+                <summary class="af-disclosure">
                     {move || tt(context, "Concurrency coverage and retention limits")}
                 </summary>
                 <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
@@ -583,19 +583,19 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
                         <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4 text-sm">
                             <div class="min-w-0">
                                 <p class="af-caps">{move || tt(context, "Total plays")}</p>
-                                <p class="text-lg font-semibold font-mono mt-1">{analytics.total_plays}</p>
+                                <p class="text-2xl font-semibold tabular-nums mt-1">{analytics.total_plays}</p>
                             </div>
                             <div class="min-w-0">
                                 <p class="af-caps">{move || tt(context, "Watch time")}</p>
-                                <p class="text-lg font-semibold font-mono mt-1">{watch_text}</p>
+                                <p class="text-2xl font-semibold tabular-nums mt-1">{watch_text}</p>
                             </div>
                             <div class="min-w-0">
                                 <p class="af-caps">{move || tt(context, "Data transferred")}</p>
-                                <p class="text-lg font-semibold font-mono mt-1">{data_text}</p>
+                                <p class="text-2xl font-semibold tabular-nums mt-1">{data_text}</p>
                             </div>
                             <div class="min-w-0">
                                 <p class="af-caps">{move || tt(context, "Peak bandwidth")}</p>
-                                <p class="text-lg font-semibold font-mono mt-1">{bw_text}</p>
+                                <p class="text-2xl font-semibold tabular-nums mt-1">{bw_text}</p>
                             </div>
                         </div>
 
@@ -778,10 +778,10 @@ pub(super) fn ImportedEstimates(
     view! {
             <Section title="Imported history estimates">
                 <div class="space-y-3">
-                    <label class="text-sm">
+                    <label class="text-xs text-slate-400">
                         {move || tt(context, "Estimate window ")}
                         <select
-                            class="af-input p-2"
+                            class="af-input"
                             prop:value=move || window.get()
                             on:change=move |e| window.set(event_target_value(&e))
                         >

@@ -44,7 +44,7 @@ pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
                         view! {
                             <button
                                 type="button"
-                                class="block text-left af-btn px-3 py-2 w-full break-all -ml-3"
+                                class="block text-left af-btn af-flush-start w-full break-all"
                                 on:click=move |_| {
                                     match child_path(&current_path.get_untracked(), &name) {
                                         Ok(path) => current_path.set(path),
@@ -328,10 +328,10 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         )
                     }}
                 </p>
-                <div class="flex flex-wrap items-center gap-1">
+                <div class="af-actions af-actions-end">
                     <button
                         type="button"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || {
                             !context.is_admin()
                                 || uploading.get()
@@ -352,7 +352,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         aria-label=move || tt(context, "Refresh Directory")
                         disabled=move || !can_read_files.get()
                         title=move || {
@@ -453,7 +453,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                             view! {
                                 <button
                                     type="button"
-                                    class="af-btn px-3 py-2 text-sm font-mono"
+                                    class="af-btn text-sm font-mono"
                                     on:click=move |_| current_path.set(path.into())
                                 >
                                     {path}
@@ -472,45 +472,47 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         }
                     }
                 >
-                    <label class="flex-1 min-w-0 text-sm space-y-2">
-                        <span>{move || tt(context, "Current directory")}</span>
+                    <label class="flex-1 min-w-0 text-xs text-slate-400 space-y-1.5">
+                        <span class="block">{move || tt(context, "Current directory")}</span>
                         <input
-                            class="af-input px-3 py-2 w-full"
+                            class="af-input w-full"
                             prop:value=move || manual_path.get()
                             on:input=move |event| manual_path.set(event_target_value(&event))
                         />
                     </label>
-                    <button type="submit" class="af-btn px-3 py-2">
-                        {move || tt(context, "Go")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
-                        disabled=move || current_path.get() == "/"
-                        on:click=move |_| {
-                            current_path.set(parent_path(&current_path.get_untracked()))
-                        }
-                    >
-                        {move || tt(context, "Up")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
-                        aria-expanded=move || picker_open.get().to_string()
-                        disabled=move || !can_read_files.get()
-                        title=move || {
-                            context
-                                .area_block_reason(PeerArea::Files, false)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if can_read_files.get_untracked() {
-                                picker_open.update(|open| *open = !*open);
+                    <div class="af-actions af-actions-end">
+                        <button type="submit" class="af-btn">
+                            {move || tt(context, "Go")}
+                        </button>
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || current_path.get() == "/"
+                            on:click=move |_| {
+                                current_path.set(parent_path(&current_path.get_untracked()))
                             }
-                        }
-                    >
-                        {move || tt(context, "Browse Directories")}
-                    </button>
+                        >
+                            {move || tt(context, "Up")}
+                        </button>
+                        <button
+                            type="button"
+                            class="af-btn"
+                            aria-expanded=move || picker_open.get().to_string()
+                            disabled=move || !can_read_files.get()
+                            title=move || {
+                                context
+                                    .area_block_reason(PeerArea::Files, false)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                if can_read_files.get_untracked() {
+                                    picker_open.update(|open| *open = !*open);
+                                }
+                            }
+                        >
+                            {move || tt(context, "Browse Directories")}
+                        </button>
+                    </div>
                 </form>
                 <Show when=move || picker_open.get() && can_read_files.get()>
                     <div class="mt-3">
@@ -572,7 +574,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 </p>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2 -ml-3"
+                    class="af-btn af-flush-start"
                     data-tone="accent"
                     disabled=move || {
                         !context.is_admin()
@@ -601,7 +603,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         ></progress>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 ml-3"
+                            class="af-btn ml-3"
                             on:click=move |_| {
                                 controller
                                     .with_value(|controller| {
@@ -709,7 +711,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                             .to_owned();
                                         view! {
                                             <tr
-                                                class="border-t border-[var(--af-rule-soft)]"
+                                                class="border-b border-[var(--af-rule-soft)]"
                                                 class=("cursor-pointer", is_dir)
                                                 on:click=move |_| {
                                                     if is_dir {
@@ -736,21 +738,21 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                                     {move || tt(
                                                         context,
                                                         &(if is_dir {
-                                                            "Directory".into()
+                                                            af_web_core::format::EMPTY_VALUE.into()
                                                         } else {
                                                             bytes(file.size as f64)
                                                         }),
                                                     )}
                                                 </td>
-                                                <td class="py-3 pr-4">{file.mod_time}</td>
+                                                <td class="py-3 pr-4 whitespace-nowrap" title=file.mod_time.clone()>{crate::tabs::l10n::fmt_time(context, &file.mod_time)}</td>
                                                 <td class="py-1">
                                                     <div class="af-actions flex-nowrap">
                                                         {if is_dir {
-                                                            delete_button("af-btn px-3 py-2").into_any()
+                                                            delete_button("af-btn").into_any()
                                                         } else {
                                                             view! {
                                                                 <a
-                                                                    class="af-btn px-3 py-2"
+                                                                    class="af-btn"
                                                                     href=move || {
                                                                         context.active_server_id.track();
                                                                         fileshare_download_url_encoded(

@@ -199,7 +199,7 @@ pub(super) fn TelemetrySummary(
                         })}
                     </div>
                     <details>
-                        <summary class="cursor-pointer text-xs text-slate-300 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                        <summary class="af-disclosure text-xs">
                             {move || tt(context, "Per-core utilization")}
                         </summary>
                         <div class="af-subsection grid grid-cols-4 gap-2 mt-1">
@@ -370,7 +370,7 @@ pub(super) fn TelemetrySummary(
                         }}
                     </p>
                     <details class="mt-3">
-                        <summary class="cursor-pointer text-xs text-slate-300 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                        <summary class="af-disclosure text-xs">
                             {move || tt(context, "Interface breakdown")}
                         </summary>
                         <div class="af-subsection mt-1">
@@ -428,11 +428,11 @@ pub(super) fn TelemetrySummary(
                     </div>
                     <div class="grid grid-cols-2 gap-3 mt-3">
                         <div>
-                            <p class="text-xs text-amber-300 flex items-center gap-1.5">
-                                <span class="inline-block w-2 h-2 rounded-full bg-amber-400"></span>
+                            <p class="text-xs text-violet-300 flex items-center gap-1.5">
+                                <span class="inline-block w-2 h-2 rounded-full bg-violet-400"></span>
                                 {move || tt(context, "Disk Read")}
                             </p>
-                            <p class="text-xl text-amber-200 tabular-nums mt-2">
+                            <p class="text-xl text-violet-200 tabular-nums mt-2">
                                 {move || {
                                     let locale = crate::tabs::l10n::locale(context);
                                     let (r, _) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
@@ -461,8 +461,8 @@ pub(super) fn TelemetrySummary(
                             label="Disk read and write throughput history"
                             primary_label="Disk Read"
                             secondary_label="Disk Write"
-                            stroke="#f59e0b"
-                            fill="rgba(245, 158, 11, 0.16)"
+                            stroke="#a78bfa"
+                            fill="rgba(167, 139, 250, 0.16)"
                             secondary_stroke="#38bdf8"
                             secondary_fill="rgba(56, 189, 248, 0.14)"
                             value_format=ChartValueFormat::BytesPerSec
@@ -478,11 +478,11 @@ pub(super) fn TelemetrySummary(
                     <div
                         role="group"
                         aria-label=move || tt(context, "Current disk throughput share")
-                        class="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--af-rule-soft)] text-xs tabular-nums"
+                        class="grid grid-cols-2 gap-3 pt-2 text-xs tabular-nums"
                     >
                         <div>
                             <p class="text-slate-400">{move || tt(context, "Read share")}</p>
-                            <p class="font-mono font-semibold text-amber-300 mt-1">
+                            <p class="font-semibold text-violet-300 mt-1">
                                 {move || {
                                     let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
                                     match disk_io_share(r, w).0 {
@@ -495,7 +495,7 @@ pub(super) fn TelemetrySummary(
                         </div>
                         <div>
                             <p class="text-slate-400">{move || tt(context, "Write share")}</p>
-                            <p class="font-mono font-semibold text-sky-300 mt-1">
+                            <p class="font-semibold text-sky-300 mt-1">
                                 {move || {
                                     let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
                                     match disk_io_share(r, w).1 {
@@ -629,7 +629,7 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                     {move || tt(context, "Failed to load transfer history.")}
                     <button
                         type="button"
-                        class="af-btn ml-2 px-2 py-1"
+                        class="af-btn ml-2"
                         data-tone="accent"
                         on:click=move |_| history.refresh()
                     >
@@ -839,7 +839,7 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                                 }}
                             </p>
                             <select
-                                class="af-input px-3 py-1.5 text-xs min-h-9"
+                                class="af-input"
                                 data-testid="storage-partition-filter"
                                 aria-label=move || tt(context, "Filter storage partitions")
                                 prop:value=move || {
@@ -1356,7 +1356,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
             <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
                 <div class="af-actions">
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         data-tone="accent"
                         disabled=move || {
                             busy.get()
@@ -1425,7 +1425,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                         {move || tt(context, "Analyze capacity")}
                     </button>
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             busy.get()
                                 || applying.get()
@@ -1512,7 +1512,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                     {move || tt(context, "30-day capacity history unavailable.")}
                     <button
                         type="button"
-                        class="af-btn ml-2 px-2 py-1"
+                        class="af-btn ml-2"
                         data-tone="accent"
                         on:click=move |_| history_30d.refresh()
                     >
@@ -1669,7 +1669,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                         </p>
                     </Show>
                     <button
-                        class="af-btn px-3 py-2 mt-2 -ml-3"
+                        class="af-btn af-flush-start mt-2"
                         data-tone="accent"
                         disabled=move || {
                             !context.is_admin()

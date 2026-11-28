@@ -235,7 +235,7 @@ async function signInLive(page: Page, username = ADMIN_USER): Promise<void> {
   const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
   if (await onboarding.isVisible()) {
     await page.getByRole('button', { name: /Continue/i }).click();
-    await page.getByRole('button', { name: /Enter Dashboard/i }).click();
+    await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);
   }
 }
@@ -574,12 +574,12 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const initialHistory = await initialHistoryPromise;
     expect((await initialHistory.json()).length).toBeGreaterThan(1);
     expect(await (await initialSettingsPromise).json()).toBeTruthy();
-    await expect(page.getByText('Live Telemetry')).toBeVisible();
+    await expect(page.getByText('Live telemetry')).toBeVisible();
 
     const onboardingHeading = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
     if (await onboardingHeading.isVisible()) {
       await page.getByRole('button', { name: /Continue/i }).click();
-      await page.getByRole('button', { name: /Enter Dashboard/i }).click();
+      await page.getByRole('button', { name: /Enter dashboard/i }).click();
       await expect(onboardingHeading).toHaveCount(0);
     }
 
@@ -928,7 +928,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       writeExternalPluginToken(externalPlugin.tokenFile, '');
     }
 
-    const windowSelector = page.getByRole('group', { name: 'Telemetry History Window' });
+    const windowSelector = page.getByRole('group', { name: 'Telemetry history window' });
     await expect(windowSelector).toBeVisible();
     const expandedHistoryPromise = completedTelemetryHistory(page, '24h');
     await page.getByTestId('history-window-24h').click();
@@ -955,7 +955,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const iframe = page.getByTestId('plugin-sandbox-iframe');
     await expect(iframe).toBeVisible();
     await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts');
-    await expect(iframe).toHaveAttribute('title', 'Plugin Sandbox: Telemetry Inspector (External E2E)');
+    await expect(iframe).toHaveAttribute('title', 'Plugin sandbox: Telemetry Inspector (External E2E)');
     const sandboxFrame = page.frameLocator('[data-testid="plugin-sandbox-iframe"]');
     await expect(sandboxFrame.getByText('Telemetry Inspector', { exact: true }).first()).toBeVisible();
     await expect(sandboxFrame.getByTestId('telemetry-inspector-bundle-badge')).toHaveText('External Loopback Runtime v1.0.0');
@@ -970,7 +970,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
 
     await sidebar.hover();
     await sidebar.getByRole('button', { name: /Settings/i }).click();
-    await expect(page.getByRole('heading', { name: 'Navigation & Localization' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Navigation & localization' })).toBeVisible();
 
     seedFreshTelemetryHistory();
     await sidebar.hover();
@@ -997,14 +997,14 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const reconnectedFrame = await reconnectedSocket.waitForEvent('framereceived');
     expect(reconnectedFrame.payload).toBeTruthy();
     expect((await (await reconnectedHistoryPromise).json()).length).toBeGreaterThan(1);
-    await expect(page.getByText('Live Telemetry')).toBeVisible();
+    await expect(page.getByText('Live telemetry')).toBeVisible();
 
     const reloadedHistoryPromise = completedTelemetryHistory(page);
     await page.reload();
     await expect(page).not.toHaveURL(/\/login/);
     expect((await (await reloadedHistoryPromise).json()).length).toBeGreaterThan(1);
     await expect(windowSelector).toBeVisible();
-    await expect(page.getByText('Live Telemetry')).toBeVisible();
+    await expect(page.getByText('Live telemetry')).toBeVisible();
     await expect(page.locator('path.recharts-area-curve').first()).toHaveAttribute('d', /\S+/);
 
     // Use an isolated real file so font/focus coverage never changes an existing README.
@@ -1112,7 +1112,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       const timezone = page.getByLabel('Timezone', { exact: true });
       await expect(timezone).toHaveValue(baseline);
       await timezone.fill(submitted);
-      const save = page.getByRole('button', { name: 'Save Settings', exact: true });
+      const save = page.getByRole('button', { name: 'Save settings', exact: true });
       await expect(save).toBeEnabled();
       const savedResponse = page.waitForResponse((response) =>
         new URL(response.url()).pathname === '/api/v1/admin/settings' && response.request().method() === 'PUT'
@@ -1305,7 +1305,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         expect(archive).toBeTruthy();
         // Reload after direct fixture mutations so the browser obtains its own CSRF token.
         await page.goto('/?tab=settings', { waitUntil: 'domcontentloaded' });
-        const backupsTab = page.getByRole('tab', { name: 'Backups & Restore', exact: true });
+        const backupsTab = page.getByRole('tab', { name: 'Backups & restore', exact: true });
         await backupsTab.press('Enter');
         await expect(backupsTab).toHaveAttribute('aria-selected', 'true');
         await page.getByRole('gridcell', { name: archive!, exact: true }).click();
@@ -1353,7 +1353,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
           return url.pathname === '/api/v1/admin/actions/pending'
             && url.searchParams.get('status') === 'approved_history' && url.searchParams.get('offset') === '0';
         });
-        await page.getByRole('tab', { name: 'Approved / Executed', exact: true }).click();
+        await page.getByRole('tab', { name: 'Approved / executed', exact: true }).click();
         const history = await (await historyPage).json();
         expect(history.total).toBeGreaterThanOrEqual(502);
         expect(history.actions).toHaveLength(50);
@@ -1376,7 +1376,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
           return url.pathname === '/api/v1/admin/actions/pending' && url.searchParams.get('status') === 'pending'
             && url.searchParams.get('limit') === '50' && url.searchParams.get('offset') === '0';
         });
-        await page.getByRole('tab', { name: 'Pending Approval', exact: true }).click();
+        await page.getByRole('tab', { name: 'Pending approval', exact: true }).click();
         expect((await resetPage).ok()).toBeTruthy();
         await expect(page.getByRole('heading', { name: `${marker} pending`, exact: true })).toBeVisible();
       } finally {
@@ -1512,7 +1512,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
           }
         });
         await consent.goto('/oauth/consent?client_id=unregistered-e2e-client&redirect_uri=https%3A%2F%2Fattacker.example%2Fphish&response_type=code&scope=openid&state=probe1');
-        await consent.getByRole('button', { name: 'Deny Access', exact: true }).click();
+        await consent.getByRole('button', { name: 'Deny access', exact: true }).click();
         await expect(consent.getByRole('alert')).toContainText('Authorization denied.');
         expect(new URL(consent.url()).host).toBe(new URL(origin).host);
         expect(new URL(consent.url()).hostname).toBe('127.0.0.1');
@@ -1529,7 +1529,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       await page.goto('/?tab=streaming');
       const live = await (await dashboard).json();
       expect(live.servers.length).toBeGreaterThan(0);
-      await expect(page.getByRole('heading', { name: 'Streaming Intelligence', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Streaming intelligence', exact: true })).toBeVisible();
       for (const server of live.servers as { name: string; status: string }[]) {
         await expect(page.getByRole('heading', { name: server.name, exact: true }).first()).toBeVisible();
         if (server.status === 'coming_soon') {
@@ -1823,7 +1823,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         expect(upload.ok()).toBeTruthy();
       }
       await page.goto('/?tab=streaming');
-      await expect(page.getByRole('heading', { name: 'Streaming Intelligence', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Streaming intelligence', exact: true })).toBeVisible();
       await page.locator('header select.af-locale-select').selectOption('fr');
       const main = page.locator('main');
       await expect(main.getByRole('heading', { name: 'Jellyfin', exact: true })).toBeVisible();
@@ -1871,7 +1871,7 @@ test.describe('Real persisted profile and backup workflows', () => {
     const memberContext = await browser.newContext({ baseURL: new URL(page.url()).origin, serviceWorkers: 'block' });
     try {
       await page.goto('/?tab=settings');
-      await page.getByRole('tab', { name: 'Backups & Restore', exact: true }).click();
+      await page.getByRole('tab', { name: 'Backups & restore', exact: true }).click();
       const schedule = page.getByRole('region', { name: 'Automatic backup schedule', exact: true });
       if (original.mode === 'smart') {
         await schedule.getByRole('button', { name: 'Disable automatic backups', exact: true }).click();
@@ -1883,7 +1883,7 @@ test.describe('Real persisted profile and backup workflows', () => {
       expect(scheduled).toEqual(expect.objectContaining({ mode: 'smart', running: true }));
       expect(scheduled.next_backup_at).toBeTruthy();
       await page.reload();
-      await page.getByRole('tab', { name: 'Backups & Restore', exact: true }).click();
+      await page.getByRole('tab', { name: 'Backups & restore', exact: true }).click();
       await expect(schedule).toContainText('Schedule mode: Smart');
       await schedule.getByRole('button', { name: 'Disable automatic backups', exact: true }).click();
       await expect(schedule).toContainText('Schedule mode: Manual');

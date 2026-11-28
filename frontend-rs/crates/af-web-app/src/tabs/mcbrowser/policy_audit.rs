@@ -348,9 +348,9 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                         }
                     })
             }}
-            <div class="flex flex-wrap gap-2 mb-4">
+            <div class="flex flex-wrap gap-x-5 gap-y-2 mb-4">
                 <label class="flex-1 min-w-32">
-                    <span class="text-sm">{move || tt(context, "Target user ID")}</span>
+                    <span class="block text-xs text-slate-400 mb-1.5">{move || tt(context, "Target user ID")}</span>
                     <input
                         type="number"
                         min="1"
@@ -362,7 +362,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                 </label>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2 self-end"
+                    class="af-btn af-flush-start af-flush-end self-end"
                     disabled=move || form.busy.get() || !can_read_policy.get()
                     title=move || {
                         context
@@ -408,7 +408,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                         )}
                     </p>
                     <label class="block text-sm space-y-1">
-                        <span>{move || tt(context, "Storage scope (relative path)")}</span>
+                        <span class="block">{move || tt(context, "Storage scope (relative path)")}</span>
                         <input
                             class=FORM
                             disabled=move || form.busy.get() || !can_write_policy.get()
@@ -472,7 +472,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                 view! {
                                     <div class="af-row space-y-2">
                                         <label class="block text-xs space-y-1">
-                                            <span>
+                                            <span class="block">
                                                 {move || tt_with(
                                                     context,
                                                     "Rule {count}: path prefix",
@@ -619,7 +619,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                             draft_value(form.draft)["rules"][index]["regex"] == true
                                         }>
                                             <label class="block text-xs space-y-1">
-                                                <span>{move || tt(context, "Regex expression")}</span>
+                                                <span class="block">{move || tt(context, "Regex expression")}</span>
                                                 <input
                                                     class=FORM
                                                     disabled=move || form.busy.get() || !can_write_policy.get()
@@ -645,10 +645,10 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                             }
                         />
                     </div>
-                    <div class="flex flex-wrap items-center gap-1">
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 -ml-3"
+                            class="af-btn"
                             disabled=move || {
                                 form.busy.get()
                                     || !can_write_policy.get()
@@ -678,7 +678,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             disabled=move || {
                                 form.busy.get() || !form.dirty() || !can_write_policy.get()
                             }
@@ -693,7 +693,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || form.busy.get() || !form.dirty() || !can_write_policy.get()
                             on:click=move |_| reset.set(true)
                         >

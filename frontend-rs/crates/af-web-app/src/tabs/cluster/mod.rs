@@ -798,7 +798,7 @@ pub fn PeerErrorAlert(
                                     view! {
                                         <button
                                             type="button"
-                                            class="af-btn px-2.5 py-1 text-xs shrink-0"
+                                            class="af-btn shrink-0"
                                             aria-label=move || tt(context, "Cluster.dismissError")
                                             on:click=move |_| dismiss.run(())
                                         >
@@ -1023,23 +1023,14 @@ fn ClusterAdminContent() -> impl IntoView {
         Memo::new(move |_| snapshot.get().map(|data| data.rtt_warn_ms).unwrap_or(25.0));
 
     view! {
-        <section class="space-y-6 py-5 min-w-0 max-w-full">
-            <header class="af-canvas-section pb-5 space-y-4">
-                <div class="flex flex-wrap justify-between items-start gap-4">
-                    <div class="space-y-1.5 min-w-0">
-                        <h2 class="text-lg font-semibold">
+        <section class="af-page">
+            <header class="space-y-4">
+                <div class="af-page-intro">
+                    <div class="min-w-0">
+                        <h2 class="af-page-title">
                             {move || tt(context, "Tabs.clusterHeading")}
                         </h2>
-                        <Show when=move || context.is_remote()>
-                            <p
-                                role="note"
-                                data-testid="cluster-local-scope-note"
-                                class="af-notice af-notice-info text-xs"
-                            >
-                                {move || tt(context, "PeerSwitch.clusterLocalNote")}
-                            </p>
-                        </Show>
-                        <p class="text-sm text-slate-400">
+                        <p class="af-page-lede">
                             {move || {
                                 match snapshot.get() {
                                     None => tt(context, "Common.loading"),
@@ -1072,7 +1063,7 @@ fn ClusterAdminContent() -> impl IntoView {
                             snapshot
                                 .with(|snap| snap.as_ref().and_then(|d| d.identity.as_ref()).is_some())
                         }>
-                            <p class="text-xs font-mono text-slate-400">
+                            <p class="text-xs text-slate-400 tabular-nums mt-1">
                                 {move || {
                                     snapshot
                                         .with(|snap| {
@@ -1094,10 +1085,10 @@ fn ClusterAdminContent() -> impl IntoView {
                             </p>
                         </Show>
                     </div>
-                    <div class="flex flex-wrap items-center gap-1">
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || loading.get()
                             aria-label=move || tt(context, "Cluster.refreshPeers")
                             on:click=move |_| trigger_refresh.run(())
@@ -1106,20 +1097,29 @@ fn ClusterAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             on:click=move |_| allow_modal_open.set(true)
                         >
                             {move || tt(context, "Cluster.allowServerAction")}
                         </button>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2"
+                            class="af-btn-primary"
                             on:click=move |_| pair_modal_open.set(true)
                         >
                             {move || tt(context, "Cluster.pairServerAction")}
                         </button>
                     </div>
                 </div>
+                <Show when=move || context.is_remote()>
+                    <p
+                        role="note"
+                        data-testid="cluster-local-scope-note"
+                        class="af-notice af-notice-info text-xs"
+                    >
+                        {move || tt(context, "PeerSwitch.clusterLocalNote")}
+                    </p>
+                </Show>
 
                 <Show when=move || loading.get() && snapshot.with(Option::is_none)>
                     <p role="status" class="text-sm text-slate-400 py-3">
@@ -1133,7 +1133,7 @@ fn ClusterAdminContent() -> impl IntoView {
                         <div class="af-actions">
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2 text-sm"
+                                class="af-btn"
                                 on:click=move |_| trigger_refresh.run(())
                             >
                                 {move || tt(context, "Common.retry")}

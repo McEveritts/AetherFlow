@@ -3,7 +3,7 @@ use super::common::*;
 use super::types::*;
 use crate::state::{app, PeerArea};
 use crate::tabs::busy::BusyGuard;
-use crate::tabs::l10n::{tt, tt_with, Modal};
+use crate::tabs::l10n::{fmt_label, tt, Modal};
 use af_web_core::api::ApiClient;
 use af_web_core::draft::FormDraft;
 use leptos::prelude::*;
@@ -148,19 +148,37 @@ pub(super) fn StreamingServerSettings(
     view! {
         <Modal open title="Streaming server connection & identity">
             <div class="space-y-4">
-                <p class="text-sm text-slate-400">
-                    {move || {
-                        tt_with(context, "Provider {provider} · server identity {id} · {status}", &[("provider", &(server.with(|s| s.provider.clone())).to_string()), ("id", &(server.with(|s| display(context, &s.server_id))).to_string()), ("status", &(server.with(|s| tt(context, s.status_key()))).to_string())])
-                    }}
-                </p>
+                {move || {
+                    // Provider, identity and state: only what the server reported.
+                    let line = server
+                        .with(|s| {
+                            let status = if s.status.trim().is_empty() {
+                                String::new()
+                            } else {
+                                tt(context, s.status_key())
+                            };
+                            join_known(
+                                &tt(context, "Provider {provider} · server identity {id} · {status}"),
+                                &[
+                                    ("provider", &fmt_label(&s.provider)),
+                                    ("id", &s.server_id),
+                                    ("status", &status),
+                                ],
+                            )
+                        });
+                    (!line.is_empty())
+                        .then(|| view! { <p class="text-sm text-slate-400 break-words">{line}</p> })
+                }}
                 {["name", "url", "apiKey"]
                     .into_iter()
                     .map(|field| {
                         view! {
-                            <label class="block text-sm space-y-1">
-                                {move || tt(context, field)}
+                            <label class="block text-xs text-slate-400">
+                                <span class="block mb-1.5">
+                                    {move || connection_field_label(context, field)}
+                                </span>
                                 <input
-                                    class="af-input p-2 w-full"
+                                    class="af-input w-full"
                                     disabled=move || busy.get()
                                     type=if field == "apiKey" { "password" } else { "text" }
                                     autocomplete="off"
@@ -187,7 +205,7 @@ pub(super) fn StreamingServerSettings(
                         "Leave the API key blank to preserve the stored credential. Identity is obtained from the upstream server, never guessed from its name.",
                     )}
                 </p>
-                <label class="text-sm flex gap-2">
+                <label class="text-sm flex items-center gap-2">
                     <input
                         type="checkbox"
                         disabled=move || busy.get()
@@ -203,9 +221,30 @@ pub(super) fn StreamingServerSettings(
                     />
                     {move || tt(context, "Enable live tracking")}
                 </label>
-                <div class="flex gap-3">
+                {move || {
+                    result
+                        .get()
+                        .map(|message| {
+                            view! {
+                                <p role="status" class="af-notice">
+                                    {move || tt(context, &message)}
+                                </p>
+                            }
+                        })
+                }}
+                <div class="af-actions af-actions-end">
                     <button
-                        class="af-btn px-4 py-2"
+                        type="button"
+                        class="af-btn whitespace-nowrap"
+                        disabled=move || busy.get()
+                        on:click=move |_| open.set(false)
+                    >
+                        {move || tt(context, "Common.cancel")}
+                    </button>
+                    <button
+                        type="button"
+                        class="af-btn whitespace-nowrap"
+                        data-tone="accent"
                         disabled=move || {
                             busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                         }
@@ -219,7 +258,8 @@ pub(super) fn StreamingServerSettings(
                         {move || tt(context, "Test and verify identity")}
                     </button>
                     <button
-                        class="af-btn-primary px-4 py-2"
+                        type="button"
+                        class="af-btn-primary whitespace-nowrap"
                         disabled=move || {
                             busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                         }
@@ -233,19 +273,26 @@ pub(super) fn StreamingServerSettings(
                         {move || tt(context, "Save connection")}
                     </button>
                 </div>
-                {move || {
-                    result
-                        .get()
-                        .map(|message| {
-                            view! {
-                                <p role="status" class="text-sm">
-                                    {move || tt(context, &message)}
-                                </p>
-                            }
-                        })
-                }}
             </div>
         </Modal>
+    }
+}
+
+/// The label of a connection field. The catalog's English entries for these
+/// wire names are the names themselves, so the shared wording is used where it
+/// exists and the name is otherwise shown as words (`url` reads `URL`).
+fn connection_field_label(context: crate::state::AppContext, field: &str) -> String {
+    match field {
+        "name" => tt(context, "Name"),
+        "apiKey" => tt(context, "API key"),
+        other => {
+            let translated = tt(context, other);
+            if translated == other {
+                fmt_label(other)
+            } else {
+                translated
+            }
+        }
     }
 }
 

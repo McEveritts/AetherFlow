@@ -266,7 +266,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                     !matches!(actions.kind.get().as_str(), "delete" | "checksums" | "info")
                 }>
                     <label class="block space-y-1 text-sm">
-                        <span>
+                        <span class="block">
                             {move || tt(
                                 context,
                                 match actions.kind.get().as_str() {
@@ -293,7 +293,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                 </Show>
                 <Show when=move || actions.kind.get() == "archive">
                     <label class="block space-y-1 text-sm">
-                        <span>{move || tt(context, "Archive format")}</span>
+                        <span class="block">{move || tt(context, "Archive format")}</span>
                         <select
                             class=FORM
                             prop:value=move || actions.format.get()
@@ -346,7 +346,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                 </p>
                 <Show when=move || !actions.results.with(Vec::is_empty)>
                     <details class="text-xs max-h-52 overflow-auto">
-                        <summary>{move || tt(context, "Per-item results")}</summary>
+                        <summary class="af-disclosure">{move || tt(context, "Per-item results")}</summary>
                         <pre class="af-code p-2 mt-2 whitespace-pre-wrap break-words">
                             {move || {
                                 serde_json::to_string_pretty(&actions.results.get())
@@ -357,7 +357,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                 </Show>
                 <button
                     type="submit"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     disabled=move || {
                         let requires_write = action_requires_files_write(&actions.kind.get());
                         actions.busy.get()

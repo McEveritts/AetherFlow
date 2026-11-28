@@ -158,7 +158,7 @@ test('persists dashboard density and widget visibility across a reload', async (
   await page.goto('/?tab=overview');
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: /GPU Accelerators/i })).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: /Data Usage History/i })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /Data usage history/i })).toHaveCount(0);
   await page.goto('/?tab=settings');
   await expect(page.getByLabel('Immersive dashboard layout')).toBeChecked();
   await expect(page.getByLabel('Show GPU telemetry')).not.toBeChecked();
@@ -300,7 +300,7 @@ test('filters storage partitions with pool summary, triages service exceptions, 
   await page.goto('/?tab=overview');
   await page.getByTestId('overview-configure-button').click();
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
-  await expect(page.getByRole('tab', { name: 'General & Localization', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'General & localization', exact: true })).toHaveAttribute('aria-selected', 'true');
 
   await page.getByTestId('header-account-menu-trigger').click();
   const menu = page.getByTestId('header-account-menu');

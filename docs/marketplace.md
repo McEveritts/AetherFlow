@@ -5,7 +5,7 @@ AetherMarketplace manages a catalog of **77 native Linux applications** for medi
 ## Key Features
 
 - **Install & Update**: `af-runner` executes each package's Bash installer by default. Nine packages also support the [opt-in Rust package engine](./v4-native-packages.md) when `AETHERFLOW_ENABLE_RUST_PACKAGES=1` is set in `/etc/aetherflow/aetherflow.env` or an `aetherflow-runner.service` drop-in (`systemctl edit aetherflow-runner`) and `aetherflow-runner.service` is restarted.
-- **Live Progress Feedback**: `[PROGRESS:<pct>]` installation telemetry rendered in horizontal `<progress max="100">` bars and the **Deployment Status** drawer via 2-second HTTP polling of `/api/v1/auth/packages/{id}/progress`, while WebSocket `package:progress` events trigger catalog status refreshes.
+- **Live Progress Feedback**: `[PROGRESS:<pct>]` installation telemetry rendered in horizontal `<progress max="100">` bars and the **Deployment status** drawer via 2-second HTTP polling of `/api/v1/auth/packages/{id}/progress`, while WebSocket `package:progress` events trigger catalog status refreshes.
 - **Native Orchestration**: Packages use their upstream systemd units, AetherFlow-managed units, or shared services such as Apache2. HTTP-capable applications can route through the AetherFlow Subdomain Gateway.
 - **Data-Preserving Uninstall & Rollback Support**: Removal scripts retain application data by default unless explicit purge (`?purge=true` / `--purge`, setting `DELETE_DATA=true`) is requested. The 9 opt-in declarative Rust recipes use `RollbackJournal`, and supported Bash installers stage pre-cutover backups (note that APT maintainer scripts are not automatically reversible).
 
@@ -72,7 +72,7 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 ### Autoscan
 
-- Autoscan's **Open App** link opens its health endpoint. Configure media targets and webhook senders (such as Sonarr or Radarr Connect) after installation.
+- Autoscan's **Open app** link opens its health endpoint. Configure media targets and webhook senders (such as Sonarr or Radarr Connect) after installation.
 - Optional mount-anchor files (regular files checked by Autoscan to verify storage mounts before scanning) must be regular files. If a retained host configuration specifies a custom port, either reuse that port during reinstall or update the configuration before assigning a different port.
 
 ### Mesh VPN & Subnet Routing
@@ -104,9 +104,9 @@ Piped and Invidious are experimental and have [additional installation requireme
 
    ![Step 2 — Click Install on the application to start installation](assets/guides/marketplace/02-install.png)
 
-3. **Monitor live install progress**: Follow live `[PROGRESS:<pct>]` bars and logs in the **Deployment Status** drawer, which polls `/api/v1/auth/packages/{id}/progress` every 2 seconds until terminal receipt completion. If an operation fails, inspect the deployment drawer or **System Logs** (`/var/log/aetherflow/install-<app>.log` or `remove-<app>.log`) before retrying.
+3. **Monitor live install progress**: Follow live `[PROGRESS:<pct>]` bars and logs in the **Deployment status** drawer, which polls `/api/v1/auth/packages/{id}/progress` every 2 seconds until terminal receipt completion. If an operation fails, inspect the deployment drawer or **System Logs** (`/var/log/aetherflow/install-<app>.log` or `remove-<app>.log`) before retrying.
 
-   ![Step 3 — Track live installation progress bars and logs in the Deployment Status drawer](assets/guides/marketplace/03-progress.png)
+   ![Step 3 — Track live installation progress bars and logs in the Deployment status drawer](assets/guides/marketplace/03-progress.png)
 
 4. **Update an installed application**: When an upstream update is detected, look for the amber **Update** version link on the application and click the **Update** button (or run `sudo af package update <pkg>`) to run an in-place staged update while preserving configuration, allocated port, and user data.
 
@@ -120,7 +120,7 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 - **Reinstall** (**Repair** in the UI): Reapplies the installer in place while retaining application data, configuration, secrets, and the allocated port (restarting the service during cutover).
 - **Ordinary Uninstall (Data-Preserving Default)**: Opens a confirmation dialog and keeps application data and configuration by default. Reinstall settings are archived separately from active ingress routes so a later reinstall can reuse the port and domain without leaving a stale route active.
-- **Destructive Purge**: In the UI, check **Permanently purge application data (?purge=true)** and type the exact package ID to confirm (`POST /api/v1/admin/packages/{id}/uninstall?purge=true`), or run `sudo af package remove <pkg> --purge`. Only confirmed purges pass `DELETE_DATA=true` to the remover. If a service fails to stop and cannot be confirmed inactive, destructive teardown aborts fail-closed so running processes are not deleted underneath active files.
+- **Destructive Purge**: In the UI, check **Permanently purge application data** and type the exact package ID to confirm (`POST /api/v1/admin/packages/{id}/uninstall?purge=true`), or run `sudo af package remove <pkg> --purge`. Only confirmed purges pass `DELETE_DATA=true` to the remover. If a service fails to stop and cannot be confirmed inactive, destructive teardown aborts fail-closed so running processes are not deleted underneath active files.
 
 ### Concurrency Locks, Busy Responses, and Recovery
 
@@ -136,6 +136,6 @@ AetherFlow serializes package installations, service mutations, and platform sel
 ## System Integration
 
 - **API & Port Allocation**: Marketplace install, reinstall, update, and uninstall call the [package API](./API.md). The API allocates or reuses the application port, dispatches the job to `aetherflow-runner.service`, and exposes install/remove logs in **System Logs**.
-- **Single-Sign-On Launch Tickets**: Clicking **Open App** opens the app's configured address. On a managed public HTTPS route (and HTTP `*.aether.local` via the scoped `aetherflow_local_app` cookie) for all 10 apps routed through the Rust Subdomain Gateway (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**), an administrator's dashboard session authorizes a one-time launch ticket exchanged on the app host for a host-scoped session cookie (revoked automatically when the dashboard session signs out or is revoked). Non-admin users do not receive gateway launch tickets for these administrative apps. On external `rutorrent` traffic, the Rust gateway forwards to loopback `127.0.0.1:${APP_PORT}` injecting `X-Aetherflow-Rutorrent-Token` (from `/etc/aetherflow/rutorrent-proxy-token`, `0640 root:aetherflow`) and `X-Aetherflow-User` (see [Security & Hardening](./security.md)).
+- **Single-Sign-On Launch Tickets**: Clicking **Open app** opens the app's configured address. On a managed public HTTPS route (and HTTP `*.aether.local` via the scoped `aetherflow_local_app` cookie) for all 10 apps routed through the Rust Subdomain Gateway (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**), an administrator's dashboard session authorizes a one-time launch ticket exchanged on the app host for a host-scoped session cookie (revoked automatically when the dashboard session signs out or is revoked). Non-admin users do not receive gateway launch tickets for these administrative apps. On external `rutorrent` traffic, the Rust gateway forwards to loopback `127.0.0.1:${APP_PORT}` injecting `X-Aetherflow-Rutorrent-Token` (from `/etc/aetherflow/rutorrent-proxy-token`, `0640 root:aetherflow`) and `X-Aetherflow-User` (see [Security & Hardening](./security.md)).
 - **First-Launch Setup Caution**: Per-app external HTTPS access is **off by default** (`external_access_enabled=0`) even after `baseDomain` is configured. If an application prompts you to create an admin account on first launch, reach its loopback listener first via an SSH tunnel (`ssh -L <port>:127.0.0.1:<port> <host>`) or `http://<app>.aether.local` (when host-local/LAN DNS is synced via `af hosts`; see [Unified Rust Admin CLI](./rust-admin-cli.md)) to complete initial setup, then enable external HTTPS for that app in **Network → Automatic subdomain ingress & TLS** (checkbox **Enable external access**, or via Marketplace's **External access** button).
 - **CLI Service Control**: Use the catalog's exact service name with `af service` (for example `sudo af service status plexmediaserver` or `sudo af service status jellyfin`; see [Unified Rust Admin CLI](./rust-admin-cli.md)). Packages that share `apache2` (such as Nextcloud and ruTorrent) share the impact of reloading or restarting `apache2`.

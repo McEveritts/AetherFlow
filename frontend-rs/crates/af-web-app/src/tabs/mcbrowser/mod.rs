@@ -469,28 +469,30 @@ pub fn McBrowserTab() -> impl IntoView {
         queue.inner.update_value(|inner| inner.disposed = true);
     });
     view! {
-        <div class="space-y-5 min-w-0 max-w-full">
-            <div class="flex flex-wrap justify-between gap-3 items-center">
-                <div>
-                    <h2 class="text-lg font-semibold">
+        <div class="af-page">
+            <header class="af-page-intro af-page-intro-plain">
+                <div class="min-w-0">
+                    <h2 class="af-page-title">
                         {move || tt(context, "Tabs.mcbrowserHeading")}
                     </h2>
-                    <p class="text-sm text-slate-400">
+                    <p class="af-page-lede">
                         {move || tt(context, "McBrowser.subtitle")}
                     </p>
                 </div>
-                <button
-                    type="button"
-                    class="af-btn px-3 py-2"
-                    on:click=move |_| queue.open.set(true)
-                >
-                    {move || tt_with(
-                        context,
-                        "McBrowser.transfers",
-                        &[("count", &queue.rows.with(Vec::len).to_string())],
-                    )}
-                </button>
-            </div>
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        on:click=move |_| queue.open.set(true)
+                    >
+                        {move || tt_with(
+                            context,
+                            "McBrowser.transfers",
+                            &[("count", &queue.rows.with(Vec::len).to_string())],
+                        )}
+                    </button>
+                </div>
+            </header>
             <TabsBar
                 id_prefix="mcbrowser"
                 active=subtab
@@ -539,16 +541,19 @@ pub fn McBrowserTab() -> impl IntoView {
                                                         bytes(quota)
                                                     },
                                                 ),
-                                                ("status", &tt(context, &text(&data, "status"))),
+                                                (
+                                                    "status",
+                                                    &crate::tabs::l10n::fmt_label(&tt(context, &text(&data, "status"))),
+                                                ),
                                             ],
                                         )
                                     }
                                 }}
                             </p>
-                            <div class="flex gap-1">
+                            <div class="af-actions af-actions-end">
                                 <button
                                     type="button"
-                                    class="af-btn px-3 py-2"
+                                    class="af-btn"
                                     disabled=move || path.get().is_empty()
                                     on:click=move |_| path.set(parent(&path.get_untracked()).to_owned())
                                 >
@@ -556,7 +561,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                 </button>
                                 <button
                                     type="button"
-                                    class="af-btn px-3 py-2"
+                                    class="af-btn"
                                     disabled=move || !can_read_files.get()
                                     title=move || {
                                         context
@@ -592,7 +597,7 @@ pub fn McBrowserTab() -> impl IntoView {
                         >
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2"
+                                class="af-btn"
                                 on:click=move |_| path.set(String::new())
                             >
                                 {move || tt(context, "/")}
@@ -610,7 +615,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                             <span aria-hidden="true" class="text-slate-500">{move || tt(context, "/")}</span>
                                             <button
                                                 type="button"
-                                                class="af-btn px-3 py-2"
+                                                class="af-btn"
                                                 on:click=move |_| path.set(target.clone())
                                             >
                                                 {part.to_owned()}
@@ -838,12 +843,12 @@ pub fn McBrowserTab() -> impl IntoView {
                                                     <p class="text-xs text-slate-400 break-all">
                                                         {move || {
                                                             row.with_value(|row| {
-                                                                format!(
-                                                                    "{} · {} · {}",
-                                                                    tt(context, &text(row, "kind")),
-                                                                    bytes(row["size"].as_u64().unwrap_or(0)),
-                                                                    text(row, "modified"),
-                                                                )
+                                                                let modified = crate::tabs::l10n::fmt_time(context, &text(row, "modified"));
+                                                                if row["kind"] == "directory" {
+                                                                    modified
+                                                                } else {
+                                                                    format!("{} · {}", bytes(row["size"].as_u64().unwrap_or(0)), modified)
+                                                                }
                                                             })
                                                         }}
                                                     </p>
@@ -861,7 +866,13 @@ pub fn McBrowserTab() -> impl IntoView {
                                                                 view! {
                                                                     <Show when=move || can("download")>
                                                                         <a
-                                                                            class="af-btn text-xs px-3 py-2"
+                                                                            class=move || {
+                                                                                if grid.get() {
+                                                                                    "af-btn af-flush-start self-start mt-auto"
+                                                                                } else {
+                                                                                    "af-btn af-flush-end"
+                                                                                }
+                                                                            }
                                                                             href={
                                                                                 let encoded = encoded.clone();
                                                                                 move || {
@@ -910,7 +921,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                                         {move || format!(
                                                             "{} · {}",
                                                             text(&summary, "path"),
-                                                            tt(context, &text(&summary, "status")),
+                                                            crate::tabs::l10n::fmt_label(&tt(context, &text(&summary, "status"))),
                                                         )}
                                                     </p>
                                                     <pre class="af-code p-2 whitespace-pre-wrap break-words text-slate-400">
@@ -966,7 +977,7 @@ pub fn McBrowserTab() -> impl IntoView {
             <Show when=move || !share_preview_url.get().is_empty()>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     on:click=move |_| share_preview.set(true)
                 >
                     {move || tt(context, "Last created share URL / QR")}

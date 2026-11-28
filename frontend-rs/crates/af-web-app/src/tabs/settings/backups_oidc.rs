@@ -504,7 +504,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     }}
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 -ml-3"
+                        class="af-btn af-flush-start"
                         disabled=move || {
                             schedule_busy.get()
                                 || schedule.loading.get()
@@ -527,7 +527,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             <div class="flex flex-wrap items-end gap-x-2 gap-y-3 mb-5">
                 <button
                     type="button"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                     }
@@ -542,7 +542,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || !can_read_settings.get()
                     title=move || {
                         context
@@ -590,10 +590,10 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             <DataGrid
                 label="Verified backup manifests"
                 columns=vec![
-                    GridColumn::new("filename", "Archive"),
-                    GridColumn::numeric("size", "Bytes"),
-                    GridColumn::new("checksum", "SHA-256"),
-                    GridColumn::new("timestamp", "Created"),
+                    GridColumn::new("filename", "Archive").wide(),
+                    GridColumn::bytes("size", "Bytes").narrow(),
+                    GridColumn::new("checksum", "SHA-256").wide(),
+                    GridColumn::new("timestamp", "Created").medium(),
                 ]
                 rows=Signal::derive(move || json_rows(&backups.data.get()))
                 on_select=Callback::new(move |row: Value| {
@@ -670,7 +670,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                 </Show>
                 <button
                     type="submit"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                     }

@@ -428,7 +428,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
 
       // 3. Tier 3 overlays (.af-modal, .af-popover, .af-toast) have zero backdrop-filter blur.
       await page.keyboard.press('Control+k');
-      const modal = page.getByRole('dialog', { name: 'Command Palette', exact: true });
+      const modal = page.getByRole('dialog', { name: 'Command palette', exact: true });
       await expect(modal).toBeVisible();
       expect(await modal.evaluate(readBackdropFilter)).toBe('none');
       await page.keyboard.press('Escape');

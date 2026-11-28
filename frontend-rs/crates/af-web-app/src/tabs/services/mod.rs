@@ -248,21 +248,21 @@ pub fn ServicesTab() -> impl IntoView {
         });
     };
     view! {
-        <section class="py-5 space-y-5 min-w-0 max-w-full">
-            <header class="af-canvas-section flex flex-wrap items-start justify-between gap-4 pb-4">
+        <section class="af-page">
+            <header class="af-page-intro">
                 <div>
-                    <h2 class="text-2xl font-semibold">
+                    <h2 class="af-page-title">
                         {move || tt(context, "Tabs.servicesHeading")}
                     </h2>
-                    <p class="text-slate-400 text-sm mt-2">
+                    <p class="af-page-lede">
                         {move || tt(context, "Services.subtitle")}
                     </p>
                 </div>
-                <div class="flex flex-wrap gap-1">
+                <div class="af-actions">
                     <Show when=move || context.is_admin()>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || {
                                 checking_updates.get()
                                     || !context.can_write_area(PeerArea::Marketplace)
@@ -285,7 +285,7 @@ pub fn ServicesTab() -> impl IntoView {
                     </Show>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             inventory.loading.get() || !context.can_read_area(PeerArea::Services)
                         }
@@ -831,7 +831,7 @@ fn ServiceCard(
         }
     };
     view! {
-        <article class="af-tile af-service-tile space-y-4">
+        <article class="af-tile af-service-tile flex flex-col gap-4">
             <div class="flex gap-3 justify-between items-start">
                 <div class="flex items-start gap-3 min-w-0">
                     {move || {
@@ -1047,7 +1047,7 @@ fn ServiceCard(
                                             {context.is_admin().then(|| view! {
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-2 py-1 text-xs shrink-0"
+                                                    class="af-btn shrink-0"
                                                     disabled=move || !context.can_read_area(PeerArea::Services)
                                                     title=move || {
                                                         context
@@ -1075,7 +1075,7 @@ fn ServiceCard(
                     }}
                 </ul>
             </Show>
-            <div class="af-actions">
+            <div class="af-actions mt-auto">
                 {move || {
                     launch
                         .get()
@@ -1083,7 +1083,7 @@ fn ServiceCard(
                             let destination = url.clone();
                             view! {
                                 <a
-                                    class="inline-flex af-btn px-3 py-2 items-center text-xs max-w-full break-all"
+                                    class="inline-flex af-btn items-center max-w-full break-all"
                                     data-tone="accent"
                                     href=url
                                     on:click=move |event| info.with_untracked(|service| {
@@ -1100,7 +1100,7 @@ fn ServiceCard(
                 <Show when=move || context.is_admin() && launch.with(Option::is_none)>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 text-xs"
+                        class="af-btn"
                         disabled=move || !context.can_read_area(PeerArea::Services)
                         title=move || {
                             context
@@ -1115,7 +1115,8 @@ fn ServiceCard(
                 <Show when=move || context.is_admin() && info.with(has_available_update)>
                     <button
                         type="button"
-                        class="af-btn-primary px-3 py-2 text-xs"
+                        class="af-btn"
+                        data-tone="accent"
                         disabled=move || {
                             !context.can_write_area(PeerArea::Marketplace)
                                 || !busy.get().is_empty()
@@ -1360,7 +1361,7 @@ fn ServiceCredentials(info: Signal<Value>) -> impl IntoView {
             <div class="space-y-2">
                 <button
                     type="button"
-                    class="af-btn text-xs py-1 -ml-px"
+                    class="af-btn -ml-px"
                     aria-pressed=move || reveal.get().to_string()
                     on:click=move |_| {
                         if context.is_admin() {
@@ -1395,7 +1396,7 @@ fn ServiceCredentials(info: Signal<Value>) -> impl IntoView {
                                     </code>
                                     <button
                                         type="button"
-                                        class="af-btn text-xs px-2 py-1"
+                                        class="af-btn"
                                         on:click=move |_| {
                                             if !context.is_admin() {
                                                 return;

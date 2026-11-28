@@ -555,24 +555,26 @@ pub fn AiChatTab() -> impl IntoView {
         });
     });
     view! {
-        <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div class="flex flex-wrap justify-between gap-3 items-center">
+        <section class="af-page">
+            <header class="af-page-intro">
                 <div>
-                    <h2 class="text-xl font-semibold">{move || tt(context, "Tabs.aiHeading")}</h2>
-                    <p class="text-sm text-slate-400">
+                    <h2 class="af-page-title">{move || tt(context, "Tabs.aiHeading")}</h2>
+                    <p class="af-page-lede">
                         {move || tt(
                             context,
                             "Diagnostics, service health and human-approved remediation.",
                         )}
                     </p>
                 </div>
-                <button
-                    class="af-btn px-3 py-2"
-                    on:click=move |_| context.select_tab(TabId::Settings)
-                >
-                    {move || tt(context, "AI Settings")}
-                </button>
-            </div>
+                <div class="af-actions">
+                    <button
+                        class="af-btn"
+                        on:click=move |_| context.select_tab(TabId::Settings)
+                    >
+                        {move || tt(context, "AI Settings")}
+                    </button>
+                </div>
+            </header>
             {move || {
                 settings
                     .error
@@ -627,10 +629,10 @@ pub fn AiChatTab() -> impl IntoView {
                     })
                     .collect_view()}
             </div>
-            <label class="block text-sm space-y-2">
-                {move || tt(context, "Inference model ID")}
+            <label class="block text-xs text-slate-400 space-y-1.5">
+                <span class="block">{move || tt(context, "Inference model ID")}</span>
                 <input
-                    class="af-input p-3 w-full"
+                    class="af-input w-full"
                     list="flowai-models"
                     prop:value=move || model.get()
                     on:input=move |e| model.set(event_target_value(&e))
@@ -651,7 +653,7 @@ pub fn AiChatTab() -> impl IntoView {
                 <aside class="space-y-3 min-w-0">
                     <div class="af-actions">
                     <button
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         data-tone="accent"
                         disabled=move || busy.get()
                         on:click=move |_| {
@@ -686,10 +688,12 @@ pub fn AiChatTab() -> impl IntoView {
                                     let selected = id.clone();
                                     let title = text(&thread, "title");
                                     let menu_name = title.clone();
+                                    let full_title = title.clone();
                                     view! {
                                         <div class="flex items-center gap-1 min-w-0">
                                             <button
-                                                class="af-option px-3 py-2 text-left text-sm min-w-0 flex-1 truncate"
+                                                class="af-option px-3 py-2.5 text-left text-sm min-w-0 flex-1 truncate"
+                                                title=full_title
                                                 aria-current=move || {
                                                     if active.get() == selected { "true" } else { "false" }
                                                 }
@@ -749,7 +753,7 @@ pub fn AiChatTab() -> impl IntoView {
                             .map(|(label, prompt)| {
                                 view! {
                                     <button
-                                        class="af-btn px-3 py-2 text-xs"
+                                        class="af-btn"
                                         disabled=move || {
                                             busy.get()
                                                 || !context.can_write_area(
@@ -824,7 +828,7 @@ pub fn AiChatTab() -> impl IntoView {
                                                                 )}
                                                             </p>
                                                             <details class="text-slate-300">
-                                                                <summary class="cursor-pointer text-sm">
+                                                                <summary class="af-disclosure">
                                                                     {move || tt(context, "Inspect proposal")}
                                                                 </summary>
                                                                 <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all">
@@ -836,7 +840,7 @@ pub fn AiChatTab() -> impl IntoView {
                                                             </details>
                                                             <div class="af-actions">
                                                                 <button
-                                                                    class="af-btn px-3 py-2"
+                                                                    class="af-btn"
                                                                     data-tone="accent"
                                                                     on:click=move |_| context.select_tab(TabId::Inbox)
                                                                 >
@@ -881,7 +885,7 @@ pub fn AiChatTab() -> impl IntoView {
                         <label>
                             {move || tt(context, "Context ")}
                             <select
-                                class="af-input px-2 py-1"
+                                class="af-input"
                                 prop:value=move || context_mode.get()
                                 on:change=move |e| context_mode.set(event_target_value(&e))
                             >
@@ -906,7 +910,7 @@ pub fn AiChatTab() -> impl IntoView {
                         }
                     >
                         <textarea
-                            class="af-input p-3 min-w-0 flex-1"
+                            class="af-input min-w-0 flex-1"
                             rows="4"
                             aria-label=move || tt(context, "Message FlowAI")
                             placeholder=move || tt(context, "Ask FlowAI…")
@@ -921,7 +925,7 @@ pub fn AiChatTab() -> impl IntoView {
                         ></textarea>
                         <button
                             type="submit"
-                            class="af-btn-primary px-5 py-3"
+                            class="af-btn-primary"
                             disabled=move || {
                                 busy.get()
                                     || input.get().trim().is_empty()

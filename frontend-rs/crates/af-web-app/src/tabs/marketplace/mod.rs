@@ -1,6 +1,6 @@
 use super::contracts::{grid_resource, use_api_typed_when, Records, SharedRecord};
 use crate::state::{app, json_rows, use_api_when, ApiResource, AppContext, PeerArea};
-use crate::tabs::l10n::{tt, tt_with};
+use crate::tabs::l10n::{fmt_label, tt, tt_with};
 use crate::tabs::l10n::{
     ActionMenu, Badge, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar,
 };
@@ -231,23 +231,23 @@ pub fn MarketplaceTab() -> impl IntoView {
         }
     });
     view! {
-        <section class="py-5 space-y-6 min-w-0 max-w-full">
-            <header class="af-canvas-section flex flex-wrap items-start justify-between gap-4 pb-5">
-                <div>
-                    <p class="text-xs uppercase tracking-[.2em] text-indigo-300 mb-2">
+        <section class="af-page">
+            <header class="af-page-intro">
+                <div class="min-w-0">
+                    <p class="af-page-eyebrow">
                         {move || tt(context, "Marketplace.discover")}
                     </p>
-                    <h2 class="text-2xl font-semibold">
+                    <h2 class="af-page-title">
                         {move || tt(context, "AetherMarketplace")}
                     </h2>
-                    <p class="text-sm text-slate-400 mt-3">
+                    <p class="af-page-lede">
                         {move || tt(context, "Tabs.marketplaceSubtitle")}
                     </p>
                 </div>
-                <div class="flex flex-wrap gap-1">
+                <div class="af-actions">
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || {
                             catalog.loading.get()
                                 || (!can_read_marketplace.get() && !can_read_services.get())
@@ -276,7 +276,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                     <Show when=move || context.is_admin()>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn"
                             disabled=move || {
                                 ops.checking.with(|set| set.contains(""))
                                     || !context.can_write_area(crate::state::PeerArea::Marketplace)
@@ -345,8 +345,8 @@ pub fn MarketplaceTab() -> impl IntoView {
                 })
             />
             <TabPanel id_prefix="marketplace" id=Signal::derive(move || category.get())>
-                <div class="space-y-6">
-                    <p class="text-xs text-slate-500">
+                <div class="space-y-4">
+                    <p class="text-xs text-slate-400 tabular-nums">
                         {move || {
                             tt_with(
                                 context,
@@ -356,11 +356,14 @@ pub fn MarketplaceTab() -> impl IntoView {
                         }}
                     </p>
                     <Show when=move || catalog.error.get().is_some()>
-                        <div role="alert" class="af-notice af-notice-danger">
-                            {move || catalog.error.get().map(|e| tt(context, &e.message))}
+                        <div
+                            role="alert"
+                            class="af-notice af-notice-danger text-sm flex flex-wrap items-center gap-x-3 gap-y-1"
+                        >
+                            <span>{move || catalog.error.get().map(|e| tt(context, &e.message))}</span>
                             <button
                                 type="button"
-                                class="ml-3 underline min-h-9 py-1.5 px-2 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                                class="af-btn"
                                 on:click=move |_| catalog.refresh()
                             >
                                 {move || tt(context, "Retry")}
@@ -368,11 +371,15 @@ pub fn MarketplaceTab() -> impl IntoView {
                         </div>
                     </Show>
                     <Show when=move || catalog.loading.get() && rows.with(Vec::is_empty)>
-                        <p role="status" class="text-slate-400">
+                        <p role="status" class="text-sm text-slate-400">
                             {move || tt(context, "Loading application catalog…")}
                         </p>
                     </Show>
-                    <div class="af-hairline-grid grid sm:grid-cols-2 xl:grid-cols-3 border-t border-[var(--af-border-hairline)]">
+                    // An empty catalog draws no rules: the empty state below stands alone.
+                    <div
+                        class="af-hairline-grid sm:grid-cols-2 xl:grid-cols-3 border-t border-[var(--af-border-hairline)]"
+                        class=("hidden", move || filtered.with(Vec::is_empty))
+                    >
                         <For
                             each=move || filtered.get()
                             key=|v| field(v, &["id"])
@@ -433,6 +440,9 @@ pub fn MarketplaceTab() -> impl IntoView {
                             } else {
                                 "install"
                             };
+                            // Removing an application or its data is the one destructive
+                            // confirmation; installing and repairing are ordinary main actions.
+                            let destructive = matches!(action, "uninstall" | "purge");
                             let package_id = StoredValue::new(field(&package, &["id"]));
                             let package_snapshot = StoredValue::new(package);
                             let live_package = move || {
@@ -452,6 +462,20 @@ pub fn MarketplaceTab() -> impl IntoView {
                                         .cloned()
                                         .unwrap_or_else(|| package_snapshot.get_value())
                                 })
+                            };
+                            let confirm_blocked = move || {
+                                let id = package_id.get_value();
+                                let busy_now = ops.submitting.with(|set| set.contains(&id))
+                                    || ops.jobs.with(|jobs| jobs.get(&id).is_some_and(|job| job.active));
+                                !context.is_admin()
+                                    || !context.can_write_area(crate::state::PeerArea::Marketplace)
+                                    || busy_now
+                                    || (action == "purge" && !can_purge_retained_data(&live_package()))
+                                    || !purge_confirmed(
+                                        &id,
+                                        requires_purge_confirmation(action, purge_data.get()),
+                                        &purge_confirmation.get(),
+                                    )
                             };
                             let modal_title = Signal::derive(move || {
                                 let server_name = confirm_captured
@@ -486,7 +510,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                                                 }
                                             })
                                     }}
-                                    <p class="text-slate-300 mb-5">
+                                    <p class="text-sm text-slate-300 mb-5">
                                         {move || {
                                             if action == "uninstall" && purge_data.get() {
                                                 tt(context, "Remove the application and permanently delete its data, configuration, secrets, and allocated port. This cannot be undone.")
@@ -496,10 +520,9 @@ pub fn MarketplaceTab() -> impl IntoView {
                                         }}
                                     </p>
                                     <Show when=move || action == "uninstall">
-                                        <label class="flex gap-3 items-start text-sm text-rose-200 mb-4">
+                                        <label class="flex gap-2 items-start text-sm mb-5">
                                             <input
                                                 type="checkbox"
-                                                class="obs-checkbox"
                                                 prop:checked=move || purge_data.get()
                                                 on:change=move |event| {
                                                     purge_data.set(event_target_checked(&event));
@@ -507,21 +530,18 @@ pub fn MarketplaceTab() -> impl IntoView {
                                                 }
                                             />
                                             <span>
-                                                {move || tt(
-                                                    context,
-                                                    "Permanently purge application data (?purge=true)",
-                                                )}
+                                                {move || tt(context, "Permanently purge application data (?purge=true)")}
                                             </span>
                                         </label>
                                     </Show>
                                     <Show when=move || requires_purge_confirmation(action, purge_data.get())>
-                                        <label class="block text-sm space-y-2 mb-5">
-                                            <span>
+                                        <label class="block mb-5">
+                                            <span class="block text-xs text-slate-400 mb-1.5">
                                                 {move || tt_with(context, "Type {id} to confirm permanent deletion", &[("id", &(package_id.get_value()).to_string())])}
                                             </span>
                                             <input
                                                 type="text"
-                                                class="af-input w-full px-3 py-2"
+                                                class="af-input w-full font-mono"
                                                 autocomplete="off"
                                                 spellcheck="false"
                                                 aria-label=move || tt(
@@ -535,31 +555,24 @@ pub fn MarketplaceTab() -> impl IntoView {
                                             />
                                         </label>
                                     </Show>
-                                    <div class="flex gap-3 justify-end">
+                                    <div class="af-actions af-actions-end">
                                         <button
                                             type="button"
-                                            class="af-btn px-4 py-2"
+                                            class="af-btn"
                                             on:click=move |_| confirm.set(false)
                                         >
                                             {move || tt(context, "Cancel")}
                                         </button>
+                                        // The danger fill has no disabled style of its own, so it
+                                        // is only applied once the confirmation can be sent.
                                         <button
                                             type="button"
-                                            class="af-btn-primary px-4 py-2"
-                                            disabled=move || {
-                                                let id = package_id.get_value();
-                                                let busy_now = ops.submitting.with(|set| set.contains(&id))
-                                                    || ops.jobs.with(|jobs| jobs.get(&id).is_some_and(|job| job.active));
-                                                !context.is_admin()
-                                                    || !context.can_write_area(crate::state::PeerArea::Marketplace)
-                                                    || busy_now
-                                                    || (action == "purge" && !can_purge_retained_data(&live_package()))
-                                                    || !purge_confirmed(
-                                                        &id,
-                                                        requires_purge_confirmation(action, purge_data.get()),
-                                                        &purge_confirmation.get(),
-                                                    )
+                                            class=if destructive { "af-btn mr-3" } else { "af-btn-primary" }
+                                            data-tone=destructive.then_some("danger")
+                                            data-confirm=move || {
+                                                (destructive && !confirm_blocked()).then_some("true")
                                             }
+                                            disabled=confirm_blocked
                                             on:click=move |_| {
                                                 let valid = confirm_captured
                                                     .get_untracked()

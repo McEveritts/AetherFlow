@@ -66,7 +66,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                 </p>
             </Show>
             <form
-                class="flex flex-wrap gap-x-2 gap-y-3 items-end"
+                class="flex flex-wrap gap-x-5 gap-y-3 items-end"
                 on:submit=move |event| {
                     event.prevent_default();
                     if busy.get_untracked() || !context.can_write_area(PeerArea::Settings) {
@@ -110,7 +110,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                 <DraftInput draft field="path" label="Media directory" required=true />
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn af-flush-start"
                     disabled=move || !can_read_files.get()
                     title=move || {
                         context
@@ -130,7 +130,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                 </button>
                 <button
                     type="submit"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     disabled=move || {
                         busy.get()
                             || status.data.with(|v| v["scanning"] == true)
@@ -157,10 +157,10 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             <Modal open=picker title="Browse Directories">
                 <Show when=move || picker.get() && can_read_files.get()>
                     <p class="af-code font-mono text-sm break-all px-3 py-2">{move || current_path.get()}</p>
-                    <button type="button" class="af-btn px-3 py-2 -ml-3" disabled=move || current_path.get() == "/"
+                    <button type="button" class="af-btn af-flush-start" disabled=move || current_path.get() == "/"
                         on:click=move |_| current_path.update(|p| *p = crate::tabs::fileshare::parent_path(p))>{move || tt(context, "Up")}</button>
                     <crate::tabs::fileshare::DirectoryPicker current_path />
-                    <button type="button" class="af-btn-primary px-3 py-2" on:click=move |_| {
+                    <button type="button" class="af-btn-primary" on:click=move |_| {
                         edit(draft, "path", json!(current_path.get_untracked()));
                         picker.set(false);
                     }>{move || tt(context, "Use this directory")}</button>
@@ -183,11 +183,11 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             <DataGrid
                 label="Enriched media metadata"
                 columns=vec![
-                    GridColumn::new("filename", "File"),
+                    GridColumn::new("filename", "File").wide(),
                     GridColumn::new("title", "Title"),
-                    GridColumn::new("year", "Year"),
-                    GridColumn::new("language", "Language"),
-                    GridColumn::new("quality", "Quality"),
+                    GridColumn::new("year", "Year").narrow(),
+                    GridColumn::new("language", "Language").narrow(),
+                    GridColumn::new("quality", "Quality").narrow(),
                     GridColumn::new("enriched_at", "Enriched"),
                 ]
                 rows=Signal::derive(move || json_rows(&results.data.get()))

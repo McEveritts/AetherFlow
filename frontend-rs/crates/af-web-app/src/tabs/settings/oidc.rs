@@ -121,10 +121,10 @@ pub(super) fn OidcSettings() -> impl IntoView {
                     required=true
                     disabled=Signal::derive(move || context.is_remote())
                 />
-                <label class="block text-sm space-y-2">
-                    <span>{move || tt(context, "Redirect URIs (one per line)")}</span>
+                <label class="block text-xs text-slate-400 space-y-1.5">
+                    <span class="block">{move || tt(context, "Redirect URIs (one per line)")}</span>
                     <textarea
-                        class="af-input px-3 py-2 w-full"
+                        class="af-input w-full"
                         rows="3"
                         required
                         disabled=move || context.is_remote()
@@ -144,7 +144,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
                 />
                 <button
                     type="submit"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary"
                     disabled=move || busy.get() || context.is_remote()
                     title=move || {
                         if context.is_remote() {
@@ -163,7 +163,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
                 columns=vec![
                     GridColumn::new("id", "Client ID"),
                     GridColumn::new("name", "Name"),
-                    GridColumn::new("redirect_uris", "Redirect URIs"),
+                    GridColumn::new("redirect_uris", "Redirect URIs").wide(),
                     GridColumn::new("created_at", "Created"),
                 ]
                 rows=Signal::derive(move || {
@@ -208,7 +208,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
             </dl>
             <button
                 type="button"
-                class="af-btn px-3 py-2 mt-4 -ml-3"
+                class="af-btn af-flush-start mt-4"
                 data-tone="accent"
                 on:click=move |_| {
                     let content = secret.get_untracked().to_string();

@@ -72,7 +72,7 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                     </p>
                 </Show>
                 <button
-                    class="af-btn px-3 py-2"
+                    class="af-btn af-flush-start"
                     disabled=move || !can_read_files.get()
                     title=move || {
                         context
@@ -103,7 +103,7 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                             }
                             .into_iter()
                             .map(|row| view! {
-                                <tr class="border-t border-[var(--af-rule-soft)]">
+                                <tr class="border-b border-[var(--af-rule-soft)]">
                                     <td class="py-3 pr-4 whitespace-nowrap">{row.timestamp}</td>
                                     <td class="py-3 pr-4 break-all">{row.username}</td>
                                     <td class="py-3 pr-4 break-all">{row.trigger}</td>

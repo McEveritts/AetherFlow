@@ -106,7 +106,7 @@ pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
                 {move || resource.error.get().map(|error| tt(context, &error.message))}
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     on:click=move |_| resource.refresh()
                 >
                     {move || tt(context, "Common.retry")}
@@ -127,10 +127,12 @@ pub fn DraftInput(
 ) -> impl IntoView {
     let context = app();
     view! {
-        <label class="block text-sm space-y-2 min-w-0">
-            <span class="text-slate-300">{move || tt(context, &label.get())}</span>
+        <label class="block min-w-0">
+            <span class="block text-xs text-slate-400 mb-1.5">
+                {move || tt(context, &label.get())}
+            </span>
             <input
-                class="af-input px-3 py-2 w-full min-w-0"
+                class="af-input w-full min-w-0"
                 type=kind
                 placeholder=move || tt(context, &placeholder.get())
                 required=required
@@ -152,10 +154,12 @@ pub fn DraftSelect(
 ) -> impl IntoView {
     let context = app();
     view! {
-        <label class="block text-sm space-y-2 min-w-0">
-            <span>{move || tt(context, &label.get())}</span>
+        <label class="block min-w-0">
+            <span class="block text-xs text-slate-400 mb-1.5">
+                {move || tt(context, &label.get())}
+            </span>
             <select
-                class="af-input px-3 py-2 w-full"
+                class="af-input w-full min-w-0"
                 disabled=move || disabled.get()
                 prop:value=move || text(&draft_value(draft), field)
                 on:change=move |event| edit(draft, field, json!(event_target_value(&event)))
@@ -192,7 +196,6 @@ pub fn DraftCheck(
         <label class="flex items-center gap-3 text-sm py-2">
             <input
                 type="checkbox"
-                class="obs-checkbox"
                 disabled=move || disabled.get()
                 prop:checked=move || draft_value(draft)[field].as_bool().unwrap_or(false)
                 on:change=move |event| edit(draft, field, json!(event_target_checked(&event)))
@@ -214,62 +217,74 @@ pub fn DraftButtons(
     /// never shows a column of filled buttons.
     #[prop(optional)]
     quiet: bool,
+    /// A dialog's action row hangs from the far edge and ends with its save.
+    #[prop(optional)]
+    dialog: bool,
 ) -> impl IntoView {
     let context = app();
-    view! {
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-5">
-            <button
-                type="button"
-                class=if quiet { "af-btn px-3 py-2 -ml-3" } else { "af-btn-primary px-4 py-2" }
-                data-tone=quiet.then_some("accent")
-                disabled=move || busy.get() || disabled.get() || !draft.with(FormDraft::is_dirty)
-                title=move || title.get()
-                on:click=move |_| on_save.run(())
-            >
-                {move || {
-                    if busy.get() {
-                        let label = saving_label.get();
-                        if label.is_empty() {
-                            tt(context, "Common.saving")
-                        } else {
-                            tt(context, &label)
-                        }
+    let save = view! {
+        <button
+            type="button"
+            class=if quiet { "af-btn" } else { "af-btn-primary" }
+            data-tone=quiet.then_some("accent")
+            disabled=move || busy.get() || disabled.get() || !draft.with(FormDraft::is_dirty)
+            title=move || title.get()
+            on:click=move |_| on_save.run(())
+        >
+            {move || {
+                if busy.get() {
+                    let label = saving_label.get();
+                    if label.is_empty() {
+                        tt(context, "Common.saving")
                     } else {
-                        let label = label.get();
-                        if label.is_empty() {
-                            tt(context, "Common.saveChanges")
-                        } else {
-                            tt(context, &label)
-                        }
+                        tt(context, &label)
                     }
-                }}
-            </button>
-            <button
-                type="button"
-                class="af-btn px-3 py-2"
-                disabled=move || busy.get() || !draft.with(FormDraft::is_dirty)
-                on:click=move |_| draft.update(FormDraft::reset)
-            >
-                {move || tt(context, "Common.discardChanges")}
-            </button>
-            <span
-                role="status"
-                class=move || {
-                    if draft.with(FormDraft::is_dirty) {
-                        "text-xs text-amber-300"
+                } else {
+                    let label = label.get();
+                    if label.is_empty() {
+                        tt(context, "Common.saveChanges")
                     } else {
-                        "text-xs text-slate-500"
+                        tt(context, &label)
                     }
                 }
-            >
-                {move || {
-                    if draft.with(FormDraft::is_dirty) {
-                        tt(context, "Common.unsavedChanges")
-                    } else {
-                        tt(context, "Common.upToDate")
-                    }
-                }}
-            </span>
-        </div>
+            }}
+        </button>
+    };
+    let discard = view! {
+        <button
+            type="button"
+            class="af-btn"
+            disabled=move || busy.get() || !draft.with(FormDraft::is_dirty)
+            on:click=move |_| draft.update(FormDraft::reset)
+        >
+            {move || tt(context, "Common.discardChanges")}
+        </button>
+    };
+    let state = view! {
+        <span
+            role="status"
+            class=move || {
+                match (draft.with(FormDraft::is_dirty), dialog) {
+                    (true, false) => "text-xs text-amber-300 ms-2",
+                    (false, false) => "text-xs text-slate-500 ms-2",
+                    (true, true) => "text-xs text-amber-300 me-2",
+                    (false, true) => "text-xs text-slate-500 me-2",
+                }
+            }
+        >
+            {move || {
+                if draft.with(FormDraft::is_dirty) {
+                    tt(context, "Common.unsavedChanges")
+                } else {
+                    tt(context, "Common.upToDate")
+                }
+            }}
+        </span>
+    };
+    if dialog {
+        view! { <div class="af-actions af-actions-end mt-5">{state} {discard} {save}</div> }
+            .into_any()
+    } else {
+        view! { <div class="af-actions mt-5">{save} {discard} {state}</div> }.into_any()
     }
 }

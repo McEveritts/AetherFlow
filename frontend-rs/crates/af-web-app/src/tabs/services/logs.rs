@@ -365,14 +365,14 @@ pub(crate) fn ServiceLogsModal(
                     </p>
                 </Show>
                 <div
-                    class="flex flex-wrap gap-3 items-center"
+                    class="flex flex-wrap gap-x-5 gap-y-2 items-center"
                     role="group"
                     aria-label=move || tt(context, "Log controls")
                 >
                     <label class="text-xs text-slate-400">
                         {move || tt(context, "Unit ")}
                         <select
-                            class="af-input px-3 py-2 max-w-full"
+                            class="af-input max-w-full"
                             aria-label=move || tt(context, "Journal unit")
                             prop:value=move || unit.get()
                             on:change=move |ev| unit.set(event_target_value(&ev))
@@ -391,7 +391,7 @@ pub(crate) fn ServiceLogsModal(
                     <label class="text-xs text-slate-400">
                         {move || tt(context, "Lines ")}
                         <select
-                            class="af-input px-3 py-2"
+                            class="af-input"
                             aria-label=move || tt(context, "Log line count")
                             prop:value=move || lines.get()
                             on:change=move |ev| lines.set(event_target_value(&ev))
@@ -402,123 +402,125 @@ pub(crate) fn ServiceLogsModal(
                                 .collect_view()}
                         </select>
                     </label>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
-                        aria-pressed=move || following.get().to_string()
-                        on:click=move |_| following.update(|v| *v = !*v)
-                    >
-                        {move || {
-                            if following.get() {
-                                tt(context, "Services.pauseAutoRefresh")
-                            } else {
-                                tt(context, "Services.resumeAutoRefresh")
-                            }
-                        }}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2"
-                        disabled=move || logs.loading.get()
-                        on:click=move |_| logs.refresh()
-                        aria-label=move || tt(context, "Refresh logs")
-                    >
-                        {move || tt(context, "Common.refresh")}
-                    </button>
-                    <Show when=move || context.is_admin()>
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn-primary px-3 py-2"
-                            disabled=move || {
-                                analyzing.get()
-                                    || visible.with(Vec::is_empty)
-                                    || !context.can_write_area(PeerArea::Settings)
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(PeerArea::Settings, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| {
-                                if !context.is_admin()
-                                    || !context.can_write_area(PeerArea::Settings)
-                                    || analyzing.get_untracked()
-                                {
-                                    return;
-                                }
-                                let captured = visible.with_untracked(|rows| {
-                                    rows.iter()
-                                        .map(|v| {
-                                            format!(
-                                                "{} [{}] {}",
-                                                field(v, &["timestamp", "time"]),
-                                                field(v, &["level"]),
-                                                field(v, &["message"])
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                });
-                                if captured.is_empty() {
-                                    return;
-                                }
-                                let active_unit = unit.get_untracked();
-                                let prompt = build_ai_debug_prompt(&active_unit, &captured);
-                                let session_epoch = context.session_epoch.get_untracked();
-                                let server_epoch = context.server_epoch.get_untracked();
-                                let services_grant =
-                                    context.area_revocation_epoch_untracked(PeerArea::Services);
-                                let settings_grant =
-                                    context.area_revocation_epoch_untracked(PeerArea::Settings);
-                                ai_ticket.update(|n| *n = n.wrapping_add(1));
-                                let ticket = ai_ticket.get_untracked();
-                                analyzing.set(true);
-                                ai_analysis.set(None);
-                                let mut analyzing_guard =
-                                    crate::tabs::busy::BusyGuard::for_generation(
-                                        analyzing,
-                                        ai_ticket,
-                                        ticket,
-                                    );
-                                spawn_local(async move {
-                                    let body = json!({
-                                        "message": prompt,
-                                        "context_mode": "logs",
-                                    });
-                                    let result = ApiClient
-                                        .post("/api/v1/auth/ai/support", Some(&body))
-                                        .await;
-                                    if ai_ticket.try_get_untracked() != Some(ticket)
-                                        || context.session_epoch.try_get_untracked()
-                                            != Some(session_epoch)
-                                        || context.server_epoch.try_get_untracked()
-                                            != Some(server_epoch)
-                                        || context.area_revocation_epoch_untracked(PeerArea::Services)
-                                            != services_grant
-                                        || context.area_revocation_epoch_untracked(PeerArea::Settings)
-                                            != settings_grant
-                                        || !context.is_admin_untracked()
-                                        || !context.can_read_area_untracked(PeerArea::Services)
-                                        || !context.can_write_area_untracked(PeerArea::Settings)
-                                    {
-                                        return;
-                                    }
-                                    analyzing_guard.release();
-                                    match result {
-                                        Ok(data) => ai_analysis.set(Some(data)),
-                                        Err(e) => context.toast(tt(context, &e.message), true),
-                                    }
-                                });
-                            }
+                            class="af-btn"
+                            aria-pressed=move || following.get().to_string()
+                            on:click=move |_| following.update(|v| *v = !*v)
                         >
                             {move || {
-                                if analyzing.get() {
-                                    tt(context, "Analyzing logs…")
+                                if following.get() {
+                                    tt(context, "Services.pauseAutoRefresh")
                                 } else {
-                                    tt(context, "AI Auto-Debug")
+                                    tt(context, "Services.resumeAutoRefresh")
                                 }
                             }}
                         </button>
-                    </Show>
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || logs.loading.get()
+                            on:click=move |_| logs.refresh()
+                            aria-label=move || tt(context, "Refresh logs")
+                        >
+                            {move || tt(context, "Common.refresh")}
+                        </button>
+                        <Show when=move || context.is_admin()>
+                            <button
+                                type="button"
+                                class="af-btn-primary"
+                                disabled=move || {
+                                    analyzing.get()
+                                        || visible.with(Vec::is_empty)
+                                        || !context.can_write_area(PeerArea::Settings)
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(PeerArea::Settings, true)
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| {
+                                    if !context.is_admin()
+                                        || !context.can_write_area(PeerArea::Settings)
+                                        || analyzing.get_untracked()
+                                    {
+                                        return;
+                                    }
+                                    let captured = visible.with_untracked(|rows| {
+                                        rows.iter()
+                                            .map(|v| {
+                                                format!(
+                                                    "{} [{}] {}",
+                                                    field(v, &["timestamp", "time"]),
+                                                    field(v, &["level"]),
+                                                    field(v, &["message"])
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                    });
+                                    if captured.is_empty() {
+                                        return;
+                                    }
+                                    let active_unit = unit.get_untracked();
+                                    let prompt = build_ai_debug_prompt(&active_unit, &captured);
+                                    let session_epoch = context.session_epoch.get_untracked();
+                                    let server_epoch = context.server_epoch.get_untracked();
+                                    let services_grant =
+                                        context.area_revocation_epoch_untracked(PeerArea::Services);
+                                    let settings_grant =
+                                        context.area_revocation_epoch_untracked(PeerArea::Settings);
+                                    ai_ticket.update(|n| *n = n.wrapping_add(1));
+                                    let ticket = ai_ticket.get_untracked();
+                                    analyzing.set(true);
+                                    ai_analysis.set(None);
+                                    let mut analyzing_guard =
+                                        crate::tabs::busy::BusyGuard::for_generation(
+                                            analyzing,
+                                            ai_ticket,
+                                            ticket,
+                                        );
+                                    spawn_local(async move {
+                                        let body = json!({
+                                            "message": prompt,
+                                            "context_mode": "logs",
+                                        });
+                                        let result = ApiClient
+                                            .post("/api/v1/auth/ai/support", Some(&body))
+                                            .await;
+                                        if ai_ticket.try_get_untracked() != Some(ticket)
+                                            || context.session_epoch.try_get_untracked()
+                                                != Some(session_epoch)
+                                            || context.server_epoch.try_get_untracked()
+                                                != Some(server_epoch)
+                                            || context.area_revocation_epoch_untracked(PeerArea::Services)
+                                                != services_grant
+                                            || context.area_revocation_epoch_untracked(PeerArea::Settings)
+                                                != settings_grant
+                                            || !context.is_admin_untracked()
+                                            || !context.can_read_area_untracked(PeerArea::Services)
+                                            || !context.can_write_area_untracked(PeerArea::Settings)
+                                        {
+                                            return;
+                                        }
+                                        analyzing_guard.release();
+                                        match result {
+                                            Ok(data) => ai_analysis.set(Some(data)),
+                                            Err(e) => context.toast(tt(context, &e.message), true),
+                                        }
+                                    });
+                                }
+                            >
+                                {move || {
+                                    if analyzing.get() {
+                                        tt(context, "Analyzing logs…")
+                                    } else {
+                                        tt(context, "AI Auto-Debug")
+                                    }
+                                }}
+                            </button>
+                        </Show>
+                    </div>
                 </div>
                 <Show when=move || ai_analysis.with(Option::is_some)>
                     {move || {
@@ -566,7 +568,7 @@ pub(crate) fn ServiceLogsModal(
                                         <div class="af-actions">
                                             <button
                                                 type="button"
-                                                class="af-btn px-3 py-2 text-xs"
+                                                class="af-btn"
                                                 data-tone="accent"
                                                 on:click=move |_| remediation_open.set(true)
                                             >
@@ -596,7 +598,15 @@ pub(crate) fn ServiceLogsModal(
                                     aria-pressed=move || (severity.get() == level).to_string()
                                     on:click=move |_| severity.set(level.into())
                                 >
-                                    {move || tt(context, level)}
+                                    {move || tt(
+                                        context,
+                                        match level {
+                                            "ALL" => "All",
+                                            "ERROR" => "Error",
+                                            "WARN" => "Warning",
+                                            _ => "Info",
+                                        },
+                                    )}
                                 </button>
                             }
                         })
@@ -650,10 +660,10 @@ pub(crate) fn ServiceLogsModal(
                         </p>
                     </Show>
                 </div>
-                <div class="flex gap-3 justify-end">
+                <div class="af-actions af-actions-end">
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || visible.with(Vec::is_empty)
                         on:click=move |_| {
                             if !context.is_admin() {
@@ -672,7 +682,7 @@ pub(crate) fn ServiceLogsModal(
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn"
                         disabled=move || visible.with(Vec::is_empty)
                         on:click=move |_| {
                             if context.is_admin() {
@@ -716,7 +726,7 @@ pub(crate) fn ServiceLogsModal(
                         <div class="flex justify-end">
                             <button
                                 type="button"
-                                class="af-btn-primary px-4 py-2"
+                                class="af-btn-primary"
                                 on:click=move |_| {
                                     remediation_open.set(false);
                                     context.toast(

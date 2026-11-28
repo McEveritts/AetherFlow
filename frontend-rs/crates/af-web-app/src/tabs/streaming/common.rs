@@ -104,6 +104,72 @@ pub(super) fn display(context: crate::state::AppContext, value: &str) -> String 
     )
 }
 
+/// Fills a ` · `-separated catalog template and leaves out every part whose
+/// value is unknown, so a line never reads `a · · b` or ends in a separator.
+/// An empty result means nothing is known; the caller then shows nothing.
+pub(super) fn join_known(template: &str, params: &[(&str, &str)]) -> String {
+    template
+        .split(" · ")
+        .filter_map(|part| {
+            let mut filled = String::with_capacity(part.len());
+            let mut rest = part;
+            while let Some(start) = rest.find('{') {
+                filled.push_str(&rest[..start]);
+                let Some(end) = rest[start..].find('}') else {
+                    break;
+                };
+                let name = &rest[start + 1..start + end];
+                match params.iter().find(|(key, _)| *key == name) {
+                    Some((_, value)) if value.trim().is_empty() => return None,
+                    Some((_, value)) => filled.push_str(value.trim()),
+                    None => filled.push_str(&rest[start..=start + end]),
+                }
+                rest = &rest[start + end + 1..];
+            }
+            filled.push_str(rest);
+            Some(filled)
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// A bit rate for people: `48.2 Mbps`, or `320 kbps` below one megabit.
+pub(super) fn bitrate(bits_per_second: f64) -> String {
+    if !bits_per_second.is_finite() || bits_per_second < 0.0 {
+        return String::new();
+    }
+    if bits_per_second >= 1_000_000.0 {
+        format!("{:.1} Mbps", bits_per_second / 1_000_000.0)
+    } else {
+        format!("{:.0} kbps", bits_per_second / 1_000.0)
+    }
+}
+
+/// A play method in the catalog's wording, the same as the filters and the
+/// breakdown legend use; any other provider value is shown as words.
+pub(super) fn play_method_label(context: crate::state::AppContext, raw: &str) -> String {
+    let key = match raw.trim() {
+        "DirectPlay" => "Direct Play",
+        "DirectStream" => "Direct Stream",
+        "Transcode" => "Transcode",
+        "" => return String::new(),
+        other => return value_label(context, other),
+    };
+    crate::tabs::l10n::tt(context, key)
+}
+
+/// A provider value as text: the catalog's wording where it has one (`Movie`,
+/// `Unknown`), otherwise the identifier as words (`observed_session`).
+pub(super) fn value_label(context: crate::state::AppContext, raw: &str) -> String {
+    let raw = raw.trim();
+    let translated = crate::tabs::l10n::tt(context, raw);
+    if translated == raw {
+        crate::tabs::l10n::fmt_label(raw)
+    } else {
+        translated
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +202,47 @@ mod tests {
             assert_eq!(display(context, "  "), "Non enregistré");
             assert_eq!(display(context, "server-identity"), "server-identity");
         });
+    }
+
+    #[test]
+    fn known_parts_are_joined_and_unknown_parts_leave_no_separator() {
+        let template = "As of {as_of} · expires {expires} · {scope} · {zone}";
+        assert_eq!(
+            join_known(
+                template,
+                &[
+                    ("as_of", "Nov 28"),
+                    ("expires", ""),
+                    ("scope", "  "),
+                    ("zone", "UTC")
+                ],
+            ),
+            "As of Nov 28 · UTC"
+        );
+        assert_eq!(
+            join_known(
+                template,
+                &[("as_of", ""), ("expires", ""), ("scope", ""), ("zone", "")],
+            ),
+            ""
+        );
+        // A value is inserted as written, even when it looks like a placeholder.
+        assert_eq!(
+            join_known(
+                "{a} / {b} · {c} Mbps",
+                &[("a", "{b}"), ("b", "2"), ("c", "")]
+            ),
+            "{b} / 2"
+        );
+        assert_eq!(join_known("{a} · {other}", &[("a", "1")]), "1 · {other}");
+    }
+
+    #[test]
+    fn bit_rates_read_in_megabits_with_one_decimal() {
+        assert_eq!(bitrate(48_200_000.0), "48.2 Mbps");
+        assert_eq!(bitrate(2_400_000.0), "2.4 Mbps");
+        assert_eq!(bitrate(320_000.0), "320 kbps");
+        assert_eq!(bitrate(f64::NAN), "");
+        assert_eq!(bitrate(-1.0), "");
     }
 }

@@ -10,16 +10,16 @@ test('navigates between overview, services, marketplace, and settings', async ({
 
   const sidebar = page.locator('#desktop-sidebar-navigation');
   await sidebar.hover();
-  const expandLogo = sidebar.getByRole('button', { name: 'Expand Sidebar' });
+  const expandLogo = sidebar.getByRole('button', { name: 'Expand sidebar' });
   await expect(expandLogo).toHaveAttribute('aria-expanded', 'false');
 
   await page.getByRole('button', { name: 'Services' }).click();
   await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
-  await expect(page.getByText('Core Platform')).toBeVisible();
+  await expect(page.getByText('Core platform')).toBeVisible();
   await expect(expandLogo).toHaveAttribute('aria-expanded', 'false');
 
   await expandLogo.click();
-  const collapseLogo = sidebar.getByRole('button', { name: 'Collapse Sidebar' });
+  const collapseLogo = sidebar.getByRole('button', { name: 'Collapse sidebar' });
   await expect(collapseLogo).toHaveAttribute('aria-expanded', 'true');
 
   await page.getByRole('button', { name: 'Marketplace' }).click();
@@ -30,5 +30,5 @@ test('navigates between overview, services, marketplace, and settings', async ({
   await expect(expandLogo).toHaveAttribute('aria-expanded', 'false');
 
   await page.getByRole('button', { name: 'Settings' }).click();
-  await expect(page.getByText('System Updates')).toBeVisible();
+  await expect(page.getByText('System updates')).toBeVisible();
 });

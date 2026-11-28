@@ -170,9 +170,9 @@ pub(super) fn ProviderSettings(
                 {move || tt(context, "Settings.flowAIEngine")}
             </h2>
             <div class="grid sm:grid-cols-2 gap-5">
-                <label class="block text-sm space-y-2">
-                    <span>{move || tt(context, "Settings.defaultModel")}</span>
-                    <input class="af-input w-full px-3 py-2" list="settings-model-presets"
+                <label class="block text-xs text-slate-400 space-y-1.5">
+                    <span class="block">{move || tt(context, "Settings.defaultModel")}</span>
+                    <input class="af-input w-full" list="settings-model-presets"
                         prop:value=move || text(&draft_value(draft), "aiModel")
                         on:input=move |e| edit(draft, "aiModel", json!(event_target_value(&e))) />
                 </label>
@@ -226,8 +226,8 @@ pub(super) fn ProviderSettings(
                         });
                         view! {
                             <div class="block text-sm space-y-2">
-                                <label class="block space-y-2">
-                                    <span>
+                                <label class="block space-y-1.5">
+                                    <span class="block">
                                         {move || {
                                             if field == "geminiApiKey" {
                                                 tt(context, "Settings.apiKeyTitle")
@@ -239,7 +239,7 @@ pub(super) fn ProviderSettings(
                                     <input
                                         type=move || if visible.get() { "text" } else { "password" }
                                         autocomplete="new-password"
-                                        class="af-input w-full px-3 py-2"
+                                        class="af-input w-full"
                                         placeholder=move || {
                                             if field == "geminiApiKey" {
                                                 tt(context, "Settings.apiKeyPlaceholder")
@@ -266,7 +266,7 @@ pub(super) fn ProviderSettings(
                                     <button
                                         type="button"
                                         aria-pressed=move || visible.get().to_string()
-                                        class="af-btn px-3 py-1 text-xs"
+                                        class="af-btn"
                                         on:click=move |_| visible.update(|v| *v = !*v)
                                     >
                                         {move || tt(context, "Show entered key")}
@@ -277,7 +277,7 @@ pub(super) fn ProviderSettings(
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class="af-btn px-3 py-1 text-xs"
+                                                        class="af-btn"
                                                         disabled=move || busy.get()
                                                         on:click=move |_| {
                                                             let saved = draft.with_untracked(|d| {
@@ -294,7 +294,7 @@ pub(super) fn ProviderSettings(
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class="af-btn px-3 py-1 text-xs"
+                                                        class="af-btn"
                                                         data-tone="danger"
                                                         disabled=move || busy.get()
                                                         on:click=move |_| edit(draft, field, json!(""))
@@ -332,11 +332,11 @@ pub(super) fn ProviderSettings(
                     })
                     .collect_view()}
             </div>
-            <label class="block text-sm space-y-2 mt-5">
-                <span>{move || tt(context, "Settings.defaultPrompt")}</span>
+            <label class="block text-xs text-slate-400 space-y-1.5 mt-5">
+                <span class="block">{move || tt(context, "Settings.defaultPrompt")}</span>
                 <textarea
                     rows="4"
-                    class="af-input w-full px-3 py-2"
+                    class="af-input w-full"
                     prop:value=move || text(&draft_value(draft), "systemPrompt")
                     on:input=move |event| edit(
                         draft,
@@ -352,10 +352,10 @@ pub(super) fn ProviderSettings(
                 )}
             </p>
             <div class="flex flex-wrap gap-3 items-end mt-5">
-                <label class="text-sm space-y-2">
-                    <span>{move || tt(context, "Test provider")}</span>
+                <label class="text-xs text-slate-400 space-y-1.5">
+                    <span class="block">{move || tt(context, "Test provider")}</span>
                     <select
-                        class="af-input block px-3 py-2"
+                        class="af-input block"
                         prop:value=move || test_provider.get()
                         on:change=move |e| test_provider.set(event_target_value(&e))
                     >
@@ -371,7 +371,7 @@ pub(super) fn ProviderSettings(
                 </label>
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || {
                         testing.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                     }

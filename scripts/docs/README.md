@@ -9,7 +9,7 @@ All captured data is 100% synthetic (RFC 5737 / CGNAT / ULA IPs, `*.example.com`
 - Node.js 22+ with Playwright installed (`npm ci` at repo root, or `PLAYWRIGHT_MODULE_PATH` set).
 - Playwright Chromium browser installed (`npx --workspace @aetherflow/e2e playwright install chromium`).
 - Either a built `web/dist/` directory (`./scripts/build_wasm_frontend.sh`) **or** `gh` CLI authenticated to download the prebuilt `v4.0.1` release bundle (`aetherflow-linux-amd64.tar.gz`).
-- ImageMagick (`convert`) for generating `social-crop.png` and PNG8 optimization (`oxipng` / `pngquant` are used automatically when installed).
+- For `social-crop.png` and PNG8 optimization: ImageMagick (`convert`), or the `sharp` Node module (resolved from the repo, from `e2e/`, or from `SHARP_MODULE_PATH`). `oxipng` / `pngquant` are used automatically when installed. With none of them the captures are still written, unoptimized, and only the social crop is skipped with an error.
 
 ## Full-Tab Screenshots (Dark & Light)
 

@@ -736,7 +736,7 @@ fn PeerRowCard(
             <div class="flex flex-wrap items-start justify-between gap-3">
                 <div class="space-y-1 min-w-0">
                     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <h3 class="text-base font-semibold break-all">
+                        <h3 class="text-[15px] font-semibold leading-snug break-all">
                             {move || {
                                 peer.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default())
                             }}
@@ -766,7 +766,7 @@ fn PeerRowCard(
                         }}
                     </p>
                 </div>
-                <div class="af-actions shrink-0">
+                <div class="af-actions af-actions-end shrink-0">
                     {move || {
                         let current = peer.get();
                         let current_peer = current?;
@@ -786,7 +786,7 @@ fn PeerRowCard(
                         Some(view! {
                             <button
                                 type="button"
-                                class="af-btn px-3 py-2 text-sm"
+                                class="af-btn"
                                 data-tone=(!is_active).then_some("accent")
                                 data-testid=format!("peer-manage-{}", id)
                                 data-active=is_active.to_string()
@@ -972,7 +972,7 @@ fn PeerRowCard(
                     <dt class="text-xs text-slate-400">
                         {move || tt(context, "Cluster.colRtt")}
                     </dt>
-                    <dd class="text-slate-200 font-mono">
+                    <dd class="text-slate-200 tabular-nums">
                         {move || {
                             let locale = crate::tabs::l10n::locale(context);
                             peer.with(|p| {
@@ -1232,7 +1232,7 @@ pub fn EditEndpointModal(
                         data-af-autofocus="true"
                         autocomplete="off"
                         required
-                        class="af-input px-3 py-2 w-full"
+                        class="af-input w-full"
                         placeholder=move || tt(context, "Cluster.endpointHostPlaceholder")
                         disabled=move || gate.is_busy()
                         prop:value=move || endpoint_input.get()
@@ -1251,7 +1251,7 @@ pub fn EditEndpointModal(
                         max="65535"
                         inputmode="numeric"
                         aria-describedby="cluster-edit-endpoint-port-hint"
-                        class="af-input px-3 py-2 w-full"
+                        class="af-input w-full"
                         disabled=move || gate.is_busy()
                         prop:value=move || port_input.get()
                         on:input=move |event| port_input.set(event_target_value(&event))
@@ -1264,7 +1264,7 @@ pub fn EditEndpointModal(
                 <div class="flex flex-wrap justify-end gap-3 pt-2">
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >
@@ -1272,7 +1272,7 @@ pub fn EditEndpointModal(
                     </button>
                     <button
                         type="submit"
-                        class="af-btn-primary px-4 py-2"
+                        class="af-btn-primary"
                         disabled=move || gate.is_busy()
                     >
                         {move || {
@@ -1417,7 +1417,7 @@ pub fn RevokeLinkModal(
                     <button
                         type="button"
                         data-af-autofocus="true"
-                        class="af-btn px-4 py-2"
+                        class="af-btn"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >
@@ -1425,7 +1425,7 @@ pub fn RevokeLinkModal(
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn"
                         data-tone="danger"
                         data-confirm="true"
                         disabled=move || gate.is_busy()
@@ -1477,6 +1477,7 @@ pub fn PeerDetailsDrawer(
                         .last_ok_at
                         .clone()
                         .filter(|s| !s.trim().is_empty())
+                        .map(|seen| af_web_core::format::humanize_value(&seen, &locale))
                         .unwrap_or_else(|| translate(&locale, "Not reported"));
                     let exports_summary = format_drawer_exports_summary(&locale, &peer.exports);
                     let mounts_summary =
@@ -1508,7 +1509,7 @@ pub fn PeerDetailsDrawer(
                                         </code>
                                         <button
                                             type="button"
-                                            class="af-btn px-3 py-1.5 text-xs -ml-3"
+                                            class="af-btn af-flush-start"
                                             on:click=move |_| {
                                                 copy_text_to_clipboard(context, pubkey_copy.clone());
                                             }
@@ -1539,7 +1540,7 @@ pub fn PeerDetailsDrawer(
                                     <dt class="text-xs text-slate-400">
                                         {move || tt(context, "Cluster.detailLastHealthy")}
                                     </dt>
-                                    <dd class="font-mono text-xs break-all">{last_ok}</dd>
+                                    <dd class="text-xs tabular-nums">{last_ok}</dd>
                                 </div>
                                 <div>
                                     <dt class="text-xs text-slate-400">
@@ -1566,13 +1567,13 @@ pub fn PeerDetailsDrawer(
                                     <dt class="text-xs text-slate-400">
                                         {move || tt(context, "Cluster.detailCreatedAt")}
                                     </dt>
-                                    <dd class="font-mono text-xs break-all">{peer.created_at.clone()}</dd>
+                                    <dd class="text-xs tabular-nums" title=peer.created_at.clone()>{crate::tabs::l10n::fmt_time(context, &peer.created_at)}</dd>
                                 </div>
                                 <div>
                                     <dt class="text-xs text-slate-400">
                                         {move || tt(context, "Cluster.detailUpdatedAt")}
                                     </dt>
-                                    <dd class="font-mono text-xs break-all">{peer.updated_at.clone()}</dd>
+                                    <dd class="text-xs tabular-nums" title=peer.updated_at.clone()>{crate::tabs::l10n::fmt_time(context, &peer.updated_at)}</dd>
                                 </div>
                             </dl>
                         </div>

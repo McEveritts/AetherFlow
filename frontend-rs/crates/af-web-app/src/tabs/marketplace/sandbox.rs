@@ -126,6 +126,14 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
         }
     });
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
+    let plugin_rows = Signal::derive(move || {
+        resource.data.with(|data| {
+            data["plugins"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| json_rows(data))
+        })
+    });
     let toggle = move |plugin: Value| {
         if !context.is_admin_untracked()
             || !context.can_write_area_untracked(PeerArea::Services)
@@ -179,15 +187,16 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
     view! {
         <section
             data-testid="installed-plugins-section"
-            class="af-section pt-8 space-y-4"
+            class="af-section"
         >
             <div class="af-section-head">
                 <h2>
                     {move || tt(context, "Marketplace.installedPlugins")}
                 </h2>
+                <div class="af-actions">
                 <button
                     type="button"
-                    class="af-btn px-3 py-2"
+                    class="af-btn"
                     disabled=move || resource.loading.get() || !can_read_services.get()
                     title=move || {
                         context
@@ -203,11 +212,12 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                 >
                     {move || tt(context, "Common.refresh")}
                 </button>
+                </div>
             </div>
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
-                    class="af-notice af-notice-warn text-sm"
+                    class="af-notice af-notice-warn text-sm mb-4"
                 >
                     {move || {
                         context
@@ -217,7 +227,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                 </p>
             </Show>
             <Show when=move || resource.error.get().is_some()>
-                <p role="alert" class="text-sm text-amber-300">
+                <p role="alert" class="text-sm text-amber-300 mb-4">
                     {move || resource.error.get().map(|e| tt(context, &e.message))}
                 </p>
             </Show>
@@ -228,20 +238,21 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                     .into_iter()
                     .map(|item| {
                         view! {
-                            <p role="status" class="text-xs text-amber-300">
+                            <p role="status" class="text-xs text-amber-300 mb-4">
                                 {move || tt_with(context, "Rejected manifest {id}: {reason}", &[("id", &(field(&item, &["id"])).to_string()), ("reason", &(field(&item, &["error"])).to_string())])}
                             </p>
                         }
                     })
                     .collect_view()
             }}
-            <div class="af-hairline-grid md:grid-cols-2 xl:grid-cols-3">
+            // No plugins: the header's rule and one muted line, not an empty grid.
+            <div
+                class="af-hairline-grid md:grid-cols-2 xl:grid-cols-3"
+                class=("hidden", move || plugin_rows.with(Vec::is_empty))
+            >
                 {move || {
-                    resource
-                        .data
-                        .with(|data| {
-                            data["plugins"].as_array().cloned().unwrap_or_else(|| json_rows(data))
-                        })
+                    plugin_rows
+                        .get()
                         .into_iter()
                         .map(|plugin| {
                             let id = field(&plugin, &["id"]);
@@ -255,13 +266,17 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                             view! {
                                 <article
                                     data-testid=format!("plugin-card-{id}")
-                                    class="af-tile space-y-4"
+                                    class="af-tile flex flex-col gap-4"
                                 >
                                     <div class="flex flex-wrap justify-between gap-3">
-                                        <div>
-                                            <h3 class="font-semibold">{name}</h3>
-                                            <p class="text-xs text-slate-500 mt-1">
-                                                {format!("{} · {}", id, field(&plugin, &["version"]))}
+                                        <div class="min-w-0">
+                                            <h3 class="af-item-title break-words">{name}</h3>
+                                            <p class="text-xs text-slate-400 font-mono mt-0.5 break-all">
+                                                {[id.clone(), field(&plugin, &["version"])]
+                                                    .into_iter()
+                                                    .filter(|part| !part.is_empty())
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · ")}
                                             </p>
                                         </div>
                                         <Badge
@@ -284,15 +299,15 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                     <p class="text-sm text-slate-400">
                                         {move || tt(context, &description)}
                                     </p>
-                                    <div class="text-xs text-slate-500">
-                                        <p>{move || tt(context, "Granted scopes")}</p>
+                                    <div class="text-xs">
+                                        <p class="af-caps">{move || tt(context, "Granted scopes")}</p>
                                         {plugin["granted_scopes"]
                                             .as_array()
                                             .into_iter()
                                             .flatten()
                                             .map(|scope| {
                                                 view! {
-                                                    <p class="text-slate-300 mt-1 break-all">
+                                                    <p class="font-mono text-slate-300 mt-1 break-all">
                                                         {format!(
                                                             "{} {}",
                                                             field(scope, &["method"]),
@@ -303,11 +318,11 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                             })
                                             .collect_view()}
                                     </div>
-                                    <div class="af-actions">
+                                    <div class="af-actions mt-auto">
                                         <button
                                             type="button"
                                             data-testid=format!("open-plugin-ui-{id}")
-                                            class="af-btn px-3 py-2 text-xs"
+                                            class="af-btn"
                                             data-tone="accent"
                                             disabled=move || {
                                                 !enabled
@@ -363,19 +378,18 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                 }}
             </div>
             <Show when=move || {
-                !resource.loading.get()
-                    && resource.data.with(|d| d["plugins"].as_array().is_some_and(Vec::is_empty))
+                can_read_services.get()
+                    && !resource.loading.get()
+                    && resource.error.get().is_none()
+                    && plugin_rows.with(Vec::is_empty)
             }>
-                <EmptyState
-                    title="No installed plugins"
-                    description="Validated runtime extensions appear here."
-                />
+                <p class="text-sm text-slate-400">{move || tt(context, "No installed plugins")}</p>
             </Show>
             <Modal open=sandbox title="Plugin Sandbox">
                 <button
                     type="button"
                     data-testid="close-plugin-sandbox"
-                    class="af-btn px-3 py-2 mb-3"
+                    class="af-btn af-flush-start mb-3"
                     on:click=move |_| sandbox.set(false)
                 >
                     {move || tt(context, "Close Sandbox")}

@@ -782,7 +782,7 @@ pub fn GrantEditorModal(
                         <div class="flex flex-wrap justify-end gap-3">
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn"
                                 on:click=move |_| open.set(false)
                             >
                                 {move || tt(context, "Cluster.grantCloseAction")}
@@ -791,7 +791,7 @@ pub fn GrantEditorModal(
                                 id="cluster-grant-retry"
                                 type="button"
                                 data-af-autofocus="true"
-                                class="af-btn-primary px-4 py-2"
+                                class="af-btn-primary"
                                 disabled=move || gate.is_busy()
                                 on:click=move |_| retry_fetch()
                             >
@@ -861,7 +861,7 @@ pub fn GrantEditorModal(
                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                     <h3
                                         id="cluster-grant-inbound-heading"
-                                        class="text-base font-semibold text-slate-200 break-words"
+                                        class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
                                     >
                                         {move || {
                                             let peer = peer_name_memo.get();
@@ -924,7 +924,7 @@ pub fn GrantEditorModal(
                                 }
                             >
                                 <div class="space-y-1.5">
-                                    <div class="flex flex-wrap items-center gap-2">
+                                    <div class="af-actions">
                                         <span class="text-xs font-medium text-slate-300">
                                             {move || tt(context, "Cluster.grantPresetsLabel")}
                                         </span>
@@ -932,7 +932,7 @@ pub fn GrantEditorModal(
                                             id="cluster-grant-preset-ro"
                                             type="button"
                                             data-af-autofocus="true"
-                                            class="af-btn px-3 py-1.5 text-xs"
+                                            class="af-btn"
                                             aria-pressed=move || {
                                                 (active_preset.get()
                                                     == Some(GrantPreset::ReadOnlyAll))
@@ -951,7 +951,7 @@ pub fn GrantEditorModal(
                                         <button
                                             id="cluster-grant-preset-rw"
                                             type="button"
-                                            class="af-btn px-3 py-1.5 text-xs"
+                                            class="af-btn"
                                             aria-pressed=move || {
                                                 (active_preset.get()
                                                     == Some(GrantPreset::ReadWriteAll))
@@ -998,7 +998,7 @@ pub fn GrantEditorModal(
                                                         </label>
                                                         <select
                                                             id=area.dom_id()
-                                                            class="af-input px-3 py-1.5 w-full text-sm"
+                                                            class="af-input w-full"
                                                             disabled=move || gate.is_busy() || !delivery_supported.get()
                                                             prop:value=move || {
                                                                 draft.with(|d| {
@@ -1049,7 +1049,7 @@ pub fn GrantEditorModal(
                                     <button
                                         id="cluster-grant-save"
                                         type="submit"
-                                        class="af-btn-primary px-4 py-2"
+                                        class="af-btn-primary"
                                         disabled=move || gate.is_busy() || !delivery_supported.get()
                                     >
                                         {move || {
@@ -1089,7 +1089,7 @@ pub fn GrantEditorModal(
                                                     <button
                                                         id="cluster-grant-revoke-open"
                                                         type="button"
-                                                        class="af-btn px-3 py-1.5 text-xs"
+                                                        class="af-btn"
                                                         data-tone="danger"
                                                         disabled=move || gate.is_busy()
                                                         aria-label=move || {
@@ -1135,7 +1135,7 @@ pub fn GrantEditorModal(
                                                 <button
                                                     id="cluster-grant-revoke-keep"
                                                     type="button"
-                                                    class="af-btn px-3 py-1.5 text-xs"
+                                                    class="af-btn"
                                                     disabled=move || gate.is_busy()
                                                     on:click=move |_| {
                                                         draft.update(|d| d.confirm_revoke = false);
@@ -1155,7 +1155,7 @@ pub fn GrantEditorModal(
                                                 <button
                                                     id="cluster-grant-revoke-confirm"
                                                     type="button"
-                                                    class="af-btn px-3 py-1.5 text-xs"
+                                                    class="af-btn"
                                                     data-tone="danger"
                                                     disabled=move || gate.is_busy()
                                                     on:click=move |_| confirm_revoke()
@@ -1188,7 +1188,7 @@ pub fn GrantEditorModal(
                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                     <h3
                                         id="cluster-grant-outbound-heading"
-                                        class="text-base font-semibold text-slate-200 break-words"
+                                        class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
                                     >
                                         {move || {
                                             let peer = peer_name_memo.get();
@@ -1305,7 +1305,7 @@ pub fn GrantEditorModal(
                                     <button
                                         id="cluster-grant-offer"
                                         type="button"
-                                        class="af-btn px-3 py-1.5 text-xs"
+                                        class="af-btn"
                                         data-tone="accent"
                                         disabled=move || gate.is_busy() || !delivery_supported.get()
                                         aria-label=move || {
@@ -1337,7 +1337,7 @@ pub fn GrantEditorModal(
                             <button
                                 id="cluster-grant-close"
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn"
                                 on:click=move |_| open.set(false)
                             >
                                 {move || tt(context, "Cluster.grantCloseAction")}
@@ -1486,7 +1486,7 @@ mod tests {
         };
         assert_eq!(
             format_grant_metadata("en", &grant).as_deref(),
-            Some("Granted by alice · 2026-11-23T13:00:00Z")
+            Some("Granted by alice · 2026-11-23 13:00 UTC")
         );
         let no_creator = GrantSummaryView {
             created_by: String::new(),
@@ -1494,7 +1494,7 @@ mod tests {
         };
         assert_eq!(
             format_grant_metadata("en", &no_creator).as_deref(),
-            Some("Granted 2026-11-23T13:00:00Z")
+            Some("Granted 2026-11-23 13:00 UTC")
         );
     }
 
