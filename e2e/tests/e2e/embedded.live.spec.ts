@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { clickAction } from './support/menus';
 
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.E2E_ADMIN_PASS || 'AetherFlowE2E!2026';
@@ -949,9 +950,9 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const externalPluginCard = page.getByTestId(`plugin-card-${externalPlugin.id}`);
     await expect(externalPluginCard).toBeVisible();
     await expect(externalPluginCard.getByText('Stopped', { exact: true })).toBeVisible();
-    await page.getByTestId(`toggle-plugin-${externalPlugin.id}`).click();
+    await clickAction(page.getByTestId(`toggle-plugin-${externalPlugin.id}`));
     await expect(externalPluginCard.getByText('Healthy', { exact: true })).toBeVisible();
-    await page.getByTestId(`open-plugin-ui-${externalPlugin.id}`).click();
+    await clickAction(page.getByTestId(`open-plugin-ui-${externalPlugin.id}`));
     const iframe = page.getByTestId('plugin-sandbox-iframe');
     await expect(iframe).toBeVisible();
     await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts');
@@ -965,7 +966,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     await expect(sandboxFrame.getByTestId('telemetry-inspector-bridge-output')).toContainText('"status": "ok"');
     await page.getByTestId('close-plugin-sandbox').click();
     await expect(iframe).toHaveCount(0);
-    await page.getByTestId(`toggle-plugin-${externalPlugin.id}`).click();
+    await clickAction(page.getByTestId(`toggle-plugin-${externalPlugin.id}`));
     await expect(externalPluginCard.getByText('Stopped', { exact: true })).toBeVisible();
 
     await sidebar.hover();
@@ -1829,7 +1830,9 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       await expect(main.getByRole('heading', { name: 'Jellyfin', exact: true })).toBeVisible();
       await expect(main.getByRole('heading', { name: 'Gelée', exact: true })).toHaveCount(0);
       await expect(main.getByText('Non configuré', { exact: true }).first()).toBeVisible();
-      await expect(main.getByText(/Non enregistré/).first()).toBeVisible();
+      // An empty page no longer prints a summary line of "Unrecorded" placeholders;
+      // its empty state is what has to be in French.
+      await expect(main.getByRole('heading', { name: 'Aucune session de lecture active', exact: true })).toBeVisible();
       await expect(main).not.toContainText('Unrecorded');
       await expect(main).not.toContainText('Share policy');
       await expect(main).not.toContainText('Showing the latest 100 events');
