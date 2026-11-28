@@ -550,7 +550,9 @@ pub fn McBrowserTab() -> impl IntoView {
                                     }
                                 }}
                             </p>
-                            <div class="af-actions af-actions-end">
+                            // This row never wraps, so its actions hang from the far edge on a
+                            // phone too.
+                            <div class="af-actions af-actions-end ms-auto -me-3">
                                 <button
                                     type="button"
                                     class="af-btn"

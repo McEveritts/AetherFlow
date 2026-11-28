@@ -126,4 +126,47 @@ test.describe('one-surface layout', () => {
       expect(findings).toEqual([]);
     });
   }
+
+  // docs/design-system.md rule 7: the dashboard is served with `style-src 'self'`,
+  // so the browser drops a `style="..."` attribute. A computed value that was set
+  // that way silently does nothing in production, which is how weighted table
+  // columns once shipped as equal-width columns.
+  test('every tab stays inside the style policy and table columns keep their weights', async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.addInitScript(() => {
+      const seen: string[] = [];
+      (window as unknown as { __afStyleViolations: string[] }).__afStyleViolations = seen;
+      document.addEventListener('securitypolicyviolation', event => {
+        if (event.effectiveDirective.startsWith('style-src')) {
+          seen.push(`${event.effectiveDirective} at ${event.sourceFile || 'inline'}:${event.lineNumber}`);
+        }
+      });
+    });
+    await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    const response = await page.goto('/');
+    expect(response?.headers()['content-security-policy'] ?? '').toContain("style-src 'self'");
+    await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+
+    for (const tab of TABS) {
+      await test.step(tab, async () => {
+        const nav = page.getByTestId(`nav-${tab}`);
+        await nav.click();
+        await expect(nav).toHaveAttribute('aria-current', 'page');
+        await page.waitForLoadState('networkidle');
+        if (tab !== 'audit') return;
+        // Timestamp, actor, action, target type, target, detail, IP address: the
+        // detail column is the widest and the plain columns are the narrowest.
+        const widths = await page.locator('.af-grid table').first().locator('thead th')
+          .evaluateAll(cells => cells.map(cell => cell.getBoundingClientRect().width));
+        expect(widths).toHaveLength(7);
+        expect(widths[5]).toBeGreaterThan(widths[0]);
+        expect(widths[0]).toBeGreaterThan(widths[6] * 1.2);
+      });
+    }
+    const violations = await page.evaluate(
+      () => (window as unknown as { __afStyleViolations: string[] }).__afStyleViolations,
+    );
+    expect(violations).toEqual([]);
+  });
 });

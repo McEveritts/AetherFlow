@@ -272,7 +272,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                 columns=vec![
                     GridColumn::new("name", "Interface"),
                     GridColumn::new("mac", "MAC"),
-                    GridColumn::new("vendor", "Vendor"),
+                    GridColumn::new("vendor", "Vendor").medium(),
                     GridColumn::new("product", "Adapter").wide(),
                 ]
             />
@@ -282,7 +282,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     diagnostics.data.get()["checks"].as_array().cloned().unwrap_or_default()
                 })
                 columns=vec![
-                    GridColumn::new("name", "Check"),
+                    GridColumn::new("name", "Check").wide(),
                     GridColumn::new("ok", "Passed").narrow(),
                     GridColumn::new("detail", "Result").wide(),
                 ]

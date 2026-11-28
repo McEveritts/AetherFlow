@@ -246,7 +246,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                     input.set_value("");
                 }
             />
-            <label class="text-xs self-center ml-2">
+            <label class="text-xs self-center ps-3">
                 {move || tt(context, "Large upload conflicts")}
                 <select
                     class="af-input ml-2"
@@ -346,40 +346,40 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                         }
                     })
                     .collect_view()}
-            </div>
-            <button
-                type="button"
-                class="af-btn"
-                disabled=move || {
-                    selected.with(BTreeSet::len) != 1
-                        || !can("share")
-                        || !context.can_write_area(crate::state::PeerArea::Files)
-                        || !crate::tabs::fileshare::share_origin_available(context)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Files, true)
-                        .or_else(|| crate::tabs::fileshare::share_origin_block_reason(context))
-                        .unwrap_or_default()
-                }
-                on:click=move |_| {
-                    if !context.can_write_area(crate::state::PeerArea::Files)
-                        || !crate::tabs::fileshare::share_origin_available_untracked(context)
-                    {
-                        return;
+                <button
+                    type="button"
+                    class="af-btn"
+                    disabled=move || {
+                        selected.with(BTreeSet::len) != 1
+                            || !can("share")
+                            || !context.can_write_area(crate::state::PeerArea::Files)
+                            || !crate::tabs::fileshare::share_origin_available(context)
                     }
-                    share_path
-                        .set(
-                            selected
-                                .with_untracked(|selection| {
-                                    selection.first().cloned().unwrap_or_default()
-                                }),
-                        );
-                    share_open.set(true);
-                }
-            >
-                {move || tt(context, "Share…")}
-            </button>
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Files, true)
+                            .or_else(|| crate::tabs::fileshare::share_origin_block_reason(context))
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| {
+                        if !context.can_write_area(crate::state::PeerArea::Files)
+                            || !crate::tabs::fileshare::share_origin_available_untracked(context)
+                        {
+                            return;
+                        }
+                        share_path
+                            .set(
+                                selected
+                                    .with_untracked(|selection| {
+                                        selection.first().cloned().unwrap_or_default()
+                                    }),
+                            );
+                        share_open.set(true);
+                    }
+                >
+                    {move || tt(context, "Share…")}
+                </button>
+            </div>
         </div>
     }
 }

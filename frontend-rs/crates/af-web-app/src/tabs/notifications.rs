@@ -948,6 +948,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             <ConfirmDialog
                 open=remove
                 title="Delete notification configuration?"
+                danger=true
                 message="The selected channel or alert rule will be permanently removed."
                 busy
                 on_confirm=delete

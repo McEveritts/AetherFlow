@@ -725,7 +725,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     </button>
                 </div>
                 <div class="af-actions af-actions-end">
-                    <span role="status" class="text-xs text-slate-400 mr-2">
+                    <span
+                        role="status"
+                        class="text-xs text-slate-400 basis-full text-end me-3 sm:basis-auto sm:me-2"
+                    >
                         {move || {
                             if form.with(FormDraft::is_dirty) {
                                 tt(context, "Common.unsavedChanges")

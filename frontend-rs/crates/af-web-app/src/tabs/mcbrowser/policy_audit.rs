@@ -471,7 +471,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                             children=move |index| {
                                 view! {
                                     <div class="af-row space-y-2">
-                                        <label class="block text-xs space-y-1">
+                                        <label class="block text-xs text-slate-400 space-y-1.5">
                                             <span class="block">
                                                 {move || tt_with(
                                                     context,
@@ -618,7 +618,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                         <Show when=move || {
                                             draft_value(form.draft)["rules"][index]["regex"] == true
                                         }>
-                                            <label class="block text-xs space-y-1">
+                                            <label class="block text-xs text-slate-400 space-y-1.5">
                                                 <span class="block">{move || tt(context, "Regex expression")}</span>
                                                 <input
                                                     class=FORM

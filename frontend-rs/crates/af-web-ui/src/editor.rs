@@ -607,21 +607,24 @@ pub fn McBrowserCodeEditor(
                 <button class="af-btn" on:click=move |_| find_open.update(|open| *open = !*open)>
                     {move || ui_t("Find / Replace" )}
                 </button>
-                <button
-                    class="af-btn" aria-label=move || ui_t("Decrease font size")
-                    disabled=move || { font.get() <= 12 }
-                    on:click=move |_| font.update(|font| *font = font.saturating_sub(1).max(12))
-                >
-                    "−"
-                </button>
-                <span class="text-xs tabular-nums">{move || ui_t_with("Font {size}px", &[("size", &font.get().to_string())])}</span>
-                <button
-                    class="af-btn" aria-label=move || ui_t("Increase font size")
-                    disabled=move || { font.get() >= 24 }
-                    on:click=move |_| font.update(|font| *font = (*font + 1).min(24))
-                >
-                    "+"
-                </button>
+                // The size stepper stays together when the toolbar wraps.
+                <span class="inline-flex items-center gap-2 whitespace-nowrap">
+                    <button
+                        class="af-btn" aria-label=move || ui_t("Decrease font size")
+                        disabled=move || { font.get() <= 12 }
+                        on:click=move |_| font.update(|font| *font = font.saturating_sub(1).max(12))
+                    >
+                        "−"
+                    </button>
+                    <span class="text-xs tabular-nums">{move || ui_t_with("Font {size}px", &[("size", &font.get().to_string())])}</span>
+                    <button
+                        class="af-btn" aria-label=move || ui_t("Increase font size")
+                        disabled=move || { font.get() >= 24 }
+                        on:click=move |_| font.update(|font| *font = (*font + 1).min(24))
+                    >
+                        "+"
+                    </button>
+                </span>
                 <button class="af-btn" on:click=move |_| clipboard("copy")>{move || ui_t("Copy")}</button>
                 <button class="af-btn" disabled=move || readonly.get() on:click=move |_| clipboard("cut")>{move || ui_t("Cut")}</button>
                 <button class="af-btn" disabled=move || readonly.get() on:click=move |_| clipboard("paste")>{move || ui_t("Paste")}</button>

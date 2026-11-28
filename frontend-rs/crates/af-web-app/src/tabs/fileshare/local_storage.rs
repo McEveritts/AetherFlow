@@ -472,7 +472,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         }
                     }
                 >
-                    <label class="flex-1 min-w-0 text-xs text-slate-400 space-y-1.5">
+                    <label class="w-full sm:w-auto sm:flex-1 min-w-0 text-xs text-slate-400 space-y-1.5">
                         <span class="block">{move || tt(context, "Current directory")}</span>
                         <input
                             class="af-input w-full"
@@ -802,6 +802,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                             <ConfirmDialog
                                 open=delete_open
                                 title="Delete local file?"
+                                danger=true
                                 message=delete_target
                                     .with(|target| {
                                         target

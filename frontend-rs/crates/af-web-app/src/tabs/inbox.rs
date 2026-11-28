@@ -1361,7 +1361,25 @@ fn ActionDetailModal(
                             "The current decision API records the operator and timestamp, but does not persist reason notes.",
                         )}
                     </p>
-                    <div class="af-actions">
+                    <div class="af-actions af-actions-end">
+                        <button
+                            class="af-btn"
+                            data-tone="danger"
+                            disabled=move || {
+                                busy.get()
+                                    || loading.get()
+                                    || error.with(Option::is_some)
+                                    || !context.can_write_area(crate::state::PeerArea::Services)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| request.run("reject".into())
+                        >
+                            {move || tt(context, "Reject")}
+                        </button>
                         <button
                             class="af-btn-primary"
                             disabled=move || {
@@ -1384,24 +1402,6 @@ fn ActionDetailModal(
                                     tt(context, "Approve & Execute")
                                 }
                             }}
-                        </button>
-                        <button
-                            class="af-btn"
-                            data-tone="danger"
-                            disabled=move || {
-                                busy.get()
-                                    || loading.get()
-                                    || error.with(Option::is_some)
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| request.run("reject".into())
-                        >
-                            {move || tt(context, "Reject")}
                         </button>
                     </div>
                 </Show>

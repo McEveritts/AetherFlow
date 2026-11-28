@@ -991,6 +991,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                             <ConfirmDialog
                                 open=revoke_open
                                 title="Revoke public share"
+                                danger=true
                                 message=Signal::derive(move || tt_with(context, "Disable public access to {name}? Existing copies of the URL will stop working.", &[("name", &(revoke_target.get().path).to_string())]))
                                 on_confirm=revoke
                                 busy=busy

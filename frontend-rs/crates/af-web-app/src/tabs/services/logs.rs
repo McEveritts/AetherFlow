@@ -426,101 +426,103 @@ pub(crate) fn ServiceLogsModal(
                         >
                             {move || tt(context, "Common.refresh")}
                         </button>
-                        <Show when=move || context.is_admin()>
-                            <button
-                                type="button"
-                                class="af-btn-primary"
-                                disabled=move || {
-                                    analyzing.get()
-                                        || visible.with(Vec::is_empty)
-                                        || !context.can_write_area(PeerArea::Settings)
+                    </div>
+                    // The filled button stands beside the text actions, not inside
+                    // their run, so when the row wraps it starts on the content edge.
+                    <Show when=move || context.is_admin()>
+                        <button
+                            type="button"
+                            class="af-btn-primary"
+                            disabled=move || {
+                                analyzing.get()
+                                    || visible.with(Vec::is_empty)
+                                    || !context.can_write_area(PeerArea::Settings)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(PeerArea::Settings, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                if !context.is_admin()
+                                    || !context.can_write_area(PeerArea::Settings)
+                                    || analyzing.get_untracked()
+                                {
+                                    return;
                                 }
-                                title=move || {
-                                    context
-                                        .area_block_reason(PeerArea::Settings, true)
-                                        .unwrap_or_default()
+                                let captured = visible.with_untracked(|rows| {
+                                    rows.iter()
+                                        .map(|v| {
+                                            format!(
+                                                "{} [{}] {}",
+                                                field(v, &["timestamp", "time"]),
+                                                field(v, &["level"]),
+                                                field(v, &["message"])
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                });
+                                if captured.is_empty() {
+                                    return;
                                 }
-                                on:click=move |_| {
-                                    if !context.is_admin()
-                                        || !context.can_write_area(PeerArea::Settings)
-                                        || analyzing.get_untracked()
+                                let active_unit = unit.get_untracked();
+                                let prompt = build_ai_debug_prompt(&active_unit, &captured);
+                                let session_epoch = context.session_epoch.get_untracked();
+                                let server_epoch = context.server_epoch.get_untracked();
+                                let services_grant =
+                                    context.area_revocation_epoch_untracked(PeerArea::Services);
+                                let settings_grant =
+                                    context.area_revocation_epoch_untracked(PeerArea::Settings);
+                                ai_ticket.update(|n| *n = n.wrapping_add(1));
+                                let ticket = ai_ticket.get_untracked();
+                                analyzing.set(true);
+                                ai_analysis.set(None);
+                                let mut analyzing_guard =
+                                    crate::tabs::busy::BusyGuard::for_generation(
+                                        analyzing,
+                                        ai_ticket,
+                                        ticket,
+                                    );
+                                spawn_local(async move {
+                                    let body = json!({
+                                        "message": prompt,
+                                        "context_mode": "logs",
+                                    });
+                                    let result = ApiClient
+                                        .post("/api/v1/auth/ai/support", Some(&body))
+                                        .await;
+                                    if ai_ticket.try_get_untracked() != Some(ticket)
+                                        || context.session_epoch.try_get_untracked()
+                                            != Some(session_epoch)
+                                        || context.server_epoch.try_get_untracked()
+                                            != Some(server_epoch)
+                                        || context.area_revocation_epoch_untracked(PeerArea::Services)
+                                            != services_grant
+                                        || context.area_revocation_epoch_untracked(PeerArea::Settings)
+                                            != settings_grant
+                                        || !context.is_admin_untracked()
+                                        || !context.can_read_area_untracked(PeerArea::Services)
+                                        || !context.can_write_area_untracked(PeerArea::Settings)
                                     {
                                         return;
                                     }
-                                    let captured = visible.with_untracked(|rows| {
-                                        rows.iter()
-                                            .map(|v| {
-                                                format!(
-                                                    "{} [{}] {}",
-                                                    field(v, &["timestamp", "time"]),
-                                                    field(v, &["level"]),
-                                                    field(v, &["message"])
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                    });
-                                    if captured.is_empty() {
-                                        return;
+                                    analyzing_guard.release();
+                                    match result {
+                                        Ok(data) => ai_analysis.set(Some(data)),
+                                        Err(e) => context.toast(tt(context, &e.message), true),
                                     }
-                                    let active_unit = unit.get_untracked();
-                                    let prompt = build_ai_debug_prompt(&active_unit, &captured);
-                                    let session_epoch = context.session_epoch.get_untracked();
-                                    let server_epoch = context.server_epoch.get_untracked();
-                                    let services_grant =
-                                        context.area_revocation_epoch_untracked(PeerArea::Services);
-                                    let settings_grant =
-                                        context.area_revocation_epoch_untracked(PeerArea::Settings);
-                                    ai_ticket.update(|n| *n = n.wrapping_add(1));
-                                    let ticket = ai_ticket.get_untracked();
-                                    analyzing.set(true);
-                                    ai_analysis.set(None);
-                                    let mut analyzing_guard =
-                                        crate::tabs::busy::BusyGuard::for_generation(
-                                            analyzing,
-                                            ai_ticket,
-                                            ticket,
-                                        );
-                                    spawn_local(async move {
-                                        let body = json!({
-                                            "message": prompt,
-                                            "context_mode": "logs",
-                                        });
-                                        let result = ApiClient
-                                            .post("/api/v1/auth/ai/support", Some(&body))
-                                            .await;
-                                        if ai_ticket.try_get_untracked() != Some(ticket)
-                                            || context.session_epoch.try_get_untracked()
-                                                != Some(session_epoch)
-                                            || context.server_epoch.try_get_untracked()
-                                                != Some(server_epoch)
-                                            || context.area_revocation_epoch_untracked(PeerArea::Services)
-                                                != services_grant
-                                            || context.area_revocation_epoch_untracked(PeerArea::Settings)
-                                                != settings_grant
-                                            || !context.is_admin_untracked()
-                                            || !context.can_read_area_untracked(PeerArea::Services)
-                                            || !context.can_write_area_untracked(PeerArea::Settings)
-                                        {
-                                            return;
-                                        }
-                                        analyzing_guard.release();
-                                        match result {
-                                            Ok(data) => ai_analysis.set(Some(data)),
-                                            Err(e) => context.toast(tt(context, &e.message), true),
-                                        }
-                                    });
+                                });
+                            }
+                        >
+                            {move || {
+                                if analyzing.get() {
+                                    tt(context, "Analyzing logs…")
+                                } else {
+                                    tt(context, "AI Auto-Debug")
                                 }
-                            >
-                                {move || {
-                                    if analyzing.get() {
-                                        tt(context, "Analyzing logs…")
-                                    } else {
-                                        tt(context, "AI Auto-Debug")
-                                    }
-                                }}
-                            </button>
-                        </Show>
-                    </div>
+                            }}
+                        </button>
+                    </Show>
                 </div>
                 <Show when=move || ai_analysis.with(Option::is_some)>
                     {move || {

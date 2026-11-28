@@ -581,6 +581,23 @@ html[data-theme="light"] {
     }
   }
 
+  /* Inside a dialog the run is the footer, alone on its line, so it hangs from
+     the far edge at every width: the commit action is always bottom right and
+     a filled button never starts a wrapped line outside the content edge. */
+  .af-modal .af-actions-end {
+    justify-content: flex-end;
+    margin-inline: auto -0.75rem;
+  }
+
+  .af-modal .af-actions-end > :first-child:not(.af-btn, .af-menu-anchor) {
+    margin-inline-start: 0;
+  }
+
+  .af-modal .af-actions-end > :last-child:not(.af-btn, .af-menu-anchor),
+  .af-modal .af-actions-end > .af-btn[data-tone="danger"][data-confirm="true"]:last-child {
+    margin-inline-end: 0.75rem;
+  }
+
   /* A fold-out line ("show the full payload"). Every one is the same size and
      has the same tap height, wherever it appears. */
   .af-disclosure {
@@ -1791,8 +1808,19 @@ html[data-theme="light"] {
     image-rendering: pixelated;
   }
 
+  /* A table that fits its container shares the width by column weight. One that
+     is too narrow to fit scrolls sideways anyway, so it switches to its
+     comfortable width, where every column has its full design width and no
+     value is cut short. The clamp is that switch: its middle term is far above
+     the comfortable width while the container is narrower than the fit width,
+     and at or below zero once the table fits. */
   .af-grid table {
     table-layout: fixed;
+    min-width: clamp(
+      var(--af-grid-fit, 544px),
+      (var(--af-grid-fit, 544px) - 100%) * 9999,
+      max(var(--af-grid-fit, 544px), var(--af-grid-comfortable, 0px))
+    );
   }
 
   /* Tables sit on the canvas: a small-capitals header over a hairline, soft rules
@@ -2605,23 +2633,23 @@ html[data-theme="light"] {
   .af-zoom-250 { width: 250%; max-width: none; }
   .af-zoom-300 { width: 300%; max-width: none; }
 
-  .af-grid-cols-0 { min-width: 544px; }
-  .af-grid-cols-1 { min-width: 544px; }
-  .af-grid-cols-2 { min-width: 544px; }
-  .af-grid-cols-3 { min-width: 544px; }
-  .af-grid-cols-4 { min-width: 544px; }
-  .af-grid-cols-5 { min-width: 680px; }
-  .af-grid-cols-6 { min-width: 816px; }
-  .af-grid-cols-7 { min-width: 952px; }
-  .af-grid-cols-8 { min-width: 1088px; }
-  .af-grid-cols-9 { min-width: 1224px; }
-  .af-grid-cols-10 { min-width: 1360px; }
-  .af-grid-cols-11 { min-width: 1496px; }
-  .af-grid-cols-12 { min-width: 1632px; }
-  .af-grid-cols-13 { min-width: 1768px; }
-  .af-grid-cols-14 { min-width: 1904px; }
-  .af-grid-cols-15 { min-width: 2040px; }
-  .af-grid-cols-16 { min-width: 2176px; }
+  .af-grid-cols-0 { --af-grid-fit: 544px; }
+  .af-grid-cols-1 { --af-grid-fit: 544px; }
+  .af-grid-cols-2 { --af-grid-fit: 544px; }
+  .af-grid-cols-3 { --af-grid-fit: 544px; }
+  .af-grid-cols-4 { --af-grid-fit: 544px; }
+  .af-grid-cols-5 { --af-grid-fit: 680px; }
+  .af-grid-cols-6 { --af-grid-fit: 816px; }
+  .af-grid-cols-7 { --af-grid-fit: 952px; }
+  .af-grid-cols-8 { --af-grid-fit: 1088px; }
+  .af-grid-cols-9 { --af-grid-fit: 1224px; }
+  .af-grid-cols-10 { --af-grid-fit: 1360px; }
+  .af-grid-cols-11 { --af-grid-fit: 1496px; }
+  .af-grid-cols-12 { --af-grid-fit: 1632px; }
+  .af-grid-cols-13 { --af-grid-fit: 1768px; }
+  .af-grid-cols-14 { --af-grid-fit: 1904px; }
+  .af-grid-cols-15 { --af-grid-fit: 2040px; }
+  .af-grid-cols-16 { --af-grid-fit: 2176px; }
 
   .af-share-text-chunk {
     display: inline-block;

@@ -14,7 +14,7 @@ All styling lives in one Tailwind v4 stylesheet ([`frontend-rs/styles/input.css`
 4. **One filled button.** `.af-btn-primary` is the only filled control on a page, used for the single most important action. Everything else is a text action.
 5. **One visible action per row.** A row or tile shows its main action; every other action lives in that row's **More actions** menu.
 6. **Colour means something.** Green is working, amber needs a person, rose is broken, grey is a plain fact. Indigo marks selection and the primary action only.
-7. **Strict CSP (`style-src 'self'`).** Theme, cadence, touch mode, and reduced motion are driven by `data-*` attributes on `<html>`. Templates never emit inline `style="..."`.
+7. **Strict CSP (`style-src 'self'`).** Theme, cadence, touch mode, and reduced motion are driven by `data-*` attributes on `<html>`. Templates never emit inline `style="..."`: the browser drops the attribute and the value silently does nothing in production. The rare computed value (a table column's share of the width) is set as one property on the style object, `style:width=...` or `style=("--name", ...)`, which the policy allows. A Rust contract test and a browser test hold both halves of this rule.
 8. **WCAG 2.1 AA.** Dark and light text pairs meet 4.5:1; control borders and focus rings meet 3:1.
 
 ### Where a bounded surface is still correct
@@ -42,7 +42,7 @@ All styling lives in one Tailwind v4 stylesheet ([`frontend-rs/styles/input.css`
 | `.af-hairline-grid` + `.af-tile` | raw | A responsive grid whose cells share single hairlines. Used for Services, Streaming, Marketplace, and metric strips. |
 | `.af-row` | raw | One item in a stacked list, divided from the next by `--af-rule-soft`. |
 | `.af-option` | raw | A selectable row or tile. Selection is a 2px indigo bar on the leading edge, never a fill. |
-| `.af-actions` | raw | A run of actions: on a row or tile, one visible action and then the menu. The run pulls itself out by one button padding so the first *label* sits on the content edge, and wrapped lines stay on it. With `.af-actions-end`, or as the last child of `.af-section-head` / `.af-page-intro`, it hangs from the far edge instead and its last label ends on that edge. |
+| `.af-actions` | raw | A run of actions: on a row or tile, one visible action and then the menu. The run pulls itself out by one button padding so the first *label* sits on the content edge, and wrapped lines stay on it. With `.af-actions-end`, or as the last child of `.af-section-head` / `.af-page-intro`, it hangs from the far edge instead and its last label ends on that edge; on a phone that run wraps under its title and is flush left again, except in a dialog, where the footer hangs from the far edge at every width. A filled button never goes inside a run that can wrap: it would start the wrapped line outside the content edge. Make it a sibling of the run. |
 | `.af-flush-start` / `.af-flush-end` | raw | The same alignment for a lone text action outside a run. Use both on an action that ends a row on wide screens and wraps under it on a phone. |
 | `.af-disclosure` | raw `<summary>` | A fold-out line such as "Full payload". One size (14px / 500) and one tap height everywhere; add `text-xs` only inside a tile. |
 | `.af-code` | raw | Tinted monospace block for logs, payloads, and commands. |
@@ -74,7 +74,7 @@ No `font-bold`. Monospace is for code, paths, ids, keys, hashes, addresses and v
 
 ### Tables
 
-`<DataGrid>` cells show timestamps in the viewer's language and time zone, booleans as Yes/No, and "—" for an empty value; the raw value stays in the cell's `title` and is what sorting uses. Describe each column with `GridColumn::new`, `::numeric`, `::bytes` (sizes), `::duration` (seconds, shown as `1h 12m` like every other duration), or `::label` (backend states), and size it with `.narrow()` for ids, counts and short codes or `.wide()` for messages, paths and keys. The filter box and footer appear only when the table has rows.
+`<DataGrid>` cells show timestamps in the viewer's language and time zone, booleans as Yes/No, and "—" for an empty value; the raw value stays in the cell's `title` and is what sorting uses. Describe each column with `GridColumn::new`, `::numeric`, `::bytes` (sizes), `::duration` (seconds, shown as `1h 12m` like every other duration), or `::label` (backend states), and size it with `.narrow()` for ids, counts and short codes `.medium()` for names, hostnames, addresses and timestamps, or `.wide()` for messages, paths and keys. A table that fits its container shares the width by those weights. One that does not fit scrolls sideways, and takes its comfortable width while it does: every column gets its full design width (136px for a regular column), so sizes, addresses and dates are not cut short on a phone. The filter box and footer appear only when the table has rows.
 
 ---
 
@@ -93,7 +93,7 @@ No `font-bold`. Monospace is for code, paths, ids, keys, hashes, addresses and v
 | **Counts** | `.af-count` | A plain tabular number beside a tab or heading. |
 | **Text input / select** | `.af-input` (`<SearchInput>`) | Transparent with a 1px `--af-border-control` outline and the control radius. One size everywhere; templates add width utilities only. |
 | **Checkbox** | plain `<input type="checkbox">` | Flat square with an accent fill when checked. Styled globally, so no size or colour utilities. |
-| **Dialog** | `<Modal>` / `<ConfirmDialog>` | The header (`.af-modal-head`) stays in view while the body scrolls. Actions sit in `.af-actions.af-actions-end` with Cancel first and the main action last; a draft form in a dialog passes `dialog=true` to `<DraftButtons>` to get the same order. |
+| **Dialog** | `<Modal>` / `<ConfirmDialog>` | The header (`.af-modal-head`) stays in view while the body scrolls. Actions sit in `.af-actions.af-actions-end` with Cancel first and the main action last, at the bottom right at every width; a draft form in a dialog passes `dialog=true` to `<DraftButtons>` to get the same order. A confirmation that permanently deletes or revokes something passes `danger=true`. Field labels are `text-xs text-slate-400` in every dialog. |
 | **Meter** | `.af-meter` | A thin track with a filled portion, for usage and progress. |
 | **Sidebar item** | `.af-nav-button.af-nav-active` | Active item has an indigo bar on the leading edge and brighter text. |
 
@@ -179,7 +179,7 @@ Chart (`--af-chart-*`) and topology (`--af-topo-*`) tokens are unchanged. Some o
 - Combine an overlay class with `.af-section`, `.af-tile`, or `.af-row`.
 - Use `backdrop-filter`, gradient rims, glow shadows, hover lift, or press-shrink transforms.
 - Author `.light …` selectors; light overrides belong under `html[data-theme="light"]`.
-- Emit `style="..."` or clip the root with `overflow-x: hidden`.
+- Emit `style="..."` (set a single property through the style object instead) or clip the root with `overflow-x: hidden`.
 
 ---
 

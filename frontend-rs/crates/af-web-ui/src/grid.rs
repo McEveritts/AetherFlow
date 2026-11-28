@@ -219,9 +219,22 @@ pub fn cell_text(row: &Value, key: &str) -> String {
         Some(value) => value.to_string(),
     }
 }
-/// Reserve enough width per header; the enclosing viewport owns horizontal scroll.
+/// The width a regular column is designed for, in pixels.
+const REGULAR_COLUMN_WIDTH: usize = 136;
+
+/// The narrowest a table gets before it scrolls sideways: one regular column
+/// per header. Above this the columns share the container by weight.
 pub fn grid_min_width(columns_len: usize) -> usize {
-    columns_len.max(4).saturating_mul(136)
+    columns_len.max(4).saturating_mul(REGULAR_COLUMN_WIDTH)
+}
+
+/// The width at which every column has its full design width (a narrow column
+/// 0.7 of a regular one, a wide column 2.2). A table too narrow to fit scrolls
+/// sideways anyway, so it takes this width and no value is cut short.
+pub fn grid_comfortable_width(columns: &[GridColumn]) -> usize {
+    let weights: f64 = columns.iter().map(|column| column.width.weight()).sum();
+    let comfortable = (weights * REGULAR_COLUMN_WIDTH as f64).ceil() as usize;
+    comfortable.max(grid_min_width(columns.len()))
 }
 
 #[cfg(test)]
@@ -294,6 +307,33 @@ mod tests {
             cell_display(&row, &GridColumn::new("missing", "Missing"), "en"),
             ""
         );
+    }
+    #[test]
+    fn a_scrolling_table_gives_every_column_its_design_width() {
+        // Backups: a wide name and checksum would squeeze the size column to
+        // under 60px at the four-header minimum.
+        let backups = [
+            GridColumn::new("filename", "Archive").wide(),
+            GridColumn::bytes("size", "Bytes").narrow(),
+            GridColumn::new("checksum", "SHA-256").wide(),
+            GridColumn::new("timestamp", "Created").medium(),
+        ];
+        assert_eq!(grid_min_width(backups.len()), 544);
+        assert_eq!(grid_comfortable_width(&backups), 898);
+        let narrow_share = 0.7 / 6.6;
+        assert!(grid_comfortable_width(&backups) as f64 * narrow_share >= 95.0);
+        // Even columns are already comfortable at the minimum, and narrow-only
+        // tables never drop below it.
+        let even: Vec<_> = (0..6)
+            .map(|n| GridColumn::new(&format!("c{n}"), "C"))
+            .collect();
+        assert_eq!(grid_comfortable_width(&even), grid_min_width(even.len()));
+        let slim = [
+            GridColumn::numeric("a", "A").narrow(),
+            GridColumn::numeric("b", "B").narrow(),
+        ];
+        assert_eq!(grid_comfortable_width(&slim), 544);
+        assert_eq!(grid_comfortable_width(&[]), 544);
     }
     #[test]
     fn column_widths_follow_their_weights_and_fill_the_table() {
@@ -396,6 +436,9 @@ pub fn DataGrid(
                 <table
                     node_ref=keyboard_target
                     class=move || format!("w-full text-sm border-separate border-spacing-0 af-grid-cols-{}", columns.with(Vec::len).min(16))
+                    style=("--af-grid-comfortable", move || {
+                        format!("{}px", columns.with(|columns| grid_comfortable_width(columns)))
+                    })
                     role="grid"
                     aria-label=move || ui_t(&label.get())
                     aria-rowcount=move || sorted.with(Vec::len) + 1
@@ -446,7 +489,9 @@ pub fn DataGrid(
                     <colgroup>{move || columns.with(|columns| {
                         column_width_percentages(columns)
                             .into_iter()
-                            .map(|width| view! { <col style=format!("width:{width:.3}%")/> })
+                            // Set as one property on the style object: the dashboard's
+                            // `style-src 'self'` policy drops a `style="..."` attribute.
+                            .map(|width| view! { <col style:width=format!("{width:.3}%")/> })
                             .collect_view()
                     })}</colgroup>
                     <thead class="sticky top-0 z-10">

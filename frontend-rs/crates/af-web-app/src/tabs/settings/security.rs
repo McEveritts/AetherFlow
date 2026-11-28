@@ -1013,6 +1013,7 @@ fn LocalProfileSecurity() -> impl IntoView {
         <ConfirmDialog
             open=disable
             title="Disable two-factor authentication?"
+            danger=true
             message="Your current authenticator or recovery code is required. Active session families may be revoked."
             busy
             on_confirm=Callback::new(move |()| mutate("disable"))

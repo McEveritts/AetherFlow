@@ -678,6 +678,47 @@ fn rust_templates_forbid_blur_and_dead_classes() {
     );
 }
 
+/// The dashboard is served with `style-src 'self'`, so the browser drops a
+/// `style="..."` attribute and reports a policy violation. A computed value is
+/// set as one property on the style object instead (`style:width=...` or
+/// `style=("--name", ...)`), which the policy allows.
+#[test]
+fn rust_templates_never_emit_a_style_attribute() {
+    let mut violations = Vec::new();
+
+    for (rel, path) in all_template_rs_files() {
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        for (idx, line) in src.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            let mut rest = code;
+            while let Some(at) = rest.find("style=") {
+                let before = rest[..at].chars().next_back();
+                let after = rest[at + "style=".len()..].chars().next();
+                let is_attribute = before.is_none_or(|ch| ch.is_whitespace() || ch == '<');
+                // `style=("name", value)` sets a single property and is allowed.
+                if is_attribute && after != Some('(') {
+                    violations.push(format!(
+                        "[no-style-attribute] frontend-rs/{rel}:{} sets a whole `style` attribute, which the content security policy drops — use a class, or one property through `style:name=...` (see {DESIGN_DOC_REF})",
+                        idx + 1
+                    ));
+                }
+                rest = &rest[at + "style=".len()..];
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Inline style contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
 #[test]
 fn rust_templates_forbid_legacy_glass_classes() {
     let legacy_replacements: &[(&str, &str)] = &[

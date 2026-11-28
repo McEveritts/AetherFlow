@@ -1223,7 +1223,7 @@ pub fn EditEndpointModal(
                 <PeerErrorAlert error=error />
 
                 <div class="space-y-1.5">
-                    <label for="cluster-edit-endpoint-host" class="block text-sm font-medium text-slate-200">
+                    <label for="cluster-edit-endpoint-host" class="block text-xs text-slate-400">
                         {move || tt(context, "Cluster.endpointHostLabel")}
                     </label>
                     <input
@@ -1241,7 +1241,7 @@ pub fn EditEndpointModal(
                 </div>
 
                 <div class="space-y-1.5">
-                    <label for="cluster-edit-endpoint-port" class="block text-sm font-medium text-slate-200">
+                    <label for="cluster-edit-endpoint-port" class="block text-xs text-slate-400">
                         {move || tt(context, "Cluster.wgPortLabel")}
                     </label>
                     <input

@@ -267,8 +267,14 @@ pub fn DraftButtons(
                 match (draft.with(FormDraft::is_dirty), dialog) {
                     (true, false) => "text-xs text-amber-300 ms-2",
                     (false, false) => "text-xs text-slate-500 ms-2",
-                    (true, true) => "text-xs text-amber-300 me-2",
-                    (false, true) => "text-xs text-slate-500 me-2",
+                    // In a dialog on a phone the note takes its own line above the two
+                    // buttons, ending on the same edge they do.
+                    (true, true) => {
+                        "text-xs text-amber-300 basis-full text-end me-3 sm:basis-auto sm:me-2"
+                    }
+                    (false, true) => {
+                        "text-xs text-slate-500 basis-full text-end me-3 sm:basis-auto sm:me-2"
+                    }
                 }
             }
         >

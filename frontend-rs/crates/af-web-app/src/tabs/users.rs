@@ -435,6 +435,7 @@ fn UsersAdminContent() -> impl IntoView {
             <ConfirmDialog
                 open=remove
                 title="Permanently delete this user?"
+                danger=true
                 message="The selected account and its access will be removed. Your own account and the last administrator are protected."
                 busy
                 on_confirm=delete

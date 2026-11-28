@@ -559,7 +559,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     {move || tt(context, "Common.refresh")}
                 </button>
                 <label
-                    class="block text-sm space-y-2 min-w-0 ml-2"
+                    class="block text-sm space-y-2 min-w-0 sm:ml-2"
                     title=move || {
                         context
                             .area_block_reason(crate::state::PeerArea::Settings, true)

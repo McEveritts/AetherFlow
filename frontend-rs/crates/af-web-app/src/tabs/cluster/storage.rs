@@ -1824,7 +1824,7 @@ pub fn StorageManagerModal(
                         <div class="space-y-1.5">
                             <label
                                 for="cluster-storage-export-path"
-                                class="block text-xs font-medium text-slate-200"
+                                class="block text-xs text-slate-400"
                             >
                                 {move || tt(context, "Cluster.storageExportPathLabel")}
                             </label>
@@ -2463,7 +2463,7 @@ pub fn StorageManagerModal(
                                     <div class="space-y-1.5">
                                         <label
                                             for="cluster-storage-mount-export"
-                                            class="block text-xs font-medium text-slate-200"
+                                            class="block text-xs text-slate-400"
                                         >
                                             {move || tt(context, "Cluster.storageAvailableSelectLabel")}
                                         </label>

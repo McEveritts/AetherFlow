@@ -265,7 +265,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                 <Show when=move || {
                     !matches!(actions.kind.get().as_str(), "delete" | "checksums" | "info")
                 }>
-                    <label class="block space-y-1 text-sm">
+                    <label class="block text-xs text-slate-400 space-y-1.5">
                         <span class="block">
                             {move || tt(
                                 context,
@@ -292,7 +292,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                     </label>
                 </Show>
                 <Show when=move || actions.kind.get() == "archive">
-                    <label class="block space-y-1 text-sm">
+                    <label class="block text-xs text-slate-400 space-y-1.5">
                         <span class="block">{move || tt(context, "Archive format")}</span>
                         <select
                             class=FORM
@@ -387,6 +387,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                         <ConfirmDialog
                             open=actions.confirm
                             title="Permanently delete selected entries?"
+                            danger=true
                             message=Signal::derive(move || tt_with(
                                 context,
                                 "Delete {count} selected entries{contents}? This cannot be undone.",

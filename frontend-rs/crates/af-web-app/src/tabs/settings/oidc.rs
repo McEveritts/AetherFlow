@@ -227,6 +227,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
         <ConfirmDialog
             open=remove
             title="Delete OIDC client?"
+            danger=true
             message="The selected relying party will no longer be able to sign in using this client registration."
             busy
             on_confirm=Callback::new(move |()| {

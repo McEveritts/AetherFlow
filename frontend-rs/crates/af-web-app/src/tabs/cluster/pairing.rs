@@ -655,7 +655,7 @@ pub fn OpenPairingWindowModal(
                                 <div class="space-y-1.5">
                                     <label
                                         for="cluster-window-endpoint"
-                                        class="block text-sm font-medium text-slate-200"
+                                        class="block text-xs text-slate-400"
                                     >
                                         {move || tt(context, "Cluster.endpointPickerLabel")}
                                     </label>
@@ -697,7 +697,7 @@ pub fn OpenPairingWindowModal(
                                     <div class="space-y-1.5">
                                         <label
                                             for="cluster-window-custom-endpoint"
-                                            class="block text-sm font-medium text-slate-200"
+                                            class="block text-xs text-slate-400"
                                         >
                                             {move || tt(context, "Cluster.customEndpointLabel")}
                                         </label>
@@ -720,7 +720,7 @@ pub fn OpenPairingWindowModal(
                                     <div class="space-y-1.5">
                                         <label
                                             for="cluster-window-https-url"
-                                            class="block text-sm font-medium text-slate-200"
+                                            class="block text-xs text-slate-400"
                                         >
                                             {move || tt(context, "Cluster.httpsUrlOptionalLabel")}
                                         </label>
@@ -742,7 +742,7 @@ pub fn OpenPairingWindowModal(
                                     <div class="space-y-1.5">
                                         <label
                                             for="cluster-window-wg-port"
-                                            class="block text-sm font-medium text-slate-200"
+                                            class="block text-xs text-slate-400"
                                         >
                                             {move || tt(context, "Cluster.wgPortLabel")}
                                         </label>
@@ -1165,7 +1165,7 @@ pub fn StartPairingModal(
                 <div class="space-y-1.5">
                     <label
                         for="cluster-pair-string"
-                        class="block text-sm font-medium text-slate-200"
+                        class="block text-xs text-slate-400"
                     >
                         {move || tt(context, "Cluster.pastePairingStringLabel")}
                     </label>
@@ -1190,7 +1190,7 @@ pub fn StartPairingModal(
                 <div class="space-y-1.5">
                     <label
                         for="cluster-pair-name"
-                        class="block text-sm font-medium text-slate-200"
+                        class="block text-xs text-slate-400"
                     >
                         {move || tt(context, "Cluster.peerNameOptionalLabel")}
                     </label>
@@ -1216,7 +1216,7 @@ pub fn StartPairingModal(
                 <div class="space-y-1.5">
                     <label
                         for="cluster-pair-endpoint"
-                        class="block text-sm font-medium text-slate-200"
+                        class="block text-xs text-slate-400"
                     >
                         {move || tt(context, "Cluster.endpointPickerLabel")}
                     </label>
@@ -1255,7 +1255,7 @@ pub fn StartPairingModal(
                     <div class="space-y-1.5">
                         <label
                             for="cluster-pair-custom-endpoint"
-                            class="block text-sm font-medium text-slate-200"
+                            class="block text-xs text-slate-400"
                         >
                             {move || tt(context, "Cluster.customEndpointLabel")}
                         </label>
