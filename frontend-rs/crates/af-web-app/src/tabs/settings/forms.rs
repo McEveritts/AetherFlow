@@ -102,7 +102,7 @@ pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
             </p>
         </Show>
         <Show when=move || resource.error.get().is_some()>
-            <div role="alert" class="text-sm text-rose-300 py-3 flex flex-wrap items-center gap-3">
+            <div role="alert" class="af-notice af-notice-danger text-sm my-3 flex flex-wrap items-center gap-3">
                 {move || resource.error.get().map(|error| tt(context, &error.message))}
                 <button
                     type="button"
@@ -210,30 +210,18 @@ pub fn DraftButtons(
     #[prop(optional, into)] saving_label: TextProp,
     #[prop(optional, into)] disabled: Signal<bool>,
     #[prop(optional, into)] title: Signal<String>,
+    /// A form repeated once per row keeps its save as a text action, so a list
+    /// never shows a column of filled buttons.
+    #[prop(optional)]
+    quiet: bool,
 ) -> impl IntoView {
     let context = app();
     view! {
-        <div class="flex flex-wrap justify-end items-center gap-3 mt-5">
-            <span role="status" class="text-xs text-amber-300">
-                {move || {
-                    if draft.with(FormDraft::is_dirty) {
-                        tt(context, "Common.unsavedChanges")
-                    } else {
-                        tt(context, "Common.upToDate")
-                    }
-                }}
-            </span>
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-5">
             <button
                 type="button"
-                class="af-btn px-4 py-2"
-                disabled=move || busy.get() || !draft.with(FormDraft::is_dirty)
-                on:click=move |_| draft.update(FormDraft::reset)
-            >
-                {move || tt(context, "Common.discardChanges")}
-            </button>
-            <button
-                type="button"
-                class="af-btn-primary px-4 py-2"
+                class=if quiet { "af-btn px-3 py-2 -ml-3" } else { "af-btn-primary px-4 py-2" }
+                data-tone=quiet.then_some("accent")
                 disabled=move || busy.get() || disabled.get() || !draft.with(FormDraft::is_dirty)
                 title=move || title.get()
                 on:click=move |_| on_save.run(())
@@ -256,6 +244,32 @@ pub fn DraftButtons(
                     }
                 }}
             </button>
+            <button
+                type="button"
+                class="af-btn px-3 py-2"
+                disabled=move || busy.get() || !draft.with(FormDraft::is_dirty)
+                on:click=move |_| draft.update(FormDraft::reset)
+            >
+                {move || tt(context, "Common.discardChanges")}
+            </button>
+            <span
+                role="status"
+                class=move || {
+                    if draft.with(FormDraft::is_dirty) {
+                        "text-xs text-amber-300"
+                    } else {
+                        "text-xs text-slate-500"
+                    }
+                }
+            >
+                {move || {
+                    if draft.with(FormDraft::is_dirty) {
+                        tt(context, "Common.unsavedChanges")
+                    } else {
+                        tt(context, "Common.upToDate")
+                    }
+                }}
+            </span>
         </div>
     }
 }

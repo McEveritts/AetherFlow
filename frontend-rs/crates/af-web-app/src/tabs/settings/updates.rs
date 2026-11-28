@@ -492,12 +492,12 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
         });
     });
     view! {
-        <ObsCard>
-            <h2 class="text-lg font-semibold mb-4">
+        <Section>
+            <h2 class="af-section-title">
                 {move || tt(context, "Settings.systemUpdates")}
             </h2>
             <Show when=move || !can_read_updates.get()>
-                <p role="status" class="text-xs text-amber-300 mb-4">
+                <p role="status" class="af-notice af-notice-warn text-xs mb-4">
                     {move || {
                         context
                             .area_block_reason(PeerArea::Updates, false)
@@ -505,8 +505,8 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                     }}
                 </p>
             </Show>
-            <div class="grid sm:grid-cols-2 gap-5">
-                <div class="space-y-2 text-sm">
+            <div class="grid sm:grid-cols-2 gap-x-10 gap-y-6">
+                <div class="space-y-2 text-sm min-w-0">
                     <p>
                         {move || {
                             check
@@ -540,7 +540,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                         status_value.with(|v| v["state"] == "running") || launching.get()
                             || uncertain.get()
                     }>
-                        <p role="status" class="text-cyan-300">
+                        <p role="status" class="af-notice af-notice-info">
                             {move || tt(
                                 context,
                                 "Update in progress. Reconnecting automatically while aetherflow-api restarts.",
@@ -550,7 +550,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                     <Show when=move || {
                         uncertain.get() && clock.get() - launch_at.get() > 180_000.0
                     }>
-                        <p role="alert" class="text-amber-300">
+                        <p role="alert" class="af-notice af-notice-warn">
                             {move || tt(
                                 context,
                                 "The launch outcome remains unverified. Inspect updater logs before retrying.",
@@ -563,14 +563,14 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                     {move || check.data.with(|v| {
                         let url = text(v, "url");
                         url.starts_with("https://github.com/McEveritts/AetherFlow/").then(|| view! {
-                            <a class="underline" href=url target="_blank" rel="noopener noreferrer">{move || tt(context, "View release on GitHub")}</a>
+                            <a class="af-btn inline-flex items-center px-3 py-2 -ml-3" data-tone="accent" href=url target="_blank" rel="noopener noreferrer">{move || tt(context, "View release on GitHub")}</a>
                         })
                     })}
                     <Show when=move || {
                         !check.loading.get() && check.error.get().is_none()
                             && check.data.with(|v| v["updateAvailable"] == true)
                     }>
-                        <p role="status" class="text-indigo-300">
+                        <p role="status" class="af-status af-status-warn">
                             {move || tt(context, "Settings.updateAvailable")}
                         </p>
                     </Show>
@@ -578,7 +578,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                         !check.loading.get() && check.error.get().is_none()
                             && check.data.with(|v| v["updateAvailable"] == false)
                     }>
-                        <p role="status" class="text-slate-400">
+                        <p role="status" class="af-tag">
                             {move || tt(context, "Settings.upToDate")}
                         </p>
                     </Show>
@@ -586,7 +586,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                         {move || status_value.with(|v| text(v, "error"))}
                     </p>
                 </div>
-                <div class="space-y-4">
+                <div class="space-y-4 min-w-0">
                     <DraftSelect
                         draft
                         field="updateChannel"
@@ -599,10 +599,10 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                             "Save the release channel in Settings before checking or applying an update.",
                         )}
                     </p>
-                    <div class="flex flex-wrap gap-3">
+                    <div class="af-actions">
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || {
                                 check.loading.get()
                                     || !context.can_read_area(crate::state::PeerArea::Updates)
@@ -671,7 +671,7 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                 busy=launching
                 on_confirm=launch
             />
-        </ObsCard>
+        </Section>
     }
 }
 

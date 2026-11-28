@@ -15,7 +15,9 @@ pub(crate) use self::launch::launch_app;
 pub(crate) use self::logs::ServiceLogsModal;
 use self::restart::{CoreRestartPhase, CoreRestartTracker};
 use crate::state::{app, run_resource_read, ApiResource, PeerArea, ResourceReads, TabId};
-use crate::tabs::l10n::{tt, tt_with, Badge, ConfirmDialog, EmptyState, ObsCard, SearchInput};
+use crate::tabs::l10n::{
+    tt, tt_with, ActionMenu, Badge, ConfirmDialog, EmptyState, SearchInput, Section,
+};
 use af_web_core::api::ApiClient;
 use af_web_ui::use_worker_rows;
 use leptos::prelude::*;
@@ -247,7 +249,7 @@ pub fn ServicesTab() -> impl IntoView {
     };
     view! {
         <section class="py-5 space-y-5 min-w-0 max-w-full">
-            <header class="af-canvas-section flex flex-wrap justify-between gap-4 pb-4">
+            <header class="af-canvas-section flex flex-wrap items-start justify-between gap-4 pb-4">
                 <div>
                     <h2 class="text-2xl font-semibold">
                         {move || tt(context, "Tabs.servicesHeading")}
@@ -256,11 +258,11 @@ pub fn ServicesTab() -> impl IntoView {
                         {move || tt(context, "Services.subtitle")}
                     </p>
                 </div>
-                <div class="flex flex-wrap gap-3">
+                <div class="flex flex-wrap gap-1">
                     <Show when=move || context.is_admin()>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2 min-h-11"
+                            class="af-btn px-3 py-2"
                             disabled=move || {
                                 checking_updates.get()
                                     || !context.can_write_area(PeerArea::Marketplace)
@@ -283,7 +285,7 @@ pub fn ServicesTab() -> impl IntoView {
                     </Show>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         disabled=move || {
                             inventory.loading.get() || !context.can_read_area(PeerArea::Services)
                         }
@@ -306,7 +308,7 @@ pub fn ServicesTab() -> impl IntoView {
             <Show when=move || !context.can_read_area(PeerArea::Services)>
                 <p
                     role="status"
-                    class="af-warning-banner text-sm"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -319,7 +321,7 @@ pub fn ServicesTab() -> impl IntoView {
             <div
                 role="group"
                 aria-label=move || tt(context, "Service status filters")
-                class="flex flex-wrap gap-2"
+                class="af-segmented"
             >
                 {[
                     ("all", "Common.all"),
@@ -334,8 +336,8 @@ pub fn ServicesTab() -> impl IntoView {
                         view! {
                             <button
                                 type="button"
-                                class="af-tab-pill px-4 py-2 min-h-11"
-                                class:af-tab-pill-active=move || status.get() == key
+                                class="af-tab"
+                                class:af-tab-active=move || status.get() == key
                                 aria-pressed=move || (status.get() == key).to_string()
                                 on:click=move |_| status.set(key.into())
                             >
@@ -343,8 +345,8 @@ pub fn ServicesTab() -> impl IntoView {
                                 {if key == "updates" {
                                     Some(view! {
                                         <Show when=move || { updates_count.get() > 0 }>
-                                            <span class="ml-1.5 text-xs font-mono text-amber-300">
-                                                {move || format!("({})", updates_count.get())}
+                                            <span class="af-count text-amber-300">
+                                                {move || updates_count.get().to_string()}
                                             </span>
                                         </Show>
                                     })
@@ -357,11 +359,11 @@ pub fn ServicesTab() -> impl IntoView {
                     .collect_view()}
             </div>
             <Show when=move || inventory.error.get().is_some()>
-                <p role="alert" class="af-danger-banner">
+                <p role="alert" class="af-notice af-notice-danger">
                     {move || inventory.error.get().map(|e| tt(context, &e.message))}
                     <button
                         type="button"
-                        class="ml-3 underline min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                        class="ml-3 underline min-h-9 py-1.5 px-2 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
                         on:click=move |_| inventory.refresh()
                     >
                         {move || tt(context, "Retry")}
@@ -378,7 +380,7 @@ pub fn ServicesTab() -> impl IntoView {
                     && (!restarts.receipts.with(std::collections::BTreeMap::is_empty)
                         || restarts.notice.get().is_some())
             }>
-                <div class="rounded-xl border border-indigo-400/20 bg-indigo-500/5 p-4 space-y-2 text-sm">
+                <div class="af-notice af-notice-info space-y-2 text-sm">
                     {move || {
                         restarts
                             .notice
@@ -442,8 +444,8 @@ pub fn ServicesTab() -> impl IntoView {
                 .into_iter()
                 .map(|(key, title)| {
                     view! {
-                        <ObsCard title=Signal::derive(move || tt(context, title))>
-                            <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        <Section title=Signal::derive(move || tt(context, title))>
+                            <div class="af-hairline-grid md:grid-cols-2 xl:grid-cols-3">
                                 <For
                                     each=move || {
                                         filtered
@@ -481,7 +483,7 @@ pub fn ServicesTab() -> impl IntoView {
                                     )}
                                 </p>
                             </Show>
-                        </ObsCard>
+                        </Section>
                     }
                 })
                 .collect_view()}
@@ -822,8 +824,14 @@ fn ServiceCard(
             action(op);
         }
     });
+    let open_logs = move |_| {
+        if context.is_admin() && context.can_read_area(PeerArea::Services) {
+            selected.set(Some(info.get_untracked()));
+            logs_open.set(true);
+        }
+    };
     view! {
-        <article class="af-service-tile af-surface-inset min-w-0 p-4 space-y-4">
+        <article class="af-tile af-service-tile space-y-4">
             <div class="flex gap-3 justify-between items-start">
                 <div class="flex items-start gap-3 min-w-0">
                     {move || {
@@ -833,7 +841,7 @@ fn ServiceCard(
                                 <img
                                     src=src
                                     alt=alt
-                                    class="h-8 w-8 rounded-lg object-contain bg-[var(--af-surface-card)] border border-[var(--af-border-hairline)] p-1 shrink-0"
+                                    class="h-8 w-8 object-contain shrink-0"
                                     on:error=move |_| img_failed.set(true)
                                 />
                             }
@@ -858,19 +866,7 @@ fn ServiceCard(
                         </Show>
                     </div>
                 </div>
-                <span class="flex items-center gap-2 shrink-0">
-                    <span
-                        aria-hidden="true"
-                        class=move || {
-                            if info.with(running) {
-                                "obs-beacon-live"
-                            } else if info.with(attention) {
-                                "obs-beacon-reconnecting"
-                            } else {
-                                "obs-beacon-offline"
-                            }
-                        }
-                    ></span>
+                <span class="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 shrink-0">
                     <Show when=move || info.with(|value| attention(value) && !running(value))>
                         <Badge label=status_label tone="danger" />
                     </Show>
@@ -887,34 +883,7 @@ fn ServiceCard(
             </div>
             <dl class="grid grid-cols-2 gap-3 text-xs">
                 <div>
-                    <dt class="text-slate-500 flex items-center justify-between gap-2">
-                        <span>{move || tt(context, "Version")}</span>
-                        <Show when=move || context.is_admin() && info.with(|v| !core_service(v) && !field(v, &["id"]).is_empty())>
-                            <button
-                                type="button"
-                                class="text-indigo-300 hover:text-indigo-200 underline text-xs disabled:opacity-50"
-                                disabled=move || {
-                                    !context.can_write_area(PeerArea::Marketplace)
-                                        || checking_units.with(|set| set.contains(&info.with(|v| field(v, &["id"]))))
-                                }
-                                title=move || {
-                                    context
-                                        .area_block_reason(PeerArea::Marketplace, true)
-                                        .unwrap_or_default()
-                                }
-                                on:click=trigger_check_update
-                            >
-                                {move || {
-                                    let pid = info.with(|v| field(v, &["id"]));
-                                    if checking_units.with(|set| set.contains(&pid)) {
-                                        tt(context, "Checking…")
-                                    } else {
-                                        tt(context, "Check update")
-                                    }
-                                }}
-                            </button>
-                        </Show>
-                    </dt>
+                    <dt class="text-slate-500">{move || tt(context, "Version")}</dt>
                     <dd class="text-slate-300 mt-1 break-all flex flex-wrap items-center gap-1.5">
                         <span>
                             {move || {
@@ -982,7 +951,7 @@ fn ServiceCard(
                                             <span>{move || tt(context, &value)}</span>
                                             {default_badge.map(|badge| view! {
                                                 <span
-                                                    class="text-xs px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 font-mono"
+                                                    class="af-tag font-mono"
                                                     title=move || tt(context, "Dynamically reassigned from default port")
                                                 >
                                                     {badge}
@@ -1008,7 +977,7 @@ fn ServiceCard(
                 </p>
             </Show>
             <Show when=move || info.with(is_failed_install)>
-                <div role="status" class="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200 space-y-1">
+                <div role="status" class="af-notice af-notice-danger text-xs space-y-1">
                     <p class="font-semibold">
                         {move || tt(context, "Install failed — rollback or recovery is unconfirmed.")}
                     </p>
@@ -1046,7 +1015,7 @@ fn ServiceCard(
             <Show when=move || info.with(|v| v["components"].as_array().is_some_and(|c| c.len() > 1))>
                 <ul
                     aria-label=move || tt(context, "Service components")
-                    class="divide-y divide-[var(--af-border-hairline)] text-xs text-slate-400 border-t border-[var(--af-border-hairline)] pt-2"
+                    class="divide-y divide-[var(--af-rule-soft)] text-xs text-slate-400"
                 >
                     {move || {
                         info.with(|v| {
@@ -1078,7 +1047,7 @@ fn ServiceCard(
                                             {context.is_admin().then(|| view! {
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-2.5 py-1 text-xs shrink-0"
+                                                    class="af-btn px-2 py-1 text-xs shrink-0"
                                                     disabled=move || !context.can_read_area(PeerArea::Services)
                                                     title=move || {
                                                         context
@@ -1106,7 +1075,7 @@ fn ServiceCard(
                     }}
                 </ul>
             </Show>
-            <div class="flex flex-wrap gap-2 items-center">
+            <div class="af-actions">
                 {move || {
                     launch
                         .get()
@@ -1114,7 +1083,8 @@ fn ServiceCard(
                             let destination = url.clone();
                             view! {
                                 <a
-                                    class="inline-flex af-btn px-3 py-2 min-h-11 items-center text-xs max-w-full break-all"
+                                    class="inline-flex af-btn px-3 py-2 items-center text-xs max-w-full break-all"
+                                    data-tone="accent"
                                     href=url
                                     on:click=move |event| info.with_untracked(|service| {
                                         launch_app(context, event, service, &destination);
@@ -1127,39 +1097,25 @@ fn ServiceCard(
                             }
                         })
                 }}
-                <Show when=move || {
-                    context.is_admin() && info.with(external_access_target).is_some()
-                }>
+                <Show when=move || context.is_admin() && launch.with(Option::is_none)>
                     <button
                         type="button"
-                        class="inline-flex af-btn px-3 py-2 min-h-11 items-center text-xs"
-                        disabled=move || !context.can_read_area(PeerArea::Network)
+                        class="af-btn px-3 py-2 text-xs"
+                        disabled=move || !context.can_read_area(PeerArea::Services)
                         title=move || {
                             context
-                                .area_block_reason(PeerArea::Network, false)
-                                .unwrap_or_else(|| {
-                                    let name = info.with(|v| field(v, &["name", "slug", "id"]));
-                                    tt_with(context, "Configure external access for {name}", &[("name", &name)])
-                                })
+                                .area_block_reason(PeerArea::Services, false)
+                                .unwrap_or_default()
                         }
-                        on:click=move |_| {
-                            if !context.can_read_area(PeerArea::Network) {
-                                return;
-                            }
-                            if let Some(target) = info.with_untracked(external_access_target) {
-                                context.navigate_to_subtab(TabId::Network, target);
-                            }
-                        }
+                        on:click=open_logs
                     >
-                        {move || tt(context, "External access")}
+                        {move || tt(context, "Logs")}
                     </button>
                 </Show>
-            </div>
-            <Show when=move || context.is_admin()>
-                <Show when=move || info.with(has_available_update)>
+                <Show when=move || context.is_admin() && info.with(has_available_update)>
                     <button
                         type="button"
-                        class="af-btn-primary w-full px-3 py-2 text-xs min-h-11"
+                        class="af-btn-primary px-3 py-2 text-xs"
                         disabled=move || {
                             !context.can_write_area(PeerArea::Marketplace)
                                 || !busy.get().is_empty()
@@ -1184,72 +1140,126 @@ fn ServiceCard(
                         }}
                     </button>
                 </Show>
-                <div class="flex flex-wrap gap-2 border-t border-[var(--af-border-hairline)] pt-3">
-                    {[("start", "Start"), ("stop", "Stop"), ("restart", "Restart")]
-                        .into_iter()
-                        .map(|(key, label)| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-btn px-3 py-2 text-xs min-h-11"
-                                    disabled=move || {
-                                        !context.can_write_area(PeerArea::Services)
-                                            || !busy.get().is_empty()
-                                            || is_restarting.get()
-                                            || info
-                                                .with(|v| shared_vhost(v) || v["managed_by"] == "embedded")
-                                    }
-                                    title=move || {
-                                        if let Some(reason) = context.area_block_reason(PeerArea::Services, true) {
-                                            reason
-                                        } else {
-                                            tt(context,
-                                                if info.with(shared_vhost) {
-                                                    "Shared gateway: use the Apache service controls"
-                                                } else if info.with(|v| v["managed_by"] == "embedded") {
-                                                    "Runs inside the API process"
-                                                } else {
-                                                    "Control service"
-                                                }
-                                            )
+                <Show when=move || context.is_admin()>
+                    <ActionMenu label=Signal::derive(move || {
+                        let name = info.with(|v| field(v, &["name", "slug", "id"]));
+                        tt_with(context, "More actions for {name}", &[("name", &name)])
+                    })>
+                        <Show when=move || launch.with(Option::is_some)>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                disabled=move || !context.can_read_area(PeerArea::Services)
+                                title=move || {
+                                    context
+                                        .area_block_reason(PeerArea::Services, false)
+                                        .unwrap_or_default()
+                                }
+                                on:click=open_logs
+                            >
+                                {move || tt(context, "Logs")}
+                            </button>
+                        </Show>
+                        {[("start", "Start"), ("stop", "Stop"), ("restart", "Restart")]
+                            .into_iter()
+                            .map(|(key, label)| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        disabled=move || {
+                                            !context.can_write_area(PeerArea::Services)
+                                                || !busy.get().is_empty()
+                                                || is_restarting.get()
+                                                || info
+                                                    .with(|v| shared_vhost(v) || v["managed_by"] == "embedded")
                                         }
-                                    }
-                                    on:click=move |_| {
-                                        if !context.can_write_area(PeerArea::Services) {
-                                            return;
+                                        title=move || {
+                                            if let Some(reason) = context.area_block_reason(PeerArea::Services, true) {
+                                                reason
+                                            } else {
+                                                tt(context,
+                                                    if info.with(shared_vhost) {
+                                                        "Shared gateway: use the Apache service controls"
+                                                    } else if info.with(|v| v["managed_by"] == "embedded") {
+                                                        "Runs inside the API process"
+                                                    } else {
+                                                        "Control service"
+                                                    }
+                                                )
+                                            }
                                         }
-                                        if key == "stop" || info.with_untracked(is_failed_install) {
-                                            confirm_action.set(Some(key));
-                                            confirm_open.set(true);
-                                        } else {
-                                            action(key);
+                                        on:click=move |_| {
+                                            if !context.can_write_area(PeerArea::Services) {
+                                                return;
+                                            }
+                                            if key == "stop" || info.with_untracked(is_failed_install) {
+                                                confirm_action.set(Some(key));
+                                                confirm_open.set(true);
+                                            } else {
+                                                action(key);
+                                            }
                                         }
+                                    >
+                                        {move || tt(context, label)}
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
+                        <Show when=move || info.with(external_access_target).is_some()>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                disabled=move || !context.can_read_area(PeerArea::Network)
+                                title=move || {
+                                    context
+                                        .area_block_reason(PeerArea::Network, false)
+                                        .unwrap_or_else(|| {
+                                            let name = info.with(|v| field(v, &["name", "slug", "id"]));
+                                            tt_with(context, "Configure external access for {name}", &[("name", &name)])
+                                        })
+                                }
+                                on:click=move |_| {
+                                    if !context.can_read_area(PeerArea::Network) {
+                                        return;
                                     }
-                                >
-                                    {move || tt(context, label)}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-2 text-xs min-h-11"
-                        disabled=move || !context.can_read_area(PeerArea::Services)
-                        title=move || {
-                            context
-                                .area_block_reason(PeerArea::Services, false)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if context.is_admin() && context.can_read_area(PeerArea::Services) {
-                                selected.set(Some(info.get_untracked()));
-                                logs_open.set(true);
-                            }
-                        }
-                    >
-                        {move || tt(context, "Logs")}
-                    </button>
-                </div>
+                                    if let Some(target) = info.with_untracked(external_access_target) {
+                                        context.navigate_to_subtab(TabId::Network, target);
+                                    }
+                                }
+                            >
+                                {move || tt(context, "External access")}
+                            </button>
+                        </Show>
+                        <Show when=move || info.with(|v| !core_service(v) && !field(v, &["id"]).is_empty())>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                disabled=move || {
+                                    !context.can_write_area(PeerArea::Marketplace)
+                                        || checking_units.with(|set| set.contains(&info.with(|v| field(v, &["id"]))))
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(PeerArea::Marketplace, true)
+                                        .unwrap_or_default()
+                                }
+                                on:click=trigger_check_update
+                            >
+                                {move || {
+                                    let pid = info.with(|v| field(v, &["id"]));
+                                    if checking_units.with(|set| set.contains(&pid)) {
+                                        tt(context, "Checking…")
+                                    } else {
+                                        tt(context, "Check update")
+                                    }
+                                }}
+                            </button>
+                        </Show>
+                    </ActionMenu>
+                </Show>
+            </div>
+            <Show when=move || context.is_admin()>
                 <ConfirmDialog
                     open=confirm_open
                     title=Signal::derive(move || {
@@ -1347,10 +1357,10 @@ fn ServiceCredentials(info: Signal<Value>) -> impl IntoView {
     });
     view! {
         <Show when=move || context.is_admin() && !credentials.with(Vec::is_empty)>
-            <div class="border-t border-[var(--af-border-hairline)] pt-3 space-y-2">
+            <div class="space-y-2">
                 <button
                     type="button"
-                    class="text-xs text-indigo-300 min-h-11"
+                    class="af-btn text-xs py-1 -ml-px"
                     aria-pressed=move || reveal.get().to_string()
                     on:click=move |_| {
                         if context.is_admin() {
@@ -1385,7 +1395,7 @@ fn ServiceCredentials(info: Signal<Value>) -> impl IntoView {
                                     </code>
                                     <button
                                         type="button"
-                                        class="af-btn text-xs px-2 py-2 min-h-11"
+                                        class="af-btn text-xs px-2 py-1"
                                         on:click=move |_| {
                                             if !context.is_admin() {
                                                 return;

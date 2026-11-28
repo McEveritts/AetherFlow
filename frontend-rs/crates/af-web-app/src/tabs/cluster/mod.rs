@@ -790,7 +790,7 @@ pub fn PeerErrorAlert(
                     view! {
                         <div
                             role="alert"
-                            class="af-danger-banner space-y-1.5"
+                            class="af-notice af-notice-danger space-y-1.5"
                         >
                             <div class="flex items-start justify-between gap-3">
                                 <p class="font-medium break-words">{content.message}</p>
@@ -1034,7 +1034,7 @@ fn ClusterAdminContent() -> impl IntoView {
                             <p
                                 role="note"
                                 data-testid="cluster-local-scope-note"
-                                class="text-xs text-cyan-200 bg-cyan-500/10 border border-cyan-500/30 rounded-lg px-3 py-1.5"
+                                class="af-notice af-notice-info text-xs"
                             >
                                 {move || tt(context, "PeerSwitch.clusterLocalNote")}
                             </p>
@@ -1094,10 +1094,10 @@ fn ClusterAdminContent() -> impl IntoView {
                             </p>
                         </Show>
                     </div>
-                    <div class="flex flex-wrap gap-3">
+                    <div class="flex flex-wrap items-center gap-1">
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || loading.get()
                             aria-label=move || tt(context, "Cluster.refreshPeers")
                             on:click=move |_| trigger_refresh.run(())
@@ -1106,7 +1106,7 @@ fn ClusterAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             on:click=move |_| allow_modal_open.set(true)
                         >
                             {move || tt(context, "Cluster.allowServerAction")}
@@ -1130,7 +1130,7 @@ fn ClusterAdminContent() -> impl IntoView {
                 <Show when=move || load_error.get().is_some()>
                     <div class="space-y-3 my-3">
                         <PeerErrorAlert error=load_error />
-                        <div>
+                        <div class="af-actions">
                             <button
                                 type="button"
                                 class="af-btn px-3 py-2 text-sm"

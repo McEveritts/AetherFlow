@@ -319,8 +319,12 @@ pub(super) fn EditorPanel(
                                 }}
                             </select>
                         </label>
-                        <Badge label="ETag guarded" tone="cyan" />
-                        <span class="text-xs text-amber-200">
+                        <Badge label="ETag guarded" tone="muted" />
+                        <span
+                            class="text-xs"
+                            class=("text-amber-200", move || editor.dirty())
+                            class=("text-slate-400", move || !editor.dirty())
+                        >
                             {move || tt(
                                 context,
                                 if editor.dirty() { "Unsaved changes" } else { "Saved" },
@@ -383,7 +387,7 @@ pub(super) fn EditorPanel(
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         disabled=move || {
                             editor.saving.get() || editor.loading.get()
                                 || editor.path.get().is_empty()
@@ -402,7 +406,7 @@ pub(super) fn EditorPanel(
                 <Show when=move || language(&editor.path.get()) == "markdown">
                     <button
                         type="button"
-                        class="af-btn px-3 py-2"
+                        class="af-btn px-3 py-2 -ml-3"
                         on:click=move |_| markdown_preview.update(|open| *open = !*open)
                     >
                         {move || tt(context, "Markdown + MathML preview")}
@@ -415,8 +419,8 @@ pub(super) fn EditorPanel(
                     </Show>
                 </Show>
                 <Show when=move || editor.conflict.get()>
-                    <div class="rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 space-y-3">
-                        <p class="text-sm text-amber-100">
+                    <div class="af-notice af-notice-warn space-y-2">
+                        <p class="text-sm">
                             {move || tt(
                                 context,
                                 "The file changed on the server. Your draft is intact. Reload to discard it, or replace the current server content with your draft.",
@@ -424,7 +428,7 @@ pub(super) fn EditorPanel(
                         </p>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn px-3 py-2 -ml-3"
                             disabled=move || readonly.get() || editor.saving.get()
                             on:click=move |_| overwrite.set(true)
                         >
@@ -908,7 +912,7 @@ pub(super) fn MediaPreview(
                                             {move || tt(context, "Reset zoom")}
                                         </button>
                                     </div>
-                                    <div class="af-surface-inset overflow-auto max-h-[65vh] p-2">
+                                    <div class="af-code obs-scroller overflow-auto max-h-[65vh] p-2">
                                         <img
                                             src=move || {
                                                 if image_fallback.get() {
@@ -1038,7 +1042,7 @@ pub(super) fn MediaPreview(
                             let file_name = leaf(&current_path).to_owned();
                             let download_name = file_name.clone();
                             view! {
-                                <div class="af-surface-inset p-5 space-y-4">
+                                <div class="space-y-4">
                                     <div>
                                         <h3 class="font-semibold break-all">{file_name}</h3>
                                         <p class="text-sm text-slate-400 mt-1">
@@ -1056,7 +1060,7 @@ pub(super) fn MediaPreview(
                                         </a>
                                         <Show when=move || can_download.get()>
                                             <a
-                                                class="af-btn px-4 py-2"
+                                                class="af-btn px-3 py-2"
                                                 href=download_href.clone()
                                                 download=download_name.clone()
                                             >
@@ -1169,9 +1173,9 @@ pub(super) fn MediaPreview(
                                                                 }
                                                             }}
                                                         </p>
-                                                        <div class="overflow-auto max-h-[55vh] rounded-lg border border-[var(--af-border-hairline)]">
+                                                        <div class="obs-scroller overflow-auto max-h-[55vh]">
                                                             <table class="w-full text-xs text-left border-collapse">
-                                                                <thead class="bg-[var(--af-bg-chrome)] sticky top-0">
+                                                                <thead class="bg-[var(--af-surface-overlay)] sticky top-0">
                                                                     <tr>
                                                                         {headers
                                                                             .into_iter()
@@ -1185,7 +1189,7 @@ pub(super) fn MediaPreview(
                                                                             .collect_view()}
                                                                     </tr>
                                                                 </thead>
-                                                                <tbody class="divide-y divide-white/5">
+                                                                <tbody class="divide-y divide-[var(--af-rule-soft)]">
                                                                     {rows
                                                                         .into_iter()
                                                                         .map(|cols| {
@@ -1332,7 +1336,7 @@ pub(super) fn MediaPreview(
                                                     </div>
                                                     <article class=move || {
                                                         format!(
-                                                            "af-surface-inset space-y-3 leading-relaxed max-h-[50vh] overflow-auto p-4 af-editor-fs-{}",
+                                                            "obs-scroller space-y-3 leading-relaxed max-h-[50vh] overflow-auto border-t border-[var(--af-rule-soft)] pt-3 pr-2 af-editor-fs-{}",
                                                             epub_font.get()
                                                         )
                                                     }>
@@ -1403,7 +1407,7 @@ pub(super) fn MediaPreview(
             </Show>
             <Show when=move || can_download.get() && !path.with(String::is_empty)>
                 <a
-                    class="af-btn inline-block px-4 py-2 mt-3"
+                    class="af-btn inline-block px-3 py-2 mt-3 -ml-3"
                     href=move || {
                         context.server_epoch.track();
                         let server = context.active_server_id.get();

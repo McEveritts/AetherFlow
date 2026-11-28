@@ -35,6 +35,37 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 
+// The dashboard has no cards: content sits on the page in sections, tiles and
+// rows. These XPath helpers find the nearest such container around a control.
+const hasClass = (name) => `contains(concat(" ",normalize-space(@class)," ")," ${name} ")`;
+const SECTION_ANCESTOR = `xpath=ancestor-or-self::*[${hasClass('af-section')}][1]`;
+const ROW_ANCESTOR = `xpath=ancestor::*[${hasClass('af-row')}][1]`;
+const SURFACE_ANCESTOR = `xpath=ancestor::*[${hasClass('af-section')} or ${hasClass('af-tile')} or ${hasClass('af-row')}][1]`;
+
+// Rows and tiles show one action; the rest are in the "More actions" menu.
+// Opens that menu so a guide step can point at an item inside it.
+async function openActionMenu(container) {
+  const trigger = container.locator('.af-menu-trigger').first();
+  await trigger.scrollIntoViewIfNeeded();
+  await trigger.click();
+  const menu = container.page().locator('.af-menu:popover-open').first();
+  await menu.waitFor({ state: 'visible', timeout: 5_000 });
+  return menu;
+}
+
+// Click a row or tile action. When the action lives inside a "More actions"
+// menu that is still closed, open the menu first.
+async function clickAction(target) {
+  const menuId = await target.evaluate((element) => {
+    const menu = element.closest('[popover]');
+    return menu && !menu.matches(':popover-open') ? menu.id : null;
+  });
+  if (menuId) {
+    await target.page().locator(`[popovertarget="${menuId}"]`).click();
+  }
+  await target.click();
+}
+
 function parseArgs(argv) {
   const opts = {
     dist: process.env.AETHERFLOW_WEB_DIST || '',
@@ -362,7 +393,10 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     const existingStyle = document.getElementById('af-guide-overlay-style');
     if (existingStyle) existingStyle.remove();
 
-    const useTopLayer = Boolean(document.querySelector('dialog[open]'));
+    // An open "More actions" menu is a top-layer popover. A modal overlay would
+    // close it, so the overlay joins the top layer as a manual popover instead.
+    const openMenu = Boolean(document.querySelector('[popover]:popover-open'));
+    const useTopLayer = !openMenu && Boolean(document.querySelector('dialog[open]'));
     if (useTopLayer) {
       const style = document.createElement('style');
       style.id = 'af-guide-overlay-style';
@@ -536,8 +570,11 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
       root.appendChild(badge);
     }
 
+    if (openMenu) root.setAttribute('popover', 'manual');
     document.body.appendChild(root);
-    if (useTopLayer && typeof root.showModal === 'function') {
+    if (openMenu && typeof root.showPopover === 'function') {
+      root.showPopover();
+    } else if (useTopLayer && typeof root.showModal === 'function') {
       root.showModal();
     }
   }, { items: resolved, vw: VIEWPORT.width, vh: VIEWPORT.height, radius: badgeRadius, dim: dimOpacity });
@@ -817,7 +854,8 @@ const GUIDE_STEPS = [
         await prog.waitFor({ state: 'visible', timeout: 20_000 });
         await waitForSettle(page);
 
-        const logBtn = autobrrCard.getByRole('button', { name: /Deployment logs/i });
+        const logMenu = await openActionMenu(autobrrCard);
+        const logBtn = logMenu.getByRole('button', { name: /Deployment logs/i });
         const neighbor = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
 
         return await annotateAndCrop(page, outPath, {
@@ -878,7 +916,8 @@ const GUIDE_STEPS = [
         await adguardCard.waitFor({ state: 'visible', timeout: 20_000 });
         await waitForSettle(page);
 
-        const extBtn = adguardCard.getByRole('button', { name: 'External access', exact: true });
+        const extMenu = await openActionMenu(adguardCard);
+        const extBtn = extMenu.getByRole('button', { name: 'External access', exact: true });
         const neighbor = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
 
         return await annotateAndCrop(page, outPath, {
@@ -911,7 +950,7 @@ const GUIDE_STEPS = [
         await allowBtn.waitFor({ state: 'visible', timeout: 20_000 });
         await waitForSettle(page);
 
-        const headerCard = allowBtn.locator('xpath=ancestor::header[1] | ancestor::*[contains(@class,"af-card") or contains(@class,"af-canvas-section")][1]').first();
+        const headerCard = allowBtn.locator('xpath=ancestor::header[1] | ancestor::*[contains(@class,"af-section") or contains(@class,"af-canvas-section")][1]').first();
         const novaCard = page.locator('#main-content .af-tab-content').getByText('nova.example.com').first();
 
         return await annotateAndCrop(page, outPath, {
@@ -1078,7 +1117,7 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const codeEl = page.locator('#main-content').getByText(/482\s*[-–]?\s*917/).first();
-        const attemptCard = approveBtn.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const attemptCard = approveBtn.locator(SURFACE_ANCESTOR).first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
@@ -1153,7 +1192,7 @@ const GUIDE_STEPS = [
         await page.goto(`${baseUrl}/?tab=cluster`, { waitUntil: 'domcontentloaded' });
         const main = page.locator('#main-content .af-tab-content');
         await main.getByText('nova.example.com').first().waitFor({ timeout: 20_000 });
-        await main.locator('button', { hasText: /^Grants$/ }).first().click();
+        await clickAction(main.locator('button', { hasText: /^Grants$/ }).first());
 
         const dialog = page.getByRole('dialog').first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });
@@ -1316,7 +1355,7 @@ const GUIDE_STEPS = [
         await page.goto(`${baseUrl}/?tab=cluster`, { waitUntil: 'domcontentloaded' });
         const main = page.locator('#main-content .af-tab-content');
         await main.getByText('nova.example.com').first().waitFor({ timeout: 20_000 });
-        await main.locator('button', { hasText: /^Storage$/ }).first().click();
+        await clickAction(main.locator('button', { hasText: /^Storage$/ }).first());
 
         const dialog = page.getByRole('dialog').first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });
@@ -1357,8 +1396,8 @@ const GUIDE_STEPS = [
         await section.scrollIntoViewIfNeeded();
         await waitForSettle(page);
 
-        const card = section.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
-        const globalToggle = section.getByText(/Use paired servers for Jellyfin transcoding/i).first().locator('xpath=ancestor::div[contains(@class,"af-surface-inset") or contains(@class,"rounded")][1]').first();
+        const card = section.locator(SECTION_ANCESTOR).first();
+        const globalToggle = section.getByText(/Use paired servers for Jellyfin transcoding/i).first().locator(ROW_ANCESTOR).first();
         const alignmentTable = section.locator('table').first().locator('..');
 
         return await annotateAndCrop(page, outPath, {
@@ -1414,7 +1453,7 @@ const GUIDE_STEPS = [
         await checkBtn.scrollIntoViewIfNeeded();
         await waitForSettle(page);
 
-        const card = checkBtn.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const card = checkBtn.locator(SECTION_ANCESTOR).first();
         const channelSelect = card.locator('select').first();
         const applyBtn = card.getByRole('button', { name: 'Apply Self-Update', exact: true });
 
@@ -1481,7 +1520,7 @@ const GUIDE_STEPS = [
         await receiptLine.scrollIntoViewIfNeeded();
         await waitForSettle(page);
 
-        const card = receiptLine.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const card = receiptLine.locator(SECTION_ANCESTOR).first();
         const progressLine = card.getByText(/Update in progress/i).first();
 
         return await annotateAndCrop(page, outPath, {
@@ -1515,7 +1554,7 @@ const GUIDE_STEPS = [
         await modelInput.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
-        const card = modelInput.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const card = modelInput.locator(SECTION_ANCESTOR).first();
         const localSelect = card.locator('select').first();
         const apiKeyInput = card.locator('input[type="password"]').first();
 
@@ -1602,8 +1641,8 @@ const GUIDE_STEPS = [
         await reviewBtn.scrollIntoViewIfNeeded();
         await waitForSettle(page);
 
-        const proposalCard = reviewBtn.locator('xpath=ancestor::div[contains(@class,"rounded")][1]').first();
-        const assistantCard = proposalCard.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const proposalCard = reviewBtn.locator(`xpath=ancestor::*[${hasClass('af-notice')}][1]`).first();
+        const assistantCard = proposalCard.locator('xpath=ancestor::article[1]').first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
@@ -1628,7 +1667,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=inbox`, { waitUntil: 'domcontentloaded' });
-        const pruneCard = page.locator('#main-content .af-tab-content').getByText('prune_transcode_cache').first().locator('xpath=ancestor::*[contains(@class,"af-card")][1]');
+        const pruneCard = page.locator('#main-content .af-tab-content').getByText('prune_transcode_cache').first().locator(ROW_ANCESTOR);
         await pruneCard.waitFor({ state: 'visible', timeout: 20_000 });
         await pruneCard.getByRole('button', { name: 'Inspect action', exact: true }).click();
 
@@ -1964,7 +2003,7 @@ const GUIDE_STEPS = [
         });
         await waitForSettle(page);
 
-        const card = tsHeading.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const card = tsHeading.locator(SECTION_ANCESTOR).first();
         const routesInput = card.locator('input[type="text"], input:not([type="checkbox"])').first();
         const acceptBox = card.getByText(/Accept routes from other nodes/i).first().locator('..');
         const exitBox = card.getByText(/Advertise this host as an exit node/i).first().locator('..');
@@ -2058,9 +2097,9 @@ const GUIDE_STEPS = [
         });
         await waitForSettle(page);
 
-        const card = heading.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
-        const firstSession = card.getByText(/sess-fam-9a41f0c2/).first().locator('xpath=ancestor::div[contains(@class,"border-t")][1]');
-        const lastSession = card.getByText(/sess-fam-3d92a7e5/).first().locator('xpath=ancestor::div[contains(@class,"border-t")][1]');
+        const card = heading.locator(SECTION_ANCESTOR).first();
+        const firstSession = card.getByText(/sess-fam-9a41f0c2/).first().locator(ROW_ANCESTOR);
+        const lastSession = card.getByText(/sess-fam-3d92a7e5/).first().locator(ROW_ANCESTOR);
         const revokeAllBtn = card.getByRole('button', { name: 'Revoke all other sessions', exact: true }).first();
 
         return await annotateAndCrop(page, outPath, {
@@ -2095,7 +2134,7 @@ const GUIDE_STEPS = [
         await snapBtn.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
-        const card = snapBtn.locator('xpath=ancestor::*[contains(@class,"af-card")][1]').first();
+        const card = snapBtn.locator(SECTION_ANCESTOR).first();
         const manifestTable = card.locator('[role="grid"], table').first();
         await page.getByText(/aetherflow-db-20261125-0300\.sqlite\.zst/).first().waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);

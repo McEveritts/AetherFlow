@@ -183,7 +183,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
     });
     view! {
         <div class="space-y-4 pt-3">
-            <p class="text-xs text-amber-300">
+            <p class="af-notice af-notice-warn text-xs">
                 {move || tt(
                     context,
                     "A suspected legacy classification is a proposal, not proof of fabricated evidence. Review upstream records and each before/after change. Apply is bound to the exact preview hash, actor, revision and expiring token.",
@@ -216,22 +216,25 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                     }
                 />
             </label>
-            <button
-                class="af-btn px-4 py-2"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Services, true)
-                        .unwrap_or_default()
-                }
-                on:click=move |_| get_preview.run(())
-            >
-                {move || tt(context, "Generate server dry-run diff")}
-            </button>
+            <div class="af-actions">
+                <button
+                    class="af-btn px-3 py-2"
+                    data-tone="accent"
+                    disabled=move || {
+                        busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Services, true)
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| get_preview.run(())
+                >
+                    {move || tt(context, "Generate server dry-run diff")}
+                </button>
+            </div>
             <Show when=move || preview.with(|v| v["previewHash"].is_string())>
-                <div class="rounded-xl border border-amber-500/30 p-3 space-y-3">
+                <div class="af-subsection space-y-3">
                     <p class="text-xs break-all">
                         {move || {
                             preview
@@ -240,7 +243,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                                 })
                         }}
                     </p>
-                    <pre class="text-xs whitespace-pre-wrap break-all max-h-96 overflow-auto">
+                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-96 overflow-auto">
                         {move || {
                             preview
                                 .with(|p| {
@@ -294,7 +297,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                         view! {
                             <pre
                                 role="status"
-                                class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
+                                class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
                             >
                                 {move || tt(context, &result)}
                             </pre>

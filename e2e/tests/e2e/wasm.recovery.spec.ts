@@ -199,7 +199,7 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
     await chat.send.click();
     await expect(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(2);
     await expect(chat.newConversation).toBeDisabled();
-    const remove = chat.history.getByRole('button', { name: 'Delete conversation', exact: true });
+    const remove = chat.history.getByRole('button', { name: 'Delete conversation', exact: true, includeHidden: true });
     await expect(remove).toHaveCount(2);
     for (const button of await remove.all()) await expect(button).toBeDisabled();
     await expect(other).toBeEnabled();

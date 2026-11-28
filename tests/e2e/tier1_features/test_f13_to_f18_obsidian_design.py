@@ -167,18 +167,21 @@ class TestF14HighRefreshSpringTiming(TestCase):
 
 class TestF14GlassCardUtilityClass(TestCase):
     def __init__(self):
-        super().__init__("T1_F14_04", "F14", 1, ".af-card flat surface class renders matte fill and 1px hairline without hover lift")
+        super().__init__("T1_F14_04", "F14", 1, "One-surface sections, tiles, and rows sit on the canvas with no fill, border box, or hover lift")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
-        self.assert_true(
-            ".af-card" in css
-            and ".af-card-interactive" in css
-            and ".af-surface-inset" in css
-            and "background-color: var(--af-surface-card);" in css
-            and "border: 1px solid var(--af-border-card);" in css,
-            "F14: input.css must define flat .af-card, .af-card-interactive, and .af-surface-inset classes",
-        )
+        for selector in (r"\.af-section", r"\.af-tile", r"\.af-row"):
+            block = _extract_css_block(css, selector)
+            self.assert_true(
+                "background: transparent;" in block and "border-radius: 0;" in block,
+                f"F14: {selector} must stay on the canvas with a transparent background and square corners",
+            )
+        for retired in (".af-card", ".af-surface-inset", ".af-tab-pill", ".af-badge", ".af-status-pill"):
+            self.assert_false(
+                bool(re.search(re.escape(retired) + r"(?![\w-])", css)),
+                f"F14: retired box/pill class {retired} must not be defined",
+            )
         self.assert_not_in("--obs-card-lift", css, "F14: retired --obs-card-lift token must be removed")
         self.assert_not_in("data-card-lift", css, "F14: retired data-card-lift selector must be removed")
 
@@ -409,13 +412,18 @@ class TestF17AtmosphereSettingsPersistence(TestCase):
 
 class TestF18CardPrimitiveUpgraded(TestCase):
     def __init__(self):
-        super().__init__("T1_F18_01", "F18", 1, "ObsCard primitive renders flat .af-card surface without legacy glass classes")
+        super().__init__("T1_F18_01", "F18", 1, "Section primitive renders a boxless .af-section with a hairline title and no card classes")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         primitives = inspector.read_file(PRIMITIVES_RS) or ""
         self.assert_true(
-            "pub fn ObsCard" in primitives and "af-card" in primitives and "af-card-interactive" in primitives,
-            "F18: ObsCard must emit flat .af-card / .af-card-interactive classes",
+            "pub fn Section" in primitives and "af-section" in primitives and "af-section-title" in primitives,
+            "F18: Section must emit .af-section with an .af-section-title heading",
+        )
+        self.assert_not_in("pub fn ObsCard", primitives, "F18: the retired ObsCard primitive must not return")
+        self.assert_false(
+            bool(re.search(r"af-card(?![\w-])", primitives)),
+            "F18: primitives.rs must not emit the retired .af-card class",
         )
         self.assert_not_in("glass-card", primitives, "F18: primitives.rs must not emit legacy glass-card")
 
@@ -466,13 +474,17 @@ class TestF18ModalPrimitiveGlassPanel(TestCase):
 
 class TestF18LoginPageObsidianStyling(TestCase):
     def __init__(self):
-        super().__init__("T1_F18_05", "F18", 1, "login.rs renders flat .af-card surface with flattened brand mark")
+        super().__init__("T1_F18_05", "F18", 1, "login.rs renders a boxless sign-in form with the flattened brand mark")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         login = inspector.read_file(LOGIN_RS) or ""
         self.assert_true(
-            "af-card" in login and "obs-brand-logo" in login,
-            "F18: login.rs must render flat .af-card surface and obs-brand-logo",
+            "af-login-form" in login and "obs-brand-logo" in login,
+            "F18: login.rs must render the boxless af-login-form and obs-brand-logo",
+        )
+        self.assert_false(
+            bool(re.search(r"af-card(?![\w-])", login)),
+            "F18: login.rs must not wrap the sign-in form in a card",
         )
         self.assert_not_in("glass-card", login, "F18: login.rs must not use legacy glass-card")
 

@@ -48,8 +48,12 @@
 
 /**
  * ============================================================================
- * AETHERFLOW UNIFIED FLAT SURFACE & CONTROL SYSTEM — SEMANTIC TOKENS
- * See docs/design-system.md (and docs/designs/flat-design-system.md).
+ * AETHERFLOW ONE-SURFACE DESIGN SYSTEM — SEMANTIC TOKENS
+ * See docs/design-system.md.
+ *
+ * The page is a single surface. Structure comes from white space, one hairline,
+ * alignment and type. Only inputs and floating overlays draw an outline, only
+ * the primary button draws a fill, and the only radii are 0, 4px and 50%.
  * ============================================================================
  */
 :root {
@@ -57,7 +61,7 @@
 
   /* Semantic Surface Tokens */
   --af-bg-canvas: #07090e;
-  --af-bg-chrome: #090c14;
+  --af-bg-chrome: #07090e;
   --af-surface-card: #0d111a;
   --af-surface-card-hover: #121826;
   --af-surface-inset: #0a0d15;
@@ -119,6 +123,16 @@
   --af-scrollbar-thumb-hover: #435478;
   --af-progress-track: #1e293b;
   --af-progress-fill: #6366f1;
+
+  /* One-Surface Structure, Selection & Status Tokens */
+  --af-rule-soft: #161d2b;
+  --af-row-hover: #0e131d;
+  --af-selection: #818cf8;
+  --af-accent-fg: #a5b4fc;
+  --af-status-ok: #34d399;
+  --af-status-warn: #fbbf24;
+  --af-status-bad: #fb7185;
+  --af-code-bg: #0c111b;
 
   /* Chart & Topology Semantic Tokens */
   --af-chart-stroke: #818cf8;
@@ -182,11 +196,8 @@
   --obs-font-size-heading: 22px;
   --obs-font-size-heading-lg: 24px;
 
-  --obs-radius-sm: 0.25rem;
-  --obs-radius-md: 0.5rem;
-  --obs-radius-xl: 0.75rem;
-  --obs-radius-2xl: 1rem;
-  --obs-radius-full: 9999px;
+  /* Three radii only: 0 for structure, this one for controls and overlays, 50% for dots and avatars. */
+  --obs-radius-control: 0.25rem;
 
   --obs-shell-header-height-mobile: 64px;
   --obs-shell-sidebar-width-desktop: 13rem;
@@ -210,7 +221,7 @@ html[data-theme="light"] {
 
   /* Semantic Surface Tokens */
   --af-bg-canvas: #f4f6fa;
-  --af-bg-chrome: #f8fafc;
+  --af-bg-chrome: #f4f6fa;
   --af-surface-card: #ffffff;
   --af-surface-card-hover: #f8fafc;
   --af-surface-inset: #eef2f7;
@@ -272,6 +283,16 @@ html[data-theme="light"] {
   --af-scrollbar-thumb-hover: #64748b;
   --af-progress-track: #e2e8f0;
   --af-progress-fill: #4338ca;
+
+  /* One-Surface Structure, Selection & Status Tokens */
+  --af-rule-soft: #e2e8f0;
+  --af-row-hover: #e9eef5;
+  --af-selection: #4f46e5;
+  --af-accent-fg: #4338ca;
+  --af-status-ok: #047857;
+  --af-status-warn: #92400e;
+  --af-status-bad: #be123c;
+  --af-code-bg: #e9eef5;
 
   /* Chart & Topology Semantic Tokens */
   --af-chart-stroke: #4f46e5;
@@ -402,7 +423,7 @@ html[data-theme="light"] {
  * ============================================================================
  */
 @layer components {
-  /* Tier 1: Borderless Hairline Canvas */
+  /* The canvas: everything in the page flow sits directly on it. */
   .af-canvas-section,
   .obs-canvas-section {
     position: relative;
@@ -446,64 +467,243 @@ html[data-theme="light"] {
     outline-offset: -2px;
   }
 
-  /* Tier 2: Quiet Flat Cards & Recessed Wells */
-  .af-card {
+  /* Section: a titled run of content on the canvas. Its only chrome is the
+     hairline under its header; sections are separated by white space. */
+  .af-section {
     position: relative;
-    background-color: var(--af-surface-card);
-    background-image: none;
-    color: var(--af-fg-primary);
-    border: 1px solid var(--af-border-card);
-    border-radius: var(--obs-radius-xl);
+    min-width: 0;
+    padding-top: 0.75rem;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
     box-shadow: none;
-    transform: none;
+    color: var(--af-fg-primary);
   }
 
-  .af-card::after {
-    content: none;
+  .af-section-title,
+  .af-section-head {
+    margin-bottom: 1rem;
+    padding-bottom: 0.625rem;
+    border-bottom: 1px solid var(--af-border-hairline);
   }
 
-  .af-card-interactive {
+  .af-section-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  /* A section header that carries actions beside its title. */
+  .af-section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    min-width: 0;
+  }
+
+  .af-section-head > :is(h2, h3) {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+
+  /* Small capitals label: sub-section headings, table headers, metric labels. */
+  .af-caps {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--af-fg-muted);
+  }
+
+  /* Sub-section: nested content is shown by indentation and one rule, never a box. */
+  .af-subsection {
+    min-width: 0;
+    padding-left: 1rem;
+    border-left: 1px solid var(--af-border-hairline);
+    background: transparent;
+    border-radius: 0;
+  }
+
+  /* A run of text actions. It is pulled left by one button padding so the first
+     label lines up with the content edge above it. */
+  .af-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+    min-width: 0;
+    margin-inline-start: -0.75rem;
+  }
+
+  /* A filled button has a visible edge, so when it leads the run it sits on the
+     content edge instead of hanging one padding to the left of it. */
+  .af-actions > .af-btn-primary:first-child {
+    margin-inline-start: 0.75rem;
+  }
+
+  /* Tile: one item in an .af-hairline-grid. The grid draws the dividers. */
+  .af-tile {
+    position: relative;
+    min-width: 0;
+    padding: 1.25rem;
+    background: transparent;
+    border-radius: 0;
+  }
+
+  /* Row: one item in a stacked list, divided from its neighbours by a soft rule. */
+  .af-row {
+    min-width: 0;
+    padding-block: 0.75rem;
+    border-top: 1px solid var(--af-rule-soft);
+    background: transparent;
+    border-radius: 0;
+  }
+
+  .af-row:first-child,
+  .af-section-title + .af-row,
+  .af-section-head + .af-row {
+    border-top: 0;
+  }
+
+  /* Option: a selectable tile or row. Selection is the indigo bar, never a fill. */
+  .af-option {
+    position: relative;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: inset 2px 0 0 transparent;
+    color: var(--af-fg-secondary);
     cursor: pointer;
-    transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .af-card-interactive:hover {
-      background-color: var(--af-surface-card-hover);
-      border-color: var(--af-border-card-hover);
+    .af-option:hover {
+      background-color: var(--af-row-hover);
+      color: var(--af-fg-primary);
     }
   }
 
-  .af-card-interactive:focus-visible {
-    outline: 2px solid var(--af-focus-ring);
-    outline-offset: 2px;
+  .af-option:is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], [aria-current="true"]) {
+    box-shadow: inset 2px 0 0 var(--af-selection);
+    color: var(--af-fg-primary);
   }
 
-  .af-surface-inset {
-    background-color: var(--af-surface-inset);
+  .af-option:focus-visible {
+    outline: 2px solid var(--af-focus-ring);
+    outline-offset: -2px;
+  }
+
+  /* Code, log and payload blocks are the one inline surface that keeps a tint. */
+  .af-code {
+    min-width: 0;
+    background-color: var(--af-code-bg);
     color: var(--af-fg-primary);
-    border: 1px solid var(--af-border-hairline);
-    border-radius: var(--obs-radius-md);
+    border: 0;
+    border-radius: var(--obs-radius-control);
     box-shadow: none;
   }
 
-  .af-service-tile {
-    background-color: var(--af-surface-inset);
-    border-color: var(--af-border-hairline);
+  /* A switch is a text action with a small track before its label. The track
+     turns green when the switch is on; nothing is filled. */
+  .af-btn[role="switch"] {
+    gap: 0.5rem;
   }
 
-  /* Tier 3: Crisp Opaque Overlays (steady on hover, zero translucency) */
+  .af-btn[role="switch"]::before {
+    content: "";
+    flex-shrink: 0;
+    width: 22px;
+    height: 12px;
+    border: 1px solid var(--af-border-control);
+    border-radius: var(--obs-radius-control);
+    background:
+      linear-gradient(var(--af-fg-muted), var(--af-fg-muted)) 2px 50% / 7px 6px no-repeat;
+  }
+
+  .af-btn[role="switch"][aria-checked="true"]::before {
+    border-color: var(--af-status-ok);
+    background:
+      linear-gradient(var(--af-status-ok), var(--af-status-ok)) calc(100% - 2px) 50% / 7px 6px no-repeat;
+  }
+
+  /* The browser's own file-picker button is drawn as a text action. */
+  input[type="file"]::file-selector-button {
+    margin-inline-end: 0.75rem;
+    padding: 0.375rem 0;
+    border: 0;
+    background: transparent;
+    color: var(--af-accent-fg);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  input[type="file"] {
+    max-width: 100%;
+    color: var(--af-fg-muted);
+    font-size: 13px;
+  }
+
+  /* Thumbnail or poster frame: media is content, so its placeholder keeps a tint. */
+  .af-thumb {
+    flex-shrink: 0;
+    overflow: hidden;
+    background-color: var(--af-code-bg);
+    border: 0;
+    border-radius: var(--obs-radius-control);
+  }
+
+  /* Notice: a tone-coloured rule and tinted text. No box. */
+  .af-notice {
+    min-width: 0;
+    padding: 0.375rem 0 0.375rem 0.875rem;
+    border-left: 2px solid var(--af-border-control);
+    background: transparent;
+    border-radius: 0;
+    color: var(--af-fg-secondary);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+
+  .af-notice-warn {
+    border-left-color: var(--af-status-warn);
+    color: var(--af-status-warn);
+  }
+
+  .af-notice-danger {
+    border-left-color: var(--af-status-bad);
+    color: var(--af-status-bad);
+  }
+
+  .af-notice-ok {
+    border-left-color: var(--af-status-ok);
+    color: var(--af-status-ok);
+  }
+
+  .af-notice-info {
+    border-left-color: var(--af-selection);
+    color: var(--af-fg-secondary);
+  }
+
+  /* Overlays float above the page, so they are the one place a bounded, opaque
+     surface is correct (steady on hover, zero translucency). */
   .af-modal,
   .af-modal:hover,
   .af-modal:active {
     position: fixed;
     color: var(--af-fg-primary);
     width: min(650px, calc(100% - 32px));
-    max-height: calc(100dvh - 48px);
+    max-height: calc(100dvh - 64px);
     margin: auto;
     padding: 24px;
     border: 1px solid var(--af-border-overlay);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
     background-color: var(--af-surface-overlay);
     background-image: none;
     box-shadow: var(--af-shadow-overlay);
@@ -535,7 +735,7 @@ html[data-theme="light"] {
     background-color: var(--af-surface-overlay);
     background-image: none;
     border: 1px solid var(--af-border-overlay);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
     box-shadow: var(--af-shadow-overlay);
     transform: none;
     transition: none;
@@ -547,6 +747,85 @@ html[data-theme="light"] {
 
   .af-popover [role="menuitem"]:not(.text-rose-300):hover {
     background-color: var(--af-control-bg-hover);
+  }
+
+  /* Overflow menu: a row keeps one visible action; the rest live here. It is a
+     native popover in the top layer, anchored to the button that opened it. */
+  .af-menu-anchor {
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .af-menu-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    padding-inline: 0.5rem;
+    font-size: 18px;
+    line-height: 1;
+  }
+
+  .af-menu {
+    inset: 0;
+    margin: auto;
+    min-width: 12rem;
+    max-width: min(20rem, calc(100vw - 2rem));
+    max-height: min(24rem, calc(100dvh - 2rem));
+    padding: 0.25rem;
+    overflow: auto;
+  }
+
+  .af-menu:popover-open {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .af-menu > :is(.af-btn, .af-btn-primary, a) {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 36px;
+    padding: 0.5rem 0.75rem;
+    border-color: transparent;
+    background-color: transparent;
+    font-size: 13px;
+    font-weight: 400;
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  .af-menu > .af-btn-primary {
+    color: var(--af-accent-fg);
+  }
+
+  .af-menu > .af-btn-primary:disabled {
+    color: var(--af-control-disabled-fg);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .af-menu > :is(.af-btn, .af-btn-primary, a):hover:not(:disabled):not([aria-disabled="true"]) {
+      background-color: var(--af-control-bg-hover);
+    }
+  }
+
+  /* The menu opens below its button and runs toward the end of the line, so it
+     stays inside the row or tile it belongs to. Near the end edge it flips to
+     run back toward the start; near the bottom it opens upward. */
+  @supports (position-area: block-end) {
+    .af-menu {
+      inset: auto;
+      margin: 0.25rem 0 0;
+      position-area: block-end span-inline-end;
+      position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+    }
+  }
+
+  .af-skeleton {
+    background-color: var(--af-row-hover);
+    border-radius: var(--obs-radius-control);
   }
 
   .af-toasts {
@@ -574,7 +853,7 @@ html[data-theme="light"] {
     background-color: var(--af-surface-overlay);
     background-image: none;
     border: 1px solid var(--af-border-overlay);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
     box-shadow: var(--af-shadow-overlay);
     pointer-events: auto;
     transform: none;
@@ -638,41 +917,42 @@ html[data-theme="light"] {
     height: 40px;
   }
 
+  /* One selection signal: the indigo bar on the sidebar's own edge. */
   .af-nav-button {
     position: relative;
     display: flex;
     align-items: center;
     gap: 14px;
     min-height: 38px;
-    padding: 7px 13px;
-    margin: 0 12px;
+    padding: 7px 26px;
+    margin: 0;
     flex-shrink: 0;
-    border: 1px solid transparent;
-    border-radius: 10px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: inset 2px 0 0 transparent;
     color: var(--af-fg-muted);
     font-size: 13px;
     white-space: nowrap;
     text-align: left;
-    transition: border-color 120ms var(--obs-ease-out-120);
+    transition: color 120ms var(--obs-ease-out-120);
   }
 
   .af-nav-button:hover {
     color: var(--af-fg-primary);
-    background-color: var(--af-control-bg);
-    border-color: var(--af-border-hairline);
+    background-color: var(--af-row-hover);
   }
 
-  .af-nav-active {
-    background-color: var(--af-nav-active-bg);
-    border-color: var(--af-nav-active-border);
-    color: var(--af-nav-active-fg);
-    box-shadow: inset 3px 0 0 var(--af-nav-active-border);
-  }
-
+  .af-nav-active,
   .af-nav-active:hover {
-    background-color: var(--af-nav-active-bg);
-    border-color: var(--af-nav-active-border);
-    color: var(--af-nav-active-fg);
+    background-color: transparent;
+    color: var(--af-fg-primary);
+    font-weight: 600;
+    box-shadow: inset 2px 0 0 var(--af-selection);
+  }
+
+  .af-nav-button:focus-visible {
+    outline-offset: -2px;
   }
 
   .af-nav-icon {
@@ -704,19 +984,16 @@ html[data-theme="light"] {
     display: inline;
   }
 
+  /* A count is a numeral in the colour of what it counts. */
   .af-pending-badge {
     position: absolute;
-    right: 2px;
-    top: 1px;
-    min-width: 20px;
-    height: 20px;
-    display: grid;
-    place-items: center;
-    border-radius: 10px;
-    background: #f59e0b;
-    color: #131a29;
+    right: 14px;
+    top: 0;
+    color: var(--af-status-warn);
     font-size: 12px;
     font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
   }
 
   .af-sidebar-expanded .af-pending-badge {
@@ -727,10 +1004,76 @@ html[data-theme="light"] {
   .af-header {
     background-color: var(--af-bg-chrome);
     border-bottom: 1px solid var(--af-border-hairline);
-    min-height: 86px;
+    min-height: 56px;
   }
 
-  .af-status-pill {
+  .af-header .af-server-select {
+    margin-inline-start: auto;
+    flex-shrink: 0;
+  }
+
+  /* Which server is being managed is a safety cue, so it is a full-width strip
+     under the header in that server's colour: a rule and tinted text, no box. */
+  .af-server-bar {
+    border-bottom-width: 2px;
+    border-bottom-style: solid;
+    background-color: var(--af-bg-chrome);
+  }
+
+  .af-btn.af-theme-toggle[aria-pressed="true"] {
+    box-shadow: none;
+    border-radius: var(--obs-radius-control);
+    color: var(--af-fg-secondary);
+  }
+
+  .af-mobile-nav .af-nav-button {
+    min-height: 44px;
+    padding-inline: 0.5rem 0.75rem;
+    font-size: 14px;
+  }
+
+  .af-mobile-nav .af-pending-badge {
+    position: static;
+    margin-left: auto;
+  }
+
+  .af-count {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--af-accent-fg);
+  }
+
+  .af-user-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 40px;
+    padding: 0.375rem 0.5rem;
+    border-radius: var(--obs-radius-control);
+    color: var(--af-fg-secondary);
+    font-size: 13px;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .af-user-badge:hover {
+      background-color: var(--af-row-hover);
+      color: var(--af-fg-primary);
+    }
+  }
+
+  .af-avatar {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background-color: var(--af-accent-bg);
+    color: var(--af-fg-on-accent);
+    font-weight: 600;
+    object-fit: cover;
+  }
+
+  .af-connection {
     display: inline-flex;
     align-items: center;
     gap: 9px;
@@ -756,24 +1099,25 @@ html[data-theme="light"] {
     padding-block: 8px 2px;
   }
 
-  /* Flat Controls: Buttons, Inputs, Tab Pills & Checkboxes */
+  /* Controls. A button is a text action: no border, no fill, a tint on hover.
+     Only the primary button is filled, and a section gets one of those. */
   .af-btn {
-    background-color: var(--af-control-bg);
+    background-color: transparent;
     background-image: none;
-    color: var(--af-fg-primary);
-    border: 1px solid var(--af-border-control);
-    border-radius: var(--obs-radius-xl);
+    color: var(--af-fg-secondary);
+    border: 1px solid transparent;
+    border-radius: var(--obs-radius-control);
     min-height: 40px;
+    font-weight: 500;
     box-shadow: none;
     touch-action: manipulation;
-    transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
 
   @media (hover: hover) and (pointer: fine) {
     .af-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-      background-color: var(--af-control-bg-hover);
+      background-color: var(--af-row-hover);
       color: var(--af-fg-primary);
-      border-color: var(--af-border-control-hover);
     }
   }
 
@@ -782,55 +1126,54 @@ html[data-theme="light"] {
     outline-offset: 2px;
   }
 
-  .af-btn[data-tone="success"] {
-    background-color: var(--af-success-bg);
-    color: var(--af-success-fg);
-    border-color: var(--af-success-border);
+  /* The one action in a group that matters most, when it is not a filled primary. */
+  .af-btn[data-tone="accent"] {
+    color: var(--af-accent-fg);
   }
 
-  @media (hover: hover) and (pointer: fine) {
-    .af-btn[data-tone="success"]:hover:not(:disabled):not([aria-disabled="true"]) {
-      background-color: var(--af-success-bg-hover);
-      color: var(--af-success-fg);
-      border-color: var(--af-success-border);
-    }
+  .af-btn[data-tone="success"] {
+    color: var(--af-status-ok);
   }
 
   .af-btn[data-tone="danger"] {
-    background-color: var(--af-danger-bg);
-    color: var(--af-danger-fg);
-    border-color: var(--af-danger-border);
+    color: var(--af-status-bad);
   }
 
   @media (hover: hover) and (pointer: fine) {
+    .af-btn[data-tone="accent"]:hover:not(:disabled):not([aria-disabled="true"]) {
+      color: var(--af-accent-fg);
+    }
+
+    .af-btn[data-tone="success"]:hover:not(:disabled):not([aria-disabled="true"]) {
+      color: var(--af-status-ok);
+    }
+
     .af-btn[data-tone="danger"]:hover:not(:disabled):not([aria-disabled="true"]) {
-      background-color: var(--af-danger-bg-hover);
-      color: var(--af-danger-fg);
-      border-color: var(--af-danger-border);
+      color: var(--af-status-bad);
     }
   }
 
-  .af-btn[data-tone="primary"] {
-    background-color: var(--af-accent-bg);
-    color: var(--af-fg-on-accent);
-    border-color: var(--af-accent-border);
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .af-btn[data-tone="primary"]:hover:not(:disabled):not([aria-disabled="true"]) {
-      background-color: var(--af-accent-bg-hover);
-      color: var(--af-fg-on-accent);
-      border-color: var(--af-accent-border);
-    }
+  /* A toggle that is on carries the selection underline. */
+  .af-btn[aria-pressed="true"] {
+    color: var(--af-fg-primary);
+    box-shadow: inset 0 -2px 0 var(--af-selection);
+    border-radius: 0;
   }
 
   .af-btn:disabled,
   .af-btn[aria-disabled="true"] {
-    background-color: var(--af-control-disabled-bg);
+    background-color: transparent;
     color: var(--af-control-disabled-fg);
-    border-color: var(--af-control-disabled-border);
+    border-color: transparent;
     opacity: 1;
     cursor: not-allowed;
+  }
+
+  /* Destructive confirmation is the one place a second fill is allowed. */
+  .af-modal .af-btn[data-tone="danger"][data-confirm="true"] {
+    background-color: var(--af-danger-bg);
+    color: var(--af-danger-fg);
+    border-color: var(--af-danger-border);
   }
 
   .af-btn-primary {
@@ -838,8 +1181,9 @@ html[data-theme="light"] {
     background-image: none;
     color: var(--af-fg-on-accent);
     border: 1px solid var(--af-accent-border);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
     min-height: 40px;
+    font-weight: 500;
     box-shadow: none;
     touch-action: manipulation;
     transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
@@ -867,10 +1211,11 @@ html[data-theme="light"] {
     cursor: not-allowed;
   }
 
+  /* Inputs keep an outline: a field has to be findable before it is focused. */
   .af-input {
-    background-color: var(--af-input-bg);
+    background-color: transparent;
     border: 1px solid var(--af-border-control);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
     color: var(--af-fg-primary);
     min-height: 40px;
     box-shadow: none;
@@ -889,7 +1234,6 @@ html[data-theme="light"] {
   .af-input:focus {
     outline: none;
     border-color: var(--af-focus-ring);
-    background-color: var(--af-input-bg-focus);
   }
 
   .af-input:focus-visible {
@@ -899,53 +1243,78 @@ html[data-theme="light"] {
 
   .af-input:disabled,
   .af-input[aria-disabled="true"] {
-    background-color: var(--af-control-disabled-bg);
+    background-color: transparent;
     color: var(--af-control-disabled-fg);
     border-color: var(--af-control-disabled-border);
     opacity: 1;
     cursor: not-allowed;
   }
 
-  .af-tab-pill {
+  /* Tabs and segmented controls: words in a row, the current one underlined.
+     .af-tabs adds the baseline for sub-view navigation; .af-segmented is the
+     same control without it, for filters, ranges and view switches. */
+  .af-tabs,
+  .af-segmented {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 0 1.5rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .af-tabs {
+    border-bottom: 1px solid var(--af-border-hairline);
+  }
+
+  .af-segmented {
+    gap: 0 1.125rem;
+  }
+
+  .af-tab {
     position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-height: 40px;
+    padding: 0.5rem 0.125rem;
     font-weight: 500;
     font-size: 0.8125rem;
-    color: var(--af-fg-secondary);
-    border-radius: var(--obs-radius-full);
-    border: 1px solid var(--af-border-hairline);
+    color: var(--af-fg-muted);
     background-color: transparent;
-    min-height: 36px;
-    box-shadow: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: inset 0 -2px 0 transparent;
+    white-space: nowrap;
     touch-action: manipulation;
-    transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120);
+  }
+
+  .af-tabs > .af-tab {
+    margin-bottom: -1px;
+  }
+
+  .af-segmented > .af-tab {
+    min-height: 32px;
+    padding-block: 0.25rem;
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .af-tab-pill:hover {
+    .af-tab:hover {
       color: var(--af-fg-primary);
-      background-color: var(--af-control-bg);
-      border-color: var(--af-border-control);
     }
   }
 
-  .af-tab-pill:focus-visible {
+  .af-tab:focus-visible {
     outline: 2px solid var(--af-focus-ring);
     outline-offset: 2px;
   }
 
-  .af-tab-pill-active {
-    color: var(--af-tab-active-fg);
-    background-color: var(--af-tab-active-bg);
-    border-color: var(--af-tab-active-border);
-    box-shadow: none;
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .af-tab-pill-active:hover {
-      color: var(--af-tab-active-fg);
-      background-color: var(--af-tab-active-bg);
-      border-color: var(--af-tab-active-border);
-    }
+  .af-tab-active,
+  .af-tab[aria-pressed="true"],
+  .af-tab[aria-selected="true"] {
+    color: var(--af-fg-primary);
+    box-shadow: inset 0 -2px 0 var(--af-selection);
   }
 
   .obs-checkbox {
@@ -954,7 +1323,7 @@ html[data-theme="light"] {
     height: 1.125rem;
     flex-shrink: 0;
     border: 1px solid var(--af-border-control);
-    border-radius: var(--obs-radius-sm);
+    border-radius: var(--obs-radius-control);
     background-color: var(--af-input-bg);
     vertical-align: middle;
     cursor: pointer;
@@ -1001,7 +1370,7 @@ html[data-theme="light"] {
 
   .obs-select-listbox::-webkit-scrollbar-thumb {
     background: var(--af-scrollbar-thumb);
-    border-radius: 8px;
+    border-radius: var(--obs-radius-control);
   }
 
   /* Flattened Brand Mark & Status Beacons */
@@ -1055,71 +1424,54 @@ html[data-theme="light"] {
     box-shadow: 0 0 0 2px var(--af-bg-chrome);
   }
 
-  /* Badges & Banners */
-  .af-badge {
+  /* Status and tags. A status is a dot and a word in the status colour, and each
+     colour means one thing everywhere: green is working, amber needs a person,
+     rose is broken. A tag is a plain muted fact with no dot. No capsules. */
+  .af-status,
+  .af-tag {
     display: inline-flex;
     align-items: center;
-    border-radius: 999px;
-    border: 1px solid var(--af-border-hairline);
-    padding: 3px 9px;
+    gap: 0.4rem;
     font-size: 12px;
-    color: var(--af-fg-secondary);
-    background-color: var(--af-surface-inset);
+    font-weight: 500;
+    line-height: 1.4;
     white-space: nowrap;
   }
 
-  .af-badge-success {
-    border-color: #059669;
-    background-color: #064e3b;
-    color: #d1fae5;
+  .af-status {
+    color: var(--af-fg-secondary);
   }
 
-  .af-badge-danger {
-    border-color: #e11d48;
-    background-color: #4c0519;
-    color: #ffe4e6;
+  .af-status::before {
+    content: "";
+    flex-shrink: 0;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: currentColor;
   }
 
-  .af-badge-warning,
-  .af-badge-amber {
-    border-color: #d97706;
-    background-color: #451a03;
-    color: #fde68a;
+  .af-status-ok {
+    color: var(--af-status-ok);
   }
 
-  .af-badge-indigo {
-    border-color: #6366f1;
-    background-color: #312e81;
-    color: #e0e7ff;
+  .af-status-warn {
+    color: var(--af-status-warn);
   }
 
-  .af-badge-violet {
-    border-color: #8b5cf6;
-    background-color: #4c1d95;
-    color: #ede9fe;
+  .af-status-bad {
+    color: var(--af-status-bad);
   }
 
-  .af-badge-muted {
-    border-color: #64748b;
-    background-color: #1e293b;
-    color: #cbd5e1;
+  .af-tag {
+    font-weight: 400;
+    color: var(--af-fg-muted);
   }
 
-  .af-warning-banner,
-  .af-danger-banner {
-    padding: 14px 18px;
-    border-radius: var(--obs-radius-xl);
-    border: 1px solid var(--af-warning-border);
-    background-color: var(--af-warning-bg);
-    color: var(--af-warning-fg);
-    font-size: 13px;
-    overflow-wrap: anywhere;
-  }
-
-  .af-danger-banner {
-    border-color: var(--af-danger-border);
-    background-color: var(--af-danger-bg);
-    color: var(--af-danger-fg);
+  /* Indigo is selection and "you are here" only; never a status. */
+  .af-tag-accent {
+    font-weight: 500;
+    color: var(--af-accent-fg);
   }
 
   /* Typography & Accessibility Helpers */
@@ -1188,7 +1540,7 @@ html[data-theme="light"] {
       border-color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
 
-  .obs-touch-pills {
+  .obs-touch-strip {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-x: contain;
@@ -1199,17 +1551,18 @@ html[data-theme="light"] {
     min-width: 0;
   }
 
-  .obs-touch-pills::-webkit-scrollbar {
+  .obs-touch-strip::-webkit-scrollbar {
     display: none;
   }
 
-  .obs-touch-pills > * {
+  .obs-touch-strip > * {
     scroll-snap-align: start;
     flex-shrink: 0;
   }
 
   .af-tabs,
-  .obs-touch-pills[role="tablist"] {
+  .af-segmented,
+  .obs-touch-strip[role="tablist"] {
     flex-wrap: wrap;
     overflow-x: visible;
     scroll-snap-type: none;
@@ -1217,9 +1570,9 @@ html[data-theme="light"] {
   }
 
   .af-tabs > *,
-  .obs-touch-pills[role="tablist"] > * {
+  .af-segmented > *,
+  .obs-touch-strip[role="tablist"] > * {
     max-width: 100%;
-    white-space: normal;
   }
 
   /* Standalone Public Routes, DataGrid, Charts, Editor & Markdown */
@@ -1257,7 +1610,7 @@ html[data-theme="light"] {
   .af-qr {
     background: #ffffff;
     padding: 10px;
-    border-radius: 12px;
+    border-radius: var(--obs-radius-control);
   }
 
   .af-qr svg {
@@ -1270,17 +1623,57 @@ html[data-theme="light"] {
     table-layout: fixed;
   }
 
+  /* Tables sit on the canvas: a small-capitals header over a hairline, soft rules
+     between rows, no frame and no header fill. */
   .af-grid thead {
-    background-color: var(--af-bg-chrome);
+    background-color: var(--af-bg-canvas);
   }
 
   .af-grid th {
     color: var(--af-fg-muted);
-    background-color: var(--af-bg-chrome);
+    background-color: var(--af-bg-canvas);
     border-bottom: 1px solid var(--af-border-hairline);
-    font-size: 12px;
-    letter-spacing: 0.04em;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
+  }
+
+  .af-modal .af-grid :is(thead, th) {
+    background-color: var(--af-surface-overlay);
+  }
+
+  .af-grid tbody tr:not([data-grid-spacer]) > td {
+    border-bottom: 1px solid var(--af-rule-soft);
+  }
+
+  /* The table bleeds one cell-padding into the gutter so its first column lines
+     up with the section title above it. */
+  .af-grid {
+    max-width: calc(100% + 1.5rem);
+    margin-inline: -0.75rem;
+  }
+
+  .af-grid th button {
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    color: inherit;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .af-grid tbody tr:not([data-grid-spacer]):hover > td {
+      background-color: var(--af-row-hover);
+    }
+  }
+
+  /* The keyboard cursor row is drawn only while the table itself has focus. */
+  .af-grid table:focus-visible tr[aria-selected="true"] > td {
+    background-color: var(--af-row-hover);
+  }
+
+  .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {
+    box-shadow: inset 2px 0 0 var(--af-selection);
   }
 
   .af-grid td {
@@ -1299,10 +1692,12 @@ html[data-theme="light"] {
   }
 
   /* Service Topology Map (T3 Environments aesthetic, dark + light parity) */
+  /* The diagram is the one framed object on a page. Its toolbar, canvas and
+     legend share a single surface inside that frame. */
   .af-topology-frame {
-    background-color: var(--af-topo-frame-bg);
+    background-color: var(--af-topo-canvas-bg);
     border: 1px solid var(--af-topo-frame-border);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
     overflow: hidden;
   }
 
@@ -1313,7 +1708,7 @@ html[data-theme="light"] {
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.625rem 0.875rem;
-    background-color: var(--af-topo-bar-bg);
+    background-color: transparent;
     border-bottom: 1px solid var(--af-topo-frame-border);
   }
 
@@ -1331,9 +1726,9 @@ html[data-theme="light"] {
     padding: 0.375rem 2rem 0.375rem 2.125rem;
     font-size: 13px;
     color: var(--af-fg-primary);
-    background-color: var(--af-topo-canvas-bg);
-    border: 1px solid var(--af-topo-card-border);
-    border-radius: 9px;
+    background-color: transparent;
+    border: 1px solid var(--af-border-control);
+    border-radius: var(--obs-radius-control);
     box-shadow: none;
     transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
@@ -1360,7 +1755,7 @@ html[data-theme="light"] {
     justify-content: center;
     width: 22px;
     height: 22px;
-    border-radius: 6px;
+    border-radius: var(--obs-radius-control);
     color: var(--af-topo-subtitle-fg);
     background: transparent;
     border: 0;
@@ -1381,33 +1776,32 @@ html[data-theme="light"] {
     justify-content: center;
     width: 30px;
     height: 30px;
-    border-radius: 9999px;
-    border: 1px solid var(--af-topo-card-border);
+    border-radius: var(--obs-radius-control);
+    border: 0;
     background-color: transparent;
     color: var(--af-topo-subtitle-fg);
     font-size: 13px;
     font-weight: 600;
     line-height: 1;
-    transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
 
   @media (hover: hover) and (pointer: fine) {
     .af-topology-help-btn:hover {
       color: var(--af-fg-primary);
-      background-color: var(--af-control-bg-hover);
-      border-color: var(--af-topo-card-hover-border);
+      background-color: var(--af-row-hover);
     }
   }
 
   .af-topology-help-btn[aria-expanded="true"] {
     color: var(--af-fg-primary);
-    background-color: var(--af-control-bg);
-    border-color: var(--af-focus-ring);
+    box-shadow: inset 0 -2px 0 var(--af-selection);
+    border-radius: 0;
   }
 
   .af-topology-canvas-wrap {
     position: relative;
-    background-color: var(--af-topo-canvas-bg);
+    background-color: transparent;
     overflow: hidden;
   }
 
@@ -1435,7 +1829,7 @@ html[data-theme="light"] {
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.5rem 0.875rem;
-    background-color: var(--af-topo-bar-bg);
+    background-color: transparent;
     border-top: 1px solid var(--af-topo-frame-border);
   }
 
@@ -1455,30 +1849,28 @@ html[data-theme="light"] {
     white-space: nowrap;
   }
 
+  /* The Map/List switch is the same text segmented control used everywhere else. */
   .af-topo-segmented {
     display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 3px;
-    border-radius: 10px;
-    background-color: var(--af-topo-seg-bg);
-    border: 1px solid var(--af-topo-frame-border);
+    align-items: stretch;
+    gap: 1.125rem;
   }
 
   .af-topo-segmented-tab {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-height: 28px;
-    padding: 0.2rem 0.75rem;
-    border-radius: 7px;
-    border: 1px solid transparent;
+    min-height: 32px;
+    padding: 0.25rem 0.125rem;
+    border: 0;
+    border-radius: 0;
     background-color: transparent;
-    color: var(--af-topo-seg-fg);
+    box-shadow: inset 0 -2px 0 transparent;
+    color: var(--af-fg-muted);
     font-size: 13px;
     font-weight: 500;
     line-height: 1.25;
-    transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -1488,18 +1880,13 @@ html[data-theme="light"] {
   }
 
   .af-topo-segmented-tab-active {
-    background-color: var(--af-topo-seg-active-bg);
-    color: var(--af-topo-seg-active-fg);
-    border-color: var(--af-topo-card-border);
-    font-weight: 600;
+    color: var(--af-fg-primary);
+    box-shadow: inset 0 -2px 0 var(--af-selection);
   }
 
   .af-topo-zoom-group {
     display: inline-flex;
     align-items: center;
-    border-radius: 9px;
-    background-color: var(--af-topo-canvas-bg);
-    border: 1px solid var(--af-topo-card-border);
     overflow: hidden;
   }
 
@@ -1518,13 +1905,9 @@ html[data-theme="light"] {
     line-height: 1;
   }
 
-  .af-topo-zoom-btn + .af-topo-zoom-btn {
-    border-left: 1px solid var(--af-topo-frame-border);
-  }
-
   @media (hover: hover) and (pointer: fine) {
     .af-topo-zoom-btn:hover {
-      background-color: var(--af-control-bg-hover);
+      background-color: var(--af-row-hover);
       color: var(--af-fg-primary);
     }
   }
@@ -1538,10 +1921,6 @@ html[data-theme="light"] {
     display: inline-flex;
     align-items: center;
     gap: 0.375rem;
-    padding: 0.25rem 0.625rem;
-    border-radius: 8px;
-    background-color: var(--af-surface-inset);
-    border: 1px solid var(--af-border-hairline);
     font-size: 12px;
     color: var(--af-fg-muted);
     white-space: nowrap;
@@ -1557,7 +1936,7 @@ html[data-theme="light"] {
   .af-topo-stat-dot {
     width: 7px;
     height: 7px;
-    border-radius: 9999px;
+    border-radius: 50%;
     flex-shrink: 0;
   }
 
@@ -1650,18 +2029,18 @@ html[data-theme="light"] {
     gap: 0.75rem;
     width: 100%;
     text-align: left;
-    padding: 0.625rem 0.875rem;
-    border-radius: 10px;
-    background-color: var(--af-topo-card-bg);
-    border: 1px solid var(--af-topo-card-border);
+    padding: 0.625rem 0.25rem;
+    border: 0;
+    border-bottom: 1px solid var(--af-rule-soft);
+    border-radius: 0;
+    background-color: transparent;
     color: var(--af-fg-primary);
-    transition: border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120);
   }
 
   @media (hover: hover) and (pointer: fine) {
     .af-topo-list-row:hover {
-      background-color: var(--af-topo-card-hover-bg);
-      border-color: var(--af-topo-card-hover-border);
+      background-color: var(--af-row-hover);
     }
   }
 
@@ -1678,7 +2057,7 @@ html[data-theme="light"] {
     padding: 12px 20px;
     background-color: var(--af-accent-bg);
     color: var(--af-fg-on-accent);
-    border-radius: var(--obs-radius-xl);
+    border-radius: var(--obs-radius-control);
   }
 
   .af-skip-link:focus {
@@ -1700,7 +2079,7 @@ html[data-theme="light"] {
   }
 
   .af-editor {
-    background-color: var(--af-surface-inset);
+    background-color: var(--af-code-bg);
     border-color: var(--af-border-hairline);
   }
 
@@ -1827,9 +2206,9 @@ html[data-theme="light"] {
 
   .af-markdown-preview pre {
     padding: 12px;
-    border-radius: 8px;
-    background-color: var(--af-surface-inset);
-    border: 1px solid var(--af-border-hairline);
+    border-radius: var(--obs-radius-control);
+    background-color: var(--af-code-bg);
+    border: 0;
     overflow-x: auto;
   }
 
@@ -1867,8 +2246,8 @@ html[data-theme="light"] {
 
   .af-markdown-preview :not(pre) > code {
     padding: 2px 5px;
-    border-radius: 4px;
-    background-color: var(--af-surface-inset);
+    border-radius: var(--obs-radius-control);
+    background-color: var(--af-code-bg);
   }
 
   .af-markdown-preview code {
@@ -1908,9 +2287,9 @@ html[data-theme="light"] {
     -webkit-appearance: none;
     display: block;
     width: 100%;
-    height: 0.5rem;
+    height: 3px;
     border: 0;
-    border-radius: 999px;
+    border-radius: 0;
     overflow: hidden;
     background: var(--af-progress-track);
     color: var(--af-progress-fill);
@@ -1930,6 +2309,29 @@ html[data-theme="light"] {
   progress::-moz-progress-bar {
     background: var(--af-progress-fill);
     border-radius: inherit;
+  }
+
+  /* Hand-built meters use the same 3px square-ended line as <progress>. */
+  .af-meter {
+    display: block;
+    width: 100%;
+    height: 3px;
+    overflow: hidden;
+    background: var(--af-progress-track);
+    border-radius: 0;
+  }
+
+  .af-meter > :not(svg) {
+    display: block;
+    height: 100%;
+    background: var(--af-progress-fill);
+    border-radius: 0;
+  }
+
+  .af-meter > svg {
+    display: block;
+    width: 100%;
+    height: 100%;
   }
 
   /* Finite layout choices keep the application compatible with style-src 'self'. */
@@ -2048,13 +2450,13 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
 
   ::-webkit-scrollbar-track {
     background: var(--af-scrollbar-track);
-    border-radius: var(--obs-radius-full);
+    border-radius: var(--obs-radius-control);
   }
 
   ::-webkit-scrollbar-thumb {
     background: var(--af-scrollbar-thumb);
     border: 1px solid var(--af-scrollbar-track);
-    border-radius: var(--obs-radius-full);
+    border-radius: var(--obs-radius-control);
   }
 
   ::-webkit-scrollbar-thumb:hover {
@@ -2081,7 +2483,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
   }
   .af-sidebar .af-nav-button {
     min-height: 32px;
-    padding: 4px 13px;
+    padding: 4px 26px;
   }
   .af-sidebar .af-nav-icon {
     height: 22px;
@@ -2096,20 +2498,20 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
  * ============================================================================
  */
 @media (max-width: 767px) {
-  .obs-touch-pills {
+  .obs-touch-strip {
     scrollbar-width: thin;
     scrollbar-color: var(--af-scrollbar-thumb) transparent;
     padding: 2px 6px 6px;
     scroll-padding-inline: 6px;
     mask-image: linear-gradient(to right, transparent, #000 6px, #000 calc(100% - 12px), transparent);
   }
-  .obs-touch-pills::-webkit-scrollbar {
+  .obs-touch-strip::-webkit-scrollbar {
     display: block;
     height: 4px;
   }
-  .obs-touch-pills::-webkit-scrollbar-thumb {
+  .obs-touch-strip::-webkit-scrollbar-thumb {
     background: var(--af-scrollbar-thumb);
-    border-radius: 4px;
+    border-radius: var(--obs-radius-control);
   }
 
   .af-sidebar {
@@ -2167,6 +2569,21 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
     margin-top: 0;
     font-size: 18px;
     line-height: 24px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .af-header-title {
+    flex: 1 1 auto;
+  }
+  .af-header .af-server-select {
+    flex: 0 1 auto;
+    min-width: 6.5rem;
+    max-width: 9.5rem;
+    height: 36px;
+    min-height: 36px;
+    padding-block: 0;
+    font-size: 13px;
   }
   .af-header-actions {
     flex-wrap: nowrap;
@@ -2178,6 +2595,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
   .af-header .af-user-badge {
     width: 36px;
     height: 36px;
+    min-height: 36px;
     padding: 0;
     justify-content: center;
   }
@@ -2208,7 +2626,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
   .af-header .af-command-button kbd {
     display: none;
   }
-  .af-header .af-status-pill {
+  .af-header .af-connection {
     margin-right: auto;
     font-size: 12px;
     padding-inline: 3px;
@@ -2303,7 +2721,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
 }
 
 @media (max-width: 479px) {
-  .af-header .af-status-pill {
+  .af-header .af-connection {
     width: 24px;
     flex-shrink: 0;
     justify-content: center;
@@ -2329,7 +2747,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
  * ============================================================================
  */
 @media (pointer: coarse), (hover: none) {
-  html:not([data-touch-mode="false"]) :is(.af-btn, .af-btn-primary, .af-tab-pill, .af-nav-button, button:not(.obs-inline-action), [role="button"], [role="tab"], select) {
+  html:not([data-touch-mode="false"]) :is(.af-btn, .af-btn-primary, .af-tab, .af-nav-button, button:not(.obs-inline-action), [role="button"], [role="tab"], select) {
     min-height: 44px;
   }
   html:not([data-touch-mode="false"]) :is(.af-input, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea) {
@@ -2349,7 +2767,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
     padding: 5px 12px;
     gap: 4px;
   }
-  html:not([data-touch-mode="false"]) .af-header :is(.af-btn, .af-locale-select) {
+  html:not([data-touch-mode="false"]) .af-header :is(.af-btn, .af-locale-select, .af-server-select) {
     height: 44px;
     min-height: 44px;
     min-width: 44px;
@@ -2361,7 +2779,7 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
   }
 }
 
-html[data-touch-mode="true"] :is(.af-btn, .af-btn-primary, .af-tab-pill, .af-nav-button, button:not(.obs-inline-action), [role="button"], [role="tab"], select) {
+html[data-touch-mode="true"] :is(.af-btn, .af-btn-primary, .af-tab, .af-nav-button, button:not(.obs-inline-action), [role="button"], [role="tab"], select) {
   min-height: 44px;
 }
 
@@ -2378,7 +2796,7 @@ html[data-touch-mode="true"] .obs-touch-action-reveal {
     padding: 5px 12px;
     gap: 4px;
   }
-  html[data-touch-mode="true"] .af-header :is(.af-btn, .af-locale-select) {
+  html[data-touch-mode="true"] .af-header :is(.af-btn, .af-locale-select, .af-server-select) {
     height: 44px;
     min-height: 44px;
     min-width: 44px;
@@ -2397,42 +2815,6 @@ html[data-touch-mode="true"] .obs-touch-action-reveal {
  */
 html:not([data-theme="light"]) .text-slate-500 {
   color: var(--af-fg-muted);
-}
-
-html[data-theme="light"] .af-badge {
-  border-color: #94a3b8;
-  background-color: #f1f5f9;
-  color: #334155;
-}
-html[data-theme="light"] .af-badge-success {
-  border-color: #059669;
-  background-color: #ecfdf5;
-  color: #065f46;
-}
-html[data-theme="light"] .af-badge-danger {
-  border-color: #e11d48;
-  background-color: #fff1f2;
-  color: #9f1239;
-}
-html[data-theme="light"] :is(.af-badge-warning, .af-badge-amber) {
-  border-color: #d97706;
-  background-color: #fffbeb;
-  color: #92400e;
-}
-html[data-theme="light"] .af-badge-indigo {
-  border-color: #6366f1;
-  background-color: #eef2ff;
-  color: #3730a3;
-}
-html[data-theme="light"] .af-badge-violet {
-  border-color: #8b5cf6;
-  background-color: #f5f3ff;
-  color: #5b21b6;
-}
-html[data-theme="light"] .af-badge-muted {
-  border-color: #94a3b8;
-  background-color: #f1f5f9;
-  color: #334155;
 }
 
 /* SVGs inherit these tones; each exceeds 4.5:1 on the #f8fafc light chrome. */
@@ -2607,6 +2989,12 @@ html[data-theme="light"] .bg-amber-950\/30 {
   --af-accent-bg-hover: #3730a3;
   --af-accent-border: #4338ca;
   --af-focus-ring: #4338ca;
+  --af-selection: #4f46e5;
+  --af-row-hover: #e2e8f0;
+  --af-accent-fg: #4338ca;
+  --af-status-ok: #047857;
+  --af-status-warn: #92400e;
+  --af-status-bad: #be123c;
 }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-token-keyword { color: #7e22ce; }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-token-string { color: #166534; }
@@ -2619,13 +3007,6 @@ html[data-theme="light"] .bg-amber-950\/30 {
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-editor-toolbar,
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-editor-find,
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] > [role="status"] { color: #334155; }
-:is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-btn[aria-pressed="true"] {
-  background-color: #e0e7ff;
-  color: #312e81;
-  border-color: #6366f1;
-}
-:is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-badge-muted { background-color: #e2e8f0; color: #1e293b; border-color: #94a3b8; }
-:is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-badge-warning { background-color: #fef3c7; color: #78350f; border-color: #d97706; }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-markdown-preview { background-color: #ffffff; color: #1e293b; border-color: var(--af-ed-border); }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-markdown-preview :is(h1, h2, h3, h4, h5, h6) { color: #0f172a; }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="light"] .af-markdown-preview a { color: #4338ca; }
@@ -2656,6 +3037,12 @@ html[data-theme="light"] .bg-amber-950\/30 {
   --af-accent-bg-hover: #3730a3;
   --af-accent-border: #6366f1;
   --af-focus-ring: #818cf8;
+  --af-selection: #818cf8;
+  --af-row-hover: #334155;
+  --af-accent-fg: #a5b4fc;
+  --af-status-ok: #34d399;
+  --af-status-warn: #fbbf24;
+  --af-status-bad: #fb7185;
 }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-token-keyword { color: #d8b4fe; }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-token-string { color: #86efac; }
@@ -2668,13 +3055,6 @@ html[data-theme="light"] .bg-amber-950\/30 {
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-editor-toolbar,
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-editor-find,
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] > [role="status"] { color: #cbd5e1; }
-:is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-btn[aria-pressed="true"] {
-  background-color: #312e81;
-  color: #e0e7ff;
-  border-color: #818cf8;
-}
-:is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-badge-muted { background-color: #1e293b; color: #cbd5e1; border-color: #64748b; }
-:is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-badge-warning { background-color: #451a03; color: #fde68a; border-color: #d97706; }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-markdown-preview { background-color: #0f172a; color: #e2e8f0; border-color: var(--af-ed-border); }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-markdown-preview :is(h1, h2, h3, h4, h5, h6) { color: #f8fafc; }
 :is(html, html[data-theme="light"], html[data-theme="dark"]) .af-editor[data-editor-tone="dark"] .af-markdown-preview a { color: #a5b4fc; }

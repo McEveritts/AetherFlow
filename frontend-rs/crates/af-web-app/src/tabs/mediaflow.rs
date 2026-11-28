@@ -2,7 +2,7 @@
 use super::contracts::MediaFlowLiveProgress;
 use crate::state::{app, json_rows, use_api_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, ObsCard};
+use crate::tabs::l10n::{ActionMenu, Badge, ConfirmDialog, EmptyState, Section};
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::api::{api_url, ApiClient};
 use af_web_ui::SkeletonBox;
@@ -200,7 +200,7 @@ pub fn MediaflowTab() -> impl IntoView {
                     </p>
                 </div>
                 <button
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     disabled=move || {
                         resource.loading.get()
                             || (!can_read_services.get() && !can_read_blueprints.get())
@@ -228,7 +228,7 @@ pub fn MediaflowTab() -> impl IntoView {
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -240,7 +240,7 @@ pub fn MediaflowTab() -> impl IntoView {
             <Show when=move || context.is_admin() && !can_read_marketplace.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -276,13 +276,13 @@ pub fn MediaflowTab() -> impl IntoView {
             <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
                 <SkeletonBox class="h-60" />
             </Show>
-            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
+            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-x-8 gap-y-6">
                 {STAGES
                     .into_iter()
                     .map(|(stage, ids)| {
                         view! {
-                            <ObsCard title=stage>
-                                <div class="space-y-4">
+                            <Section title=stage>
+                                <div>
                                     {move || {
                                         let apps = rows
                                             .get()
@@ -304,12 +304,15 @@ pub fn MediaflowTab() -> impl IntoView {
                                                         )}
                                                     </p>
                                                     <p class="text-xs text-slate-500">{ids.join(" / ")}</p>
-                                                    <button
-                                                        class="af-btn-primary px-3 py-2 text-sm"
-                                                        on:click=move |_| context.select_tab(TabId::Marketplace)
-                                                    >
-                                                        {move || tt(context, "Provision in Marketplace")}
-                                                    </button>
+                                                    <div class="af-actions">
+                                                        <button
+                                                            class="af-btn px-3 py-2 text-sm"
+                                                            data-tone="accent"
+                                                            on:click=move |_| context.select_tab(TabId::Marketplace)
+                                                        >
+                                                            {move || tt(context, "Provision in Marketplace")}
+                                                        </button>
+                                                    </div>
                                                 </div>
                                             }
                                                 .into_any();
@@ -347,8 +350,16 @@ pub fn MediaflowTab() -> impl IntoView {
                                                 } else {
                                                     Value::Null
                                                 };
+                                                let launch_url = safe_launch_url_for_server(
+                                                    &service,
+                                                    &launch_settings,
+                                                    is_remote,
+                                                );
+                                                let has_launch = launch_url.is_some();
+                                                let has_sync = !blueprint.is_null() && context.is_admin();
+                                                let menu_name = text(&service, "name");
                                                 view! {
-                                                    <article class="space-y-2 border-t border-[var(--af-border-hairline)] pt-3 min-w-0">
+                                                    <article class="af-row space-y-2">
                                                         <h3 class="font-semibold break-words">
                                                             {text(&service, "name")}
                                                         </h3>
@@ -370,55 +381,83 @@ pub fn MediaflowTab() -> impl IntoView {
                                                                 },
                                                             )}
                                                         </p>
-                                                        {safe_launch_url_for_server(
-                                                            &service,
-                                                            &launch_settings,
-                                                            is_remote,
-                                                        )
-                                                            .map(|url| {
-                                                                view! {
-                                                                    <a
-                                                                        class="af-btn inline-block px-3 py-2 text-sm"
-                                                                        href=url
-                                                                        target="_blank"
-                                                                        rel="noopener noreferrer"
-                                                                    >
-                                                                        {move || tt(context, "Launch")}
-                                                                    </a>
-                                                                }
-                                                            })}
-                                                        <button
-                                                            class="af-btn px-3 py-2 text-sm"
-                                                            on:click=move |_| context.select_tab(TabId::Services)
-                                                        >
-                                                            {move || tt(context, "Configure in Services")}
-                                                        </button>
-                                                        {(!blueprint.is_null() && context.is_admin())
-                                                            .then(|| {
-                                                                view! {
-                                                                    <button
-                                                                        class="af-btn px-3 py-2 text-sm"
-                                                                        disabled=move || {
-                                                                            syncing.with(Option::is_some)
-                                                                                || !context.can_all_areas(&blueprint_sync_reqs)
-                                                                        }
-                                                                        title=move || {
-                                                                            context
-                                                                                .areas_block_reason(&blueprint_sync_reqs)
-                                                                                .unwrap_or_default()
-                                                                        }
-                                                                        on:click=move |_| sync.run(sync_id.clone())
-                                                                    >
-                                                                        {move || tt(context, "Sync Zero-Touch configuration")}
-                                                                    </button>
-                                                                }
-                                                            })}
+                                                        <div class="af-actions">
+                                                            {launch_url
+                                                                .map(|url| {
+                                                                    view! {
+                                                                        <a
+                                                                            class="af-btn inline-flex items-center px-3 py-2 text-sm"
+                                                                            data-tone="accent"
+                                                                            href=url
+                                                                            target="_blank"
+                                                                            rel="noopener noreferrer"
+                                                                        >
+                                                                            {move || tt(context, "Launch")}
+                                                                        </a>
+                                                                    }
+                                                                })}
+                                                            {(!has_launch)
+                                                                .then(|| {
+                                                                    view! {
+                                                                        <button
+                                                                            class="af-btn px-3 py-2 text-sm"
+                                                                            on:click=move |_| context.select_tab(TabId::Services)
+                                                                        >
+                                                                            {move || tt(context, "Configure in Services")}
+                                                                        </button>
+                                                                    }
+                                                                })}
+                                                            {(has_launch || has_sync)
+                                                                .then(|| {
+                                                                    view! {
+                                                                        <ActionMenu label=Signal::derive(move || {
+                                                                            tt_with(
+                                                                                context,
+                                                                                "More actions for {name}",
+                                                                                &[("name", &menu_name)],
+                                                                            )
+                                                                        })>
+                                                                            {has_launch
+                                                                                .then(|| {
+                                                                                    view! {
+                                                                                        <button
+                                                                                            class="af-btn"
+                                                                                            on:click=move |_| context.select_tab(TabId::Services)
+                                                                                        >
+                                                                                            {move || tt(context, "Configure in Services")}
+                                                                                        </button>
+                                                                                    }
+                                                                                })}
+                                                                            {has_sync
+                                                                                .then(|| {
+                                                                                    view! {
+                                                                                        <button
+                                                                                            class="af-btn"
+                                                                                            disabled=move || {
+                                                                                                syncing.with(Option::is_some)
+                                                                                                    || !context.can_all_areas(&blueprint_sync_reqs)
+                                                                                            }
+                                                                                            title=move || {
+                                                                                                context
+                                                                                                    .areas_block_reason(&blueprint_sync_reqs)
+                                                                                                    .unwrap_or_default()
+                                                                                            }
+                                                                                            on:click=move |_| sync.run(sync_id.clone())
+                                                                                        >
+                                                                                            {move || tt(context, "Sync Zero-Touch configuration")}
+                                                                                        </button>
+                                                                                    }
+                                                                                })}
+                                                                        </ActionMenu>
+                                                                    }
+                                                                })}
+                                                        </div>
                                                         {move || {
                                                             sync_results
                                                                 .with(|all| all.get(&lookup_id).cloned())
                                                                 .map(|result| {
                                                                     view! {
-                                                                        <p class="text-xs text-indigo-300">
+                                                                        <p class="text-xs text-slate-300">
                                                                             {move || tt_with(context, "Configuration: {configuration} · ingress: {ingress} · hosts: {hosts} · DNS: {dns}", &[("configuration", &(tt(context, &(result["config_applied"]).to_string())).to_string()), ("ingress", &(tt(context, &(result["ingress_synced"]).to_string())).to_string()), ("hosts", &(tt(context, &(result["hosts_synced"]).to_string())).to_string()), ("dns", &(tt(context, &(result["network_dns_synced"]).to_string())).to_string())])}
                                                                         </p>
                                                                     }
@@ -431,13 +470,13 @@ pub fn MediaflowTab() -> impl IntoView {
                                             .into_any()
                                     }}
                                 </div>
-                            </ObsCard>
+                            </Section>
                         }
                     })
                     .collect_view()}
             </div>
-            <ObsCard title="Pipeline service & queue telemetry">
-                <div class="grid sm:grid-cols-3 gap-4">
+            <Section title="Pipeline service & queue telemetry">
+                <div class="grid sm:grid-cols-3 gap-x-8 gap-y-4">
                     {[
                         ("Installed download clients", DOWNLOAD_CLIENT_IDS),
                         ("Installed automation apps", AUTOMATION_APP_IDS),
@@ -445,11 +484,11 @@ pub fn MediaflowTab() -> impl IntoView {
                         .into_iter()
                         .map(|(label, ids)| {
                             view! {
-                                <div>
-                                    <p class="text-sm text-slate-400">
+                                <div class="min-w-0">
+                                    <p class="af-caps">
                                         {move || tt(context, label)}
                                     </p>
-                                    <p class="text-xl font-semibold">
+                                    <p class="text-xl font-semibold mt-1">
                                         {move || {
                                             let (active, installed_count) =
                                                 pipeline_service_counts(&rows.get(), ids);
@@ -471,11 +510,11 @@ pub fn MediaflowTab() -> impl IntoView {
                             }
                         })
                         .collect_view()}
-                    <div>
-                        <p class="text-sm text-slate-400">
+                    <div class="min-w-0">
+                        <p class="af-caps">
                             {move || tt(context, "Transcode queue")}
                         </p>
-                        <p class="text-xl font-semibold">
+                        <p class="text-xl font-semibold mt-1">
                             {move || {
                                 if !context.is_admin() {
                                     tt(context, "Common.adminRequired")
@@ -501,7 +540,7 @@ pub fn MediaflowTab() -> impl IntoView {
                         </p>
                     </div>
                 </div>
-            </ObsCard>
+            </Section>
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -815,12 +854,12 @@ fn MediaflowQueue(
         });
     });
     view! {
-        <ObsCard title="Human-gated transcode queue">
+        <Section title="Human-gated transcode queue">
             <div class="space-y-4">
                 <Show when=move || !can_read_transcoding.get()>
                     <p
                         role="status"
-                        class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                        class="af-notice af-notice-warn text-sm"
                     >
                         {move || {
                             context
@@ -877,7 +916,7 @@ fn MediaflowQueue(
                     </p>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         disabled=move || {
                             connected.get() || stream_requested.get() || !can_open_stream.get()
                         }
@@ -907,7 +946,7 @@ fn MediaflowQueue(
                         })
                 }}
                 <Show when=move || progress.with(|v| v["status"] == "PROCESSING")>
-                    <div class="rounded-xl border border-indigo-500/30 p-3 text-sm">
+                    <div class="af-notice af-notice-info text-sm">
                         <p class="break-all">{move || text(&progress.get(), "filePath")}</p>
                         <p>
                             {move || {
@@ -941,7 +980,7 @@ fn MediaflowQueue(
                         description="Scan a media directory to inspect potential savings before approving work."
                     />
                 </Show>
-                <div class="space-y-3">
+                <div>
                     {move || {
                         rows.get()
                             .into_iter()
@@ -953,7 +992,7 @@ fn MediaflowQueue(
                                 let rejection = row.clone();
                                 let cancellation = row.clone();
                                 view! {
-                                    <article class="af-surface-inset p-4 space-y-2">
+                                    <article class="af-row space-y-2">
                                         <p class="text-sm font-semibold break-all">
                                             {text(&row, "filePath")}
                                         </p>
@@ -984,9 +1023,10 @@ fn MediaflowQueue(
                                         {(status == "PENDING_APPROVAL")
                                             .then(|| {
                                                 view! {
-                                                    <div class="flex gap-3">
+                                                    <div class="af-actions">
                                                         <button
-                                                            class="af-btn-primary px-4 py-2"
+                                                            class="af-btn px-3 py-2"
+                                                            data-tone="accent"
                                                             disabled=move || {
                                                                 busy.get()
                                                                     || id.is_none()
@@ -1006,7 +1046,8 @@ fn MediaflowQueue(
                                                             {move || tt(context, "Approve transcode")}
                                                         </button>
                                                         <button
-                                                            class="af-btn px-4 py-2"
+                                                            class="af-btn px-3 py-2"
+                                                            data-tone="danger"
                                                             disabled=move || {
                                                                 busy.get()
                                                                     || id.is_none()
@@ -1033,9 +1074,10 @@ fn MediaflowQueue(
                                         {(status == "APPROVED" || status == "PROCESSING")
                                             .then(|| {
                                                 view! {
-                                                    <div class="flex gap-3">
+                                                    <div class="af-actions">
                                                         <button
-                                                            class="af-btn px-4 py-2"
+                                                            class="af-btn px-3 py-2"
+                                                            data-tone="danger"
                                                             disabled=move || {
                                                                 busy.get()
                                                                     || id.is_none()
@@ -1106,7 +1148,7 @@ fn MediaflowQueue(
                     }
                 }}
             </div>
-        </ObsCard>
+        </Section>
     }
 }
 

@@ -37,7 +37,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
         const rootStyle = getComputedStyle(document.documentElement);
         const beforeStyle = getComputedStyle(document.body, '::before');
         const afterStyle = getComputedStyle(document.body, '::after');
-        const pill = document.querySelector('.af-tab-pill');
+        const pill = document.querySelector('.af-tab');
         const durationMs = (name: string) => {
           const css = rootStyle.getPropertyValue(name).trim();
           return Math.round(Number.parseFloat(css) * (css.endsWith('ms') ? 1 : 1000));
@@ -77,12 +77,12 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       durationCard: 150,
     });
 
-    // 2. Touch mode: compact desktop (off -> 36px) vs >=44px touch targets (on -> 44px)
+    // 2. Touch mode: compact desktop (off -> 40px) vs >=44px touch targets (on -> 44px)
     const touchSelect = page.getByLabel('Touch mode');
     await touchSelect.selectOption('off');
     await expect(html).toHaveAttribute('data-touch-preference', 'off');
     await expect(html).toHaveAttribute('data-touch-mode', 'false');
-    expect((await readComputedTokens()).pillMinHeight).toBe('36px');
+    expect((await readComputedTokens()).pillMinHeight).toBe('40px');
 
     await touchSelect.selectOption('on');
     await expect(html).toHaveAttribute('data-touch-preference', 'on');
@@ -259,10 +259,10 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     await page.getByLabel('Touch mode').selectOption('off');
     await expect(html).toHaveAttribute('data-touch-mode', 'false');
     const pillMinHeight = await page.evaluate(() => {
-      const pill = document.querySelector('.af-tab-pill');
+      const pill = document.querySelector('.af-tab');
       return pill ? getComputedStyle(pill).minHeight : null;
     });
-    expect(pillMinHeight).toBe('36px');
+    expect(pillMinHeight).toBe('40px');
 
     // Rollback safety: dormant legacy keys in localStorage are passively preserved untouched.
     const dormantLegacyKeys = await page.evaluate(() => ({
@@ -412,8 +412,8 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       expect(await page.locator('.af-sidebar').first().evaluate(readBackdropFilter)).toBe('none');
       expect(await page.locator('.af-header').first().evaluate(readBackdropFilter)).toBe('none');
 
-      // 2. Static .af-card has zero backdrop-filter, zero ::after rim, and zero hover transform/box-shadow change.
-      const staticCard = page.locator('.af-card:not(.af-card-interactive)').first();
+      // 2. Page sections sit on the canvas: zero backdrop-filter, zero ::after rim, and zero hover transform/box-shadow change.
+      const staticCard = page.locator('.af-section').first();
       await expect(staticCard).toBeVisible();
       await page.mouse.move(0, 0);
       const restCard = await staticCard.evaluate(readCardSurface);
@@ -482,7 +482,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     expect(headerBounds!.height).toBeLessThanOrEqual(104);
 
     for (const control of [
-      page.locator('.af-tab-pill').first(),
+      page.locator('.af-tab').first(),
       header.getByRole('button', { name: 'Toggle theme', exact: true }),
       header.getByRole('button', { name: 'Account menu', exact: true }),
       header.getByRole('combobox', { name: 'Locale', exact: true }),

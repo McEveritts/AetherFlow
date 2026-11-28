@@ -346,7 +346,7 @@ pub(crate) fn ServiceLogsModal(
                             let (key, tone) = match stream_state.get() {
                                 LogStreamState::Connected => ("PeerSwitch.liveLogsConnected", "success"),
                                 LogStreamState::Connecting | LogStreamState::Reconnecting => {
-                                    ("PeerSwitch.liveLogsConnecting", "warning")
+                                    ("PeerSwitch.liveLogsConnecting", "muted")
                                 }
                                 LogStreamState::Closed => ("PeerSwitch.liveLogsClosed", "danger"),
                                 LogStreamState::Fallback => ("PeerSwitch.liveLogsFallback", "muted"),
@@ -359,7 +359,7 @@ pub(crate) fn ServiceLogsModal(
                     <p
                         role="alert"
                         data-testid="logs-stream-closed"
-                        class="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+                        class="af-notice af-notice-danger text-xs"
                     >
                         {move || stream_closed_notice.get().unwrap_or_default()}
                     </p>
@@ -404,7 +404,7 @@ pub(crate) fn ServiceLogsModal(
                     </label>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         aria-pressed=move || following.get().to_string()
                         on:click=move |_| following.update(|v| *v = !*v)
                     >
@@ -418,7 +418,7 @@ pub(crate) fn ServiceLogsModal(
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-3 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         disabled=move || logs.loading.get()
                         on:click=move |_| logs.refresh()
                         aria-label=move || tt(context, "Refresh logs")
@@ -428,7 +428,7 @@ pub(crate) fn ServiceLogsModal(
                     <Show when=move || context.is_admin()>
                         <button
                             type="button"
-                            class="af-btn-primary px-3 py-2 min-h-11"
+                            class="af-btn-primary px-3 py-2"
                             disabled=move || {
                                 analyzing.get()
                                     || visible.with(Vec::is_empty)
@@ -535,10 +535,10 @@ pub(crate) fn ServiceLogsModal(
                             view! {
                                 <section
                                     aria-label=move || tt(context, "FlowAI Diagnostic Result")
-                                    class="af-surface-inset p-4 space-y-2 min-w-0"
+                                    class="af-subsection space-y-2"
                                 >
                                     <div class="flex flex-wrap items-center justify-between gap-2">
-                                        <h4 class="text-sm font-semibold text-slate-200">
+                                        <h4 class="af-caps">
                                             {move || tt(context, "FlowAI Diagnostic Result")}
                                         </h4>
                                         <Badge
@@ -555,7 +555,7 @@ pub(crate) fn ServiceLogsModal(
                                     <p class="text-xs text-slate-300 whitespace-pre-wrap break-words">
                                         {reply}
                                     </p>
-                                    <p class="text-xs text-indigo-300 break-words">
+                                    <p class="text-xs text-slate-300 break-words">
                                         {tt_with(
                                             context,
                                             "Suggested remediation: {recommendation}",
@@ -563,10 +563,11 @@ pub(crate) fn ServiceLogsModal(
                                         )}
                                     </p>
                                     <Show when=move || has_proposed>
-                                        <div class="flex justify-end pt-2">
+                                        <div class="af-actions">
                                             <button
                                                 type="button"
-                                                class="af-btn-primary px-3 py-2 min-h-11 text-xs"
+                                                class="af-btn px-3 py-2 text-xs"
+                                                data-tone="accent"
                                                 on:click=move |_| remediation_open.set(true)
                                             >
                                                 {move || tt(context, "Review Proposed Remediation")}
@@ -580,7 +581,7 @@ pub(crate) fn ServiceLogsModal(
                 </Show>
                 <SearchInput value=query placeholder="Search journal logs" />
                 <div
-                    class="flex flex-wrap gap-2"
+                    class="af-segmented"
                     role="group"
                     aria-label=move || tt(context, "Log severity")
                 >
@@ -590,8 +591,8 @@ pub(crate) fn ServiceLogsModal(
                             view! {
                                 <button
                                     type="button"
-                                    class="af-tab-pill px-3 py-2 min-h-11"
-                                    class:af-tab-pill-active=move || severity.get() == level
+                                    class="af-tab"
+                                    class:af-tab-active=move || severity.get() == level
                                     aria-pressed=move || (severity.get() == level).to_string()
                                     on:click=move |_| severity.set(level.into())
                                 >
@@ -612,7 +613,7 @@ pub(crate) fn ServiceLogsModal(
                     </p>
                 </Show>
                 <div
-                    class="af-surface-inset max-h-[50vh] min-h-48 overflow-auto obs-scroller p-4 font-mono text-xs space-y-2"
+                    class="af-code max-h-[50vh] min-h-48 overflow-auto obs-scroller p-4 font-mono text-xs space-y-2"
                     role="log"
                     aria-label=move || tt(context, "Systemd journal logs")
                     aria-live="off"
@@ -652,7 +653,7 @@ pub(crate) fn ServiceLogsModal(
                 <div class="flex gap-3 justify-end">
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         disabled=move || visible.with(Vec::is_empty)
                         on:click=move |_| {
                             if !context.is_admin() {
@@ -671,7 +672,7 @@ pub(crate) fn ServiceLogsModal(
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         disabled=move || visible.with(Vec::is_empty)
                         on:click=move |_| {
                             if context.is_admin() {
@@ -705,7 +706,7 @@ pub(crate) fn ServiceLogsModal(
                         {(!title.is_empty()).then(|| view! {
                             <p class="text-sm font-semibold text-amber-300 break-words">{title}</p>
                         })}
-                        <p class="af-surface-inset text-xs font-mono text-emerald-300 p-3 break-words">
+                        <p class="af-code text-xs font-mono text-emerald-300 p-3 break-words">
                             {if desc.is_empty() {
                                 tt(context, "Run orchestrated restart sequence.")
                             } else {
@@ -715,7 +716,7 @@ pub(crate) fn ServiceLogsModal(
                         <div class="flex justify-end">
                             <button
                                 type="button"
-                                class="af-btn-primary px-4 py-2 min-h-11"
+                                class="af-btn-primary px-4 py-2"
                                 on:click=move |_| {
                                     remediation_open.set(false);
                                     context.toast(

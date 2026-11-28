@@ -311,7 +311,7 @@ pub(super) fn ProfileSecurity() -> impl IntoView {
             when=move || !context.is_remote()
             fallback=move || {
                 view! {
-                    <ObsCard title=Signal::derive(move || {
+                    <Section title=Signal::derive(move || {
                         tt(context, "PeerSwitch.localSecurityOnlyTitle")
                     })>
                         <div class="space-y-4" data-testid="remote-security-local-only">
@@ -327,13 +327,14 @@ pub(super) fn ProfileSecurity() -> impl IntoView {
                             </p>
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn px-3 py-2 -ml-3"
+                                data-tone="accent"
                                 on:click=move |_| context.exit_to_local_server()
                             >
                                 {move || tt(context, "PeerSwitch.exitToThisServer")}
                             </button>
                         </div>
-                    </ObsCard>
+                    </Section>
                 }
             }
         >
@@ -647,29 +648,29 @@ fn LocalProfileSecurity() -> impl IntoView {
         });
     };
     view! {
-        <ObsCard title=Signal::derive(move || tt(context, "Settings.profileSecurity"))>
+        <Section title=Signal::derive(move || tt(context, "Settings.profileSecurity"))>
             <div class="flex flex-wrap items-center gap-4 mb-4">
                 {move || {
                     let avatar = context.user.with(|user| user.as_ref().map(|user| text(user, "avatar_url")).unwrap_or_default());
                     if let Some(src) = profile_avatar_src(&avatar) {
-                        view! { <img src=src alt=move || tt(context, "Profile avatar") class="h-20 w-20 rounded-xl object-cover border border-[var(--af-border-hairline)]" /> }.into_any()
+                        view! { <img src=src alt=move || tt(context, "Profile avatar") class="af-thumb h-20 w-20 object-cover" /> }.into_any()
                     } else {
-                        view! { <div role="img" aria-label=move || tt(context, "Profile avatar") class="h-20 w-20 rounded-xl border border-[var(--af-border-hairline)] flex items-center justify-center text-xl">
+                        view! { <div role="img" aria-label=move || tt(context, "Profile avatar") class="af-thumb h-20 w-20 flex items-center justify-center text-xl">
                             {move || context.user.with(|user| user.as_ref().and_then(|user| text(user, "username").chars().next()).map(|c| c.to_uppercase().to_string()).unwrap_or_default())}
                         </div> }.into_any()
                     }
                 }}
-                <div class="flex flex-wrap gap-2 items-center">
-                    <label class="af-btn px-4 py-2 cursor-pointer">
-                        {move || tt(context, "Upload avatar")}
-                        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="block mt-2 max-w-full" disabled=move || avatar_busy.get()
+                <div class="flex flex-wrap gap-x-4 gap-y-2 items-end min-w-0">
+                    <label class="block text-sm space-y-2 min-w-0">
+                        <span class="block text-slate-300">{move || tt(context, "Upload avatar")}</span>
+                        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="block max-w-full text-sm text-slate-400" disabled=move || avatar_busy.get()
                             on:change=move |event| {
                                 let input = event_target::<web_sys::HtmlInputElement>(&event);
                                 if let Some(file) = input.files().and_then(|files| files.get(0)) { update_avatar(Some(file)); }
                                 input.set_value("");
                             } />
                     </label>
-                    <button type="button" class="af-btn px-4 py-2" disabled=move || avatar_busy.get() || context.user.with(|user| user.as_ref().is_none_or(|user| text(user, "avatar_url").is_empty()))
+                    <button type="button" class="af-btn px-3 py-2" disabled=move || avatar_busy.get() || context.user.with(|user| user.as_ref().is_none_or(|user| text(user, "avatar_url").is_empty()))
                         on:click=move |_| update_avatar(None)>{move || tt(context, "Remove avatar")}</button>
                 </div>
             </div>
@@ -728,28 +729,34 @@ fn LocalProfileSecurity() -> impl IntoView {
                     kind="password"
                     required=true
                 />
-                <button type="submit" class="af-btn px-4 py-2" disabled=move || busy.get()>
+                <button
+                    type="submit"
+                    class="af-btn px-3 py-2 -ml-3 justify-self-start sm:col-span-3"
+                    data-tone="accent"
+                    disabled=move || busy.get()
+                >
                     {move || tt(context, "Update password")}
                 </button>
             </form>
-        </ObsCard>
-        <ObsCard title=Signal::derive(move || tt(context, "Settings.twoFactorAuthentication"))>
-            <p class="text-sm mb-4">
-                {move || tt(context, if context
-                        .user
-                        .with(|u| {
-                            u.as_ref()
-                                .is_some_and(|u| {
-                                    u["totp_enabled"] == true || u["totp_enabled"] == 1
-                                })
-                        })
-                    {
-                        "TOTP enabled"
+        </Section>
+        <Section title=Signal::derive(move || tt(context, "Settings.twoFactorAuthentication"))>
+            {move || {
+                let enabled = context.user.with(|u| {
+                    u.as_ref().is_some_and(|u| {
+                        u["totp_enabled"] == true || u["totp_enabled"] == 1
+                    })
+                });
+                view! {
+                    <p class=if enabled {
+                        "af-status af-status-ok text-sm mb-4"
                     } else {
-                        "TOTP not enabled"
-                    })}
-            </p>
-            <div class="flex flex-wrap gap-3">
+                        "af-tag text-sm mb-4"
+                    }>
+                        {tt(context, if enabled { "TOTP enabled" } else { "TOTP not enabled" })}
+                    </p>
+                }
+            }}
+            <div class="flex flex-wrap items-center gap-1">
                 <button
                     type="button"
                     class="af-btn-primary px-4 py-2"
@@ -760,7 +767,8 @@ fn LocalProfileSecurity() -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
+                    data-tone="danger"
                     on:click=move |_| disable.set(true)
                 >
                     {move || tt(context, "Disable TOTP")}
@@ -777,15 +785,15 @@ fn LocalProfileSecurity() -> impl IntoView {
             </div>
             <button
                 type="button"
-                class="af-btn px-4 py-2 mt-4"
+                class="af-btn px-3 py-2 mt-4 -ml-3"
                 disabled=move || busy.get()
                 on:click=move |_| mutate("regenerate")
             >
                 {move || tt(context, "Regenerate recovery codes")}
             </button>
-        </ObsCard>
+        </Section>
         <section aria-label=move || tt(context, "Account Storage Quota")>
-        <ObsCard title=Signal::derive(move || tt(context, "Account Storage Quota"))>
+        <Section title=Signal::derive(move || tt(context, "Account Storage Quota"))>
             <ResourceFeedback resource=quota />
             {move || {
                 summarize_personal_quota(&quota.data.get()).map(|summary| {
@@ -837,19 +845,18 @@ fn LocalProfileSecurity() -> impl IntoView {
                                             "{pct}% used",
                                             &[("pct", &pct_text_for_bar)],
                                         )
-                                        class="h-2 rounded-full bg-white/5 overflow-hidden"
+                                        class="af-meter"
                                     >
                                         <svg
                                             viewBox="0 0 100 8"
                                             preserveAspectRatio="none"
-                                            class="w-full h-full block"
+                                            class="w-full h-full block bg-transparent"
                                             aria-hidden="true"
                                         >
                                             <rect
                                                 x="0"
                                                 y="0"
                                                 height="8"
-                                                rx="4"
                                                 width=bar_width
                                                 class=bar_class
                                             />
@@ -879,11 +886,11 @@ fn LocalProfileSecurity() -> impl IntoView {
                     }
                 })
             }}
-        </ObsCard>
+        </Section>
         </section>
-        <ObsCard title=Signal::derive(move || tt(context, "Settings.sessionFamilies"))>
+        <Section title=Signal::derive(move || tt(context, "Settings.sessionFamilies"))>
             <ResourceFeedback resource=sessions />
-            <button type="button" class="af-btn px-3 py-2" disabled=move || busy.get() || other_sessions.with(Vec::is_empty)
+            <button type="button" class="af-btn px-3 py-2 -ml-3 mb-2" data-tone="danger" disabled=move || busy.get() || other_sessions.with(Vec::is_empty)
                 on:click=revoke_others>{move || tt(context, "Revoke all other sessions")}</button>
             {move || {
                 sessions
@@ -900,7 +907,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                         let activity = tt_with(context, "Last active: {last} · Expires: {expires}", &[("last", &(text(&session, "last_active")).to_string()), ("expires", &(text(&session, "expires_at")).to_string())]);
                         let agent = text(&session, "user_agent");
                         view! {
-                            <div class="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--af-border-hairline)] py-4">
+                            <div class="af-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                                 <div class="min-w-0">
                                     <p class="text-sm break-all">{title}</p>
                                     <p class="text-xs text-slate-400 break-words">{agent}</p>
@@ -908,7 +915,8 @@ fn LocalProfileSecurity() -> impl IntoView {
                                 </div>
                                 <button
                                     type="button"
-                                    class="af-btn px-4 py-2"
+                                    class="af-btn px-3 py-2 text-xs"
+                                    data-tone="danger"
                                     disabled=move || busy.get()
                                     on:click=move |_| revoke(session.clone())
                                 >
@@ -919,7 +927,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                     })
                     .collect_view()
             }}
-        </ObsCard>
+        </Section>
         <Modal open=enroll_open title="Enroll TOTP authenticator">
             <p class="text-sm text-slate-400 mb-4">
                 {move || tt(
@@ -931,10 +939,10 @@ fn LocalProfileSecurity() -> impl IntoView {
                 payload=Signal::derive(move || enrollment.with(|v| text(v, "otpauth_uri")))
                 label="Authenticator enrollment QR code"
             />
-            <code class="block break-all my-4">
+            <code class="af-code block break-all my-4 p-3 text-sm">
                 {move || enrollment.with(|v| text(v, "secret"))}
             </code>
-            <button type="button" class="af-btn px-3 py-2" on:click=move |_| {
+            <button type="button" class="af-btn px-3 py-2 -ml-3 mb-4" on:click=move |_| {
                 let secret = enrollment.with_untracked(|v| text(v, "secret"));
                 if let Some(window) = web_sys::window() {
                     let write = window.navigator().clipboard().write_text(&secret);
@@ -961,20 +969,21 @@ fn LocalProfileSecurity() -> impl IntoView {
             </form>
         </Modal>
         <Modal open=recovery_open title="Save recovery codes">
-            <p class="text-sm text-amber-300 mb-4">
+            <p class="af-notice af-notice-warn text-sm mb-4">
                 {move || tt(
                     context,
                     "Save these one-time codes securely. Closing this dialog clears them from this view.",
                 )}
             </p>
-            <pre class="text-sm whitespace-pre-wrap">
+            <pre class="af-code p-3 text-sm whitespace-pre-wrap">
                 {move || {
                     recovery.get().iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
                 }}
             </pre>
             <button
                 type="button"
-                class="af-btn px-4 py-2 mt-4"
+                class="af-btn px-3 py-2 mt-4 -ml-3"
+                data-tone="accent"
                 on:click=move |_| {
                     let content = recovery
                         .get_untracked()

@@ -352,7 +352,7 @@ pub fn TimeSparkline(
                         let p_name = primary_label.get();
                         let s_name = secondary_label.get();
                         Some(view! {
-                            <div role="tooltip" class="absolute top-1 right-1 z-20 rounded-lg af-chart-tooltip border px-2.5 py-1.5 text-xs pointer-events-none space-y-0.5 tabular-nums">
+                            <div role="tooltip" class="absolute top-1 right-1 z-20 rounded-sm af-chart-tooltip border px-2.5 py-1.5 text-xs pointer-events-none space-y-0.5 tabular-nums">
                                 <div class="text-slate-400 font-mono">{time_str}</div>
                                 {snap.primary.map(|pt| {
                                     let val = format_chart_value(pt.y, fmt, &locale);
@@ -707,7 +707,7 @@ fn TelemetryChart(
                     if s.is_empty() { "#6366f1".to_string() } else { s }
                 };
                 Some(view! {
-                    <div role="tooltip" class="absolute top-2 right-3 z-20 rounded-lg af-chart-tooltip border px-3 py-2 text-xs pointer-events-none space-y-1 tabular-nums">
+                    <div role="tooltip" class="absolute top-2 right-3 z-20 rounded-sm af-chart-tooltip border px-3 py-2 text-xs pointer-events-none space-y-1 tabular-nums">
                         <div class="text-slate-400 font-mono">{time_str}</div>
                         {snap.primary.map(|pt| {
                             let val = format_chart_value(pt.y, fmt, &locale);

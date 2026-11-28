@@ -535,7 +535,7 @@ fn ShareContent(token: String) -> impl IntoView {
                     <p role="status" class="text-slate-400">{move || context.t("Share.loading")}</p>
                 </Show>
                 <Show when=move || !error.get().is_empty()>
-                    <p role="alert" class="af-danger-banner">{move || {
+                    <p role="alert" class="af-notice af-notice-danger">{move || {
                         let msg = error.get();
                         if msg.is_empty() {
                             String::new()
@@ -547,7 +547,7 @@ fn ShareContent(token: String) -> impl IntoView {
                     }}</p>
                 </Show>
                 <Show when=move || locked.get()>
-                    <af_web_ui::ObsCard title=Signal::derive(move || context.t("Share.passwordRequired"))>
+                    <af_web_ui::Section title=Signal::derive(move || context.t("Share.passwordRequired"))>
                         <form on:submit=unlock class="flex flex-wrap gap-3">
                             <label for="share-password" class="w-full text-sm text-slate-400">
                                 {move || context.t("Share.passwordDescription")}
@@ -564,7 +564,7 @@ fn ShareContent(token: String) -> impl IntoView {
                                 {move || context.t("Share.unlock")}
                             </button>
                         </form>
-                    </af_web_ui::ObsCard>
+                    </af_web_ui::Section>
                 </Show>
                 <Show when=move || !locked.get() && !metadata.with(Value::is_null)>
                     <p class="text-sm text-slate-400">
@@ -576,7 +576,7 @@ fn ShareContent(token: String) -> impl IntoView {
                         })}
                     </p>
                     <Show when=move || metadata.with(|value| value["is_directory"] == true)>
-                        <af_web_ui::ObsCard title=Signal::derive(move || context.t("Share.files"))>
+                        <af_web_ui::Section title=Signal::derive(move || context.t("Share.files"))>
                             <div class="flex gap-3 mb-4">
                                 <button
                                     class="af-btn px-3"
@@ -604,7 +604,7 @@ fn ShareContent(token: String) -> impl IntoView {
                                     {move || context.t("Common.retry")}
                                 </button>
                             </Show>
-                            <ul class="divide-y divide-white/10" aria-busy=move || if listing_busy.get() { "true" } else { "false" }>
+                            <ul class="divide-y divide-[var(--af-rule-soft)]" aria-busy=move || if listing_busy.get() { "true" } else { "false" }>
                                 {move || {
                                     let snapshot = listing.get();
                                     let snapshot_directory = snapshot.as_ref().map(|value| value.directory.clone()).unwrap_or_default();
@@ -649,7 +649,7 @@ fn ShareContent(token: String) -> impl IntoView {
                                     }
                                 }).collect_view()}}
                             </ul>
-                        </af_web_ui::ObsCard>
+                        </af_web_ui::Section>
                     </Show>
                     <Show when=transfers_allowed>
                     <div class="flex flex-wrap gap-3">
@@ -671,7 +671,7 @@ fn ShareContent(token: String) -> impl IntoView {
                         <p role="status">{move || context.t("Share.loadingPreview")}</p>
                     </Show>
                     <Show when=move || preview_text.with(|text| !text.is_empty())>
-                        <pre class="af-card p-5 obs-scroller max-h-[65vh] text-sm whitespace-pre-wrap break-words">
+                        <pre class="af-code p-5 obs-scroller max-h-[65vh] text-sm whitespace-pre-wrap break-words">
                             {move || {
                                 preview_text.with(|text| match split_preview_text_segments(text) {
                                     Some(segments) => segments

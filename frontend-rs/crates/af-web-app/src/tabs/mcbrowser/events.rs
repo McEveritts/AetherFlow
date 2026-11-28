@@ -169,9 +169,9 @@ pub(super) fn EventsAdmin() -> impl IntoView {
     });
     view! {
         <div class="space-y-5">
-            <ObsCard title=Signal::derive(move || tt(context, "McBrowser.auditEventsTitle"))>
+            <Section title=Signal::derive(move || tt(context, "McBrowser.auditEventsTitle"))>
                 <Show when=move || !can_read_files.get()>
-                    <p role="status" class="text-xs text-amber-300 mb-3">
+                    <p role="status" class="af-notice af-notice-warn text-xs mb-3">
                         {move || {
                             context
                                 .area_block_reason(PeerArea::Files, false)
@@ -245,7 +245,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     </label>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 self-end"
+                        class="af-btn px-3 py-2 self-end"
                         disabled=move || !can_read_files.get()
                         title=move || {
                             context
@@ -271,7 +271,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     {move || audit.error.get().map(|error| tt(context, &error.to_string()))}
                 </p>
                 <Show when=move || audit.data.get()["truncated"] == true>
-                    <p class="text-xs text-amber-200">
+                    <p class="af-notice af-notice-warn text-xs">
                         {move || tt(
                             context,
                             "More events exist. Narrow the filters or increase the limit.",
@@ -294,8 +294,8 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                         audit.data.get()["events"].as_array().cloned().unwrap_or_default()
                     })
                 />
-            </ObsCard>
-            <ObsCard title="Event delivery queue">
+            </Section>
+            <Section title="Event delivery queue">
                 <div class="flex flex-wrap gap-3 items-center mb-4">
                     <label class="flex gap-2 text-sm">
                         <input
@@ -374,7 +374,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     rows=queue_rows
                     on_select=Callback::new(move |row| selected.set(row))
                 />
-            </ObsCard>
+            </Section>
         </div>
     }
 }

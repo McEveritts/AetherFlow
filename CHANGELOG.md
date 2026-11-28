@@ -1,3 +1,17 @@
+## Nightly Patch Notes — November 28, 2026 — One-surface dashboard
+
+The dashboard has been redrawn without cards or pills. Nothing about how AetherFlow works has changed. It looks flatter, and a few buttons have moved.
+
+- **One flat surface:** every tab now sits directly on the page. A section is a heading over a thin line, lists are plain rows, and Services, Streaming and Marketplace keep their tiles in a borderless grid. The sidebar and header share the page background. Dialogs, drawers and menus are the only things that still have an edge.
+- **No pills:** tabs and filters are underlined text. Status is a small coloured dot with a label: green is working, amber needs you, rose is broken. A plain fact such as "Stopped" is grey text with no dot.
+- **One button per row:** each row or tile shows its main action, and the rest are in a **⋯** menu beside it. For a service that menu holds Start, Stop, Restart and External access; for a paired server it holds Details, Grants, Storage, Edit endpoint and Revoke link. Approve and decline choices stay side by side.
+- **One solid button per screen:** only the main action on a page is filled. Everything else is a text action.
+- **Phones:** with a paired server, the server switcher now sits beside the page title, so the theme, notifications and account buttons no longer fall off the edge of the header.
+- **Keyboard:** closing a dialog opened from a **⋯** menu puts focus back on that menu's button.
+- **Docs:** the design reference in `docs/design-system.md` describes the new layout rules, and the screenshots and step-by-step guides show the new look.
+
+---
+
 ## Nightly Patch Notes — November 28, 2026 — v4.0.2
 
 Mostly security hardening, plus smarter Jellyfin transcoding and a new service topology map.

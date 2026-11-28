@@ -153,13 +153,13 @@ pub fn ConsentPage() -> impl IntoView {
                     </p>
                 </header>
                 {critical.then(|| view! {
-                    <div role="alert" class="af-danger-banner">
+                    <div role="alert" class="af-notice af-notice-danger">
                         <strong>{move || context.t("Consent.critical")}</strong>
                         <p class="mt-1">{move || context.t("Consent.criticalDescription")}</p>
                     </div>
                 })}
-                <af_web_ui::ObsCard title=Signal::derive(move || context.t("Consent.scopes"))>
-                    <ul class="divide-y divide-white/10">
+                <af_web_ui::Section title=Signal::derive(move || context.t("Consent.scopes"))>
+                    <ul class="divide-y divide-[var(--af-rule-soft)]">
                         {scopes.into_iter().map(|scope| view! {
                             <li class="py-3 font-mono text-sm break-all">{scope}</li>
                         }).collect_view()}
@@ -172,9 +172,9 @@ pub fn ConsentPage() -> impl IntoView {
                         class="af-input w-full p-3 mt-2 text-sm" readonly=true
                         value=request.with_value(|request| request["redirect_uri"].as_str().unwrap_or_default().to_string())
                     />
-                </af_web_ui::ObsCard>
+                </af_web_ui::Section>
                 <Show when=move || !error.get().is_empty()>
-                    <p role="alert" class="af-danger-banner">{move || {
+                    <p role="alert" class="af-notice af-notice-danger">{move || {
                         let msg = error.get();
                         if msg.is_empty() {
                             String::new()

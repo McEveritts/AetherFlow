@@ -219,7 +219,7 @@ pub fn LoginPage() -> impl IntoView {
                     </h1>
                     <p class="text-slate-400 text-sm mt-3">{move || context.t("Login.tagline")}</p>
                 </header>
-                <div class="af-card p-6 min-w-0">
+                <div class="af-login-form min-w-0">
                     <Show
                         when=move || !setup.loading.get()
                         fallback=move || view! { <p role="status">{move || context.t("Login.checking")}</p> }
@@ -247,7 +247,7 @@ pub fn LoginPage() -> impl IntoView {
                                     />
                                     <button
                                         type="button"
-                                        class="text-indigo-300 text-sm min-h-11 py-2 underline hover:text-indigo-200"
+                                        class="af-btn text-sm py-2 -ml-px" data-tone="accent"
                                         on:click=move |_| {
                                             recovery.update(|value| *value = !*value);
                                             code.set(String::new());
@@ -337,7 +337,7 @@ pub fn LoginPage() -> impl IntoView {
                         </Show>
                         <Show when=move || !setup.data.with(|value| value["setupRequired"] == true)
                             && challenge.get().is_empty() && !setup_mfa.get()>
-                            <div class="border-t border-white/10 mt-6 pt-5 space-y-3">
+                            <div class="border-t border-[var(--af-border-hairline)] mt-6 pt-4 space-y-3">
                                 <button
                                     type="button"
                                     class="af-btn w-full py-3"

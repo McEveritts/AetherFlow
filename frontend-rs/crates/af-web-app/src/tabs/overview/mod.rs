@@ -7,7 +7,7 @@ use self::telemetry::*;
 use self::widgets::{CapacityPredictions, DataUsageHistory, StorageGpuTelemetry, TelemetrySummary};
 use super::contracts::{grid_resource, use_api_typed, HardwareEnvelope, TopologyEnvelope};
 use crate::state::{app, json_rows, use_api, TabId};
-use crate::tabs::l10n::ObsCard;
+use crate::tabs::l10n::Section;
 use crate::tabs::l10n::{tt, tt_with, DataGrid};
 use af_web_core::{
     charts::{format_duration_span, lttb, ChartValueFormat, Point},
@@ -194,7 +194,7 @@ pub fn OverviewTab() -> impl IntoView {
     });
     view! {
         <section class="py-5 space-y-6 min-w-0 max-w-full">
-            <div class="af-canvas-section af-overview-intro px-1 pb-5 flex flex-wrap justify-between items-start gap-4">
+            <div class="af-canvas-section af-overview-intro pb-5 flex flex-wrap justify-between items-start gap-4">
                 <div class="min-w-0">
                     <p class="text-xs uppercase tracking-[.2em] text-indigo-300">
                         {move || tt(context, "AetherNexus / System pulse")}
@@ -208,7 +208,7 @@ pub fn OverviewTab() -> impl IntoView {
                 </div>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2 min-h-11 text-sm shrink-0"
+                    class="af-btn px-3 py-2 text-sm shrink-0"
                     data-testid="overview-configure-button"
                     on:click=move |_| context.navigate_to_subtab(TabId::Settings, "general")
                 >
@@ -218,7 +218,7 @@ pub fn OverviewTab() -> impl IntoView {
             <Show when=move || !service_exceptions.with(Vec::is_empty)>
                 <div
                     role="alert"
-                    class="af-danger-banner flex flex-wrap items-center justify-between gap-4"
+                    class="af-notice af-notice-danger flex flex-wrap items-center justify-between gap-4"
                     data-testid="overview-service-exception-banner"
                 >
                     <div class="min-w-0 space-y-1">
@@ -252,7 +252,7 @@ pub fn OverviewTab() -> impl IntoView {
                     </div>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 min-h-11 text-xs shrink-0"
+                        class="af-btn px-3 py-2 text-xs shrink-0"
                         data-testid="overview-triage-services-button"
                         on:click=move |_| context.navigate_to_subtab(TabId::Services, "attention")
                     >
@@ -261,8 +261,8 @@ pub fn OverviewTab() -> impl IntoView {
                 </div>
             </Show>
             <Show when=move || !context.metrics.with(Value::is_object)>
-                <div role="status" class="p-5 border border-amber-400/20 bg-amber-400/5 rounded-xl">
-                    <h3 class="font-semibold text-amber-200">
+                <div role="status" class="af-notice af-notice-warn">
+                    <h3 class="font-semibold">
                         {move || tt(
                             context,
                             match context.connection.get() {
@@ -273,7 +273,7 @@ pub fn OverviewTab() -> impl IntoView {
                             },
                         )}
                     </h3>
-                    <p class="text-sm text-slate-400 mt-2">
+                    <p class="text-sm text-slate-400 mt-1">
                         {move || tt(
                             context,
                             "Waiting for a measured system snapshot. History and service health remain available.",
@@ -281,8 +281,8 @@ pub fn OverviewTab() -> impl IntoView {
                     </p>
                 </div>
             </Show>
-            <details class="af-canvas-section p-5">
-                <summary class="cursor-pointer font-semibold min-h-11 py-2.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+            <details class="af-canvas-section pb-2">
+                <summary class="cursor-pointer text-sm font-medium py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
                     {move || tt(context, "Overview.hardwareProfile")}
                 </summary>
                 <Show when=move || hardware.loading.get()>
@@ -295,16 +295,17 @@ pub fn OverviewTab() -> impl IntoView {
                         {move || tt(context, "Hardware report unavailable.")}
                         <button
                             type="button"
-                            class="underline ml-3 min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                            class="af-btn ml-2 px-2 py-1"
+                            data-tone="accent"
                             on:click=move |_| hardware.refresh()
                         >
                             {move || tt(context, "Retry")}
                         </button>
                     </p>
                 </Show>
-                <dl class="grid sm:grid-cols-2 xl:grid-cols-4 gap-5 text-sm mt-4">
+                <dl class="af-subsection grid sm:grid-cols-2 xl:grid-cols-4 gap-5 text-sm mt-2 mb-3">
                     <div>
-                        <dt class="text-slate-400">{move || tt(context, "Processor")}</dt>
+                        <dt class="af-caps">{move || tt(context, "Processor")}</dt>
                         <dd class="mt-2 break-words">
                             {move || {
                                 hardware_view
@@ -323,7 +324,7 @@ pub fn OverviewTab() -> impl IntoView {
                         </dd>
                     </div>
                     <div>
-                        <dt class="text-slate-400">{move || tt(context, "Memory banks")}</dt>
+                        <dt class="af-caps">{move || tt(context, "Memory banks")}</dt>
                         <dd class="mt-2">
                             {move || {
                                 hardware_view
@@ -354,7 +355,7 @@ pub fn OverviewTab() -> impl IntoView {
                         }}
                     </div>
                     <div>
-                        <dt class="text-slate-400">{move || tt(context, "Accelerators & NICs")}</dt>
+                        <dt class="af-caps">{move || tt(context, "Accelerators & NICs")}</dt>
                         {move || {
                             hardware_view
                                 .with(|v| {
@@ -394,7 +395,7 @@ pub fn OverviewTab() -> impl IntoView {
                         }}
                     </div>
                     <div>
-                        <dt class="text-slate-400">
+                        <dt class="af-caps">
                             {move || tt(context, "Physical drives / uptime")}
                         </dt>
                         <dd class="mt-2">
@@ -439,15 +440,15 @@ pub fn OverviewTab() -> impl IntoView {
                 samples
                 window
             />
-            <ObsCard>
-                <div class="flex flex-wrap justify-between items-center gap-4 mb-4">
-                    <h2 class="text-lg font-semibold">
+            <Section>
+                <div class="af-section-head">
+                    <h2>
                         {move || tt(context, "Overview.liveTelemetry")}
                     </h2>
                     <div
                         role="group"
                         aria-label=move || tt(context, "Telemetry History Window")
-                        class="af-surface-inset p-1 flex flex-wrap gap-1"
+                        class="af-segmented"
                     >
                         {TelemetryWindow::ALL
                             .into_iter()
@@ -456,8 +457,8 @@ pub fn OverviewTab() -> impl IntoView {
                                 view! {
                                     <button
                                         type="button"
-                                        class="af-tab-pill px-3 py-2 min-h-11"
-                                        class:af-tab-pill-active=move || window.get() == option
+                                        class="af-tab"
+                                        class:af-tab-active=move || window.get() == option
                                         aria-pressed=move || (window.get() == option).to_string()
                                         data-testid=format!("history-window-{key}")
                                         on:click=move |_| window.set(option)
@@ -472,7 +473,7 @@ pub fn OverviewTab() -> impl IntoView {
                 <div
                     role="group"
                     aria-label=move || tt(context, "Telemetry metric series")
-                    class="af-surface-inset p-1 flex flex-wrap gap-1.5 mb-4"
+                    class="af-segmented mb-4"
                 >
                     {[
                         ("cpu", "CPU %"),
@@ -489,8 +490,8 @@ pub fn OverviewTab() -> impl IntoView {
                             view! {
                                 <button
                                     type="button"
-                                    class="af-tab-pill px-3 py-2 min-h-11"
-                                    class:af-tab-pill-active=move || series.get() == key
+                                    class="af-tab"
+                                    class:af-tab-active=move || series.get() == key
                                     aria-pressed=move || (series.get() == key).to_string()
                                     data-testid=format!("telemetry-series-{key}")
                                     on:click=move |_| series.set(key.into())
@@ -612,7 +613,8 @@ pub fn OverviewTab() -> impl IntoView {
                         )}
                         <button
                             type="button"
-                            class="ml-3 underline min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                            class="af-btn ml-2 px-2 py-1"
+                            data-tone="accent"
                             on:click=move |_| history.refresh()
                         >
                             {move || tt(context, "Retry")}
@@ -624,21 +626,21 @@ pub fn OverviewTab() -> impl IntoView {
                         {move || tt(context, "No samples for this series in the selected window.")}
                     </p>
                 </Show>
-            </ObsCard>
+            </Section>
             <StorageGpuTelemetry />
             {
                 let topology_mode = RwSignal::new("graph".to_string());
                 view! {
-                    <ObsCard>
-                        <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-                            <div class="flex flex-wrap items-center gap-3">
-                                <h2 class="text-lg font-semibold tracking-tight">
+                    <Section>
+                        <div class="af-section-head">
+                            <div class="flex flex-wrap items-center gap-x-5 gap-y-1">
+                                <h2 class="text-[15px] font-semibold leading-snug">
                                     {move || tt(context, "Overview.serviceHealth")}
                                 </h2>
                                 <af_web_ui::TopologyModeSwitcher active=topology_mode />
                             </div>
-                            <div class="flex flex-wrap items-center gap-2">
-                                <div class="flex flex-wrap items-center gap-1.5">
+                            <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+                                <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
                                     {[
                                         (
                                             "Core Platform",
@@ -707,7 +709,7 @@ pub fn OverviewTab() -> impl IntoView {
                                 </div>
                                 <button
                                     type="button"
-                                    class="af-btn px-3.5 py-1.5 text-sm min-h-9"
+                                    class="af-btn px-3 py-1.5 text-sm"
                                     on:click=move |_| context.select_tab(TabId::Services)
                                 >
                                     {move || tt(context, "Inspect Units")}
@@ -729,13 +731,13 @@ pub fn OverviewTab() -> impl IntoView {
                                 )}
                             </p>
                         </Show>
-                    </ObsCard>
+                    </Section>
                 }
             }
             <Show when=move || context.show_transfer_history.get()>
                 <DataUsageHistory />
             </Show>
-            <ObsCard title=Signal::derive(move || tt(context, "Overview.topProcesses"))>
+            <Section title=Signal::derive(move || tt(context, "Overview.topProcesses"))>
                 <DataGrid
                     label="System processes"
                     rows=processes
@@ -746,7 +748,7 @@ pub fn OverviewTab() -> impl IntoView {
                         GridColumn::numeric("mem", "Memory %"),
                     ]
                 />
-            </ObsCard>
+            </Section>
             <Show when=move || context.is_admin()>
                 <crate::tabs::GrantInvalidationBoundary areas=&[crate::state::PeerArea::Settings]>
                     <CapacityPredictions />

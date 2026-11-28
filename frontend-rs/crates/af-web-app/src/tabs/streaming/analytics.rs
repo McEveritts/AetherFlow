@@ -4,7 +4,7 @@ use super::history::HistoryQuery;
 use super::types::*;
 use crate::state::{app, use_api_when, worker_pool, PeerArea};
 use crate::tabs::contracts;
-use crate::tabs::l10n::{tt, tt_with, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, Section};
 use af_web_core::charts::Point;
 use af_web_core::worker::{StreamingSample, WorkerRequest, WorkerResponse};
 use af_web_ui::{AreaChart, LineChart};
@@ -143,8 +143,8 @@ fn CohortGroup(
     let context = app();
     view! {
         <section class="space-y-2 min-w-0" aria-label=move || tt(context, title)>
-            <h5 class="font-semibold text-sm">{move || tt(context, title)}</h5>
-            <div class="space-y-2 max-h-80 overflow-auto">
+            <h5 class="af-caps">{move || tt(context, title)}</h5>
+            <div class="max-h-80 overflow-auto">
                 {move || {
                     let rows = report.data.with(|data| data[kind].as_array().cloned().unwrap_or_default());
                     let mut client_counts = BTreeMap::new();
@@ -173,7 +173,7 @@ fn CohortGroup(
                     } else { cohort_patch(kind, &row) };
                     let disabled = patch.is_none();
                     view! {
-                        <button type="button" class="af-btn w-full text-left p-3 break-words" disabled=disabled
+                        <button type="button" class="af-option w-full text-left px-3 py-2 break-words disabled:cursor-not-allowed" disabled=disabled
                             on:click=move |_| if let Some(patch) = patch.clone() {
                                 query.update(|query| {
                                     for (key, value) in patch { query.fields.insert(key, value); }
@@ -387,21 +387,21 @@ pub(super) fn HistoryAnalytics(
                     })
             }}
             <Show when=move || patterns.loading.get() || busy.get()>
-                <p role="status" class="text-sm text-indigo-300">
+                <p role="status" class="text-sm text-slate-400">
                     {move || tt(context, "Aggregating canonical evidence…")}
                 </p>
             </Show>
-            <div class="grid lg:grid-cols-3 gap-3">
+            <div class="grid lg:grid-cols-3 gap-x-8 gap-y-6">
                 <div>
-                    <h4 class="text-sm">{move || tt(context, "Confirmed plays")}</h4>
+                    <h4 class="af-caps mb-2">{move || tt(context, "Confirmed plays")}</h4>
                     <AreaChart points=plays label="Confirmed plays per time bucket" />
                 </div>
                 <div>
-                    <h4 class="text-sm">{move || tt(context, "Watch duration (hours)")}</h4>
+                    <h4 class="af-caps mb-2">{move || tt(context, "Watch duration (hours)")}</h4>
                     <AreaChart points=hours label="Confirmed watch hours per time bucket" />
                 </div>
                 <div>
-                    <h4 class="text-sm">{move || tt(context, "Peak concurrent streams")}</h4>
+                    <h4 class="af-caps mb-2">{move || tt(context, "Peak concurrent streams")}</h4>
                     <LineChart points=peaks label="Sampled peak concurrency per time bucket" />
                 </div>
             </div>
@@ -415,7 +415,7 @@ pub(super) fn HistoryAnalytics(
                 <summary class="cursor-pointer text-sm">
                     {move || tt(context, "Concurrency coverage and retention limits")}
                 </summary>
-                <pre class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
                     {move || {
                         patterns
                             .data
@@ -432,7 +432,7 @@ pub(super) fn HistoryAnalytics(
                 <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
                     <p class="text-sm text-slate-400">{move || drilldown.data.with(|d| tt_with(context, "{plays} distinct plays · {users} users · {items} items", &[("plays", &text(d, "cohortDistinctPlays")), ("users", &text(d, "cohortDistinctUsers")), ("items", &text(d, "cohortDistinctItems"))]))}</p>
                     <p class="text-xs text-slate-400">{move || tt(context, "Library and genre labels may overlap; their play counts can exceed the cohort total.")}</p>
-                    <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
+                    <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-x-8 gap-y-6">
                         <CohortGroup kind="users" title="Viewers" report=drilldown query />
                         <CohortGroup kind="clients" title="Clients and devices" report=drilldown query />
                         <CohortGroup kind="items" title="Media items" report=drilldown query />
@@ -479,10 +479,10 @@ fn BreakdownList(title: &'static str, rows: Vec<BreakdownEntry>) -> impl IntoVie
     let total_rows = rows.len();
     view! {
         <section
-            class="af-surface-inset p-4 space-y-3"
+            class="space-y-3 min-w-0"
             aria-label=move || tt(context, title)
         >
-            <h3 class="font-semibold text-sm">{move || tt(context, title)}</h3>
+            <h3 class="af-caps">{move || tt(context, title)}</h3>
             {if total_rows == 0 {
                 view! {
                     <p class="text-xs text-slate-400">
@@ -521,7 +521,7 @@ fn BreakdownList(title: &'static str, rows: Vec<BreakdownEntry>) -> impl IntoVie
                                             </span>
                                         </div>
                                         <progress
-                                            class="w-full h-1.5 accent-indigo-400"
+                                            class="w-full"
                                             max="100"
                                             value=format!("{clamped_pct:.1}")
                                             aria-label=move || tt(context, &aria_label_text)
@@ -542,7 +542,7 @@ fn BreakdownList(title: &'static str, rows: Vec<BreakdownEntry>) -> impl IntoVie
 pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> impl IntoView {
     let context = app();
     view! {
-        <ObsCard title="Distribution & Trends">
+        <Section title="Distribution & Trends">
             {move || {
                 let analytics = dashboard
                     .data
@@ -579,32 +579,32 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
                 let top_users = analytics.top_users.clone();
                 let top_titles = analytics.top_titles.clone();
                 view! {
-                    <div class="space-y-5">
-                        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
-                            <div class="af-surface-inset p-3">
-                                <p class="text-xs text-slate-400">{move || tt(context, "Total plays")}</p>
+                    <div class="space-y-8">
+                        <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4 text-sm">
+                            <div class="min-w-0">
+                                <p class="af-caps">{move || tt(context, "Total plays")}</p>
                                 <p class="text-lg font-semibold font-mono mt-1">{analytics.total_plays}</p>
                             </div>
-                            <div class="af-surface-inset p-3">
-                                <p class="text-xs text-slate-400">{move || tt(context, "Watch time")}</p>
+                            <div class="min-w-0">
+                                <p class="af-caps">{move || tt(context, "Watch time")}</p>
                                 <p class="text-lg font-semibold font-mono mt-1">{watch_text}</p>
                             </div>
-                            <div class="af-surface-inset p-3">
-                                <p class="text-xs text-slate-400">{move || tt(context, "Data transferred")}</p>
+                            <div class="min-w-0">
+                                <p class="af-caps">{move || tt(context, "Data transferred")}</p>
                                 <p class="text-lg font-semibold font-mono mt-1">{data_text}</p>
                             </div>
-                            <div class="af-surface-inset p-3">
-                                <p class="text-xs text-slate-400">{move || tt(context, "Peak bandwidth")}</p>
+                            <div class="min-w-0">
+                                <p class="af-caps">{move || tt(context, "Peak bandwidth")}</p>
                                 <p class="text-lg font-semibold font-mono mt-1">{bw_text}</p>
                             </div>
                         </div>
 
                         <section
-                            class="af-surface-inset p-4 space-y-3"
+                            class="space-y-3 min-w-0"
                             aria-label=move || tt(context, "Playback method breakdown")
                         >
                             <div class="flex flex-wrap items-center justify-between gap-2">
-                                <h3 class="font-semibold text-sm">{move || tt(context, "Playback method breakdown")}</h3>
+                                <h3 class="af-caps">{move || tt(context, "Playback method breakdown")}</h3>
                                 <span class="text-xs text-slate-400">
                                     {tt_with(
                                         context,
@@ -619,7 +619,7 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
                             <svg
                                 viewBox="0 0 100 6"
                                 preserveAspectRatio="none"
-                                class="w-full h-2.5 rounded-full bg-white/10 overflow-hidden block"
+                                class="af-meter h-1.5"
                                 role="img"
                                 aria-label=move || tt(context, "Playback method breakdown")
                             >
@@ -656,7 +656,7 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
                             </div>
                         </section>
 
-                        <div class="grid md:grid-cols-3 gap-4">
+                        <div class="grid md:grid-cols-3 gap-x-10 gap-y-8">
                             <BreakdownList title="Media format distribution" rows=media_rows />
                             <BreakdownList title="Resolution distribution" rows=res_rows />
                             <BreakdownList title="Source codec distribution" rows=codec_rows />
@@ -664,16 +664,16 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
 
                         {(!play_points.is_empty() || !bw_points.is_empty()).then(|| {
                             view! {
-                                <div class="grid lg:grid-cols-2 gap-4">
+                                <div class="grid lg:grid-cols-2 gap-x-10 gap-y-8">
                                     <div>
-                                        <h4 class="text-sm mb-1">{move || tt(context, "Plays over time")}</h4>
+                                        <h4 class="af-caps mb-2">{move || tt(context, "Plays over time")}</h4>
                                         <AreaChart
                                             points=Signal::stored(play_points)
                                             label="Plays over time"
                                         />
                                     </div>
                                     <div>
-                                        <h4 class="text-sm mb-1">{move || tt(context, "Peak bandwidth (Mbps)")}</h4>
+                                        <h4 class="af-caps mb-2">{move || tt(context, "Peak bandwidth (Mbps)")}</h4>
                                         <LineChart
                                             points=Signal::stored(bw_points)
                                             label="Peak bandwidth (Mbps)"
@@ -685,17 +685,17 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
 
                         {(!top_users.is_empty() || !top_titles.is_empty()).then(|| {
                             view! {
-                                <div class="grid lg:grid-cols-2 gap-4 text-xs">
+                                <div class="grid lg:grid-cols-2 gap-x-10 gap-y-8 text-xs">
                                     <section
-                                        class="af-surface-inset p-4 space-y-2"
+                                        class="space-y-2 min-w-0"
                                         aria-label=move || tt(context, "Top watchers")
                                     >
-                                        <h3 class="font-semibold text-sm">{move || tt(context, "Top watchers")}</h3>
+                                        <h3 class="af-caps">{move || tt(context, "Top watchers")}</h3>
                                         {if top_users.is_empty() {
                                             view! { <p class="text-slate-400">{move || tt(context, "No matching telemetry in this window.")}</p> }.into_any()
                                         } else {
                                             view! {
-                                                <ul class="divide-y divide-white/10">
+                                                <ul class="divide-y divide-[var(--af-rule-soft)]">
                                                     {top_users
                                                         .iter()
                                                         .take(5)
@@ -718,15 +718,15 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
                                         }}
                                     </section>
                                     <section
-                                        class="af-surface-inset p-4 space-y-2"
+                                        class="space-y-2 min-w-0"
                                         aria-label=move || tt(context, "Top titles")
                                     >
-                                        <h3 class="font-semibold text-sm">{move || tt(context, "Top titles")}</h3>
+                                        <h3 class="af-caps">{move || tt(context, "Top titles")}</h3>
                                         {if top_titles.is_empty() {
                                             view! { <p class="text-slate-400">{move || tt(context, "No matching telemetry in this window.")}</p> }.into_any()
                                         } else {
                                             view! {
-                                                <ul class="divide-y divide-white/10">
+                                                <ul class="divide-y divide-[var(--af-rule-soft)]">
                                                     {top_titles
                                                         .iter()
                                                         .take(5)
@@ -765,7 +765,7 @@ pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> im
                     </div>
                 }
             }}
-        </ObsCard>
+        </Section>
     }
 }
 
@@ -776,7 +776,7 @@ pub(super) fn ImportedEstimates(
 ) -> impl IntoView {
     let context = app();
     view! {
-            <ObsCard title="Imported history estimates">
+            <Section title="Imported history estimates">
                 <div class="space-y-3">
                     <label class="text-sm">
                         {move || tt(context, "Estimate window ")}
@@ -827,7 +827,7 @@ pub(super) fn ImportedEstimates(
                             .collect_view()
                     }}
                 </div>
-            </ObsCard>
+            </Section>
     }
 }
 

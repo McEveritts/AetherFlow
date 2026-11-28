@@ -4,7 +4,7 @@ use super::common::*;
 use super::types::*;
 use crate::state::{app, run_resource_read, worker_pool, ApiResource, PeerArea, ResourceReads};
 use crate::tabs::contracts;
-use crate::tabs::l10n::{tt, tt_with, DataGrid, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, DataGrid, Section};
 use af_web_core::api::ApiClient;
 use af_web_core::worker::{WorkerRequest, WorkerResponse};
 use af_web_ui::GridColumn;
@@ -486,7 +486,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
         });
     });
     view! {
-        <ObsCard title="Canonical playback history">
+        <Section title="Canonical playback history">
             <div class="space-y-4">
                 <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
                     <HistorySelect
@@ -622,7 +622,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                             view! {
                                 <div
                                     role="alert"
-                                    class="rounded-xl border border-rose-400/30 p-3 text-sm text-rose-300"
+                                    class="af-notice af-notice-danger text-sm"
                                 >
                                     <p>
                                         {move || tt(
@@ -634,31 +634,35 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                                             }),
                                         )}
                                     </p>
-                                    <button
-                                        class="af-btn px-3 py-2 mt-2"
-                                        on:click=move |_| {
-                                            query.update(HistoryQuery::reset);
-                                            history.refresh();
-                                        }
-                                    >
-                                        {move || tt(context, "Restart history snapshot")}
-                                    </button>
+                                    <div class="af-actions">
+                                        <button
+                                            class="af-btn px-3 py-2"
+                                            on:click=move |_| {
+                                                query.update(HistoryQuery::reset);
+                                                history.refresh();
+                                            }
+                                        >
+                                            {move || tt(context, "Restart history snapshot")}
+                                        </button>
+                                    </div>
                                 </div>
                             }
                         })
                 }}
                 <Show when=move || snapshot_invalid.get()>
-                    <div role="alert" class="rounded-xl border border-rose-400/30 p-3 text-sm text-rose-300">
+                    <div role="alert" class="af-notice af-notice-danger text-sm">
                         <p>{move || tt(context, "Analytics snapshot expired or changed. Restart history from page one.")}</p>
-                        <button type="button" class="af-btn px-3 py-2 mt-2" on:click=move |_| {
-                            query.update(HistoryQuery::reset);
-                            history.refresh();
-                            snapshot_invalid.set(false);
-                        }>{move || tt(context, "Restart history snapshot")}</button>
+                        <div class="af-actions">
+                            <button type="button" class="af-btn px-3 py-2" on:click=move |_| {
+                                query.update(HistoryQuery::reset);
+                                history.refresh();
+                                snapshot_invalid.set(false);
+                            }>{move || tt(context, "Restart history snapshot")}</button>
+                        </div>
                     </div>
                 </Show>
                 <Show when=move || history.loading.get()>
-                    <p role="status" class="text-sm text-indigo-300">
+                    <p role="status" class="text-sm text-slate-400">
                         {move || tt(context, "Loading history snapshot…")}
                     </p>
                 </Show>
@@ -686,7 +690,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     label="Canonical playback history; worker-backed page search"
                     on_select=on_inspect
                 />
-                <div class="flex flex-wrap gap-3 items-center">
+                <div class="af-actions">
                     <button
                         class="af-btn px-3 py-2"
                         disabled=move || {
@@ -704,7 +708,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     >
                         {move || tt(context, "Previous")}
                     </button>
-                    <span class="text-sm">
+                    <span class="text-sm text-slate-400 px-2">
                         {move || tt_with(context, "Page {page}", &[("page", &(query.with(|q| q.previous.len() + 1)).to_string())])}
                     </span>
                     <button
@@ -741,7 +745,8 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "New snapshot")}
                     </button>
                     <button
-                        class="af-btn-primary px-3 py-2"
+                        class="af-btn px-3 py-2"
+                        data-tone="accent"
                         disabled=move || {
                             snapshot_invalid.get() || export_busy.get() || history.loading.get()
                                 || history.error.with(Option::is_some)
@@ -800,7 +805,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     })
                 })}
             </div>
-        </ObsCard>
+        </Section>
     }
 }
 

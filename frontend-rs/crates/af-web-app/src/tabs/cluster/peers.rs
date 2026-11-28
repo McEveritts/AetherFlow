@@ -10,7 +10,7 @@ use super::{
     peer_revoke_path, CompletionScope, DialogGate, PeerApiError, PeerErrorAlert,
 };
 use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, Badge, Drawer, EmptyState, Modal, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, ActionMenu, Badge, Drawer, EmptyState, Modal, Section};
 use af_web_core::i18n::{translate, translate_with};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -606,7 +606,7 @@ pub fn PeerListSection(
     });
 
     view! {
-        <ObsCard>
+        <Section>
             <Show
                 when=move || !peers.with(Vec::is_empty)
                 fallback=move || {
@@ -623,7 +623,7 @@ pub fn PeerListSection(
                 <div
                     role="list"
                     aria-label=move || tt(context, "Cluster.peerListLabel")
-                    class="space-y-4"
+                    class="min-w-0"
                 >
                     <For
                         each=move || peer_ids.get()
@@ -673,7 +673,7 @@ pub fn PeerListSection(
                 target=detail_target
                 now_secs=now_secs
             />
-        </ObsCard>
+        </Section>
     }
 }
 
@@ -731,11 +731,11 @@ fn PeerRowCard(
     view! {
         <article
             role="listitem"
-            class="af-surface-inset p-4 space-y-4 min-w-0"
+            class="af-row py-5 space-y-4"
         >
             <div class="flex flex-wrap items-start justify-between gap-3">
                 <div class="space-y-1 min-w-0">
-                    <div class="flex flex-wrap items-center gap-2">
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <h3 class="text-base font-semibold break-all">
                             {move || {
                                 peer.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default())
@@ -766,62 +766,7 @@ fn PeerRowCard(
                         }}
                     </p>
                 </div>
-                <div class="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-1.5 text-sm"
-                        aria-label=move || {
-                            let name = peer.with(|p| {
-                                p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
-                            });
-                            tt_with(context, "Cluster.inspectPeerAria", &[("peer", &name)])
-                        }
-                        on:click=move |_| {
-                            if let Some(current) = peer.get_untracked() {
-                                on_inspect.run(current);
-                            }
-                        }
-                    >
-                        {move || tt(context, "Cluster.inspectPeer")}
-                    </button>
-                    <Show when=move || grants_manageable.get()>
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-1.5 text-sm"
-                            aria-label=move || {
-                                let name = peer.with(|p| {
-                                    p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
-                                });
-                                tt_with(context, "Cluster.manageGrantsAria", &[("peer", &name)])
-                            }
-                            on:click=move |_| {
-                                if let Some(current) = peer.get_untracked() {
-                                    on_manage_grants.run(current);
-                                }
-                            }
-                        >
-                            {move || tt(context, "Cluster.manageGrantsAction")}
-                        </button>
-                    </Show>
-                    <Show when=move || storage_manageable.get()>
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-1.5 text-sm"
-                            aria-label=move || {
-                                let name = peer.with(|p| {
-                                    p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
-                                });
-                                tt_with(context, "Cluster.manageStorageAria", &[("peer", &name)])
-                            }
-                            on:click=move |_| {
-                                if let Some(current) = peer.get_untracked() {
-                                    on_manage_storage.run(current);
-                                }
-                            }
-                        >
-                            {move || tt(context, "Cluster.manageStorageAction")}
-                        </button>
-                    </Show>
+                <div class="af-actions shrink-0">
                     {move || {
                         let current = peer.get();
                         let current_peer = current?;
@@ -841,12 +786,8 @@ fn PeerRowCard(
                         Some(view! {
                             <button
                                 type="button"
-                                class=if is_active {
-                                    "af-btn px-3 py-1.5 text-sm bg-[var(--af-tab-active-bg)] border-[var(--af-tab-active-border)] text-[var(--af-tab-active-fg)]"
-                                } else {
-                                    "af-btn-primary px-3 py-1.5 text-sm"
-                                }
-                                data-tone=is_active.then_some("primary")
+                                class="af-btn px-3 py-2 text-sm"
+                                data-tone=(!is_active).then_some("accent")
                                 data-testid=format!("peer-manage-{}", id)
                                 data-active=is_active.to_string()
                                 disabled=disabled
@@ -859,59 +800,121 @@ fn PeerRowCard(
                             </button>
                         })
                     }}
-                    <Show when=move || editable.get()>
+                    <ActionMenu label=Signal::derive(move || {
+                        let name = peer.with(|p| {
+                            p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+                        });
+                        tt_with(context, "More actions for {name}", &[("name", &name)])
+                    })>
                         <button
                             type="button"
-                            class="af-btn px-3 py-1.5 text-sm"
+                            class="af-btn"
                             aria-label=move || {
                                 let name = peer.with(|p| {
                                     p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
                                 });
-                                tt_with(context, "Cluster.editEndpointAria", &[("peer", &name)])
+                                tt_with(context, "Cluster.inspectPeerAria", &[("peer", &name)])
                             }
                             on:click=move |_| {
                                 if let Some(current) = peer.get_untracked() {
-                                    on_edit.run(current);
+                                    on_inspect.run(current);
                                 }
                             }
                         >
-                            {move || tt(context, "Cluster.editEndpointAction")}
+                            {move || tt(context, "Cluster.inspectPeer")}
                         </button>
-                    </Show>
-                    <button
-                        type="button"
-                        class="af-btn px-3 py-1.5 text-sm"
-                        data-tone="danger"
-                        aria-label=move || {
-                            let name = peer.with(|p| {
-                                p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
-                            });
-                            let key = match revoke_mode.get() {
-                                RevokeMode::ActiveOrDown => "Cluster.revokeLinkAria",
-                                RevokeMode::Pending => "Cluster.cancelPendingLinkAria",
-                                RevokeMode::AlreadyRevoked => "Cluster.removeRevokedLinkAria",
-                            };
-                            tt_with(context, key, &[("peer", &name)])
-                        }
-                        on:click=move |_| {
-                            if let Some(current) = peer.get_untracked() {
-                                on_revoke.run(current);
+                        <Show when=move || grants_manageable.get()>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                aria-label=move || {
+                                    let name = peer.with(|p| {
+                                        p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+                                    });
+                                    tt_with(context, "Cluster.manageGrantsAria", &[("peer", &name)])
+                                }
+                                on:click=move |_| {
+                                    if let Some(current) = peer.get_untracked() {
+                                        on_manage_grants.run(current);
+                                    }
+                                }
+                            >
+                                {move || tt(context, "Cluster.manageGrantsAction")}
+                            </button>
+                        </Show>
+                        <Show when=move || storage_manageable.get()>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                aria-label=move || {
+                                    let name = peer.with(|p| {
+                                        p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+                                    });
+                                    tt_with(context, "Cluster.manageStorageAria", &[("peer", &name)])
+                                }
+                                on:click=move |_| {
+                                    if let Some(current) = peer.get_untracked() {
+                                        on_manage_storage.run(current);
+                                    }
+                                }
+                            >
+                                {move || tt(context, "Cluster.manageStorageAction")}
+                            </button>
+                        </Show>
+                        <Show when=move || editable.get()>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                aria-label=move || {
+                                    let name = peer.with(|p| {
+                                        p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+                                    });
+                                    tt_with(context, "Cluster.editEndpointAria", &[("peer", &name)])
+                                }
+                                on:click=move |_| {
+                                    if let Some(current) = peer.get_untracked() {
+                                        on_edit.run(current);
+                                    }
+                                }
+                            >
+                                {move || tt(context, "Cluster.editEndpointAction")}
+                            </button>
+                        </Show>
+                        <button
+                            type="button"
+                            class="af-btn"
+                            data-tone="danger"
+                            aria-label=move || {
+                                let name = peer.with(|p| {
+                                    p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+                                });
+                                let key = match revoke_mode.get() {
+                                    RevokeMode::ActiveOrDown => "Cluster.revokeLinkAria",
+                                    RevokeMode::Pending => "Cluster.cancelPendingLinkAria",
+                                    RevokeMode::AlreadyRevoked => "Cluster.removeRevokedLinkAria",
+                                };
+                                tt_with(context, key, &[("peer", &name)])
                             }
-                        }
-                    >
-                        {move || {
-                            let key = match revoke_mode.get() {
-                                RevokeMode::ActiveOrDown => "Cluster.revokeLinkAction",
-                                RevokeMode::Pending => "Cluster.cancelPendingLinkAction",
-                                RevokeMode::AlreadyRevoked => "Cluster.removeRevokedLinkAction",
-                            };
-                            tt(context, key)
-                        }}
-                    </button>
+                            on:click=move |_| {
+                                if let Some(current) = peer.get_untracked() {
+                                    on_revoke.run(current);
+                                }
+                            }
+                        >
+                            {move || {
+                                let key = match revoke_mode.get() {
+                                    RevokeMode::ActiveOrDown => "Cluster.revokeLinkAction",
+                                    RevokeMode::Pending => "Cluster.cancelPendingLinkAction",
+                                    RevokeMode::AlreadyRevoked => "Cluster.removeRevokedLinkAction",
+                                };
+                                tt(context, key)
+                            }}
+                        </button>
+                    </ActionMenu>
                 </div>
             </div>
 
-            <dl class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+            <dl class="grid sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-3 text-sm">
                 <div class="space-y-0.5 min-w-0">
                     <dt class="text-xs text-slate-400">
                         {move || tt(context, "Cluster.colDirection")}
@@ -1056,7 +1059,7 @@ fn PeerRowCard(
                     view! {
                         <p
                             role="status"
-                            class="af-danger-banner text-xs break-words"
+                            class="af-notice af-notice-danger text-xs break-words"
                         >
                             <span class="font-semibold">
                                 {move || tt(context, "Cluster.lastErrorLabel")}
@@ -1206,7 +1209,7 @@ pub fn EditEndpointModal(
                     }}
                 </p>
 
-                <div class="af-warning-banner text-xs space-y-1.5">
+                <div class="af-notice af-notice-warn text-xs space-y-1.5">
                     <p class="font-semibold">
                         {move || tt(context, "Cluster.effectsHeading")}
                     </p>
@@ -1381,7 +1384,7 @@ pub fn RevokeLinkModal(
     view! {
         <Modal open=open title=modal_title>
             <div class="space-y-4">
-                <div class="af-danger-banner space-y-2">
+                <div class="af-notice af-notice-danger space-y-2">
                     <p class="font-semibold">
                         {move || tt(context, "Cluster.revokeEffectsHeading")}
                     </p>
@@ -1424,6 +1427,7 @@ pub fn RevokeLinkModal(
                         type="button"
                         class="af-btn px-4 py-2"
                         data-tone="danger"
+                        data-confirm="true"
                         disabled=move || gate.is_busy()
                         on:click=move |_| confirm_revoke()
                     >
@@ -1499,12 +1503,12 @@ pub fn PeerDetailsDrawer(
                                         {move || tt(context, "Cluster.detailWgPubkey")}
                                     </dt>
                                     <dd class="space-y-2">
-                                        <code class="af-surface-inset block text-xs break-all p-2.5 font-mono">
+                                        <code class="af-code block text-xs break-all p-2.5 font-mono">
                                             {peer.wg_pubkey.clone()}
                                         </code>
                                         <button
                                             type="button"
-                                            class="af-btn px-3 py-1.5 text-xs"
+                                            class="af-btn px-3 py-1.5 text-xs -ml-3"
                                             on:click=move |_| {
                                                 copy_text_to_clipboard(context, pubkey_copy.clone());
                                             }

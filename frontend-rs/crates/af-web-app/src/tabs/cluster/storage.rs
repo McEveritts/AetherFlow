@@ -734,10 +734,10 @@ pub fn PeerRowStorageSummary(
                 Some(view! {
                     <div
                         data-testid=format!("peer-storage-summary-{}", current.id)
-                        class="af-surface-inset p-3 space-y-3"
+                        class="af-subsection space-y-3"
                     >
                         <div class="flex flex-wrap items-center justify-between gap-2">
-                            <h4 class="text-xs font-semibold uppercase tracking-wide text-slate-300">
+                            <h4 class="af-caps">
                                 {move || tt(context, "Cluster.storageRowHeading")}
                             </h4>
                             <span class="text-xs font-mono text-slate-400">{summary_text}</span>
@@ -748,7 +748,7 @@ pub fn PeerRowStorageSummary(
                                 <div
                                     role="status"
                                     data-testid="peer-storage-latency-warning"
-                                    class="af-warning-banner text-xs"
+                                    class="af-notice af-notice-warn text-xs"
                                 >
                                     {warning}
                                 </div>
@@ -759,7 +759,7 @@ pub fn PeerRowStorageSummary(
                             let mounts = current.mounts.clone();
                             let peer_state_mounts = peer_state.clone();
                             view! {
-                                <ul class="space-y-2">
+                                <ul>
                                     {mounts
                                         .into_iter()
                                         .map(|mount| {
@@ -772,7 +772,6 @@ pub fn PeerRowStorageSummary(
                                             } else {
                                                 "Cluster.storageExportModeReadOnly"
                                             };
-                                            let mode_tone = if mount.writable { "warning" } else { "indigo" };
                                             let library_path = app_library_hint_path(&mount.mount_path);
                                             let last_error = mount
                                                 .last_error
@@ -782,14 +781,14 @@ pub fn PeerRowStorageSummary(
                                             let remote_for_aria = remote_path.clone();
 
                                             view! {
-                                                <li class="af-surface-inset p-2.5 space-y-1.5 text-xs">
+                                                <li class="af-row space-y-1.5 text-xs">
                                                     <div class="flex flex-wrap items-center justify-between gap-2">
                                                         <span class="font-mono text-slate-200 break-all">
                                                             {remote_path}
                                                         </span>
                                                         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
                                                             <Badge label=state_key tone=state_tone />
-                                                            <Badge label=mode_key tone=mode_tone />
+                                                            <Badge label=mode_key tone="muted" />
                                                         </div>
                                                     </div>
                                                     {match library_path {
@@ -838,7 +837,7 @@ pub fn PeerRowStorageSummary(
                                                     }}
                                                     {last_error.map(|err_msg| {
                                                         view! {
-                                                            <p role="status" class="af-danger-banner text-xs break-words">
+                                                            <p role="status" class="af-notice af-notice-danger text-xs break-words">
                                                                 <span class="font-semibold">
                                                                     {move || tt(context, "Cluster.lastErrorLabel")}
                                                                 </span>
@@ -858,7 +857,7 @@ pub fn PeerRowStorageSummary(
                         {(!current.exports.is_empty()).then(|| {
                             let exports = current.exports.clone();
                             view! {
-                                <ul class="flex flex-wrap gap-2">
+                                <ul class="flex flex-wrap gap-x-6 gap-y-1.5">
                                     {exports
                                         .into_iter()
                                         .map(|export| {
@@ -867,13 +866,12 @@ pub fn PeerRowStorageSummary(
                                             } else {
                                                 "Cluster.storageExportModeReadOnly"
                                             };
-                                            let mode_tone = if export.writable { "warning" } else { "muted" };
                                             view! {
-                                                <li class="af-surface-inset inline-flex items-center gap-2 px-2.5 py-1 text-xs">
+                                                <li class="inline-flex items-center gap-2 text-xs min-w-0">
                                                     <span class="font-mono text-slate-200 break-all">
                                                         {export.path}
                                                     </span>
-                                                    <Badge label=mode_key tone=mode_tone />
+                                                    <Badge label=mode_key tone="muted" />
                                                 </li>
                                             }
                                         })
@@ -1487,7 +1485,7 @@ pub fn StorageManagerModal(
                         <div
                             role="status"
                             data-testid="cluster-storage-compat-warning"
-                            class="af-warning-banner text-xs"
+                            class="af-notice af-notice-warn text-xs"
                         >
                             {text}
                         </div>
@@ -1498,7 +1496,7 @@ pub fn StorageManagerModal(
                     <div
                         role="status"
                         data-testid="cluster-storage-down-warning"
-                        class="af-warning-banner text-xs"
+                        class="af-notice af-notice-warn text-xs"
                     >
                         {move || {
                             let peer = peer_name_memo.get();
@@ -1520,7 +1518,7 @@ pub fn StorageManagerModal(
                                 <div
                                     role="status"
                                     data-testid="cluster-storage-latency-warning"
-                                    class="af-warning-banner text-xs"
+                                    class="af-notice af-notice-warn text-xs"
                                 >
                                     {warning}
                                 </div>
@@ -1560,7 +1558,7 @@ pub fn StorageManagerModal(
                         view! {
                             <div
                                 role="status"
-                                class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200 break-words"
+                                class="af-notice af-notice-ok text-sm break-words"
                             >
                                 {text}
                             </div>
@@ -1571,7 +1569,7 @@ pub fn StorageManagerModal(
                 // ── Section 1: Local exports (this server -> peer) ──────────────────────
                 <section
                     aria-labelledby="cluster-storage-exports-heading"
-                    class="af-surface-inset border-indigo-500/30 p-4 space-y-4"
+                    class="space-y-4 min-w-0"
                 >
                     <div class="space-y-1">
                         <h3
@@ -1638,7 +1636,6 @@ pub fn StorageManagerModal(
                             Some(view! {
                                 <ul
                                     data-testid="cluster-storage-exports-list"
-                                    class="space-y-2.5"
                                 >
                                     {exports
                                         .into_iter()
@@ -1662,7 +1659,6 @@ pub fn StorageManagerModal(
                                             } else {
                                                 "Cluster.storageExportModeReadOnly"
                                             };
-                                            let mode_tone = if export.writable { "warning" } else { "indigo" };
                                             let squash_info = match (export.squash_uid, export.squash_gid) {
                                                 (Some(uid), Some(gid)) => Some((uid.to_string(), gid.to_string())),
                                                 _ => None,
@@ -1676,14 +1672,14 @@ pub fn StorageManagerModal(
                                             let created_at = export.created_at.trim().to_string();
 
                                             view! {
-                                                <li class="af-surface-inset p-3 space-y-2">
+                                                <li class="af-row space-y-2">
                                                     <div class="flex flex-wrap items-start justify-between gap-2">
                                                         <div class="space-y-1 min-w-0">
                                                             <div class="flex flex-wrap items-center gap-2">
                                                                 <code class="text-sm font-mono text-slate-100 break-all">
                                                                     {exp_path}
                                                                 </code>
-                                                                <Badge label=mode_key tone=mode_tone />
+                                                                <Badge label=mode_key tone="muted" />
                                                             </div>
                                                             {squash_info.map(|(uid, gid)| {
                                                                 view! {
@@ -1883,10 +1879,10 @@ pub fn StorageManagerModal(
                         <Show when=move || browser_open.get()>
                             <div
                                 data-testid="cluster-storage-folder-browser"
-                                class="af-surface-inset p-3 space-y-3"
+                                class="af-subsection space-y-3"
                             >
                                 <div class="flex flex-wrap items-center justify-between gap-2">
-                                    <h4 class="text-xs font-semibold text-slate-200">
+                                    <h4 class="af-caps">
                                         {move || tt(context, "Cluster.storageBrowserHeading")}
                                     </h4>
                                     <div class="flex flex-wrap items-center gap-1.5">
@@ -1945,7 +1941,8 @@ pub fn StorageManagerModal(
                                                     <button
                                                         id="cluster-storage-browser-use"
                                                         type="button"
-                                                        class="af-btn-primary px-2.5 py-1 text-xs"
+                                                        class="af-btn px-2.5 py-1 text-xs"
+                                                        data-tone="accent"
                                                         disabled=move || browser_loading.get()
                                                         on:click=move |_| {
                                                             mutation_error.set(None);
@@ -2063,7 +2060,7 @@ pub fn StorageManagerModal(
                                 <div
                                     role="alert"
                                     data-testid="cluster-export-write-warning"
-                                    class="af-warning-banner text-xs break-words"
+                                    class="af-notice af-notice-warn text-xs break-words"
                                 >
                                     {move || {
                                         let peer = peer_name_memo.get();
@@ -2100,7 +2097,7 @@ pub fn StorageManagerModal(
                 // ── Section 2: Local mounts & remote export catalog (peer -> this server) ──
                 <section
                     aria-labelledby="cluster-storage-mounts-heading"
-                    class="af-surface-inset p-4 space-y-4"
+                    class="space-y-4 min-w-0 border-t border-[var(--af-border-hairline)] pt-5"
                 >
                     <div class="space-y-1">
                         <h3
@@ -2119,9 +2116,9 @@ pub fn StorageManagerModal(
 
                     <div
                         data-testid="cluster-storage-media-safety"
-                        class="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 space-y-1.5 text-xs text-slate-200"
+                        class="af-notice af-notice-info space-y-1.5 text-xs"
                     >
-                        <p class="font-semibold text-cyan-200">
+                        <p class="font-semibold text-slate-200">
                             {move || tt(context, "Cluster.storageMediaSafetyHeading")}
                         </p>
                         <ul class="list-disc pl-5 space-y-1 text-slate-300">
@@ -2176,7 +2173,6 @@ pub fn StorageManagerModal(
                             Some(view! {
                                 <ul
                                     data-testid="cluster-storage-mounts-list"
-                                    class="space-y-3"
                                 >
                                     {mounts
                                         .into_iter()
@@ -2205,7 +2201,6 @@ pub fn StorageManagerModal(
                                             } else {
                                                 "Cluster.storageExportModeReadOnly"
                                             };
-                                            let mode_tone = if mount.writable { "warning" } else { "indigo" };
                                             let purpose_key = mount_purpose_label_key(&mount.purpose);
                                             let library_path = app_library_hint_path(&mount.mount_path);
                                             let last_error = mount
@@ -2214,7 +2209,7 @@ pub fn StorageManagerModal(
                                                 .filter(|msg| !msg.trim().is_empty());
 
                                             view! {
-                                                <li class="af-surface-inset p-3 space-y-2.5">
+                                                <li class="af-row space-y-2.5">
                                                     <div class="flex flex-wrap items-start justify-between gap-2">
                                                         <div class="space-y-1 min-w-0">
                                                             <p class="text-xs text-slate-400">
@@ -2225,7 +2220,7 @@ pub fn StorageManagerModal(
                                                                     {remote_path}
                                                                 </code>
                                                                 <Badge label=state_key tone=state_tone />
-                                                                <Badge label=mode_key tone=mode_tone />
+                                                                <Badge label=mode_key tone="muted" />
                                                                 {purpose_key.map(|p_key| {
                                                                     view! { <Badge label=p_key tone="muted" /> }
                                                                 })}
@@ -2330,7 +2325,7 @@ pub fn StorageManagerModal(
                                                         }
                                                     })}
 
-                                                    <div class="af-surface-inset p-2.5 space-y-1.5">
+                                                    <div class="af-subsection space-y-1.5">
                                                         <div class="flex flex-wrap items-center justify-between gap-2">
                                                             <span class="text-xs font-medium text-slate-300">
                                                                 {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
@@ -2376,7 +2371,7 @@ pub fn StorageManagerModal(
 
                                                     {last_error.map(|err_msg| {
                                                         view! {
-                                                            <p role="status" class="af-danger-banner text-xs break-words">
+                                                            <p role="status" class="af-notice af-notice-danger text-xs break-words">
                                                                 <span class="font-semibold">
                                                                     {move || tt(context, "Cluster.lastErrorLabel")}
                                                                 </span>
@@ -2579,7 +2574,7 @@ pub fn StorageManagerModal(
                                             <div
                                                 role="alert"
                                                 data-testid="cluster-mount-write-warning"
-                                                class="af-warning-banner text-xs break-words"
+                                                class="af-notice af-notice-warn text-xs break-words"
                                             >
                                                 {move || {
                                                     let peer = peer_name_memo.get();

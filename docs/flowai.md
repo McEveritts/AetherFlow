@@ -18,9 +18,9 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
    ![Step 2 — Enter a query in the FlowAI prompt box or click a quick action](assets/guides/flowai/02-ask.png)
 
-3. **Review proposed service actions**: When FlowAI detects a supported `restart` or `stop` proposal for an administrator, a **HUMAN APPROVAL REQUIRED** card appears below the reply—click **Review in Approval Inbox**.
+3. **Review proposed service actions**: When FlowAI detects a supported `restart` or `stop` proposal for an administrator, a **HUMAN APPROVAL REQUIRED** notice appears below the reply—click **Review in Approval Inbox**.
 
-   ![Step 3 — Inspect the HUMAN APPROVAL REQUIRED card and click Review in Approval Inbox](assets/guides/flowai/03-proposal.png)
+   ![Step 3 — Inspect the HUMAN APPROVAL REQUIRED notice and click Review in Approval Inbox](assets/guides/flowai/03-proposal.png)
 
 4. **Approve or reject in the Approval Inbox**: Open **Approval Inbox** (`/?tab=inbox`), verify the target service and impact, and click **Approve & Execute** (or **Approve & Queue Restart** for core control-plane units) or **Reject**.
 

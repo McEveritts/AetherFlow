@@ -18,10 +18,12 @@ pub(super) fn is_terminal_mediaflow_event(status: &str) -> bool {
 
 pub(super) fn queue_status_tone(status: &str) -> &'static str {
     match status {
-        "COMPLETED" => "success",
+        // Green means the work is running or done, amber means a person has to
+        // act, rose means it broke; everything else is a plain fact.
+        "COMPLETED" | "PROCESSING" => "success",
         "FAILED" => "danger",
-        "PENDING_APPROVAL" | "NEEDS_RESCAN" | "CANCELLED" => "warning",
-        "APPROVED" | "PROCESSING" => "indigo",
+        "PENDING_APPROVAL" | "NEEDS_RESCAN" => "warning",
+        "APPROVED" | "CANCELLED" => "muted",
         _ => "",
     }
 }

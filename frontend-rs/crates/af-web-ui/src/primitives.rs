@@ -3,6 +3,7 @@ use af_web_core::{
     ws::ConnectionState,
 };
 use leptos::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wasm_bindgen::JsCast;
 
 /// The application provides its live locale once for reusable UI controls.
@@ -56,15 +57,19 @@ impl From<&str> for BadgeTone {
     }
 }
 
+/// One colour map for every status in the product.
+///
+/// Green means working, amber means a person is needed, rose means broken. Those
+/// three render as a dot and a word. Everything else is a plain fact and renders
+/// as a muted word with no dot; indigo is reserved for selection ("you are
+/// here"), so it is a tag as well, never a status.
 fn badge_class(tone: &str) -> &'static str {
     match BadgeTone::from(tone) {
-        BadgeTone::Neutral => "af-badge",
-        BadgeTone::Success => "af-badge af-badge-success",
-        BadgeTone::Warning => "af-badge af-badge-warning",
-        BadgeTone::Danger => "af-badge af-badge-danger",
-        BadgeTone::Indigo => "af-badge af-badge-indigo",
-        BadgeTone::Violet => "af-badge af-badge-violet",
-        BadgeTone::Muted => "af-badge af-badge-muted",
+        BadgeTone::Success => "af-status af-status-ok",
+        BadgeTone::Warning => "af-status af-status-warn",
+        BadgeTone::Danger => "af-status af-status-bad",
+        BadgeTone::Indigo => "af-tag af-tag-accent",
+        BadgeTone::Neutral | BadgeTone::Violet | BadgeTone::Muted => "af-tag",
     }
 }
 
@@ -94,12 +99,8 @@ fn tab_dom_id(prefix: &str, kind: &str, id: &str) -> String {
     format!("{prefix}-{kind}-{safe_id}")
 }
 
-fn card_class(interactive: bool) -> &'static str {
-    if interactive {
-        "af-card af-card-interactive p-5 min-w-0 max-w-full"
-    } else {
-        "af-card p-5 min-w-0 max-w-full"
-    }
+fn section_class() -> &'static str {
+    "af-section min-w-0 max-w-full"
 }
 
 fn button_appearance(primary: bool, tone: &str) -> (&'static str, Option<&'static str>) {
@@ -132,19 +133,100 @@ fn confirm_button_appearance(danger: bool) -> (&'static str, Option<&'static str
     }
 }
 
+/// A titled run of content on the canvas. It draws no box: the hairline under
+/// the title is its only chrome.
 #[component]
-pub fn ObsCard(
-    #[prop(optional, into)] title: Signal<String>,
-    #[prop(optional)] interactive: bool,
-    children: Children,
-) -> impl IntoView {
+pub fn Section(#[prop(optional, into)] title: Signal<String>, children: Children) -> impl IntoView {
     view! {
-        <section class=card_class(interactive)>
+        <section class=section_class()>
             <Show when=move || !title.get().is_empty()>
-                <h2 class="text-lg font-semibold mb-4">{move || ui_t(&title.get())}</h2>
+                <h2 class="af-section-title">{move || ui_t(&title.get())}</h2>
             </Show>
             {children()}
         </section>
+    }
+}
+
+static NEXT_MENU_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn menu_label(explicit: &str) -> String {
+    if explicit.is_empty() {
+        ui_t("Common.moreActions")
+    } else {
+        ui_t(explicit)
+    }
+}
+
+fn hide_popover(element: &web_sys::HtmlElement) {
+    if let Ok(hide) = js_sys::Reflect::get(element, &"hidePopover".into()) {
+        if let Some(hide) = hide.dyn_ref::<js_sys::Function>() {
+            let _ = hide.call0(element);
+        }
+    }
+}
+
+fn chose_menu_item(event: &web_sys::MouseEvent) -> bool {
+    event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        .and_then(|element| element.closest("button, a").ok().flatten())
+        .is_some()
+}
+
+/// The overflow menu for a row or tile: one action stays visible beside it and
+/// every other action goes in here. It is a native popover, so it is rendered in
+/// the top layer (never clipped by a scroller or grid), closes on Escape or an
+/// outside click, and needs no inline positioning styles.
+#[component]
+pub fn ActionMenu(
+    #[prop(optional, into)] label: Signal<String>,
+    children: Children,
+) -> impl IntoView {
+    let id = format!("af-menu-{}", NEXT_MENU_ID.fetch_add(1, Ordering::Relaxed));
+    let target = id.clone();
+    let menu = NodeRef::<leptos::html::Div>::new();
+    let trigger = NodeRef::<leptos::html::Button>::new();
+    view! {
+        <span class="af-menu-anchor">
+            <button
+                node_ref=trigger
+                type="button"
+                class="af-btn af-menu-trigger"
+                popovertarget=target
+                aria-label=move || menu_label(&label.get())
+                title=move || menu_label(&label.get())
+            >
+                <span aria-hidden="true">"⋯"</span>
+            </button>
+            <div
+                node_ref=menu
+                id=id
+                popover="auto"
+                role="group"
+                aria-label=move || menu_label(&label.get())
+                class="af-popover af-menu"
+                // Capture phase: focus returns to the trigger before the chosen
+                // item's own handler runs, so a dialog that item opens records the
+                // trigger (still on screen) as the place to return focus to, rather
+                // than a menu item that is about to be hidden.
+                on:click:capture=move |event: web_sys::MouseEvent| {
+                    if chose_menu_item(&event) {
+                        if let Some(button) = trigger.get_untracked() {
+                            let _ = button.focus();
+                        }
+                    }
+                }
+                on:click=move |event: web_sys::MouseEvent| {
+                    if chose_menu_item(&event) {
+                        if let Some(element) = menu.get_untracked() {
+                            hide_popover(&element);
+                        }
+                    }
+                }
+            >
+                {children()}
+            </div>
+        </span>
     }
 }
 
@@ -183,13 +265,13 @@ pub fn Badge(
 }
 
 #[component]
-pub fn StatusPill(
+pub fn ConnectionStatus(
     #[prop(into)] state: Signal<ConnectionState>,
     #[prop(optional, into)] locale: Signal<String>,
 ) -> impl IntoView {
     let shared_locale = ui_locale();
     view! {
-        <span class="af-status-pill" role="status">
+        <span class="af-connection" role="status">
             <span
                 aria-hidden="true"
                 class=move || match state.get() {
@@ -435,6 +517,7 @@ pub fn ConfirmDialog(
                     type="button"
                     class=confirm_class
                     data-tone=confirm_tone
+                    data-confirm="true"
                     disabled=move || busy.get()
                     on:click=move |_| on_confirm.run(())
                 >
@@ -464,7 +547,7 @@ pub fn TabsBar(
     view! {
         <div
             role="tablist"
-            class="af-tabs obs-touch-pills flex gap-2"
+            class="af-tabs"
             on:keydown=move |event| {
                 let direction = match event.key().as_str() {
                     "ArrowRight" => 1,
@@ -514,8 +597,8 @@ pub fn TabsBar(
                             })
                         }
                         role="tab"
-                        class="af-tab-pill px-4 py-2"
-                        class:af-tab-pill-active=move || active.get() == selected
+                        class="af-tab"
+                        class:af-tab-active=move || active.get() == selected
                         aria-selected=move || (active.get() == tab_index).to_string()
                         tabindex=move || if active.get() == id { 0 } else { -1 }
                         on:click=move |_| active.set(target.clone())
@@ -579,7 +662,7 @@ pub fn SearchInput(
 #[component]
 pub fn SkeletonBox(#[prop(optional, into)] class: String) -> impl IntoView {
     view! {
-        <div aria-hidden="true" class=format!("af-skeleton animate-pulse rounded-xl bg-white/5 {class}")></div>
+        <div aria-hidden="true" class=format!("af-skeleton animate-pulse {class}")></div>
     }
 }
 
@@ -601,10 +684,9 @@ pub fn EmptyState(
     #[prop(optional, into)] description: Signal<String>,
 ) -> impl IntoView {
     view! {
-        <div class="py-12 px-4 text-center min-w-0 max-w-full">
-            <div aria-hidden="true" class="text-indigo-400 text-3xl mb-3">"◇"</div>
-            <h3 class="font-semibold text-slate-200">{move || ui_t(&title.get())}</h3>
-            <p class="text-sm text-slate-400 mt-2">{move || ui_t(&description.get())}</p>
+        <div class="af-empty py-6 min-w-0 max-w-full">
+            <h3 class="text-sm font-medium text-slate-300">{move || ui_t(&title.get())}</h3>
+            <p class="text-sm text-slate-400 mt-1">{move || ui_t(&description.get())}</p>
         </div>
     }
 }
@@ -649,13 +731,18 @@ mod tests {
             ] {
                 let props = BadgeProps::builder().label(label).tone(tone).build();
                 assert_eq!(props.label.get_untracked(), label);
+                let suffix = match tone {
+                    "success" => "ok",
+                    "warning" => "warn",
+                    _ => "bad",
+                };
                 assert_eq!(
                     badge_class(&props.tone),
-                    format!("af-badge af-badge-{tone}")
+                    format!("af-status af-status-{suffix}")
                 );
             }
             let neutral = BadgeProps::builder().label("Unknown").build();
-            assert_eq!(badge_class(&neutral.tone), "af-badge");
+            assert_eq!(badge_class(&neutral.tone), "af-tag");
         });
     }
 
@@ -677,7 +764,33 @@ mod tests {
         assert_eq!(BadgeTone::from("  INDIGO  "), BadgeTone::Indigo);
         for unknown in ["", "neutral", "unknown", "fixed inset-0"] {
             assert_eq!(BadgeTone::from(unknown), BadgeTone::Neutral);
-            assert_eq!(badge_class(unknown), "af-badge");
+            assert_eq!(badge_class(unknown), "af-tag");
+        }
+    }
+
+    #[test]
+    fn status_colours_mean_one_thing_and_facts_never_get_a_dot() {
+        // Only the three real states render as a status (dot + word).
+        for (tone, class) in [
+            ("success", "af-status af-status-ok"),
+            ("warning", "af-status af-status-warn"),
+            ("danger", "af-status af-status-bad"),
+        ] {
+            assert_eq!(badge_class(tone), class);
+        }
+        // Facts, retired violet and the selection colour are tags: a word, no dot.
+        for tone in ["", "muted", "slate", "violet", "purple", "indigo", "info"] {
+            let class = badge_class(tone);
+            assert!(class.starts_with("af-tag"), "{tone}: {class}");
+            assert!(!class.contains("af-status"), "{tone}: {class}");
+        }
+        assert_eq!(badge_class("indigo"), "af-tag af-tag-accent");
+        // No capsule class survives in any tone.
+        for tone in [
+            "", "success", "warning", "danger", "indigo", "violet", "muted",
+        ] {
+            assert!(!badge_class(tone).contains("badge"), "{tone}");
+            assert!(!badge_class(tone).contains("pill"), "{tone}");
         }
     }
 
@@ -753,19 +866,22 @@ mod tests {
     }
 
     #[test]
-    fn card_and_modal_helpers_emit_flat_surface_classes() {
-        assert_eq!(card_class(false), "af-card p-5 min-w-0 max-w-full");
-        assert_eq!(
-            card_class(true),
-            "af-card af-card-interactive p-5 min-w-0 max-w-full"
+    fn section_and_modal_helpers_emit_one_surface_classes() {
+        let section = section_class();
+        assert_eq!(section, "af-section min-w-0 max-w-full");
+        assert!(
+            !section
+                .split_whitespace()
+                .any(|cls| cls.starts_with("p-") || cls.starts_with("round")),
+            "a section draws no box, so it carries no padding box or radius: {section}"
         );
         let dialog_class = modal_dialog_class();
         assert_eq!(dialog_class, "af-modal min-w-0 max-w-full");
         assert!(
             !dialog_class
                 .split_whitespace()
-                .any(|cls| cls.starts_with("glass-") || cls == "af-card"),
-            "modal overlay must never combine with card or legacy glass classes: {dialog_class}"
+                .any(|cls| cls.starts_with("glass-") || cls == "af-section"),
+            "modal overlay must never combine with section or legacy glass classes: {dialog_class}"
         );
         assert_eq!(modal_close_button_class(), "af-btn px-3 min-w-10 min-h-10");
     }

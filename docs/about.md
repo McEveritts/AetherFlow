@@ -33,7 +33,7 @@ AetherFlow enforces privilege separation and direct bare-metal integration ([Sys
 Built on **Leptos Rust WebAssembly** across **16 dashboard tabs** (`Overview`, `Approval Inbox`, `Services`, `Marketplace`, `McBrowser`, `File Share`, `Streaming`, `MediaFlow`, `FlowAI`, `Network`, `Cluster`, `Users`, `Audit Trail`, `Settings`, `Notifications`, `Quotas`):
 
 - **Real-Time Hardware Telemetry**: Live CPU, RAM, swap, Disk I/O (`/proc/diskstats`), NVML/DRM GPU utilization/VRAM/temperature, and network throughput charts with hover-pause inspection.
-- **Canonical Streaming Analytics**: Live Jellyfin, Plex, and Emby (staged) session cards paired with a snapshot-consistent playback history archive, server-identity verification, and CSV/JSON portability ([Streaming History Contract](./streaming-history-contract.md)).
+- **Canonical Streaming Analytics**: Live Jellyfin, Plex, and Emby (staged) session tiles paired with a snapshot-consistent playback history archive, server-identity verification, and CSV/JSON portability ([Streaming History Contract](./streaming-history-contract.md)).
 - **Native Network & VPN Control**: Built-in **WireGuard** (`wg0` peer and QR management), **Tailscale** mesh VPN routing controls, external subdomain ingress settings, and host network hardware inventory ([Network: WireGuard & Tailscale](./network-vpn.md)).
 
 ### 2. Peer Clustering (`Cluster` Tab & `af-transcode`)

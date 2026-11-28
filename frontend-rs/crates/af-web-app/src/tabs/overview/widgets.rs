@@ -1,7 +1,7 @@
 //! Reusable telemetry surfaces and administrator capacity analysis.
 use super::telemetry::*;
 use crate::state::{app, json_rows, use_api, use_api_when, PeerArea};
-use crate::tabs::l10n::{tt, tt_with, EmptyState, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, EmptyState, Section};
 use af_web_core::{
     api::ApiClient,
     charts::{ChartTimeFormat, ChartValueFormat, Point},
@@ -26,19 +26,18 @@ fn Gauge(
             aria-valuemax="100"
             aria-valuenow=move || value.get().map(|n| n.clamp(0.0, 100.0).to_string())
             aria-valuetext=move || percent(value.get())
-            class="h-2 rounded-full bg-white/5 overflow-hidden mt-3"
+            class="af-meter mt-3"
         >
             <svg
                 viewBox="0 0 100 8"
                 preserveAspectRatio="none"
-                class="w-full h-full block"
+                class="w-full h-full block bg-transparent"
                 aria-hidden="true"
             >
                 <rect
                     x="0"
                     y="0"
                     height="8"
-                    rx="4"
                     width=move || {
                         format!("{:.1}", value.get().unwrap_or_default().clamp(0.0, 100.0))
                     }
@@ -200,10 +199,10 @@ pub(super) fn TelemetrySummary(
                         })}
                     </div>
                     <details>
-                        <summary class="cursor-pointer text-xs text-slate-300 min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                        <summary class="cursor-pointer text-xs text-slate-300 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
                             {move || tt(context, "Per-core utilization")}
                         </summary>
-                        <div class="grid grid-cols-4 gap-2 mt-3">
+                        <div class="af-subsection grid grid-cols-4 gap-2 mt-1">
                             {move || {
                                 context
                                     .metrics
@@ -371,9 +370,10 @@ pub(super) fn TelemetrySummary(
                         }}
                     </p>
                     <details class="mt-3">
-                        <summary class="cursor-pointer text-xs text-slate-300 min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                        <summary class="cursor-pointer text-xs text-slate-300 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
                             {move || tt(context, "Interface breakdown")}
                         </summary>
+                        <div class="af-subsection mt-1">
                         <Show when=move || context.metrics.with(|v| list(v, &["/network/interfaces", "/network_interfaces", "/interfaces"]).is_empty())>
                             <p class="text-xs text-slate-400">{move || tt(context, "No interface telemetry reported")}</p>
                         </Show>
@@ -392,7 +392,7 @@ pub(super) fn TelemetrySummary(
                                         .into_iter()
                                         .map(|nic| {
                                             view! {
-                                                <p class="text-xs text-slate-400 mt-2 break-words">
+                                                <p class="text-xs text-slate-400 py-1 break-words">
                                                     {move || tt_with(context, "{name} · RX {rx} · TX {tx}", &[("name", &(text(&crate::tabs::l10n::locale(context), &nic, &["/name", "/interface"])).to_string()), ("rx", &(rate(&crate::tabs::l10n::locale(context),
                                                             number(&nic, &["/rx_bps"])
                                                                 .or_else(|| parse_rate(&nic["down"])),
@@ -406,6 +406,7 @@ pub(super) fn TelemetrySummary(
                                         .collect_view()
                                 })
                         }}
+                        </div>
                     </details>
                 </section>
                 <section class="af-canvas-section p-5 min-w-0" data-testid="disk-io-card">
@@ -477,7 +478,7 @@ pub(super) fn TelemetrySummary(
                     <div
                         role="group"
                         aria-label=move || tt(context, "Current disk throughput share")
-                        class="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--af-border-hairline)] text-xs tabular-nums"
+                        class="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--af-rule-soft)] text-xs tabular-nums"
                     >
                         <div>
                             <p class="text-slate-400">{move || tt(context, "Read share")}</p>
@@ -528,10 +529,10 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
     let gap = Signal::derive(|| Some(DAILY_GAP_THRESHOLD_MS));
 
     view! {
-        <ObsCard>
-            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-                <div>
-                    <h2 class="text-lg font-semibold">
+        <Section>
+            <div class="af-section-head">
+                <div class="min-w-0">
+                    <h2 class="text-[15px] font-semibold leading-snug">
                         {move || tt(context, "Overview.dataUsageHistory")}
                     </h2>
                     <p class="text-xs text-slate-400 mt-1">
@@ -544,7 +545,7 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                 <div
                     role="group"
                     aria-label=move || tt(context, "History Range Selection")
-                    class="af-surface-inset p-1 flex gap-1"
+                    class="af-segmented"
                 >
                     {[(7u32, "7d"), (30u32, "30d"), (90u32, "90d")]
                         .into_iter()
@@ -552,8 +553,8 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                             view! {
                                 <button
                                     type="button"
-                                    class="af-tab-pill px-3 py-2 min-h-11"
-                                    class:af-tab-pill-active=move || days.get() == option
+                                    class="af-tab"
+                                    class:af-tab-active=move || days.get() == option
                                     aria-pressed=move || (days.get() == option).to_string()
                                     data-testid=format!("data-usage-window-{label}")
                                     on:click=move |_| days.set(option)
@@ -628,7 +629,8 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                     {move || tt(context, "Failed to load transfer history.")}
                     <button
                         type="button"
-                        class="underline ml-3 min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                        class="af-btn ml-2 px-2 py-1"
+                        data-tone="accent"
                         on:click=move |_| history.refresh()
                     >
                         {move || tt(context, "Retry")}
@@ -672,9 +674,9 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                     />
                 </Show>
             </Show>
-            <div class="grid sm:grid-cols-2 gap-4 mt-4 pt-3 border-t border-[var(--af-border-hairline)]">
+            <div class="grid sm:grid-cols-2 gap-x-8 gap-y-4 mt-4 pt-3 border-t border-[var(--af-rule-soft)]">
                 <div>
-                    <p class="text-xs text-slate-400">
+                    <p class="af-caps">
                         {move || tt_with(
                             context,
                             "Downloaded ({days})",
@@ -689,7 +691,7 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                     </p>
                 </div>
                 <div>
-                    <p class="text-xs text-slate-400">
+                    <p class="af-caps">
                         {move || tt_with(
                             context,
                             "Uploaded ({days})",
@@ -704,7 +706,7 @@ pub(super) fn DataUsageHistory() -> impl IntoView {
                     </p>
                 </div>
             </div>
-        </ObsCard>
+        </Section>
     }
 }
 
@@ -819,13 +821,13 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
         partitions.with(|rows| summarize_storage_pool(rows, &selected_mount.get()))
     });
     view! {
-            <div class=move || if context.show_gpu.get() { "grid lg:grid-cols-2 gap-5" } else { "grid gap-5" }>
-                <ObsCard title=Signal::derive(move || tt(
+            <div class=move || if context.show_gpu.get() { "grid lg:grid-cols-2 gap-x-10 gap-y-6" } else { "grid gap-5" }>
+                <Section title=Signal::derive(move || tt(
                     context,
                     "Overview.storagePartitions",
                 ))>
                     <Show when=move || pool.with(|summary| !summary.mounts.is_empty())>
-                        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 mb-3 border-b border-[var(--af-border-hairline)]">
+                        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
                             <p class="text-xs text-slate-400">
                                 {move || {
                                     let count = pool.with(|summary| summary.visible.len());
@@ -869,14 +871,14 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                     </Show>
                     <Show when=move || pool.with(|summary| summary.total_gb.is_some())>
                         <div
-                            class="af-surface-inset p-3.5 mb-3"
+                            class="pb-4"
                             data-testid="storage-pool-summary"
                         >
                             <div class="flex items-baseline justify-between gap-3">
-                                <span class="text-xs font-semibold uppercase tracking-wide text-slate-300">
+                                <span class="af-caps">
                                     {move || tt(context, "Storage pool summary")}
                                 </span>
-                                <span class="text-sm font-semibold tabular-nums text-indigo-200">
+                                <span class="text-sm font-semibold tabular-nums text-slate-200">
                                     {move || percent(pool.with(|summary| summary.usage_pct))}
                                 </span>
                             </div>
@@ -915,7 +917,7 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                                     let usage = entry.usage_pct;
                                     view! {
                                         <article
-                                            class="py-4 border-b border-[var(--af-border-hairline)]"
+                                            class="af-row py-4"
                                             data-testid="storage-partition-row"
                                         >
                                             <div class="flex justify-between gap-3">
@@ -969,9 +971,9 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                             description="Mounted volumes appear when reported by the host."
                         />
                     </Show>
-                </ObsCard>
+                </Section>
                 <Show when=move || context.show_gpu.get()>
-                <ObsCard title=Signal::derive(move || tt(
+                <Section title=Signal::derive(move || tt(
                     context,
                     "Overview.gpuAccelerators",
                 ))>
@@ -991,11 +993,11 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                                         let gpu_heading = gpu.clone();
                                         let gpu_metadata = gpu.clone();
                                         view! {
-                                            <article class="py-4 border-b border-[var(--af-border-hairline)]">
+                                            <article class="af-row py-4">
                                                 <h3 class="font-medium break-words">
                                                     {move || text(&crate::tabs::l10n::locale(context), &gpu_heading, &["/name", "/product"])}
                                                 </h3>
-                                                <p class="text-sm text-indigo-200 mt-2">
+                                                <p class="text-sm text-slate-300 mt-2">
                                                     {move || format!(
                                                         "{} · {} °C",
                                                         percent(usage),
@@ -1027,7 +1029,7 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                             description="Dedicated GPU counters require NVML or DRM support. Integrated graphics can share system memory."
                         />
                     </Show>
-                </ObsCard>
+                </Section>
                 </Show>
             </div>
     }
@@ -1048,28 +1050,20 @@ fn trend_palette(trend: &str) -> (&'static str, &'static str, &'static str) {
         "increasing" => (
             "#fbbf24",
             "rgba(245, 158, 11, 0.16)",
-            "text-amber-300 border-amber-500/30 bg-amber-500/10",
+            "af-status af-status-warn",
         ),
         "critical" => (
             "#f87171",
             "rgba(239, 68, 68, 0.16)",
-            "text-rose-300 border-rose-500/30 bg-rose-500/10",
+            "af-status af-status-bad",
         ),
         "stable" => (
             "#34d399",
             "rgba(16, 185, 129, 0.16)",
-            "text-emerald-300 border-emerald-500/30 bg-emerald-500/10",
+            "af-status af-status-ok",
         ),
-        "decreasing" => (
-            "#60a5fa",
-            "rgba(59, 130, 246, 0.16)",
-            "text-sky-300 border-sky-500/30 bg-sky-500/10",
-        ),
-        _ => (
-            "#94a3b8",
-            "rgba(148, 163, 184, 0.14)",
-            "text-slate-300 border-slate-500/30 bg-slate-500/10",
-        ),
+        "decreasing" => ("#60a5fa", "rgba(59, 130, 246, 0.16)", "af-tag"),
+        _ => ("#94a3b8", "rgba(148, 163, 184, 0.14)", "af-tag"),
     }
 }
 
@@ -1349,7 +1343,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
         }
     });
     view! {
-        <ObsCard title=Signal::derive(move || tt(context, "Overview.capacityPredictions"))>
+        <Section title=Signal::derive(move || tt(context, "Overview.capacityPredictions"))>
             <Show when=move || !can_read_settings.get()>
                 <p role="status" class="text-xs text-amber-300 mb-4">
                     {move || {
@@ -1360,9 +1354,10 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                 </p>
             </Show>
             <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
-                <div class="flex flex-wrap gap-3">
+                <div class="af-actions">
                     <button
-                        class="af-btn px-4 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
+                        data-tone="accent"
                         disabled=move || {
                             busy.get()
                                 || applying.get()
@@ -1430,7 +1425,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                         {move || tt(context, "Analyze capacity")}
                     </button>
                     <button
-                        class="af-btn px-4 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         disabled=move || {
                             busy.get()
                                 || applying.get()
@@ -1517,14 +1512,15 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                     {move || tt(context, "30-day capacity history unavailable.")}
                     <button
                         type="button"
-                        class="underline ml-3 min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                        class="af-btn ml-2 px-2 py-1"
+                        data-tone="accent"
                         on:click=move |_| history_30d.refresh()
                     >
                         {move || tt(context, "Retry")}
                     </button>
                 </p>
             </Show>
-            <div class="grid sm:grid-cols-2 gap-4 mb-5" data-testid="capacity-history-plots">
+            <div class="grid sm:grid-cols-2 gap-x-8 gap-y-6 mb-5" data-testid="capacity-history-plots">
                 {[
                     ("cpu_trend", "CPU trend", "cpu", ChartValueFormat::Percent),
                     ("memory_trend", "Memory trend", "memory", ChartValueFormat::Percent),
@@ -1548,16 +1544,11 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                         });
                         let stroke = Signal::derive(move || trend_palette(&raw_trend.get()).0.to_string());
                         let fill = Signal::derive(move || trend_palette(&raw_trend.get()).1.to_string());
-                        let badge_class = move || {
-                            format!(
-                                "px-2 py-0.5 rounded-md text-xs font-semibold uppercase border {}",
-                                trend_palette(&raw_trend.get()).2
-                            )
-                        };
+                        let badge_class = move || trend_palette(&raw_trend.get()).2;
                         view! {
-                            <div class="af-surface-inset p-3.5 min-w-0">
+                            <div class="min-w-0">
                                 <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-                                    <span class="text-xs font-semibold text-slate-200">
+                                    <span class="af-caps">
                                         {move || tt(context, label)}
                                     </span>
                                     <span class=badge_class>
@@ -1614,7 +1605,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                 <p class="text-sm text-slate-300">
                     {move || report.data.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/trend_summary"]))}
                 </p>
-                <div class="flex flex-wrap gap-4 mt-4 text-xs text-indigo-200">
+                <div class="flex flex-wrap gap-x-6 gap-y-1 mt-4 text-xs text-slate-300">
                     {[
                         ("predicted_bottleneck", "Predicted bottleneck"),
                         ("confidence_score", "Confidence score"),
@@ -1648,7 +1639,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                             items
                                 .into_iter()
                                 .filter_map(|v| v.as_str().map(str::to_string))
-                                .map(|s| view! { <p class="text-sm text-amber-200 mt-3">{s}</p> })
+                                .map(|s| view! { <p class="af-notice af-notice-warn mt-3">{s}</p> })
                                 .collect_view()
                         })
                 }}
@@ -1659,12 +1650,12 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                 </p>
             </Show>
             <Show when=move || !bandwidth.with(Value::is_null)>
-                <div class="mt-5 border-t border-[var(--af-border-hairline)] pt-4">
-                    <h3 class="font-medium">{move || tt(context, "Bandwidth recommendation")}</h3>
+                <div class="mt-5 border-t border-[var(--af-rule-soft)] pt-4">
+                    <h3 class="af-caps">{move || tt(context, "Bandwidth recommendation")}</h3>
                     <p class="text-sm text-slate-400 mt-2">
                         {move || bandwidth.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/reasoning"]))}
                     </p>
-                    <p class="text-sm text-cyan-200 mt-2">
+                    <p class="text-sm font-mono text-slate-200 mt-2">
                         {move || {
                             bandwidth
                                 .with(|v| {
@@ -1678,7 +1669,8 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                         </p>
                     </Show>
                     <button
-                        class="af-btn px-4 py-2 min-h-11 mt-3"
+                        class="af-btn px-3 py-2 mt-2 -ml-3"
+                        data-tone="accent"
                         disabled=move || {
                             !context.is_admin()
                                 || !context.can_write_area(crate::state::PeerArea::Network)
@@ -1793,9 +1785,9 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                         bandwidth_feedback.get().map(|outcome| {
                             let role = outcome.aria_role();
                             let class = if outcome.is_error || outcome.is_partial_or_warning {
-                                "text-sm text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 mt-3"
+                                "af-notice af-notice-warn mt-3"
                             } else {
-                                "text-sm text-emerald-200 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 mt-3"
+                                "af-notice af-notice-ok mt-3"
                             };
                             view! {
                                 <p role=role class=class>
@@ -1806,7 +1798,7 @@ pub(super) fn CapacityPredictions() -> impl IntoView {
                     }}
                 </div>
             </Show>
-        </ObsCard>
+        </Section>
     }
 }
 

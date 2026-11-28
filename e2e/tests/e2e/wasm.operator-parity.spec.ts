@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { clickAction } from './support/menus';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const json = (route: Route, value: unknown, status = 200) =>
@@ -139,7 +140,7 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=services');
-    await page.getByRole('button', { name: 'Restart', exact: true }).first().click();
+    await clickAction(page.getByRole('button', { name: 'Restart', exact: true, includeHidden: true }).first());
 
     await expect(page.getByText(new RegExp(jobUnit))).toBeVisible();
     await page.clock.fastForward('00:02');
@@ -200,7 +201,7 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=services');
-    await page.getByRole('button', { name: 'Restart', exact: true }).first().click();
+    await clickAction(page.getByRole('button', { name: 'Restart', exact: true, includeHidden: true }).first());
     await expect(page.getByText(FAIL_RESTART_UNIT, { exact: false }).first()).toBeVisible();
     await page.clock.fastForward('00:02');
     await expect(
@@ -208,7 +209,7 @@ test.describe('WASM operator parity workflows', () => {
     ).toBeVisible();
 
     nextUnit = TIMEOUT_RESTART_UNIT;
-    await page.getByRole('button', { name: 'Restart', exact: true }).first().click();
+    await clickAction(page.getByRole('button', { name: 'Restart', exact: true, includeHidden: true }).first());
     await expect(page.getByText(TIMEOUT_RESTART_UNIT, { exact: false }).first()).toBeVisible();
     await page.clock.fastForward('03:05');
     await expect(page.getByRole('alert').filter({ hasText: /restart outcome or readiness could not be confirmed/ }).first()).toBeVisible();
@@ -545,8 +546,8 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.goto('/?tab=marketplace');
     await expect(page.getByRole('button', { name: 'Install', exact: true })).toBeEnabled();
-    const purge = page.getByRole('button', { name: 'Purge retained data', exact: true });
-    await purge.click();
+    const purge = page.getByRole('button', { name: 'Purge retained data', exact: true, includeHidden: true });
+    await clickAction(purge);
     const dialog = page.getByRole('dialog', { name: 'Purge retained data for Rclone' });
     const confirm = dialog.getByRole('button', { name: 'Confirm', exact: true });
     await expect(confirm).toBeDisabled();
@@ -840,14 +841,14 @@ test.describe('WASM operator parity workflows', () => {
     const controlCalls = await captureServiceControls(page);
     await page.goto('/?tab=services');
 
-    const sonarrStop = page.locator('article', { hasText: 'Sonarr' }).getByRole('button', { name: 'Stop', exact: true });
-    await sonarrStop.click();
+    const sonarrStop = page.locator('article', { hasText: 'Sonarr' }).getByRole('button', { name: 'Stop', exact: true, includeHidden: true });
+    await clickAction(sonarrStop);
     const stopDialog = page.getByRole('dialog', { name: 'Stop Sonarr?' });
     await expect(stopDialog).toBeVisible();
     await stopDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     expect(controlCalls).toHaveLength(0);
 
-    await sonarrStop.click();
+    await clickAction(sonarrStop);
     await page.getByRole('dialog', { name: 'Stop Sonarr?' }).getByRole('button', { name: 'Confirm', exact: true }).click();
     await expect.poll(() => controlCalls).toContainEqual({ service: 'sonarr', action: 'stop' });
   });
@@ -858,7 +859,7 @@ test.describe('WASM operator parity workflows', () => {
     await page.goto('/?tab=services');
     await expect(page.getByText('Dependency checksum mismatch')).toBeVisible();
 
-    await page.locator('article', { hasText: 'Bazarr' }).getByRole('button', { name: 'Start', exact: true }).click();
+    await clickAction(page.locator('article', { hasText: 'Bazarr' }).getByRole('button', { name: 'Start', exact: true, includeHidden: true }));
     const startGuard = page.getByRole('dialog', { name: 'Start Bazarr after failed install?' });
     await expect(startGuard).toBeVisible();
     await startGuard.getByRole('button', { name: 'Confirm', exact: true }).click();
@@ -1173,8 +1174,8 @@ test.describe('WASM operator parity workflows', () => {
     );
 
     await page.goto('/?tab=services');
-    await expect(page.getByRole('button', { name: 'External access', exact: true })).toHaveCount(2);
-    await page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('button', { name: 'External access', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'External access', exact: true, includeHidden: true })).toHaveCount(2);
+    await clickAction(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('button', { name: 'External access', exact: true, includeHidden: true }));
 
     await expect(page.getByText('Focused application: sonarr')).toBeVisible();
     const ingressTable = page.getByRole('table', { name: 'Application external access' });
@@ -1185,8 +1186,8 @@ test.describe('WASM operator parity workflows', () => {
     await expect(ingressTable.getByRole('heading', { name: 'radarr' })).toBeVisible();
 
     await page.goto('/?tab=marketplace');
-    await expect(page.getByRole('button', { name: 'External access', exact: true })).toHaveCount(2);
-    await page.locator('article').filter({ hasText: 'Radarr' }).getByRole('button', { name: 'External access', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'External access', exact: true, includeHidden: true })).toHaveCount(2);
+    await clickAction(page.locator('article').filter({ hasText: 'Radarr' }).getByRole('button', { name: 'External access', exact: true, includeHidden: true }));
 
     await expect(page.getByText('Focused application: radarr')).toBeVisible();
     await expect(ingressTable.getByRole('heading', { name: 'radarr' })).toBeVisible();

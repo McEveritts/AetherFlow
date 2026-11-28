@@ -36,6 +36,17 @@ impl ProviderStatus {
             other => other,
         }
     }
+
+    /// Badge tone for the provider state: green while it works, amber when a
+    /// person has to act, rose when it is broken, grey for a plain fact.
+    pub fn status_tone(&self) -> &'static str {
+        match self.status.as_str() {
+            "connected" => "success",
+            "degraded" | "unconfigured" | "Unconfigured" => "warning",
+            "offline" | "unreachable" | "unavailable" => "danger",
+            _ => "muted",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -8,7 +8,7 @@ use af_web_core::{
     worker_pool::WorkerPool,
     ws::{BrowserConnection, ConnectionState, TransportEvent},
 };
-use af_web_ui::{Badge, Drawer, Modal, OverviewSkeleton, StatusPill};
+use af_web_ui::{Badge, ConnectionStatus, Drawer, Modal, OverviewSkeleton};
 use futures::future::{AbortHandle, Abortable};
 use gloo_events::EventListener;
 use leptos::prelude::*;
@@ -44,7 +44,7 @@ pub fn PublicRouteToolbar() -> impl IntoView {
             </select>
             <button
                 type="button"
-                class="af-btn af-public-theme-toggle"
+                class="af-btn af-theme-toggle af-public-theme-toggle"
                 aria-label=move || context.t("Shell.toggleTheme")
                 aria-pressed=move || context.is_light().to_string()
                 on:click=move |_| context.toggle_theme()
@@ -565,29 +565,40 @@ fn MobileNavigation() -> impl IntoView {
             </button>
         </nav>
         <Drawer open=context.mobile_open title=Signal::derive(move || context.t("Shell.navigation"))>
-            <nav aria-label=move || context.t("Shell.mobileNavigation") class="grid grid-cols-2 gap-2">
+            <nav aria-label=move || context.t("Shell.mobileNavigation") class="af-mobile-nav flex flex-col">
                 {move || TabId::ALL.into_iter().filter(|tab| !tab.is_admin_only() || context.is_admin()).map(|tab| view! {
                     <button
-                        class="af-mobile-nav-button af-btn px-3 py-3 text-left flex items-center"
+                        type="button"
+                        class=format!("af-mobile-nav-button af-nav-button af-nav-{}", tab.key())
+                        class:af-nav-active=move || context.tab.get() == tab
                         aria-label=move || tab.localized_label(&context.locale.get())
+                        aria-current=move || if context.tab.get() == tab { Some("page") } else { None }
                         data-testid=format!("mobile-nav-{}", tab.key())
                         on:click=move |_| {
                             context.haptic(8);
                             context.select_tab(tab);
                         }
                     >
-                        <span class="text-indigo-300 mr-2" aria-hidden="true">{tab.icon_svg()}</span>
-                        {move || tab.localized_label(&context.locale.get())}
+                        <span class="af-nav-icon" aria-hidden="true">{tab.icon_svg()}</span>
+                        <span>{move || tab.localized_label(&context.locale.get())}</span>
+                        {(tab == TabId::Inbox).then(|| view! {
+                            <Show when=move || { context.pending.get() > 0 }>
+                                <span class="af-pending-badge" aria-hidden="true">
+                                    {move || context.pending.get()}
+                                </span>
+                            </Show>
+                        })}
                     </button>
                 }).collect_view()}
                 <button
-                    class="af-mobile-nav-button af-btn px-3 py-3 text-left flex items-center"
+                    type="button"
+                    class="af-mobile-nav-button af-nav-button"
                     aria-label=move || context.t("Shell.logout")
                     data-testid="mobile-nav-logout"
                     on:click=move |_| context.logout()
                 >
-                    <span class="text-indigo-300 mr-2" aria-hidden="true">{shell_icon("logout")}</span>
-                    {move || context.t("Shell.logout")}
+                    <span class="af-nav-icon" aria-hidden="true">{shell_icon("logout")}</span>
+                    <span>{move || context.t("Shell.logout")}</span>
                 </button>
             </nav>
         </Drawer>
@@ -750,11 +761,11 @@ pub fn ActiveServerBar() -> impl IntoView {
                     .unwrap_or(ActivePeerHealth::Revoked);
                 let degraded = !health.allows_management();
                 let bar_style = if degraded {
-                    "bg-rose-500/10 border-rose-500/40 text-rose-200".to_string()
+                    "border-rose-500 text-rose-200".to_string()
                 } else {
                     accent
                         .map(|a| format!("{} {}", a.bar_class, a.text_class))
-                        .unwrap_or_else(|| "bg-cyan-500/10 border-cyan-500/30 text-cyan-200".into())
+                        .unwrap_or_else(|| "border-cyan-400 text-cyan-200".into())
                 };
                 let dot_style = if degraded {
                     "w-2.5 h-2.5 rounded-full shrink-0 bg-rose-500".to_string()
@@ -820,7 +831,7 @@ pub fn ActiveServerBar() -> impl IntoView {
                         data-server-accent=accent.map(|a| a.key).unwrap_or("cyan")
                         data-server-health=health_attr
                         class=format!(
-                            "mx-4 md:mx-8 mt-4 rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 {bar_style}"
+                            "af-server-bar px-4 md:px-8 py-2 flex flex-wrap items-center justify-between gap-3 {bar_style}"
                         )
                     >
                         <div class="flex flex-wrap items-center gap-3 min-w-0">
@@ -905,8 +916,8 @@ pub fn Header() -> impl IntoView {
         avatar_failed.set(false);
     });
     view! {
-        <header class="af-header sticky top-0 z-20 flex flex-wrap gap-3 items-center justify-between px-4 md:px-8 py-4 border-b border-[var(--af-border-hairline)]">
-            <div class="af-header-heading flex items-center gap-3 min-w-0">
+        <header class="af-header sticky top-0 z-20 flex flex-wrap gap-3 items-center justify-between px-4 md:px-8 py-2 border-b border-[var(--af-border-hairline)]">
+            <div class="af-header-heading flex flex-1 items-center gap-3 min-w-0">
                 <button
                     class="af-hamburger af-btn px-3"
                     aria-label=move || context.t("Shell.openNavigation")
@@ -914,14 +925,15 @@ pub fn Header() -> impl IntoView {
                 >
                     {shell_icon("menu")}
                 </button>
-                <div class="min-w-0">
-                    <p class="af-header-eyebrow text-xs text-slate-500 uppercase tracking-[.22em]">
+                <div class="af-header-title min-w-0">
+                    <p class="af-header-eyebrow text-[10px] leading-4 text-slate-500 uppercase tracking-[.22em]">
                         {move || context.t("Shell.controlPlane")}
                     </p>
-                    <h1 class="text-xl font-semibold mt-1">{move || context.tab.get().localized_label(&context.locale.get())}</h1>
+                    <h1 class="text-lg leading-6 font-semibold">{move || context.tab.get().localized_label(&context.locale.get())}</h1>
                 </div>
-            </div>
-            <div class="af-header-actions flex items-center gap-2 min-w-0">
+                // The server switcher sits at the end of the heading row: beside the
+                // other controls on a wide screen, and beside the page title on a
+                // phone, where the second row has no room for it.
                 <Show when=move || {
                     context.is_admin()
                         && (!context.eligible_peers().is_empty() || context.is_remote())
@@ -929,7 +941,7 @@ pub fn Header() -> impl IntoView {
                     <select
                         data-testid="server-switcher"
                         aria-label=move || context.t("PeerSwitch.switchServerLabel")
-                        class="af-input px-2.5 py-1.5 text-sm max-w-44"
+                        class="af-server-select af-input px-2.5 py-1.5 text-sm max-w-44"
                         prop:value=move || context.active_server_id.get().unwrap_or_default()
                         on:change=move |event| {
                             let val = event_target_value(&event);
@@ -959,7 +971,9 @@ pub fn Header() -> impl IntoView {
                         }}
                     </select>
                 </Show>
-                <StatusPill state=context.connection locale=context.locale/>
+            </div>
+            <div class="af-header-actions flex items-center gap-2 min-w-0">
+                <ConnectionStatus state=context.connection locale=context.locale/>
                 <button
                     class="af-command-button af-btn px-3 text-sm inline-flex items-center gap-2"
                     aria-label=move || context.t("Shell.openCommandPalette")
@@ -980,7 +994,7 @@ pub fn Header() -> impl IntoView {
                         .into_iter().map(|(value, label)| view! { <option value=value>{label}</option> }).collect_view()}
                 </select>
                 <button
-                    class="af-btn px-3"
+                    class="af-btn af-theme-toggle px-3"
                     aria-label=move || context.t("Shell.toggleTheme")
                     aria-pressed=move || context.is_light().to_string()
                     on:click=move |_| context.toggle_theme()
@@ -1002,7 +1016,7 @@ pub fn Header() -> impl IntoView {
                             }
                         >
                             <span class="af-header-control-label">{move || context.t("Transfers")}</span>
-                            <span class="px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 tabular-nums">
+                            <span class="af-count">
                                 {move || context.transfers.with(|rows| {
                                     let active = rows.iter().filter(|r| r.active).count();
                                     if active > 0 { active } else { rows.len() }
@@ -1077,7 +1091,7 @@ pub fn Header() -> impl IntoView {
                 >
                     <button
                         type="button"
-                        class="af-user-badge text-sm px-3 py-2 rounded-full bg-indigo-500/10 text-indigo-200 inline-flex items-center gap-2 hover:bg-indigo-500/20"
+                        class="af-user-badge"
                         data-testid="header-account-menu-trigger"
                         aria-label=move || context.t("Account menu")
                         aria-haspopup="menu"
@@ -1105,7 +1119,7 @@ pub fn Header() -> impl IntoView {
                                     <img
                                         src=src
                                         alt=""
-                                        class="w-5 h-5 rounded-full object-cover shrink-0"
+                                        class="af-avatar w-5 h-5"
                                         on:error=move |_| avatar_failed.set(true)
                                     />
                                 }
@@ -1115,7 +1129,7 @@ pub fn Header() -> impl IntoView {
                                     <span
                                         aria-hidden="true"
                                         data-initial=initial
-                                        class="af-avatar-initial w-5 h-5 rounded-full bg-indigo-400/25 text-indigo-100 text-xs font-semibold inline-flex items-center justify-center shrink-0"
+                                        class="af-avatar af-avatar-initial w-5 h-5 text-xs"
                                     ></span>
                                 }
                                     .into_any()
@@ -1150,7 +1164,7 @@ pub fn Header() -> impl IntoView {
                             <button
                                 type="button"
                                 role="menuitem"
-                                class="w-full text-left text-sm px-3 py-2 rounded-lg hover:bg-[var(--af-control-bg-hover)]"
+                                class="w-full text-left text-sm px-3 py-2 rounded-sm hover:bg-[var(--af-control-bg-hover)]"
                                 data-testid="header-account-profile"
                                 on:click=move |_| {
                                     account_open.set(false);
@@ -1162,7 +1176,7 @@ pub fn Header() -> impl IntoView {
                             <button
                                 type="button"
                                 role="menuitem"
-                                class="w-full text-left text-sm px-3 py-2 rounded-lg hover:bg-[var(--af-control-bg-hover)]"
+                                class="w-full text-left text-sm px-3 py-2 rounded-sm hover:bg-[var(--af-control-bg-hover)]"
                                 on:click=move |_| {
                                     account_open.set(false);
                                     context.navigate_to_subtab(TabId::Settings, "general");
@@ -1173,7 +1187,7 @@ pub fn Header() -> impl IntoView {
                             <button
                                 type="button"
                                 role="menuitem"
-                                class="w-full text-left text-sm px-3 py-2 rounded-lg text-rose-300 hover:bg-rose-500/10"
+                                class="w-full text-left text-sm px-3 py-2 rounded-sm text-rose-300 hover:bg-rose-500/10"
                                 data-testid="header-account-logout"
                                 on:click=move |_| {
                                     account_open.set(false);
@@ -1196,10 +1210,10 @@ pub fn GlobalBanners() -> impl IntoView {
     view! {
         <div class="min-w-0 max-w-full">
             <Show when=move || matches!(context.connection.get(), ConnectionState::Reconnecting | ConnectionState::Fallback)>
-                <div role="status" class="af-warning-banner mx-4 md:mx-8 my-4">{move || context.t("Shell.reconnecting")}</div>
+                <div role="status" class="af-notice af-notice-warn mx-4 md:mx-8 my-4">{move || context.t("Shell.reconnecting")}</div>
             </Show>
             {move || context.banners.get().into_iter().enumerate().map(|(index, banner)| view! {
-                <div role="alert" class="af-warning-banner mx-4 my-3 flex justify-between gap-3">
+                <div role="alert" class="af-notice af-notice-warn mx-4 my-3 flex justify-between gap-3">
                     <span>{banner}</span>
                     <button
                         aria-label=move || context.t("Shell.dismissBanner")
@@ -1386,8 +1400,7 @@ pub fn GlobalCommandPalette() -> impl IntoView {
                         <li
                             role="option" id=format!("af-command-{index}") tabindex="-1"
                             aria-selected=move || (focused.get() == index).to_string()
-                            class="w-full text-left px-3 py-3 rounded-lg hover:bg-indigo-500/10 cursor-pointer"
-                            class=("bg-indigo-500/10", move || focused.get() == index)
+                            class="af-option w-full text-left px-3 py-2.5"
                             on:click=move |_| select(&item.id)
                         >
                             {item.text}

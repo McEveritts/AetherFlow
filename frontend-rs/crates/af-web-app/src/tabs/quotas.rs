@@ -4,7 +4,7 @@ use super::settings::{
 };
 use crate::state::{app, ApiResource, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{EmptyState, ObsCard, SearchInput};
+use crate::tabs::l10n::{EmptyState, SearchInput, Section};
 use af_web_core::{api::ApiClient, draft::FormDraft};
 use af_web_ui::use_worker_rows;
 use leptos::prelude::*;
@@ -250,68 +250,22 @@ fn QuotasAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <ObsCard>
-                    <h2 class="text-lg font-semibold mb-4">
-                        {move || tt(context, "Tabs.quotasHeading")}
-                    </h2>
-                    <Show when=move || !can_read_users.get()>
-                        <p role="status" class="text-xs text-amber-300 mb-4">
-                            {move || {
-                                context
-                                    .area_block_reason(PeerArea::Users, false)
-                                    .unwrap_or_default()
-                            }}
+                <header class="af-canvas-section pb-4 flex flex-wrap items-start justify-between gap-4">
+                    <div class="min-w-0 max-w-3xl">
+                        <h2 class="text-2xl font-semibold">
+                            {move || tt(context, "Tabs.quotasHeading")}
+                        </h2>
+                        <p class="text-sm text-slate-400 mt-2">
+                            {move || tt(
+                                context,
+                                "Linux setdisk limits and McBrowser storage accounting. Limits round up to the nearest KiB. Soft limits and grace periods appear when reported by the host.",
+                            )}
                         </p>
-                    </Show>
-                    <p class="text-sm text-slate-400 mb-5">
-                        {move || tt(
-                            context,
-                            "Linux setdisk limits and McBrowser storage accounting. Limits round up to the nearest KiB. Soft limits and grace periods appear when reported by the host.",
-                        )}
-                    </p>
-                    <div class="grid sm:grid-cols-3 gap-5 mb-6">
-                        <div>
-                            <p class="text-xs text-slate-400">{move || tt(context, "Allocated")}</p>
-                            <p class="text-xl font-semibold">
-                                {move || bytes(
-                                    rows
-                                        .get()
-                                        .iter()
-                                        .filter_map(|v| super::contracts::decode::<super::contracts::UserQuota>(v).quota_bytes)
-                                        .map(i128::from)
-                                        .sum::<i128>() as f64,
-                                )}
-                            </p>
-                        </div>
-                        <div>
-                            <p class="text-xs text-slate-400">{move || tt(context, "Used")}</p>
-                            <p class="text-xl font-semibold text-cyan-300">
-                                {move || bytes(
-                                    rows.get().iter().filter_map(|v| super::contracts::decode::<super::contracts::UserQuota>(v).used_bytes).map(i128::from).sum::<i128>() as f64,
-                                )}
-                            </p>
-                        </div>
-                        <div>
-                            <p class="text-xs text-slate-400">
-                                {move || tt(context, "Configured tenants")}
-                            </p>
-                            <p class="text-xl font-semibold">
-                                {move || {
-                                    rows.get()
-                                        .iter()
-                                        .filter(|v| {
-                                            v["configured"] == true
-                                                || super::contracts::decode::<super::contracts::UserQuota>(v).quota_bytes.unwrap_or(0) > 0
-                                        })
-                                        .count()
-                                }}
-                            </p>
-                        </div>
                     </div>
-                    <div class="flex flex-wrap gap-3 mb-5">
+                    <div class="flex flex-wrap items-center gap-1">
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || !can_read_users.get()
                             title=move || {
                                 context
@@ -349,9 +303,59 @@ fn QuotasAdminContent() -> impl IntoView {
                                 })}
                         </button>
                     </div>
+                </header>
+                <Section>
+                    <Show when=move || !can_read_users.get()>
+                        <p role="status" class="af-notice af-notice-warn text-xs mb-4">
+                            {move || {
+                                context
+                                    .area_block_reason(PeerArea::Users, false)
+                                    .unwrap_or_default()
+                            }}
+                        </p>
+                    </Show>
+                    <div class="grid sm:grid-cols-3 gap-x-8 gap-y-4 mb-6">
+                        <div class="min-w-0">
+                            <p class="af-caps">{move || tt(context, "Allocated")}</p>
+                            <p class="text-xl font-semibold mt-1">
+                                {move || bytes(
+                                    rows
+                                        .get()
+                                        .iter()
+                                        .filter_map(|v| super::contracts::decode::<super::contracts::UserQuota>(v).quota_bytes)
+                                        .map(i128::from)
+                                        .sum::<i128>() as f64,
+                                )}
+                            </p>
+                        </div>
+                        <div class="min-w-0">
+                            <p class="af-caps">{move || tt(context, "Used")}</p>
+                            <p class="text-xl font-semibold text-cyan-300 mt-1">
+                                {move || bytes(
+                                    rows.get().iter().filter_map(|v| super::contracts::decode::<super::contracts::UserQuota>(v).used_bytes).map(i128::from).sum::<i128>() as f64,
+                                )}
+                            </p>
+                        </div>
+                        <div class="min-w-0">
+                            <p class="af-caps">
+                                {move || tt(context, "Configured tenants")}
+                            </p>
+                            <p class="text-xl font-semibold mt-1">
+                                {move || {
+                                    rows.get()
+                                        .iter()
+                                        .filter(|v| {
+                                            v["configured"] == true
+                                                || super::contracts::decode::<super::contracts::UserQuota>(v).quota_bytes.unwrap_or(0) > 0
+                                        })
+                                        .count()
+                                }}
+                            </p>
+                        </div>
+                    </div>
                     <SearchInput value=query placeholder="Search tenants, IDs or quota status" />
                     <ResourceFeedback resource=quotas />
-                    <div class="divide-y divide-[var(--af-border-hairline)] mt-5">
+                    <div class="divide-y divide-[var(--af-rule-soft)] mt-5">
                         <For
                             each=move || {
                                 let mut ids = matching.get();
@@ -383,10 +387,10 @@ fn QuotasAdminContent() -> impl IntoView {
                             " · "
                             {move || tt_with(context, "{count} matching records", &[("count", &matching.with(Vec::len).to_string())])}
                         </p>
-                        <div class="flex gap-3">
+                        <div class="flex gap-1">
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn px-3 py-2"
                                 disabled=move || current_page.get() == 0
                                 on:click=move |_| page.set(current_page.get_untracked().saturating_sub(1))
                             >
@@ -394,7 +398,7 @@ fn QuotasAdminContent() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn px-3 py-2"
                                 disabled=move || { current_page.get() + 1 >= page_count.get() }
                                 on:click=move |_| page.set((current_page.get_untracked() + 1).min(page_count.get_untracked() - 1))
                             >
@@ -402,7 +406,7 @@ fn QuotasAdminContent() -> impl IntoView {
                             </button>
                         </div>
                     </nav>
-                </ObsCard>
+                </Section>
             </Show>
         </section>
     }
@@ -531,7 +535,7 @@ fn QuotaRow(
         // Filtering and paging hide controls, while this keyed row retains its
         // draft and pending save until the tenant disappears or the view ends.
         <Show when=move || visible.get()>
-        <div class="grid lg:grid-cols-2 gap-5 py-5 min-w-0" data-quota-row="true">
+        <div class="grid lg:grid-cols-2 gap-x-10 gap-y-5 py-5 min-w-0" data-quota-row="true">
             <div class="space-y-3 min-w-0">
                 <h3 class="font-semibold break-all">
                     {move || {
@@ -558,19 +562,18 @@ fn QuotaRow(
                     aria-valuemax="100"
                     aria-valuenow=move || percentage.get().min(100.0)
                     aria-valuetext=move || tt_with(context, "{pct}% used", &[("pct", &format!("{:.1}", percentage.get()))])
-                    class="h-2 rounded-full bg-white/5 overflow-hidden"
+                    class="af-meter"
                 >
                     <svg
                         viewBox="0 0 100 8"
                         preserveAspectRatio="none"
-                        class="w-full h-full block"
+                        class="w-full h-full block bg-transparent"
                         aria-hidden="true"
                     >
                         <rect
                             x="0"
                             y="0"
                             height="8"
-                            rx="4"
                             width=move || format!("{:.1}", percentage.get().clamp(0.0, 100.0))
                             class=move || {
                                 if percentage.get() >= 95.0 {
@@ -610,7 +613,7 @@ fn QuotaRow(
                 </p>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2 -ml-3"
                     disabled=move || {
                         busy.get()
                             || sync_busy.get()
@@ -641,6 +644,7 @@ fn QuotaRow(
                     busy
                     on_save=save
                     label="Apply Quota"
+                    quiet=true
                     disabled=Signal::derive(move || {
                         !context.can_write_area(crate::state::PeerArea::Users)
                     })

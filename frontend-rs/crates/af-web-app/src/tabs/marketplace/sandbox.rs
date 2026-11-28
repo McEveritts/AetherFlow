@@ -179,15 +179,15 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
     view! {
         <section
             data-testid="installed-plugins-section"
-            class="pt-6 border-t border-[var(--af-border-hairline)] space-y-4"
+            class="af-section pt-8 space-y-4"
         >
-            <div class="flex flex-wrap gap-3 justify-between items-center">
-                <h2 class="text-xl font-semibold">
+            <div class="af-section-head">
+                <h2>
                     {move || tt(context, "Marketplace.installedPlugins")}
                 </h2>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2 min-h-11"
+                    class="af-btn px-3 py-2"
                     disabled=move || resource.loading.get() || !can_read_services.get()
                     title=move || {
                         context
@@ -207,7 +207,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -235,7 +235,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                     })
                     .collect_view()
             }}
-            <div class="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
+            <div class="af-hairline-grid md:grid-cols-2 xl:grid-cols-3">
                 {move || {
                     resource
                         .data
@@ -249,11 +249,13 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                             let enabled = plugin["enabled"] == true;
                             let control = plugin.clone();
                             let open_plugin = plugin.clone();
+                            let menu_name = name.clone();
+                            let toggle_testid = format!("toggle-plugin-{id}");
                             let description = field(&plugin, &["description"]);
                             view! {
                                 <article
                                     data-testid=format!("plugin-card-{id}")
-                                    class="af-card p-5 min-w-0 space-y-4"
+                                    class="af-tile space-y-4"
                                 >
                                     <div class="flex flex-wrap justify-between gap-3">
                                         <div>
@@ -290,7 +292,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                             .flatten()
                                             .map(|scope| {
                                                 view! {
-                                                    <p class="text-indigo-300 mt-1 break-all">
+                                                    <p class="text-slate-300 mt-1 break-all">
                                                         {format!(
                                                             "{} {}",
                                                             field(scope, &["method"]),
@@ -301,32 +303,12 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                             })
                                             .collect_view()}
                                     </div>
-                                    <div class="flex flex-wrap gap-2">
-                                        <button
-                                            type="button"
-                                            data-testid=format!("toggle-plugin-{id}")
-                                            class="af-btn px-4 py-2 min-h-11"
-                                            disabled=move || {
-                                                !busy.get().is_empty() || resource.loading.get()
-                                                    || !context.is_admin()
-                                                    || !context.can_write_area(crate::state::PeerArea::Services)
-                                            }
-                                            title=move || {
-                                                context
-                                                    .area_block_reason(crate::state::PeerArea::Services, true)
-                                                    .unwrap_or_default()
-                                            }
-                                            on:click=move |_| toggle(control.clone())
-                                        >
-                                            {move || tt(
-                                                context,
-                                                if enabled { "Stop" } else { "Start" },
-                                            )}
-                                        </button>
+                                    <div class="af-actions">
                                         <button
                                             type="button"
                                             data-testid=format!("open-plugin-ui-{id}")
-                                            class="af-btn-primary px-4 py-2 min-h-11"
+                                            class="af-btn px-3 py-2 text-xs"
+                                            data-tone="accent"
                                             disabled=move || {
                                                 !enabled
                                                     || context.is_remote()
@@ -348,6 +330,31 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                         >
                                             {move || tt(context, "Open UI")}
                                         </button>
+                                        <ActionMenu label=Signal::derive(move || {
+                                            tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                        })>
+                                            <button
+                                                type="button"
+                                                data-testid=toggle_testid
+                                                class="af-btn"
+                                                disabled=move || {
+                                                    !busy.get().is_empty() || resource.loading.get()
+                                                        || !context.is_admin()
+                                                        || !context.can_write_area(crate::state::PeerArea::Services)
+                                                }
+                                                title=move || {
+                                                    context
+                                                        .area_block_reason(crate::state::PeerArea::Services, true)
+                                                        .unwrap_or_default()
+                                                }
+                                                on:click=move |_| toggle(control.clone())
+                                            >
+                                                {move || tt(
+                                                    context,
+                                                    if enabled { "Stop" } else { "Start" },
+                                                )}
+                                            </button>
+                                        </ActionMenu>
                                     </div>
                                 </article>
                             }
@@ -368,7 +375,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                 <button
                     type="button"
                     data-testid="close-plugin-sandbox"
-                    class="af-btn px-4 py-2 min-h-11 mb-3"
+                    class="af-btn px-3 py-2 mb-3"
                     on:click=move |_| sandbox.set(false)
                 >
                     {move || tt(context, "Close Sandbox")}
@@ -392,7 +399,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                         "/api/v1/auth/plugins/{}/ui",
                                         js_sys::encode_uri_component(&field(&plugin, &["id"])),
                                     )
-                                    class="w-full h-[65vh] rounded-xl bg-slate-950 border border-[var(--af-border-hairline)]"
+                                    class="w-full h-[65vh] rounded-sm bg-slate-950"
                                 ></iframe>
                             }
                         })

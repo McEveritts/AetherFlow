@@ -19,7 +19,7 @@ pub fn tt_with(context: AppContext, key: &str, params: &[(&str, &str)]) -> Strin
 }
 
 pub use af_web_ui::{
-    Badge, DataGrid, Drawer, EmptyState, Modal, ObsCard, SearchInput, TabPanel, TabsBar,
+    ActionMenu, Badge, DataGrid, Drawer, EmptyState, Modal, SearchInput, Section, TabPanel, TabsBar,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,8 +127,8 @@ pub fn ConfirmDialog(
                     .map(|server_name| {
                         let accent = context.active_server_accent();
                         let banner_class = accent
-                            .map(|a| format!("mb-4 rounded-xl border px-3 py-2 text-xs font-medium flex items-center gap-2 {} {}", a.bar_class, a.text_class))
-                            .unwrap_or_else(|| "mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 flex items-center gap-2".into());
+                            .map(|a| format!("mb-4 border-l-2 pl-3 py-1 text-xs font-medium flex items-center gap-2 {} {}", a.bar_class, a.text_class))
+                            .unwrap_or_else(|| "mb-4 border-l-2 border-amber-400 pl-3 py-1 text-xs font-medium text-amber-200 flex items-center gap-2".into());
                         let dot_class = accent
                             .map(|a| format!("w-2 h-2 rounded-full shrink-0 {}", a.dot_class))
                             .unwrap_or_else(|| "w-2 h-2 rounded-full shrink-0 bg-amber-400".into());

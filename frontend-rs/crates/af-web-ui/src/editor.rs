@@ -556,11 +556,11 @@ pub fn McBrowserCodeEditor(
             class=move || {
                 let theme_cls = editor_theme_class(&theme.get());
                 if theme_cls.is_empty() {
-                    "af-editor min-w-0 max-w-full border border-white/10 rounded-xl overflow-clip"
+                    "af-editor min-w-0 max-w-full rounded-sm overflow-clip"
                         .to_string()
                 } else {
                     format!(
-                        "af-editor {theme_cls} min-w-0 max-w-full border border-white/10 rounded-xl overflow-clip"
+                        "af-editor {theme_cls} min-w-0 max-w-full rounded-sm overflow-clip"
                     )
                 }
             }

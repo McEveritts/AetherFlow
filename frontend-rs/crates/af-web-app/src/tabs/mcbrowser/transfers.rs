@@ -494,7 +494,7 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                     "Progress counts acknowledged bytes. Pause and cancel abort the current request immediately. Resume checks server progress; larger files resume in 4 MiB chunks.",
                 )}
             </p>
-            <div class="space-y-3 max-h-[65vh] overflow-y-auto">
+            <div class="max-h-[65vh] overflow-y-auto obs-scroller">
                 <For
                     each=move || queue.rows.get()
                     key=|row| (
@@ -511,8 +511,37 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                         } else {
                             row.sent as f64 / row.size as f64 * 100.0
                         };
+                        let menu_name = row.path.clone();
+                        let can_pause = matches!(
+                            row.status,
+                            TransferStatus::Queued | TransferStatus::Preparing | TransferStatus::Uploading
+                        );
+                        let can_resume = matches!(
+                            row.status,
+                            TransferStatus::Paused | TransferStatus::Failed | TransferStatus::Uncertain
+                        );
+                        // Cancel is the only destructive action: it sits in the overflow menu
+                        // whenever the row already shows Pause or Resume.
+                        let cancel_button = move |class: &'static str| {
+                            view! {
+                                <button
+                                    type="button"
+                                    class=class
+                                    data-tone="danger"
+                                    disabled=move || !context.can_write_area(PeerArea::Files)
+                                    title=move || {
+                                        context
+                                            .area_block_reason(PeerArea::Files, true)
+                                            .unwrap_or_default()
+                                    }
+                                    on:click=move |_| queue.control(id, "cancel")
+                                >
+                                    {move || tt(context, "Cancel")}
+                                </button>
+                            }
+                        };
                         view! {
-                            <div class="af-surface-inset p-3 space-y-2">
+                            <div class="af-row space-y-2">
                                 <p class="font-medium text-sm break-all">{row.path}</p>
                                 <div class="flex justify-between gap-2 text-xs text-slate-400">
                                     <span>{move || tt(context, row.status.label())}</span>
@@ -529,13 +558,8 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                                 <p role="status" class="text-xs text-amber-200 break-words">
                                     {move || tt(context, &row.message)}
                                 </p>
-                                <div class="flex flex-wrap gap-2">
-                                    {matches!(
-                                        row.status,
-                                        TransferStatus::Queued
-                                        | TransferStatus::Preparing
-                                        | TransferStatus::Uploading
-                                    )
+                                <div class="af-actions">
+                                    {can_pause
                                         .then(|| {
                                             view! {
                                                 <button
@@ -553,17 +577,13 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                                                 </button>
                                             }
                                         })}
-                                    {matches!(
-                                        row.status,
-                                        TransferStatus::Paused
-                                        | TransferStatus::Failed
-                                        | TransferStatus::Uncertain
-                                    )
+                                    {can_resume
                                         .then(|| {
                                             view! {
                                                 <button
                                                     type="button"
-                                                    class="af-btn-primary px-3 py-2"
+                                                    class="af-btn px-3 py-2"
+                                                    data-tone="accent"
                                                     disabled=move || !context.can_write_area(PeerArea::Files)
                                                     title=move || {
                                                         context
@@ -585,21 +605,17 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
                                         })}
                                     {(!row.status.terminal())
                                         .then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="af-btn px-3 py-2"
-                                                    data-tone="danger"
-                                                    disabled=move || !context.can_write_area(PeerArea::Files)
-                                                    title=move || {
-                                                        context
-                                                            .area_block_reason(PeerArea::Files, true)
-                                                            .unwrap_or_default()
-                                                    }
-                                                    on:click=move |_| queue.control(id, "cancel")
-                                                >
-                                                    {move || tt(context, "Cancel")}
-                                                </button>
+                                            if can_pause || can_resume {
+                                                view! {
+                                                    <ActionMenu label=Signal::derive(move || {
+                                                        tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                    })>
+                                                        {cancel_button("af-btn")}
+                                                    </ActionMenu>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                cancel_button("af-btn px-3 py-2").into_any()
                                             }
                                         })}
                                 </div>
@@ -616,7 +632,7 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
             </div>
             <button
                 type="button"
-                class="af-btn px-4 py-2 mt-4"
+                class="af-btn px-3 py-2 mt-4 -ml-3"
                 on:click=move |_| {
                     queue
                         .inner

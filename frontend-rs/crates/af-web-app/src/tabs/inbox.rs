@@ -4,7 +4,7 @@ use crate::state::{
     app, owned_resource_reads, run_resource_read, use_api_when, PeerArea, ResourceReads,
 };
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, Modal, ObsCard, TabPanel, TabsBar};
+use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, Modal, TabPanel, TabsBar};
 use af_web_core::{api::ApiClient, draft::FormDraft};
 use af_web_ui::SkeletonBox;
 use leptos::prelude::*;
@@ -54,18 +54,19 @@ fn risk(value: &Value) -> &'static str {
     }
 }
 
-fn risk_tone(classification: &str) -> &'static str {
+/// Risk is a fact about a request, not a state, so it is a plain tag. The two
+/// classes that call for extra care are set in stronger type, never a colour.
+fn risk_tag_class(classification: &str) -> &'static str {
     match classification {
-        "LOW" => "success",
-        "HIGH" | "CRITICAL" => "danger",
-        _ => "warning",
+        "HIGH" | "CRITICAL" => "af-tag font-semibold text-slate-100",
+        _ => "af-tag",
     }
 }
 
 fn status_tone(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
-        "executed" => "success",
-        "queued" | "working" | "running" | "accepted" | "approved" => "indigo",
+        "executed" | "approved" => "success",
+        "queued" | "working" | "running" | "accepted" => "muted",
         "rejected" | "failed" => "danger",
         "pending" | "unavailable" => "warning",
         _ => "neutral",
@@ -689,12 +690,12 @@ fn ApprovalInbox() -> impl IntoView {
     });
     view! {
         <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div class="af-canvas-section pb-4 flex flex-wrap justify-between gap-3">
+            <div class="af-canvas-section pb-4 flex flex-wrap items-start justify-between gap-3">
                 <div>
-                    <h2 class="text-xl font-semibold">
+                    <h2 class="text-2xl font-semibold">
                         {move || tt(context, "Tabs.inboxHeading")}
                     </h2>
-                    <p class="text-sm text-slate-400">
+                    <p class="text-sm text-slate-400 mt-2">
                         {move || tt(
                             context,
                             "Review scope and risk before authorizing an infrastructure change.",
@@ -702,7 +703,7 @@ fn ApprovalInbox() -> impl IntoView {
                     </p>
                 </div>
                 <button
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     disabled=move || resource.loading.get() || !can_read_services.get()
                     title=move || {
                         context
@@ -723,7 +724,7 @@ fn ApprovalInbox() -> impl IntoView {
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
-                    class="af-warning-banner text-sm"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -740,35 +741,35 @@ fn ApprovalInbox() -> impl IntoView {
                 aria-label=move || tt(context, "Inbox.summaryRegion")
                 class="af-hairline-grid grid grid-cols-2 xl:grid-cols-4 min-w-0"
             >
-                <div class="p-4 min-w-0">
-                    <span class="text-xs uppercase tracking-wider text-slate-400 block break-words">
+                <div class="af-tile">
+                    <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryMatching")}
                     </span>
                     <div class="text-xl font-bold font-mono text-slate-100 mt-1">
                         {move || total.get()}
                     </div>
                 </div>
-                <div class="p-4 min-w-0">
-                    <span class="text-xs uppercase tracking-wider text-slate-400 block break-words">
+                <div class="af-tile">
+                    <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryCriticalHigh")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-rose-300 mt-1">
+                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
                         {move || risk_counts.get().0}
                     </div>
                 </div>
-                <div class="p-4 min-w-0">
-                    <span class="text-xs uppercase tracking-wider text-slate-400 block break-words">
+                <div class="af-tile">
+                    <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryMedium")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-amber-300 mt-1">
+                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
                         {move || risk_counts.get().1}
                     </div>
                 </div>
-                <div class="p-4 min-w-0">
-                    <span class="text-xs uppercase tracking-wider text-slate-400 block break-words">
+                <div class="af-tile">
+                    <span class="af-caps block break-words">
                         {move || tt(context, "Inbox.summaryLow")}
                     </span>
-                    <div class="text-xl font-bold font-mono text-emerald-300 mt-1">
+                    <div class="text-xl font-bold font-mono text-slate-100 mt-1">
                         {move || risk_counts.get().2}
                     </div>
                 </div>
@@ -820,7 +821,7 @@ fn ApprovalInbox() -> impl IntoView {
                         description="New FlowAI, operator and watchdog proposals appear here."
                     />
                 </Show>
-                <div class="space-y-3">
+                <div>
                     {move || {
                         rows.get()
                             .into_iter()
@@ -832,17 +833,16 @@ fn ApprovalInbox() -> impl IntoView {
                                 let review = action.clone();
                                 let source_action = action.clone();
                                 view! {
-                                    <ObsCard>
+                                    <section class="af-row py-4">
                                         <div class="flex flex-wrap items-start justify-between gap-4">
                                             <div class="min-w-0 flex-1 space-y-2">
                                                 <h3 class="font-semibold break-words">
                                                     {text(&action, "action")}
                                                 </h3>
-                                                <div class="flex flex-wrap gap-2 items-center text-xs">
-                                                    <Badge
-                                                        label=classification
-                                                        tone=risk_tone(classification)
-                                                    />
+                                                <div class="flex flex-wrap gap-x-3 gap-y-1 items-center text-xs text-slate-400">
+                                                    <span class=risk_tag_class(classification)>
+                                                        {move || tt(context, classification)}
+                                                    </span>
                                                     <Badge
                                                         label=status_str.clone()
                                                         tone=status_tone(&status_str)
@@ -862,29 +862,30 @@ fn ApprovalInbox() -> impl IntoView {
                                                     {move || tt_with(context, "Created {created} · Target: {target}", &[("created", &(text(&action, "created_at")).to_string()), ("target", &tt(context, &target_summary(&action)))])}
                                                 </p>
                                                 {(!job_unit.trim().is_empty()).then(|| view! {
-                                                    <p class="text-xs font-mono text-indigo-300 break-all">
+                                                    <p class="text-xs font-mono text-slate-300 break-all">
                                                         {move || format!("{}: {}", tt(context, "Inbox.receiptLabel"), job_unit)}
                                                     </p>
                                                 })}
                                                 {(!exec_log.trim().is_empty()).then(|| view! {
-                                                    <div class="af-surface-inset p-2.5">
-                                                        <p class="text-xs font-semibold text-slate-400 mb-1">
+                                                    <div class="space-y-1.5">
+                                                        <p class="af-caps">
                                                             {move || tt(context, "Inbox.executionLogHeading")}
                                                         </p>
-                                                        <pre class="text-xs font-mono text-slate-300 whitespace-pre-wrap break-all">
+                                                        <pre class="af-code p-2.5 text-xs font-mono text-slate-300 whitespace-pre-wrap break-all">
                                                             {exec_log}
                                                         </pre>
                                                     </div>
                                                 })}
                                             </div>
                                             <button
-                                                class="af-btn px-4 py-2 shrink-0"
+                                                class="af-btn px-3 py-2 shrink-0"
+                                                data-tone="accent"
                                                 on:click=move |_| inspect.run(review.clone())
                                             >
                                                 {move || tt(context, "Inspect action")}
                                             </button>
                                         </div>
-                                    </ObsCard>
+                                    </section>
                                 }
                             })
                             .collect_view()
@@ -897,7 +898,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <nav class="flex flex-wrap items-center justify-between gap-3" aria-label=move || tt(context, "Approval inbox pagination")>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || page.get() == 0 || resource.loading.get()
                             on:click=move |_| page.update(|page| *page = page.saturating_sub(1))
                         >
@@ -908,7 +909,7 @@ fn ApprovalInbox() -> impl IntoView {
                         </span>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || { (page.get() + 1) * PAGE_SIZE >= total.get() || resource.loading.get() }
                             on:click=move |_| page.update(|page| *page += 1)
                         >
@@ -1160,16 +1161,12 @@ fn ActionDetailModal(
                         status_str.eq_ignore_ascii_case("approved") && breakdown.executable_gate;
                     view! {
                         <div class="space-y-4 min-w-0">
-                            <div class="flex flex-wrap items-center gap-2 text-xs">
-                                <Badge
-                                    label=breakdown.risk_level
-                                    tone=risk_tone(breakdown.risk_level)
-                                />
+                            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                                <span class=risk_tag_class(breakdown.risk_level)>
+                                    {tt(context, breakdown.risk_level)}
+                                </span>
                                 {show_raw_class.then(|| view! {
-                                    <Badge
-                                        label=raw_class
-                                        tone=risk_tone(breakdown.risk_level)
-                                    />
+                                    <Badge label=raw_class tone="muted" />
                                 })}
                                 {(!status_str.is_empty()).then(|| view! {
                                     <Badge
@@ -1186,7 +1183,7 @@ fn ActionDetailModal(
                                             "Inbox.subsystemGate"
                                         },
                                     )
-                                    tone=if breakdown.executable_gate { "indigo" } else { "muted" }
+                                    tone="muted"
                                 />
                                 {(!action_id.is_empty()).then(|| view! {
                                     <span class="font-mono text-slate-400">{format!("#{action_id}")}</span>
@@ -1194,7 +1191,7 @@ fn ActionDetailModal(
                             </div>
 
                             {breakdown.core_impact.then(|| view! {
-                                <div role="alert" class="af-danger-banner text-xs">
+                                <div role="alert" class="af-notice af-notice-danger text-xs">
                                     {tt_with(
                                         context,
                                         "Inbox.coreImpactWarning",
@@ -1204,19 +1201,19 @@ fn ActionDetailModal(
                             })}
 
                             {is_queued.then(|| view! {
-                                <p role="status" class="bg-indigo-500/10 border border-indigo-400/30 rounded-xl p-3 text-xs text-indigo-200 break-all">
+                                <p role="status" class="af-notice af-notice-info text-xs break-all">
                                     {tt_with(context, "Inbox.queuedBanner", &[("receipt", &job_unit_for_banner)])}
                                 </p>
                             })}
 
                             {is_unavailable.then(|| view! {
-                                <div role="alert" class="af-danger-banner text-xs">
+                                <div role="alert" class="af-notice af-notice-danger text-xs">
                                     {tt(context, "Inbox.unavailableBanner")}
                                 </div>
                             })}
 
                             {is_approved_unconfirmed.then(|| view! {
-                                <div role="alert" class="af-danger-banner text-xs">
+                                <div role="alert" class="af-notice af-notice-danger text-xs">
                                     {tt(context, "Inbox.approvedUnconfirmed")}
                                 </div>
                             })}
@@ -1233,8 +1230,8 @@ fn ActionDetailModal(
                                 )}
                             </p>
 
-                            <div class="af-surface-inset p-3.5 space-y-3">
-                                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                            <div class="space-y-3">
+                                <h4 class="af-caps">
                                     {tt(context, "Inbox.commandBreakdownHeading")}
                                 </h4>
                                 <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
@@ -1258,11 +1255,11 @@ fn ActionDetailModal(
                             </div>
 
                             {(!breakdown.parameters.is_empty()).then(|| view! {
-                                <div class="af-surface-inset p-3.5 space-y-2.5">
-                                    <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                                <div class="space-y-1">
+                                    <h4 class="af-caps">
                                         {tt(context, "Inbox.parametersHeading")}
                                     </h4>
-                                    <dl class="divide-y divide-[var(--af-border-hairline)] text-sm">
+                                    <dl class="divide-y divide-[var(--af-rule-soft)] text-sm">
                                         {breakdown
                                             .parameters
                                             .into_iter()
@@ -1279,7 +1276,7 @@ fn ActionDetailModal(
                                 </div>
                             })}
 
-                            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm pt-4 border-t border-[var(--af-rule-soft)]">
                                 <div>
                                     <dt class="text-slate-400">{tt(context, "Status")}</dt>
                                     <dd class="break-words">{tt(context, &status_str)}</dd>
@@ -1311,14 +1308,14 @@ fn ActionDetailModal(
                                 {(!job_unit.trim().is_empty()).then(|| view! {
                                     <div class="sm:col-span-2">
                                         <dt class="text-slate-400">{tt(context, "Inbox.receiptLabel")}</dt>
-                                        <dd class="font-mono text-xs text-indigo-200 break-all">{job_unit}</dd>
+                                        <dd class="font-mono text-xs text-slate-200 break-all">{job_unit}</dd>
                                     </div>
                                 })}
                             </dl>
 
                             {(!reason_str.trim().is_empty()).then(|| view! {
-                                <div class="af-surface-inset p-3.5">
-                                    <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                                <div>
+                                    <h4 class="af-caps mb-1">
                                         {tt(context, "Reason")}
                                     </h4>
                                     <p class="text-sm text-slate-200 break-words">{reason_str}</p>
@@ -1326,11 +1323,11 @@ fn ActionDetailModal(
                             })}
 
                             {(!exec_log.trim().is_empty()).then(|| view! {
-                                <div class="af-surface-inset p-3.5 space-y-1.5">
-                                    <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                                <div class="space-y-1.5">
+                                    <h4 class="af-caps">
                                         {tt(context, "Inbox.executionLogHeading")}
                                     </h4>
-                                    <pre class="text-xs font-mono text-slate-200 whitespace-pre-wrap break-all max-h-48 overflow-auto">
+                                    <pre class="af-code p-3 text-xs font-mono text-slate-200 whitespace-pre-wrap break-all max-h-48 overflow-auto">
                                         {exec_log}
                                     </pre>
                                 </div>
@@ -1339,10 +1336,10 @@ fn ActionDetailModal(
                     }
                 }}
                 <details>
-                    <summary class="cursor-pointer font-semibold text-sm text-slate-300 min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
+                    <summary class="cursor-pointer font-medium text-sm text-slate-300 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]">
                         {move || tt(context, "Full payload and command parameters")}
                     </summary>
-                    <pre class="af-surface-inset p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
+                    <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
                         {move || serde_json::to_string_pretty(&action.get()).unwrap_or_default()}
                     </pre>
                 </details>
@@ -1464,14 +1461,17 @@ mod tests {
         assert_eq!(risk(&json!({"risk_level":"unknown"})), "MEDIUM");
         assert_eq!(risk(&Value::Null), "MEDIUM");
 
-        assert_eq!(risk_tone("LOW"), "success");
-        assert_eq!(risk_tone("MEDIUM"), "warning");
-        assert_eq!(risk_tone("HIGH"), "danger");
-        assert_eq!(risk_tone("CRITICAL"), "danger");
+        // Risk is a plain fact: a grey tag, with stronger type (never a status
+        // colour or dot) for the classes that need extra care.
+        assert_eq!(risk_tag_class("LOW"), "af-tag");
+        assert_eq!(risk_tag_class("MEDIUM"), "af-tag");
+        for class in [risk_tag_class("HIGH"), risk_tag_class("CRITICAL")] {
+            assert!(class.starts_with("af-tag ") && !class.contains("af-status"));
+        }
 
         assert_eq!(status_tone("executed"), "success");
-        assert_eq!(status_tone("approved"), "indigo");
-        assert_eq!(status_tone("queued"), "indigo");
+        assert_eq!(status_tone("approved"), "success");
+        assert_eq!(status_tone("queued"), "muted");
         assert_eq!(status_tone("unavailable"), "warning");
         assert_eq!(status_tone("pending"), "warning");
         assert_eq!(status_tone("rejected"), "danger");

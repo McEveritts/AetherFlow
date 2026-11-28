@@ -4,7 +4,7 @@ use super::settings::{
 };
 use crate::state::{app, json_rows, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{Badge, ConfirmDialog, DataGrid, Drawer, EmptyState, ObsCard};
+use crate::tabs::l10n::{Badge, ConfirmDialog, DataGrid, Drawer, EmptyState, Section};
 use af_web_core::{api::ApiClient, draft::FormDraft, models::User};
 use af_web_ui::GridColumn;
 use leptos::prelude::*;
@@ -279,7 +279,7 @@ fn UsersAdminContent() -> impl IntoView {
                             {move || tt(context, "Tabs.usersHeading")}
                         </h2>
                         <div class="flex flex-wrap gap-3 items-center">
-                            <Badge label="RBAC enforced" tone="indigo" />
+                            <Badge label="RBAC enforced" tone="muted" />
                             <span class="text-sm text-slate-400">
                                 {move || {
                                     tt_with(
@@ -291,10 +291,10 @@ fn UsersAdminContent() -> impl IntoView {
                             </span>
                         </div>
                     </div>
-                    <div class="flex gap-3">
+                    <div class="flex gap-1">
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || !can_read_users.get()
                             title=move || {
                                 context
@@ -312,9 +312,9 @@ fn UsersAdminContent() -> impl IntoView {
                         </button>
                     </div>
                 </header>
-                <ObsCard>
+                <Section>
                     <Show when=move || !can_read_users.get()>
-                        <p role="status" class="text-xs text-amber-300 mb-4">
+                        <p role="status" class="af-notice af-notice-warn text-xs mb-4">
                             {move || {
                                 context
                                     .area_block_reason(PeerArea::Users, false)
@@ -356,7 +356,7 @@ fn UsersAdminContent() -> impl IntoView {
                             "New users are provisioned through the configured sign-in provider. This server has no local account creation, password reset, or account locking API.",
                         )}
                     </p>
-                </ObsCard>
+                </Section>
             </Show>
             <Drawer open=inspector title="Manage user">
                 <p class="text-lg font-semibold break-all">
@@ -365,12 +365,17 @@ fn UsersAdminContent() -> impl IntoView {
                 <p class="text-sm text-slate-400 break-all mb-5">
                     {move || selected.with(|v| text(v, "email"))}
                 </p>
-                <div class="flex flex-wrap gap-3 mb-5">
-                    <Badge
-                        label=Signal::derive(move || selected.with(|v| text(v, "two_factor")))
-                        tone="indigo"
-                    />
-                    <span class="text-sm">{move || selected.with(|v| tt(context, &text(v, "oauth")))}</span>
+                <div class="flex flex-wrap items-center gap-3 mb-5">
+                    {move || {
+                        let state = selected.with(|v| text(v, "two_factor"));
+                        let class = if state == "Enabled" {
+                            "af-status af-status-ok"
+                        } else {
+                            "af-tag"
+                        };
+                        view! { <span class=class>{tt(context, &state)}</span> }
+                    }}
+                    <span class="af-tag">{move || selected.with(|v| tt(context, &text(v, "oauth")))}</span>
                 </div>
                 <Show when=move || !self_selected.get()>
                     <DraftSelect
@@ -398,7 +403,7 @@ fn UsersAdminContent() -> impl IntoView {
                     />
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 mt-5"
+                        class="af-btn px-3 py-2 mt-5 -ml-3"
                         data-tone="danger"
                         disabled=move || {
                             busy.get()
@@ -416,7 +421,7 @@ fn UsersAdminContent() -> impl IntoView {
                     </button>
                 </Show>
                 <Show when=move || self_selected.get()>
-                    <p role="status" class="text-amber-300 text-sm">
+                    <p role="status" class="af-notice af-notice-warn text-sm">
                         {move || tt(context, "Your own account cannot be demoted or deleted here.")}
                     </p>
                 </Show>

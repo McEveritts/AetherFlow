@@ -7,7 +7,7 @@ use crate::state::{
     PeerArea, ResourceReads,
 };
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, ObsCard};
+use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, Section};
 use af_web_core::{api::ApiClient, draft::FormDraft, models::AppIngressConfig};
 use af_web_ui::{GridColumn, QrCodeSvg};
 use leptos::prelude::*;
@@ -58,12 +58,13 @@ fn NetworkAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <ObsCard>
-                    <h2 class="text-lg font-semibold mb-4">
-                        {move || tt(context, "Tabs.networkHeading")}
-                    </h2>
-                    <div class="flex flex-wrap justify-between gap-4">
-                        <p class="text-sm text-slate-400">
+                <header class="af-canvas-section pb-4 space-y-2">
+                    <div class="flex flex-wrap items-start justify-between gap-4">
+                        <div class="min-w-0">
+                        <h2 class="text-2xl font-semibold">
+                            {move || tt(context, "Tabs.networkHeading")}
+                        </h2>
+                        <p class="text-sm text-slate-400 mt-2">
                             {move || {
                                 status
                                     .data
@@ -76,9 +77,10 @@ fn NetworkAdminContent() -> impl IntoView {
                                     })
                             }}
                         </p>
+                        </div>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || status.loading.get() || !can_read_network.get()
                             title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
                             on:click=move |_| status.refresh()
@@ -88,7 +90,7 @@ fn NetworkAdminContent() -> impl IntoView {
                         </button>
                     </div>
                     <ResourceFeedback resource=status />
-                </ObsCard>
+                </header>
                 <WireGuardSettings status />
                 <TailscaleSettings status />
                 <ExternalAccessSettings />
@@ -191,7 +193,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             .unwrap_or_default()
     });
     view! {
-        <ObsCard title="Interfaces, firewall & DNS diagnostics">
+        <Section title="Interfaces, firewall & DNS diagnostics">
             <div class="flex flex-wrap gap-3 items-end mb-5">
                 <label class="text-sm space-y-2">
                     <span>{move || tt(context, "VPN diagnostic provider")}</span>
@@ -206,7 +208,8 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                 </label>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
+                    data-tone="accent"
                     disabled=move || diagnostics.loading.get() || !context.can_read_area(PeerArea::Network)
                     title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
                     on:click=move |_| {
@@ -228,7 +231,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             }>
                 <p
                     role="status"
-                    class="rounded-xl border border-sky-400/20 bg-sky-400/5 p-4 text-sm text-slate-400"
+                    class="af-notice af-notice-info text-sm mb-4"
                 >
                     {move || tt(
                         context,
@@ -238,6 +241,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             </Show>
             <ResourceFeedback resource=hardware />
             <ResourceFeedback resource=diagnostics />
+            <div class="space-y-6">
             <DataGrid
                 label="Host network adapters"
                 rows=interfaces
@@ -259,6 +263,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     GridColumn::new("detail", "Result"),
                 ]
             />
+            </div>
             <p class="text-sm text-slate-400 mt-4">
                 {move || {
                     status
@@ -274,10 +279,10 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     "Host interface IP inventory, resolver inventory, firewall rules, and all listening port bindings are not exposed by this API. The adapter report and diagnostic checks show observed hardware, VPN connectivity, and forwarding state.",
                 )}
             </p>
-            <pre class="text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto mt-5">
+            <pre class="af-code p-3 empty:hidden text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto mt-5">
                 {move || diagnostics.data.with(|v| text(v, "logs"))}
             </pre>
-        </ObsCard>
+        </Section>
     }
 }
 

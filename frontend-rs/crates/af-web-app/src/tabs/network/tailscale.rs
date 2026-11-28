@@ -234,7 +234,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
         });
     });
     view! {
-        <ObsCard title="Tailscale Mesh VPN">
+        <Section title="Tailscale Mesh VPN">
             <div class="space-y-2 text-sm">
                 <p>
                     {move || {
@@ -262,10 +262,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </p>
             </div>
             <ProviderControl provider="tailscale" status />
-            <div class="flex flex-wrap gap-3 mb-5">
+            <div class="flex flex-wrap items-center gap-1 mb-5">
                 <button
                     type="button"
-                    class="af-btn-primary px-4 py-2"
+                    class="af-btn-primary px-4 py-2 mr-2"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
                     }
@@ -280,7 +280,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
                     }
@@ -295,7 +295,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
                     }
@@ -316,7 +316,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     data-tone="danger"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Network)
@@ -345,7 +345,8 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             </Show>
             <Show when=move || !auth_url.get().is_empty()>
                 <a
-                    class="af-btn-primary inline-block px-4 py-2 mb-4"
+                    class="af-btn inline-flex px-3 py-2 mb-4 -ml-3 underline"
+                    data-tone="accent"
                     href=move || auth_url.get()
                     target="_blank"
                     rel="noopener noreferrer"
@@ -359,7 +360,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     "Authentication uses Tailscale's interactive login. This server does not accept auth keys.",
                 )}
             </p>
-            <div class="grid lg:grid-cols-2 gap-6">
+            <div class="grid lg:grid-cols-2 gap-x-10 gap-y-6 mb-6">
                 <div>
                     <DraftInput
                         draft=routes
@@ -441,7 +442,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     GridColumn::numeric("tx_bytes", "TX bytes"),
                 ]
             />
-        </ObsCard>
+        </Section>
         <ConfirmDialog
             open=down
             title="Disconnect Tailscale?"

@@ -82,9 +82,9 @@ pub(super) fn OidcSettings() -> impl IntoView {
         });
     };
     view! {
-        <ObsCard title=Signal::derive(move || tt(context, "Settings.oidcClients"))>
+        <Section title=Signal::derive(move || tt(context, "Settings.oidcClients"))>
             <Show when=move || !can_read_settings.get()>
-                <p role="status" class="text-xs text-amber-300 mb-3">
+                <p role="status" class="af-notice af-notice-warn text-xs mb-3">
                     {move || {
                         context
                             .area_block_reason(PeerArea::Settings, false)
@@ -102,13 +102,13 @@ pub(super) fn OidcSettings() -> impl IntoView {
                 <p
                     role="status"
                     data-testid="oidc-remote-readonly-note"
-                    class="af-warning-banner text-xs mb-4"
+                    class="af-notice af-notice-warn text-xs mb-4"
                 >
                     {move || tt(context, "PeerSwitch.oidcRemoteReadOnly")}
                 </p>
             </Show>
             <form
-                class="space-y-4"
+                class="space-y-4 mb-8"
                 on:submit=move |event| {
                     event.prevent_default();
                     create();
@@ -181,19 +181,19 @@ pub(super) fn OidcSettings() -> impl IntoView {
             <p class="text-xs text-slate-400 mt-3">
                 {move || tt(context, "Select a client to remove it.")}
             </p>
-        </ObsCard>
+        </Section>
         <Modal open=reveal title="One-time OIDC credentials">
-            <p class="text-amber-300 text-sm mb-4">
+            <p class="af-notice af-notice-warn text-sm mb-4">
                 {move || tt(
                     context,
                     "Save these credentials now. The client secret cannot be retrieved later.",
                 )}
             </p>
-            <dl class="space-y-3">
-                <dt>{move || tt(context, "Client ID")}</dt>
-                <dd class="font-mono break-all">{move || secret.with(|v| text(v, "client_id"))}</dd>
-                <dt>{move || tt(context, "Client secret")}</dt>
-                <dd class="font-mono break-all">
+            <dl class="space-y-2">
+                <dt class="af-caps">{move || tt(context, "Client ID")}</dt>
+                <dd class="af-code font-mono text-sm break-all p-3">{move || secret.with(|v| text(v, "client_id"))}</dd>
+                <dt class="af-caps pt-2">{move || tt(context, "Client secret")}</dt>
+                <dd class="af-code font-mono text-sm break-all p-3">
                     {move || {
                         secret
                             .with(|v| {
@@ -208,7 +208,8 @@ pub(super) fn OidcSettings() -> impl IntoView {
             </dl>
             <button
                 type="button"
-                class="af-btn px-4 py-2 mt-4"
+                class="af-btn px-3 py-2 mt-4 -ml-3"
+                data-tone="accent"
                 on:click=move |_| {
                     let content = secret.get_untracked().to_string();
                     if let Err(error) = download_text(

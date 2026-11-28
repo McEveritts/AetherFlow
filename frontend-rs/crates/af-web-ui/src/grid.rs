@@ -214,7 +214,7 @@ pub fn DataGrid(
             </Show>
             <div
                 node_ref=viewport
-                class="af-grid obs-scroller max-w-full h-[440px] overflow-auto rounded-xl border border-white/10"
+                class="af-grid obs-scroller max-h-[440px] overflow-auto"
                 on:scroll=move |_| {
                     if let Some(node) = viewport.get() { scroll.set(node.scroll_top() as f64); }
                 }
@@ -269,7 +269,7 @@ pub fn DataGrid(
                         }
                     }
                 >
-                    <thead class="sticky top-0 z-10 bg-[var(--af-bg-chrome)] border-b border-[var(--af-border-hairline)]">
+                    <thead class="sticky top-0 z-10">
                         <tr role="row">{move || columns.get().into_iter().map(|column| {
                             let key = column.key.clone();
                             let sort_key = column.key.clone();
@@ -277,7 +277,7 @@ pub fn DataGrid(
                                 <th
                                     role="columnheader"
                                     scope="col"
-                                    class="text-left px-4 py-3 whitespace-nowrap overflow-hidden text-ellipsis"
+                                    class="text-left px-3 py-2.5 whitespace-nowrap overflow-hidden text-ellipsis"
                                     aria-sort=move || {
                                         let (current, descending) = sort.get();
                                         if current != key { "none" } else if descending { "descending" } else { "ascending" }
@@ -314,15 +314,15 @@ pub fn DataGrid(
                                         id=format!("af-grid-{grid_id}-row-{index}")
                                         aria-rowindex=index + 2
                                         aria-selected=move || (focused.get() == index).to_string()
-                                        class="h-11 border-t border-white/5 hover:bg-indigo-500/5 cursor-pointer"
-                                        class=("bg-indigo-500/10", move || focused.get() == index)
+                                        class="h-11"
+                                        class:cursor-pointer=on_select.is_some()
                                         on:click=move |_| {
                                             focused.set(index);
                                             if let Some(callback) = on_select { callback.run(selected.clone()); }
                                         }
                                     >
                                         {columns.get().into_iter().map(|column| view! {
-                                            <td role="gridcell" class="px-4 py-2 max-w-xs truncate" title=cell_text(&row, &column.key)>
+                                            <td role="gridcell" class="px-3 py-2 max-w-xs truncate" title=cell_text(&row, &column.key)>
                                                 {cell_text(&row, &column.key)}
                                             </td>
                                         }).collect_view()}

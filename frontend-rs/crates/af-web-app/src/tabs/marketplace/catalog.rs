@@ -233,7 +233,7 @@ pub(super) fn PackageIcon(package: Signal<Value>) -> impl IntoView {
     });
     view! {
         <span
-            class="w-12 h-12 shrink-0 rounded-xl bg-indigo-500/10 flex items-center justify-center overflow-hidden"
+            class="w-12 h-12 shrink-0 flex items-center justify-center overflow-hidden"
             role="img"
             aria-label=move || tt_with(context, "{name} icon", &[("name", &(name.get()).to_string())])
         >
@@ -297,6 +297,27 @@ pub(super) fn PackageCard(
             })
         }
     });
+    let installed_label = move || {
+        package.with(|p| {
+            let version = field(p, &["installed_version", "version"]);
+            if version.is_empty() {
+                tt(context, "Installed")
+            } else {
+                tt_with(context, "Installed {version}", &[("version", &version)])
+            }
+        })
+    };
+    // "Installed" and the installed version are one fact, so they share one label.
+    let status_names_install = Signal::derive(move || {
+        status.with(|label| label == "Installed") && package.with(installed)
+    });
+    let status_text = Signal::derive(move || {
+        if status_names_install.get() {
+            installed_label()
+        } else {
+            status.get()
+        }
+    });
     let link = Signal::derive(move || {
         let is_remote = context.is_remote();
         let can_read_settings =
@@ -323,9 +344,67 @@ pub(super) fn PackageCard(
             confirm.set(true);
         }
     };
+    // One colour, one meaning: green is an app that is running, amber needs a
+    // person, rose is a failure, and everything else is a plain grey fact.
+    let status_tone = Signal::derive(move || {
+        let settled_job = job.with(|j| j.as_ref().filter(|j| !j.active).map(|j| j.status.clone()));
+        match settled_job.as_deref() {
+            Some("failed") => "danger",
+            Some("unconfirmed") => "warning",
+            _ if busy.get() => "muted",
+            _ if package.with(retired_uninstalled) => "warning",
+            _ if package.with(|p| matches!(p["status"].as_str(), Some("running" | "active"))) => {
+                "success"
+            }
+            _ => "muted",
+        }
+    });
+    let package_name = move || package.with(|p| field(p, &["name", "id"]));
+    let admin_inventory = move || {
+        context.is_admin()
+            && package
+                .with(|p| p["inventory_known"] != false && p["inventory_authenticated"] != false)
+    };
+    let external_access = move || {
+        context.is_admin()
+            && package.with(|p| {
+                installed(p) && crate::tabs::services::external_access_target(p).is_some()
+            })
+    };
+    let show_menu = move || {
+        job.with(Option::is_some)
+            || external_access()
+            || (admin_inventory()
+                && (package.with(installed)
+                    || (!busy.get() && package.with(can_purge_retained_data))))
+    };
+    let check_update_button = move |class: &'static str| {
+        view! {
+            <button
+                type="button"
+                class=class
+                aria-label=move || {
+                    tt_with(context, "Check updates for {name}", &[("name", &package_name())])
+                }
+                disabled=move || {
+                    busy.get()
+                        || !can_write_marketplace()
+                        || ops.checking.with(|set| set.contains(&id.get_value()))
+                }
+                title=marketplace_write_reason
+                on:click=move |_| ops.check_updates(Some(package.get_untracked()))
+            >
+                {move || tt(context, if ops.checking.with(|set| set.contains(&id.get_value())) {
+                        "Checking…"
+                    } else {
+                        "Check update"
+                    })}
+            </button>
+        }
+    };
     view! {
         <article
-            class="p-5 min-w-0 flex flex-col gap-4"
+            class="af-tile flex flex-col gap-4"
             aria-label=move || {
                 tt_with(context, "{name} application", &[("name", &(package.with(|p| field(p, &["name", "id"]))).to_string())])
             }
@@ -342,39 +421,23 @@ pub(super) fn PackageCard(
             <p class="text-sm text-slate-400 flex-1">
                 {move || package.with(|p| tt(context, &field(p, &["desc", "description"])))}
             </p>
-            <div class="flex flex-wrap gap-2 items-center">
+            <div class="flex flex-wrap gap-x-3 gap-y-1 items-center">
                 {move || {
                     view! {
                         <Badge
-                            label=status.get()
-                            tone=if busy.get() || package.with(retired_uninstalled) {
-                                "warning"
-                            } else if package.with(installed) {
-                                "success"
-                            } else {
-                                "muted"
-                            }
+                            label=status_text.get()
+                            tone=status_tone.get()
                         />
                     }
                 }} <Show when=move || !busy.get() && package.with(can_purge_retained_data)>
                     <Badge
                         label=Signal::derive(move || tt(context, "Retained data"))
-                        tone="warning"
+                        tone="muted"
                     />
                 </Show> <Show when=move || package.with(installed)>
-                    <span class="text-xs text-slate-400">
-                        {move || {
-                            package
-                                .with(|p| {
-                                    let version = field(p, &["installed_version", "version"]);
-                                    if version.is_empty() {
-                                        tt(context, "Installed")
-                                    } else {
-                                        tt_with(context, "Installed {version}", &[("version", &(version).to_string())])
-                                    }
-                                })
-                        }}
-                    </span>
+                    <Show when=move || !status_names_install.get()>
+                        <span class="text-xs text-slate-400">{installed_label}</span>
+                    </Show>
                     <Show when=move || package.with(|p| p["update_available"] == true)>
                         {move || {
                             package.with(|p| {
@@ -395,7 +458,7 @@ pub(super) fn PackageCard(
                                             target="_blank"
                                             rel="noopener noreferrer"
                                             title=move || tt(context, "View release notes")
-                                            class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:text-amber-200"
+                                            class="text-xs font-semibold text-amber-300 underline hover:text-amber-200"
                                         >
                                             {label}
                                         </a>
@@ -446,7 +509,7 @@ pub(super) fn PackageCard(
             <Show when=move || busy.get()>
                 <div class="space-y-2">
                     <progress
-                        class="w-full h-2 accent-indigo-400"
+                        class="w-full"
                         max="100"
                         value=move || job.with(|j| j.as_ref().map(|j| j.progress).unwrap_or(0.0))
                         aria-label=move || tt_with(context, "Installation progress for {name}", &[("name", &(id.get_value()).to_string())])
@@ -461,19 +524,35 @@ pub(super) fn PackageCard(
                     {move || job.with(|j| j.as_ref().and_then(|j| j.error.as_ref().map(|message| tt(context, message))))}
                 </p>
             </Show>
-            <div class="flex flex-wrap gap-2 items-center">
-                <Show when=move || {
-                    context.is_admin()
-                        && package
-                            .with(|p| {
-                                p["inventory_known"] != false
-                                    && p["inventory_authenticated"] != false
+            <div class="af-actions">
+                <Show when=move || package.with(installed)>
+                    {move || {
+                        link.get()
+                            .map(|url| {
+                                let destination = url.clone();
+                                view! {
+                                    <a
+                                        class="af-btn px-3 py-2 text-xs inline-flex items-center"
+                                        data-tone="accent"
+                                        href=url
+                                        on:click=move |event| package.with_untracked(|service| {
+                                            crate::tabs::services::launch_app(context, event, service, &destination);
+                                        })
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                    >
+                                        {move || tt(context, "Open App")}
+                                    </a>
+                                }
                             })
-                }>
+                    }}
+                </Show>
+                <Show when=admin_inventory>
                     <Show when=move || package.with(|p| action_state(p) == PackageActionState::Installable)>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2 min-h-11 text-xs"
+                            class="af-btn px-3 py-2 text-xs"
+                            data-tone="accent"
                             disabled=move || busy.get() || !can_write_marketplace()
                             title=marketplace_write_reason
                             on:click=move |_| {
@@ -496,7 +575,7 @@ pub(super) fn PackageCard(
                     <Show when=move || package.with(|p| action_state(p) == PackageActionState::RetiredUpstream)>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2 min-h-11 text-xs"
+                            class="af-btn px-3 py-2 text-xs"
                             disabled=true
                             aria-disabled="true"
                             title=move || tt(
@@ -507,138 +586,111 @@ pub(super) fn PackageCard(
                             {move || tt(context, "Retired upstream (pinned archive required)")}
                         </button>
                     </Show>
-                    <Show when=move || !busy.get() && package.with(can_purge_retained_data)>
+                    <Show when=move || package.with(|p| installed(p) && p["update_available"] == true)>
                         <button
                             type="button"
-                            class="af-btn px-3 py-2 min-h-11 text-xs"
-                            data-tone="danger"
-                            disabled=move || busy.get() || !can_write_marketplace()
-                            title=marketplace_write_reason
-                            on:click=move |_| choose("purge")
-                        >
-                            {move || tt(context, "Purge retained data")}
-                        </button>
-                    </Show>
-                    <Show when=move || package.with(installed)>
-                        <Show when=move || package.with(|p| p["update_available"] == true)>
-                            <button
-                                type="button"
-                                class="af-btn-primary px-3 py-2 min-h-11 text-xs"
-                                disabled=move || {
-                                    busy.get()
-                                        || !can_write_marketplace()
-                                        || package
-                                            .with(|p| field(p, &["latest_version"]).is_empty())
-                                }
-                                title=marketplace_write_reason
-                                on:click=move |_| ops.start(package.get_untracked(), "update")
-                            >
-                                {move || tt(context, "Update")}
-                            </button>
-                        </Show>
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-2 min-h-11 text-xs"
-                            aria-label=move || {
-                                tt_with(context, "Check updates for {name}", &[("name", &(package.with(|p| field(p, &["name", "id"]))).to_string())])
-                            }
+                            class="af-btn-primary px-3 py-2 text-xs"
                             disabled=move || {
                                 busy.get()
                                     || !can_write_marketplace()
-                                    || ops.checking.with(|set| set.contains(&id.get_value()))
+                                    || package
+                                        .with(|p| field(p, &["latest_version"]).is_empty())
                             }
                             title=marketplace_write_reason
-                            on:click=move |_| ops.check_updates(Some(package.get_untracked()))
+                            on:click=move |_| ops.start(package.get_untracked(), "update")
                         >
-                            {move || tt(context, if ops.checking.with(|set| set.contains(&id.get_value())) {
-                                    "Checking…"
-                                } else {
-                                    "Check update"
-                                })}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-2 min-h-11 text-xs"
-                            disabled=move || busy.get() || !can_write_marketplace()
-                            title=marketplace_write_reason
-                            on:click=move |_| choose("reinstall")
-                        >
-                            {move || tt(context, "Repair")}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-2 min-h-11 text-xs"
-                            data-tone="danger"
-                            disabled=move || busy.get() || !can_write_marketplace()
-                            title=marketplace_write_reason
-                            on:click=move |_| choose("uninstall")
-                        >
-                            {move || tt(context, "Remove")}
+                            {move || tt(context, "Update")}
                         </button>
                     </Show>
+                    <Show when=move || package.with(installed) && link.with(Option::is_none)>
+                        {check_update_button("af-btn px-3 py-2 text-xs")}
+                    </Show>
                 </Show>
-                <Show when=move || {
-                    package.with(installed)
-                }>
-                    {move || {
-                        link.get()
-                            .map(|url| {
-                                let destination = url.clone();
-                                view! {
-                                    <a
-                                        class="af-btn px-3 py-2 min-h-11 text-xs inline-flex items-center"
-                                        href=url
-                                        on:click=move |event| package.with_untracked(|service| {
-                                            crate::tabs::services::launch_app(context, event, service, &destination);
+                <Show when=show_menu>
+                    <ActionMenu label=Signal::derive(move || {
+                        tt_with(context, "More actions for {name}", &[("name", &package_name())])
+                    })>
+                        <Show when=move || admin_inventory() && package.with(installed)>
+                            <Show when=move || link.with(Option::is_some)>
+                                {check_update_button("af-btn")}
+                            </Show>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                disabled=move || busy.get() || !can_write_marketplace()
+                                title=marketplace_write_reason
+                                on:click=move |_| choose("reinstall")
+                            >
+                                {move || tt(context, "Repair")}
+                            </button>
+                        </Show>
+                        <Show when=external_access>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                disabled=move || !context.can_read_area(crate::state::PeerArea::Network)
+                                title=move || {
+                                    context
+                                        .area_block_reason(crate::state::PeerArea::Network, false)
+                                        .unwrap_or_else(|| {
+                                            tt_with(
+                                                context,
+                                                "Configure external access for {name}",
+                                                &[("name", &package_name())],
+                                            )
                                         })
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                    >
-                                        {move || tt(context, "Open App")}
-                                    </a>
                                 }
-                            })
-                    }}
-                    <Show when=move || {
-                        context.is_admin()
-                            && package.with(crate::tabs::services::external_access_target).is_some()
-                    }>
-                        <button
-                            type="button"
-                            class="af-btn px-3 py-2 min-h-11 text-xs inline-flex items-center"
-                            disabled=move || !context.can_read_area(crate::state::PeerArea::Network)
-                            title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Network, false)
-                                    .unwrap_or_else(|| {
-                                        let name = package.with(|p| field(p, &["name", "id"]));
-                                        tt_with(context, "Configure external access for {name}", &[("name", &name)])
-                                    })
-                            }
-                            on:click=move |_| {
-                                if !context.can_read_area(crate::state::PeerArea::Network) {
-                                    return;
+                                on:click=move |_| {
+                                    if !context.can_read_area(crate::state::PeerArea::Network) {
+                                        return;
+                                    }
+                                    if let Some(target) = package.with_untracked(crate::tabs::services::external_access_target) {
+                                        context.navigate_to_subtab(crate::state::TabId::Network, target);
+                                    }
                                 }
-                                if let Some(target) = package.with_untracked(crate::tabs::services::external_access_target) {
-                                    context.navigate_to_subtab(crate::state::TabId::Network, target);
+                            >
+                                {move || tt(context, "External access")}
+                            </button>
+                        </Show>
+                        <Show when=move || job.with(Option::is_some)>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                on:click=move |_| {
+                                    ops.deployment.set(Some(id.get_value()));
+                                    ops.drawer.set(true);
                                 }
-                            }
-                        >
-                            {move || tt(context, "External access")}
-                        </button>
-                    </Show>
-                </Show>
-                <Show when=move || job.with(Option::is_some)>
-                    <button
-                        type="button"
-                        class="text-xs text-indigo-300 min-h-11 px-2"
-                        on:click=move |_| {
-                            ops.deployment.set(Some(id.get_value()));
-                            ops.drawer.set(true);
-                        }
-                    >
-                        {move || tt(context, "Deployment logs")}
-                    </button>
+                            >
+                                {move || tt(context, "Deployment logs")}
+                            </button>
+                        </Show>
+                        <Show when=move || {
+                            admin_inventory() && !busy.get() && package.with(can_purge_retained_data)
+                        }>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                data-tone="danger"
+                                disabled=move || busy.get() || !can_write_marketplace()
+                                title=marketplace_write_reason
+                                on:click=move |_| choose("purge")
+                            >
+                                {move || tt(context, "Purge retained data")}
+                            </button>
+                        </Show>
+                        <Show when=move || admin_inventory() && package.with(installed)>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                data-tone="danger"
+                                disabled=move || busy.get() || !can_write_marketplace()
+                                title=marketplace_write_reason
+                                on:click=move |_| choose("uninstall")
+                            >
+                                {move || tt(context, "Remove")}
+                            </button>
+                        </Show>
+                    </ActionMenu>
                 </Show>
             </div>
         </article>
@@ -668,13 +720,13 @@ pub(super) fn DeploymentStatus(ops: MarketplaceOps) -> impl IntoView {
                 }}
             </p>
             <progress
-                class="w-full accent-indigo-400"
+                class="w-full"
                 aria-label=move || tt(context, "Deployment completion")
                 max="100"
                 value=move || job.with(|j| j.as_ref().map(|j| j.progress).unwrap_or(0.0))
             ></progress>
             <div
-                class="af-surface-inset max-h-[55vh] overflow-auto obs-scroller p-4 font-mono text-xs space-y-2"
+                class="af-code max-h-[55vh] overflow-auto obs-scroller p-4 font-mono text-xs space-y-2"
                 role="log"
                 aria-label=move || tt(context, "Deployment logs")
                 aria-live="polite"

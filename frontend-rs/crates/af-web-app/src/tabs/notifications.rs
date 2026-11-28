@@ -4,7 +4,7 @@ use super::settings::{
 };
 use crate::state::{app, json_rows, use_api, use_api_when, ApiResource, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, ObsCard};
+use crate::tabs::l10n::{ActionMenu, ConfirmDialog, DataGrid, EmptyState, Modal, Section};
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{api::ApiClient, draft::FormDraft};
 use af_web_ui::GridColumn;
@@ -100,18 +100,20 @@ pub fn NotificationsTab() -> impl IntoView {
     });
     view! {
         <section class="space-y-6 py-5 min-w-0 max-w-full">
-            <ObsCard>
-                <h2 class="text-lg font-semibold mb-4">
+            <header class="af-canvas-section pb-4 flex flex-wrap items-start justify-between gap-4">
+                <h2 class="text-2xl font-semibold">
                     {move || tt(context, "Tabs.notificationsHeading")}
                 </h2>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2 mb-4"
+                    class="af-btn px-3 py-2"
                     on:click=move |_| events.refresh()
                     aria-label=move || tt(context, "Refresh activity")
                 >
                     {move || tt(context, "Common.refresh")}
                 </button>
+            </header>
+            <Section>
                 <ResourceFeedback resource=events />
                 <Show when=move || events.loading.get() || !activity.with(Vec::is_empty)>
                 <DataGrid
@@ -129,7 +131,7 @@ pub fn NotificationsTab() -> impl IntoView {
                 <Show when=move || !events.loading.get() && activity.with(Vec::is_empty)>
                     <EmptyState title="No recent notifications" />
                 </Show>
-            </ObsCard>
+            </Section>
             <Show when=move || context.is_admin()>
                 <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
                     <NotificationsAdminContent events />
@@ -523,9 +525,9 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     }
                 }
             >
-                <ObsCard title="Notification channels">
+                <Section title="Notification channels">
                     <Show when=move || !can_read_settings.get()>
-                        <p role="status" class="text-xs text-amber-300 mb-4">
+                        <p role="status" class="af-notice af-notice-warn text-xs mb-4">
                             {move || {
                                 context
                                     .area_block_reason(PeerArea::Settings, false)
@@ -533,7 +535,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             }}
                         </p>
                     </Show>
-                    <div class="flex flex-wrap gap-3 mb-5">
+                    <div class="flex flex-wrap items-center gap-1 mb-5">
                         <button
                             type="button"
                             class="af-btn-primary px-4 py-2"
@@ -552,7 +554,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             on:click=move |_| {
                                 if can_read_settings.get_untracked() {
                                     channels.refresh();
@@ -566,7 +568,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         </button>
                     </div>
                     <ResourceFeedback resource=channels />
-                    <div class="space-y-4">
+                    <div>
                         {move || {
                             super::contracts::grid_rows::<
                                 super::contracts::NotificationChannel,
@@ -576,8 +578,9 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                     let test = channel.clone();
                                     let mut target = channel.clone();
                                     target["target_kind"] = json!("channel");
+                                    let menu_name = text(&channel, "name");
                                     view! {
-                                        <div class="flex flex-wrap items-center justify-between gap-4 py-4 border-t border-[var(--af-border-hairline)]">
+                                        <div class="af-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                                             <div class="min-w-0">
                                                 <h3 class="font-semibold break-all">
                                                     {text(&channel, "name")}
@@ -600,10 +603,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                     )}
                                                 </p>
                                             </div>
-                                            <div class="flex flex-wrap gap-3">
+                                            <div class="af-actions">
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-4 py-2"
+                                                    class="af-btn px-3 py-2 text-xs"
                                                     disabled=move || {
                                                         busy.get()
                                                             || !context.can_write_area(
@@ -622,9 +625,12 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                 >
                                                     {move || tt(context, "Send Test Notification")}
                                                 </button>
+                                                <ActionMenu label=Signal::derive(move || {
+                                                    tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                })>
                                                 <button
                                                     type="button"
-                                                    class="af-btn px-4 py-2"
+                                                    class="af-btn"
                                                     data-tone="danger"
                                                     disabled=move || {
                                                         busy.get()
@@ -647,6 +653,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                 >
                                                     {move || tt(context, "Delete channel")}
                                                 </button>
+                                                </ActionMenu>
                                             </div>
                                         </div>
                                     }
@@ -660,8 +667,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             "To change a channel, add and test its replacement before deleting the old channel. This server has no channel update API. Email uses an HTTP relay; direct SMTP is unavailable.",
                         )}
                     </p>
-                </ObsCard>
-                <ObsCard title="Alert rules & event triggers">
+                </Section>
+                <Section title="Alert rules & event triggers">
                     <p class="text-sm text-slate-400 mb-4">
                         {move || tt(
                             context,
@@ -772,9 +779,9 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             "Select a rule to edit its trigger, threshold, severity, or enabled state.",
                         )}
                     </p>
-                </ObsCard>
-                <ObsCard title="Notification delivery tests">
-                    <h3 class="font-semibold my-4">
+                </Section>
+                <Section title="Notification delivery tests">
+                    <h3 class="af-caps mb-3">
                         {move || tt(context, "Delivery tests from this view")}
                     </h3>
                     <DataGrid
@@ -798,7 +805,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             "Historical channel delivery receipts are not exposed by this server. The test log above records actual responses from this view.",
                         )}
                     </p>
-                </ObsCard>
+                </Section>
             </Show>
             <Modal open=channel_open title="Configure delivery channel">
                 <div class="grid sm:grid-cols-2 gap-4">
@@ -904,7 +911,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                 <Show when=move || rule_id.get().is_some()>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 mt-5"
+                        class="af-btn px-3 py-2 mt-5 -ml-3"
                         data-tone="danger"
                         disabled=move || {
                             busy.get()

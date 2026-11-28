@@ -294,37 +294,37 @@ fn css_forbids_glass_and_legacy_atmosphere_rules() {
         (
             "no-backdrop-filter",
             "backdrop-filter",
-            "Use opaque semantic surfaces (--af-surface-card, --af-surface-overlay, --af-bg-chrome)",
+            "Use opaque semantic surfaces (--af-surface-overlay, --af-bg-chrome)",
         ),
         (
             "no-webkit-backdrop-filter",
             "-webkit-backdrop-filter",
-            "Use opaque semantic surfaces (--af-surface-card, --af-surface-overlay, --af-bg-chrome)",
+            "Use opaque semantic surfaces (--af-surface-overlay, --af-bg-chrome)",
         ),
         (
             "no-mask-composite-rim",
             "mask-composite",
-            "Use flat 1px semantic borders (--af-border-card, --af-border-overlay)",
+            "Use a hairline (--af-border-hairline) or an overlay border (--af-border-overlay)",
         ),
         (
             "no-webkit-mask-composite-rim",
             "-webkit-mask-composite",
-            "Use flat 1px semantic borders (--af-border-card, --af-border-overlay)",
+            "Use a hairline (--af-border-hairline) or an overlay border (--af-border-overlay)",
         ),
         (
             "no-chromatic-tokens",
             "--obs-chromatic-",
-            "Use flat semantic border/surface tokens (--af-border-card, --af-surface-card)",
+            "Use the semantic hairline and overlay tokens (--af-border-hairline, --af-surface-overlay)",
         ),
         (
             "no-specular-tokens",
             "--obs-specular-",
-            "Use flat semantic border tokens (--af-border-card, --af-border-control)",
+            "Use the semantic border tokens (--af-border-hairline, --af-border-control)",
         ),
         (
             "no-card-lift-token",
             "--obs-card-lift",
-            "Default .af-card is static; opt into .af-card-interactive for clickable tiles",
+            "Page content never lifts; a clickable choice is an .af-option",
         ),
         (
             "no-card-lift-attr",
@@ -394,12 +394,12 @@ fn css_forbids_glass_and_legacy_atmosphere_rules() {
         (
             "no-dead-obsidian-classes",
             ".glass-panel",
-            "Use Tier 3 .af-popover / .af-modal or Tier 2 .af-card",
+            "Use an overlay (.af-popover / .af-modal) or an .af-section on the canvas",
         ),
         (
             "no-dead-obsidian-classes",
             ".glass-hero",
-            "Use Tier 2 .af-card or Tier 1 .af-canvas-section",
+            "Use .af-section or .af-canvas-section",
         ),
         (
             "no-dead-obsidian-classes",
@@ -429,7 +429,7 @@ fn css_forbids_glass_and_legacy_atmosphere_rules() {
         (
             "no-legacy-glass-card",
             ".glass-card",
-            "Use Tier 2 .af-card (or .af-card-interactive / .af-surface-inset)",
+            "Use .af-section, .af-tile or .af-row",
         ),
         (
             "no-legacy-glass-button-primary",
@@ -449,12 +449,12 @@ fn css_forbids_glass_and_legacy_atmosphere_rules() {
         (
             "no-legacy-obs-tab-pill",
             ".obs-tab-pill",
-            "Use flat .af-tab-pill / .af-tab-pill-active",
+            "Use flat .af-tab / .af-tab-active",
         ),
         (
             "no-legacy-obs-telemetry-surface",
             ".obs-telemetry-surface",
-            "Use Tier 1 .af-canvas-section",
+            "Use .af-canvas-section",
         ),
     ];
 
@@ -472,7 +472,16 @@ fn css_forbids_glass_and_legacy_atmosphere_rules() {
     // Verify canonical flat component classes are declared inside `@layer components`
     // and never declared as unlayered base component rules outside `@layer components`.
     let required_layered_classes = [
-        ".af-card",
+        ".af-section",
+        ".af-tile",
+        ".af-row",
+        ".af-option",
+        ".af-code",
+        ".af-notice",
+        ".af-tab",
+        ".af-status",
+        ".af-tag",
+        ".af-menu",
         ".af-btn",
         ".af-input",
         ".af-canvas-section",
@@ -629,12 +638,9 @@ fn rust_templates_forbid_blur_and_dead_classes() {
     let dead_classes: &[(&str, &str)] = &[
         (
             "glass-panel",
-            "Use Tier 3 .af-popover / .af-modal or Tier 2 .af-card",
+            "Use an overlay (.af-popover / .af-modal) or an .af-section on the canvas",
         ),
-        (
-            "glass-hero",
-            "Use Tier 2 .af-card or Tier 1 .af-canvas-section",
-        ),
+        ("glass-hero", "Use .af-section or .af-canvas-section"),
         ("obs-sidebar-surface", "Use opaque .af-sidebar chrome"),
         ("obs-metric-strip", "Use .af-hairline-grid"),
         ("obs-vitals-grid", "Use .af-hairline-grid"),
@@ -677,12 +683,9 @@ fn rust_templates_forbid_legacy_glass_classes() {
     let legacy_replacements: &[(&str, &str)] = &[
         ("glass-button-primary", ".af-btn-primary"),
         ("glass-button", ".af-btn"),
-        (
-            "glass-card",
-            ".af-card (or .af-card-interactive / .af-surface-inset)",
-        ),
+        ("glass-card", ".af-section, .af-tile or .af-row"),
         ("glass-input", ".af-input"),
-        ("obs-tab-pill", ".af-tab-pill / .af-tab-pill-active"),
+        ("obs-tab-pill", ".af-tab / .af-tab-active"),
         ("obs-telemetry-surface", ".af-canvas-section"),
     ];
 
@@ -711,9 +714,9 @@ fn rust_templates_forbid_legacy_glass_classes() {
 }
 
 #[test]
-fn overlays_never_combine_with_card_classes() {
+fn overlays_never_combine_with_page_surface_classes() {
     let overlays = ["af-popover", "af-toast", "af-modal", "af-drawer"];
-    let card_classes = ["glass-card", "af-card"];
+    let page_surfaces = ["glass-card", "af-section", "af-tile", "af-row"];
     let mut violations = Vec::new();
 
     for (rel, path) in all_template_rs_files() {
@@ -721,18 +724,18 @@ fn overlays_never_combine_with_card_classes() {
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
         for (idx, line) in src.lines().enumerate() {
             let line_no = idx + 1;
-            let matched_card = card_classes
+            let matched_surface = page_surfaces
                 .iter()
                 .copied()
-                .find(|card| line_has_token_boundary(line, card));
-            let Some(card) = matched_card else {
+                .find(|surface| line_has_token_boundary(line, surface));
+            let Some(surface) = matched_surface else {
                 continue;
             };
 
             for &overlay in &overlays {
                 if line_has_token_boundary(line, overlay) {
                     violations.push(format!(
-                        "[overlay-card-separation] frontend-rs/{rel}:{line_no} combines Tier 3 `{overlay}` with Tier 2 `{card}` — use `{overlay}` alone for opaque floating surfaces (see {DESIGN_DOC_REF})"
+                        "[overlay-page-separation] frontend-rs/{rel}:{line_no} combines overlay `{overlay}` with page surface `{surface}` — use `{overlay}` alone for opaque floating surfaces (see {DESIGN_DOC_REF})"
                     ));
                 }
             }
@@ -741,7 +744,154 @@ fn overlays_never_combine_with_card_classes() {
 
     assert!(
         violations.is_empty(),
-        "Overlay/card separation contract violations ({}):\n{}",
+        "Overlay/page separation contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+/// Classes retired by the one-surface redesign: bordered cards, nested wells,
+/// pill tabs, badge capsules and boxed banners.
+const RETIRED_BOX_AND_PILL_CLASSES: &[(&str, &str)] = &[
+    (
+        "af-card",
+        ".af-section (content) or .af-option (a clickable choice)",
+    ),
+    ("af-card-interactive", ".af-option"),
+    (
+        "af-surface-inset",
+        ".af-row, .af-tile, .af-subsection or .af-code",
+    ),
+    ("af-tab-pill", ".af-tab inside .af-tabs or .af-segmented"),
+    ("af-tab-pill-active", ".af-tab-active"),
+    ("af-badge", ".af-status (a state) or .af-tag (a plain fact)"),
+    ("af-status-pill", ".af-connection"),
+    ("af-warning-banner", ".af-notice.af-notice-warn"),
+    ("af-danger-banner", ".af-notice.af-notice-danger"),
+    ("obs-touch-pills", ".obs-touch-strip"),
+];
+
+#[test]
+fn css_has_no_cards_wells_or_pills_and_only_three_radii() {
+    let css = strip_css_comments(&read_input_css());
+    let mut violations = Vec::new();
+
+    for (idx, line) in css.lines().enumerate() {
+        let line_no = idx + 1;
+        for &(retired, replacement) in RETIRED_BOX_AND_PILL_CLASSES {
+            if line_has_token_boundary(line, &format!(".{retired}")) {
+                violations.push(format!(
+                    "[no-box-or-pill-rule] frontend-rs/styles/input.css:{line_no} styles retired `.{retired}` — use {replacement} (see {DESIGN_DOC_REF})"
+                ));
+            }
+        }
+
+        // Corners are square, the 4px control radius, or a circle. Nothing else.
+        let Some((property, value)) = line.split_once(':') else {
+            continue;
+        };
+        let property = property.trim();
+        if property.starts_with("--obs-radius-") && property != "--obs-radius-control" {
+            violations.push(format!(
+                "[single-radius-token] frontend-rs/styles/input.css:{line_no} defines `{property}` — `--obs-radius-control` is the only radius token (see {DESIGN_DOC_REF})"
+            ));
+        }
+        let is_radius = property == "border-radius"
+            || (property.starts_with("border-") && property.ends_with("-radius"));
+        if !is_radius {
+            continue;
+        }
+        let value = value.trim().trim_end_matches(';').trim();
+        let value = value.trim_end_matches("!important").trim();
+        let allowed = value.split_whitespace().all(|part| {
+            matches!(
+                part,
+                "0" | "0px" | "50%" | "inherit" | "var(--obs-radius-control)"
+            )
+        });
+        if !allowed {
+            violations.push(format!(
+                "[three-radii] frontend-rs/styles/input.css:{line_no} sets `{property}: {value}` — corners are `0`, `var(--obs-radius-control)` or `50%` (see {DESIGN_DOC_REF})"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "One-surface CSS contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+/// Splits a source line into class-like tokens (`w-2.5`, `rounded-full`, `md:h-4`).
+fn class_tokens(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|ch: char| {
+        !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '[' | ']'))
+    })
+    .filter(|token| !token.is_empty())
+    .map(|token| token.rsplit(':').next().unwrap_or(token))
+}
+
+#[test]
+fn rust_templates_have_no_cards_wells_or_pills() {
+    let retired_radius_suffixes = ["xs", "md", "lg", "xl", "2xl", "3xl", "4xl"];
+    let mut violations = Vec::new();
+
+    for (rel, path) in all_template_rs_files() {
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        for (idx, line) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            for &(retired, replacement) in RETIRED_BOX_AND_PILL_CLASSES {
+                if line_has_token_boundary(line, retired) {
+                    violations.push(format!(
+                        "[no-box-or-pill-class] frontend-rs/{rel}:{line_no} uses retired `{retired}` — use {replacement} (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            }
+
+            let tokens: Vec<&str> = class_tokens(line).collect();
+            for token in &tokens {
+                let Some(rest) = token.strip_prefix("rounded") else {
+                    continue;
+                };
+                // `rounded-sm`, `rounded-none`, `rounded-full` and their side
+                // variants (`rounded-t-sm`) are the whole vocabulary.
+                let size = rest.rsplit('-').next().unwrap_or("");
+                let retired = rest.is_empty()
+                    || retired_radius_suffixes.contains(&size)
+                    || size.starts_with('[');
+                if retired {
+                    violations.push(format!(
+                        "[three-radii] frontend-rs/{rel}:{line_no} uses `{token}` — corners are square, `rounded-sm` (the 4px control radius) or a circle (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            }
+
+            // A full radius is a circle only: a dot or an avatar with equal sides.
+            if tokens.contains(&"rounded-full") {
+                let side = |prefix: &str| -> Vec<&str> {
+                    tokens
+                        .iter()
+                        .filter_map(|token| token.strip_prefix(prefix))
+                        .collect()
+                };
+                let widths = side("w-");
+                let heights = side("h-");
+                let is_circle = !widths.is_empty() && widths.iter().any(|w| heights.contains(w));
+                if !is_circle {
+                    violations.push(format!(
+                        "[no-capsule] frontend-rs/{rel}:{line_no} uses `rounded-full` on something that is not a circle — capsules are retired; give dots and avatars equal `w-*`/`h-*` on the same line (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "One-surface template contract violations ({}):\n{}",
         violations.len(),
         violations.join("\n")
     );

@@ -74,14 +74,14 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
         });
     });
     view! {
-        <div class="flex flex-wrap gap-3 my-4">
+        <div class="af-actions my-3">
             {["start", "stop", "restart"]
                 .into_iter()
                 .map(move |command| {
                     view! {
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || {
                                 busy.get()
                                     || !context.can_write_area(crate::state::PeerArea::Network)
@@ -476,7 +476,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             .collect::<Vec<_>>()
     });
     view! {
-        <ObsCard title="WireGuard (wg0) VPN">
+        <Section title="WireGuard (wg0) VPN">
             <div class="grid sm:grid-cols-2 gap-4 text-sm">
                 <p>
                     {move || {
@@ -562,7 +562,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     editing.set(true);
                 })
             />
-        </ObsCard>
+        </Section>
         <Modal open=create title="Create WireGuard peer">
             <div class="grid sm:grid-cols-2 gap-4">
                 <DraftInput draft=form field="name" label="Peer name" />
@@ -713,13 +713,13 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     "Save this configuration securely. Closing the dialog clears its private key from this view.",
                 )}
             </p>
-            <div class="bg-white inline-block p-3 rounded-xl">
+            <div class="bg-white inline-block p-3 rounded-sm">
                 <QrCodeSvg
                     payload=Signal::derive(move || exported.get())
                     label="WireGuard client configuration QR code"
                 />
             </div>
-            <pre class="text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto my-4">
+            <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto my-4">
                 {move || exported.get()}
             </pre>
             <button

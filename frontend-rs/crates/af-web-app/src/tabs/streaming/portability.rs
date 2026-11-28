@@ -474,20 +474,22 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
     });
     view! {
         <div class="space-y-4 pt-3">
-            <button
-                class="af-btn px-4 py-2"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Settings, true)
-                        .unwrap_or_default()
-                }
-                on:click=move |_| export.run(())
-            >
-                {move || tt(context, "Export native JSON archive")}
-            </button>
+            <div class="af-actions">
+                <button
+                    class="af-btn px-3 py-2"
+                    disabled=move || {
+                        busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Settings, true)
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| export.run(())
+                >
+                    {move || tt(context, "Export native JSON archive")}
+                </button>
+            </div>
             <p class="text-xs text-slate-400">
                 {move || tt(
                     context,
@@ -499,7 +501,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     view! {
                         <p
                             role="alert"
-                            class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200"
+                            class="af-notice af-notice-warn text-xs"
                         >
                             {move || tt_with(
                                 context,
@@ -570,22 +572,25 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     }
                 ></textarea>
             </label>
-            <button
-                class="af-btn px-4 py-2"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Settings, true)
-                        .unwrap_or_default()
-                }
-                on:click=move |_| get_preview.run(())
-            >
-                {move || tt(context, "Preview restore diff")}
-            </button>
+            <div class="af-actions">
+                <button
+                    class="af-btn px-3 py-2"
+                    data-tone="accent"
+                    disabled=move || {
+                        busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Settings, true)
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| get_preview.run(())
+                >
+                    {move || tt(context, "Preview restore diff")}
+                </button>
+            </div>
             <Show when=move || preview.with(|p| !contracts::decode::<ArchivePreview>(p).approval_token.is_empty())>
-                <div class="space-y-3 rounded-xl border border-amber-500/30 p-3">
+                <div class="af-subsection space-y-3">
                     {move || {
                         let warning = preview.with(|p| {
                             let summary = contracts::decode::<ArchivePreview>(p);
@@ -595,14 +600,14 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                             view! {
                                 <p
                                     role="alert"
-                                    class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200"
+                                    class="af-notice af-notice-warn text-xs"
                                 >
                                     {text}
                                 </p>
                             }
                         })
                     }}
-                    <pre class="text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
+                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
                         {move || {
                             preview
                                 .with(|p| {
@@ -653,7 +658,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                         view! {
                             <pre
                                 role="status"
-                                class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
+                                class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
                             >
                                 {move || tt(context, &result)}
                             </pre>

@@ -590,15 +590,18 @@ pub(super) fn HistoryEventImport(
                     }
                 ></textarea>
             </label>
-            <button
-                class="af-btn px-4 py-2"
-                disabled=move || busy.get()
-                on:click=move |_| validate.run(())
-            >
-                {move || tt(context, "Validate and preview normalized batch")}
-            </button>
+            <div class="af-actions">
+                <button
+                    class="af-btn px-3 py-2"
+                    data-tone="accent"
+                    disabled=move || busy.get()
+                    on:click=move |_| validate.run(())
+                >
+                    {move || tt(context, "Validate and preview normalized batch")}
+                </button>
+            </div>
             <Show when=move || prepared.with(Option::is_some)>
-                <div class="space-y-3 rounded-xl border border-amber-500/30 p-3">
+                <div class="af-subsection space-y-3">
                     <p class="text-sm text-amber-300">
                         {move || {
                             prepared
@@ -613,7 +616,7 @@ pub(super) fn HistoryEventImport(
                             "Duplicate and overlap dispositions are computed transactionally on import. This validation preview does not claim a server-side diff.",
                         )}
                     </p>
-                    <pre class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
                         {move || serde_json::to_string_pretty(&prepared.get()).unwrap_or_default()}
                     </pre>
                     <button
@@ -639,7 +642,7 @@ pub(super) fn HistoryEventImport(
                         view! {
                             <pre
                                 role="status"
-                                class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
+                                class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
                             >
                                 {move || tt(context, &result)}
                             </pre>
@@ -650,24 +653,26 @@ pub(super) fn HistoryEventImport(
                 <summary class="cursor-pointer text-sm">
                     {move || tt(context, "Current import capabilities and checkpoints")}
                 </summary>
-                <pre class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
                     {move || serde_json::to_string_pretty(&status.get()).unwrap_or_default()}
                 </pre>
             </details>
-            <button
-                class="af-btn px-4 py-2"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Services, true)
-                        .unwrap_or_default()
-                }
-                on:click=move |_| sync.run(())
-            >
-                {move || tt(context, "Sync Jellyfin item summaries & metadata")}
-            </button>
+            <div class="af-actions">
+                <button
+                    class="af-btn px-3 py-2"
+                    disabled=move || {
+                        busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Services, true)
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| sync.run(())
+                >
+                    {move || tt(context, "Sync Jellyfin item summaries & metadata")}
+                </button>
+            </div>
             <ConfirmDialog
                 open=confirm
                 title="Import this reviewed event batch?"

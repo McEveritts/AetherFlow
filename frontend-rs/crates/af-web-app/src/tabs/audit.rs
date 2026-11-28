@@ -3,7 +3,7 @@ use crate::state::{
     app, owned_resource_reads, run_resource_read, use_api_when, PeerArea, ResourceReads,
 };
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{DataGrid, Drawer, EmptyState, ObsCard, SearchInput};
+use crate::tabs::l10n::{DataGrid, Drawer, EmptyState, SearchInput, Section};
 use crate::tabs::services::ServiceLogsModal;
 use af_web_core::api::ApiClient;
 use af_web_core::worker::{execute_worker_request, WorkerRequest, WorkerResponse};
@@ -328,36 +328,36 @@ fn AuditAdminContent() -> impl IntoView {
                     aria-label=move || tt(context, "Audit summary")
                     class="af-hairline-grid grid sm:grid-cols-2 xl:grid-cols-4 min-w-0"
                 >
-                    <div class="p-4 min-w-0">
-                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    <div class="af-tile">
+                        <h3 class="af-caps">
                             {move || tt(context, "Total Events")}
                         </h3>
                         <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().total}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Recorded audit entries")}</p>
                     </div>
-                    <div class="p-4 min-w-0">
-                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    <div class="af-tile">
+                        <h3 class="af-caps">
                             {move || tt(context, "Operator Approvals")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums text-emerald-400 mt-1">{move || kpis.get().operator_approvals}</p>
+                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().operator_approvals}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Manual operator authorizations")}</p>
                     </div>
-                    <div class="p-4 min-w-0">
-                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    <div class="af-tile">
+                        <h3 class="af-caps">
                             {move || tt(context, "AI Proposed")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums text-indigo-300 mt-1">{move || kpis.get().ai_proposed}</p>
+                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().ai_proposed}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "FlowAI action proposals")}</p>
                     </div>
-                    <div class="p-4 min-w-0">
-                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    <div class="af-tile">
+                        <h3 class="af-caps">
                             {move || tt(context, "System & Auth")}
                         </h3>
-                        <p class="text-2xl font-bold tabular-nums text-purple-300 mt-1">{move || kpis.get().system_and_auth}</p>
+                        <p class="text-2xl font-bold tabular-nums mt-1">{move || kpis.get().system_and_auth}</p>
                         <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Service, user, and system changes")}</p>
                     </div>
                 </section>
-                <ObsCard>
+                <Section>
                     <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-4 mb-5">
                         <label class="text-sm space-y-2">
                             <span>{move || tt(context, "Actor")}</span>
@@ -452,7 +452,7 @@ fn AuditAdminContent() -> impl IntoView {
                     <Show when=move || !can_read_settings.get()>
                         <p
                             role="status"
-                            class="af-warning-banner text-sm mb-4"
+                            class="af-notice af-notice-warn text-sm mb-4"
                         >
                             {move || {
                                 context
@@ -461,10 +461,10 @@ fn AuditAdminContent() -> impl IntoView {
                             }}
                         </p>
                     </Show>
-                    <div class="flex flex-wrap items-center gap-3 my-5">
+                    <div class="af-actions my-4">
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || !can_read_settings.get()
                             title=move || {
                                 context
@@ -482,7 +482,7 @@ fn AuditAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || export_busy.get()
                             on:click=move |_| export("csv")
                         >
@@ -490,7 +490,7 @@ fn AuditAdminContent() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || export_busy.get()
                             on:click=move |_| export("json")
                         >
@@ -556,10 +556,10 @@ fn AuditAdminContent() -> impl IntoView {
                                 )
                             }}
                         </span>
-                        <div class="flex gap-3">
+                        <div class="flex gap-1">
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn px-3 py-2"
                                 disabled=move || page.get() == 0 || audit.loading.get()
                                 on:click=move |_| page.update(|p| *p = p.saturating_sub(1))
                             >
@@ -567,7 +567,7 @@ fn AuditAdminContent() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2"
+                                class="af-btn px-3 py-2"
                                 disabled=move || {
                                     audit.loading.get()
                                         || ((page.get() + 1) * 200)
@@ -581,14 +581,14 @@ fn AuditAdminContent() -> impl IntoView {
                             </button>
                         </div>
                     </div>
-                </ObsCard>
+                </Section>
             </Show>
             <Drawer open=drawer title="Audit event details">
                 <div class="space-y-4">
                     <Show when=move || selected.with(|v| text(v, "target_type") == "service" && !text(v, "target_id").is_empty())>
                         <button
                             type="button"
-                            class="af-btn-primary px-4 py-2 min-h-11"
+                            class="af-btn-primary px-4 py-2"
                             disabled=move || !context.can_read_area(PeerArea::Services)
                             title=move || {
                                 context
@@ -627,7 +627,7 @@ fn AuditAdminContent() -> impl IntoView {
                         </p>
                     </Show>
                     <Show when=move || detail_loading.get()>
-                        <p role="status" class="text-xs text-indigo-300">
+                        <p role="status" class="text-xs text-slate-400">
                             {move || tt(context, "Loading action details…")}
                         </p>
                     </Show>
@@ -637,19 +637,19 @@ fn AuditAdminContent() -> impl IntoView {
                         </p>
                     </Show>
                     <Show when=move || detail_action.with(Option::is_some)>
-                        <div class="space-y-2 border-t border-[var(--af-border-hairline)] pt-3">
-                            <h3 class="text-sm font-semibold">
+                        <div class="space-y-2">
+                            <h3 class="af-caps">
                                 {move || tt(context, "Linked approval action")}
                             </h3>
-                            <pre class="af-surface-inset p-3 text-xs whitespace-pre-wrap break-all max-h-60 overflow-auto">
+                            <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-60 overflow-auto">
                                 {move || serde_json::to_string_pretty(&detail_action.get().unwrap_or(Value::Null)).unwrap_or_default()}
                             </pre>
                         </div>
                     </Show>
-                    <p class="text-sm text-slate-400">
+                    <p class="af-caps">
                         {move || tt(context, "Original immutable event payload")}
                     </p>
-                    <pre class="af-surface-inset p-3 text-xs whitespace-pre-wrap break-all max-h-[55vh] overflow-auto">
+                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-[55vh] overflow-auto">
                         {move || serde_json::to_string_pretty(&selected.get()).unwrap_or_default()}
                     </pre>
                 </div>

@@ -101,7 +101,7 @@ pub fn StreamingTab() -> impl IntoView {
     });
     view! {
         <section class="space-y-5 py-5 min-w-0 max-w-full">
-            <div class="flex flex-wrap justify-between gap-3">
+            <div class="flex flex-wrap items-start justify-between gap-3">
                 <div>
                     <h2 class="text-xl font-semibold">
                         {move || tt(context, "Tabs.streamingHeading")}
@@ -111,7 +111,7 @@ pub fn StreamingTab() -> impl IntoView {
                     </p>
                 </div>
                 <button
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     disabled=move || dashboard.loading.get() || !can_read_services.get()
                     title=move || {
                         context
@@ -131,7 +131,7 @@ pub fn StreamingTab() -> impl IntoView {
             <Show when=move || !can_read_services.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -176,9 +176,9 @@ pub fn StreamingTab() -> impl IntoView {
             />
             <TabPanel id_prefix="streaming" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "live">
-                    <div class="space-y-5">
+                    <div class="space-y-8">
                     <DemoTelemetryBanner dashboard servers on_changed=changed />
-                    <div class="grid sm:grid-cols-3 gap-3" role="group" aria-label=move || tt(context, "Telemetry filters")>
+                    <div class="grid sm:grid-cols-3 gap-x-6 gap-y-3" role="group" aria-label=move || tt(context, "Telemetry filters")>
                         <label class="text-xs text-slate-400 space-y-1">
                             <span class="block">{move || tt(context, "Estimate window ")}</span>
                             <select
@@ -226,7 +226,7 @@ pub fn StreamingTab() -> impl IntoView {
                     </div>
                 </Show>
                 <Show when=move || active.get() == "history">
-                    <div class="space-y-5">
+                    <div class="space-y-8">
                     <CanonicalHistory on_inspect=inspect />
                     <ImportedEstimates dashboard window />
                     </div>

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::state::{app, use_api_when, PeerArea};
 use crate::tabs::contracts;
-use crate::tabs::l10n::{tt, tt_with, Modal, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, Modal, Section};
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::api::ApiClient;
 use af_web_core::draft::FormDraft;
@@ -52,9 +52,9 @@ pub(super) fn HistoryAdministration(
     let decoded_links =
         Signal::derive(move || contracts::decode::<UserBindings>(&links.data.get()));
     view! {
-        <ObsCard title="History administration">
-            <div class="space-y-5">
-                <p class="text-sm text-slate-400">
+        <Section title="History administration">
+            <div>
+                <p class="text-sm text-slate-400 mb-4">
                     {move || tt(
                         context,
                         "Administrative imports preserve provenance and stable server/user identities. Review every mutation before applying it.",
@@ -66,18 +66,18 @@ pub(super) fn HistoryAdministration(
                         .get()
                         .map(|e| {
                             view! {
-                                <p role="alert" class="text-rose-300">
+                                <p role="alert" class="text-rose-300 mb-4">
                                     {move || tt(context, &e.message)}
                                 </p>
                             }
                         })
                 }}
-                <details>
-                    <summary class="cursor-pointer py-2 font-semibold">
+                <details class="af-row">
+                    <summary class="cursor-pointer py-1 font-semibold">
                         {move || tt(context, "Jellystat / Tautulli / JSON event import")}
                     </summary>
                     <Show when=move || !can_read_services.get()>
-                        <p role="status" class="text-xs text-amber-300 mt-2">
+                        <p role="status" class="af-notice af-notice-warn text-xs mt-2">
                             {move || {
                                 context
                                     .area_block_reason(PeerArea::Services, false)
@@ -93,12 +93,12 @@ pub(super) fn HistoryAdministration(
                         />
                     </GrantInvalidationBoundary>
                 </details>
-                <details>
-                    <summary class="cursor-pointer py-2 font-semibold">
+                <details class="af-row">
+                    <summary class="cursor-pointer py-1 font-semibold">
                         {move || tt(context, "Tracking policy and exclusions")}
                     </summary>
                     <Show when=move || !can_read_settings.get()>
-                        <p role="status" class="text-xs text-amber-300 mt-2">
+                        <p role="status" class="af-notice af-notice-warn text-xs mt-2">
                             {move || {
                                 context
                                     .area_block_reason(PeerArea::Settings, false)
@@ -128,12 +128,12 @@ pub(super) fn HistoryAdministration(
                         )}
                     </p>
                 </details>
-                <details>
-                    <summary class="cursor-pointer py-2 font-semibold">
+                <details class="af-row">
+                    <summary class="cursor-pointer py-1 font-semibold">
                         {move || tt(context, "Explicit provider user bindings")}
                     </summary>
                     <Show when=move || !can_read_users.get()>
-                        <p role="status" class="text-xs text-amber-300 mt-2">
+                        <p role="status" class="af-notice af-notice-warn text-xs mt-2">
                             {move || {
                                 context
                                     .area_block_reason(PeerArea::Users, false)
@@ -163,16 +163,16 @@ pub(super) fn HistoryAdministration(
                         <StructuredUserBindingsEditor links=decoded_links servers on_changed=changed />
                     </GrantInvalidationBoundary>
                 </details>
-                <details>
-                    <summary class="cursor-pointer py-2 font-semibold">
+                <details class="af-row">
+                    <summary class="cursor-pointer py-1 font-semibold">
                         {move || tt(context, "Legacy history reconciliation")}
                     </summary>
                     <GrantInvalidationBoundary areas=&[PeerArea::Services]>
                         <HistoryReconciliation on_changed=changed />
                     </GrantInvalidationBoundary>
                 </details>
-                <details>
-                    <summary class="cursor-pointer py-2 font-semibold">
+                <details class="af-row">
+                    <summary class="cursor-pointer py-1 font-semibold">
                         {move || tt(context, "Portable archive export / restore")}
                     </summary>
                     <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
@@ -180,7 +180,7 @@ pub(super) fn HistoryAdministration(
                     </GrantInvalidationBoundary>
                 </details>
             </div>
-        </ObsCard>
+        </Section>
     }
 }
 
@@ -424,21 +424,24 @@ fn StructuredPolicyEditor(
                     <p role="alert" class="text-xs text-rose-300">{msg}</p>
                 })
             }}
-            <button
-                type="button"
-                class="af-btn px-4 py-2"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Settings, true)
-                        .unwrap_or_default()
-                }
-                on:click=review
-            >
-                {move || tt(context, "Save Tracking Policy")}
-            </button>
+            <div class="af-actions">
+                <button
+                    type="button"
+                    class="af-btn px-3 py-2"
+                    data-tone="accent"
+                    disabled=move || {
+                        busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Settings, true)
+                            .unwrap_or_default()
+                    }
+                    on:click=review
+                >
+                    {move || tt(context, "Save Tracking Policy")}
+                </button>
+            </div>
             <Modal
                 open=confirm
                 title=Signal::derive(move || {
@@ -455,7 +458,7 @@ fn StructuredPolicyEditor(
             >
                 <div class="space-y-3">
                     <p class="text-sm">{"PUT /api/v1/admin/streaming/policies"}</p>
-                    <pre class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
                         {move || serde_json::to_string_pretty(&prepared.get()).unwrap_or_default()}
                     </pre>
                     <button
@@ -686,25 +689,28 @@ fn StructuredUserBindingsEditor(
                     <p role="alert" class="text-xs text-rose-300">{msg}</p>
                 })
             }}
-            <button
-                type="button"
-                class="af-btn px-4 py-2"
-                disabled=move || {
-                    busy.get() || !context.can_write_area(crate::state::PeerArea::Users)
-                }
-                title=move || {
-                    context
-                        .area_block_reason(crate::state::PeerArea::Users, true)
-                        .unwrap_or_default()
-                }
-                on:click=review_upsert
-            >
-                {move || tt(context, "Save Link")}
-            </button>
+            <div class="af-actions">
+                <button
+                    type="button"
+                    class="af-btn px-3 py-2"
+                    data-tone="accent"
+                    disabled=move || {
+                        busy.get() || !context.can_write_area(crate::state::PeerArea::Users)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(crate::state::PeerArea::Users, true)
+                            .unwrap_or_default()
+                    }
+                    on:click=review_upsert
+                >
+                    {move || tt(context, "Save Link")}
+                </button>
+            </div>
             <div class="overflow-x-auto">
                 <table class="w-full text-left text-xs border-collapse">
                     <thead>
-                        <tr class="border-b border-[var(--af-border-hairline)] text-slate-400">
+                        <tr class="af-caps border-b border-[var(--af-border-hairline)]">
                             <th class="py-2 pr-3">{move || tt(context, "AF User ID")}</th>
                             <th class="py-2 pr-3">{move || tt(context, "Provider")}</th>
                             <th class="py-2 pr-3">{move || tt(context, "Server ID")}</th>
@@ -745,7 +751,7 @@ fn StructuredUserBindingsEditor(
                                             &[("user", &user_display)],
                                         );
                                         view! {
-                                            <tr class="border-b border-[var(--af-border-hairline)]">
+                                            <tr class="border-b border-[var(--af-rule-soft)]">
                                                 <td class="py-2 pr-3 font-mono">{user_display}</td>
                                                 <td class="py-2 pr-3">{lnk.provider}</td>
                                                 <td class="py-2 pr-3 font-mono">{lnk.server_id}</td>
@@ -753,7 +759,7 @@ fn StructuredUserBindingsEditor(
                                                 <td class="py-2 text-right">
                                                     <button
                                                         type="button"
-                                                        class="af-btn px-2.5 py-1 text-xs"
+                                                        class="af-btn px-2 py-1 text-xs"
                                                         data-tone="danger"
                                                         aria-label=remove_label
                                                         disabled=move || {
@@ -811,7 +817,7 @@ fn StructuredUserBindingsEditor(
                                 .unwrap_or_default()
                         }}
                     </p>
-                    <pre class="text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
                         {move || {
                             pending_request
                                 .get()

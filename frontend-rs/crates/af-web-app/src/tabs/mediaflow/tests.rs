@@ -66,9 +66,11 @@ fn mediaflow_defaults_identity_binding_and_terminal_events_align() {
 
     assert_eq!(queue_status_tone("COMPLETED"), "success");
     assert_eq!(queue_status_tone("NEEDS_RESCAN"), "warning");
-    assert_eq!(queue_status_tone("CANCELLED"), "warning");
+    assert_eq!(queue_status_tone("PENDING_APPROVAL"), "warning");
+    assert_eq!(queue_status_tone("CANCELLED"), "muted");
+    assert_eq!(queue_status_tone("APPROVED"), "muted");
     assert_eq!(queue_status_tone("FAILED"), "danger");
-    assert_eq!(queue_status_tone("PROCESSING"), "indigo");
+    assert_eq!(queue_status_tone("PROCESSING"), "success");
 
     let row = json!({
         "id": 42,

@@ -347,7 +347,7 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                 <Show when=move || !actions.results.with(Vec::is_empty)>
                     <details class="text-xs max-h-52 overflow-auto">
                         <summary>{move || tt(context, "Per-item results")}</summary>
-                        <pre class="whitespace-pre-wrap break-words">
+                        <pre class="af-code p-2 mt-2 whitespace-pre-wrap break-words">
                             {move || {
                                 serde_json::to_string_pretty(&actions.results.get())
                                     .unwrap_or_default()

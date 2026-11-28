@@ -317,7 +317,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
         }
     });
     view! {
-        <ObsCard title=Signal::derive(move || tt(context, "McBrowser.storagePolicyTitle"))>
+        <Section title=Signal::derive(move || tt(context, "McBrowser.storagePolicyTitle"))>
             <p class="text-sm text-slate-400 mb-4">
                 {move || tt(
                     context,
@@ -341,7 +341,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                             <p
                                 role="status"
                                 data-testid="mcbrowser-policy-access-note"
-                                class="text-xs text-amber-300 mb-3"
+                                class="af-notice af-notice-warn text-xs mb-3"
                             >
                                 {reason}
                             </p>
@@ -362,7 +362,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                 </label>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2 self-end"
+                    class="af-btn px-3 py-2 self-end"
                     disabled=move || form.busy.get() || !can_read_policy.get()
                     title=move || {
                         context
@@ -461,7 +461,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                             })
                             .collect_view()}
                     </div>
-                    <div class="space-y-3">
+                    <div>
                         <For
                             each=move || {
                                 (0..draft_value(form.draft)["rules"].as_array().map_or(0, Vec::len))
@@ -470,7 +470,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                             key=|index| *index
                             children=move |index| {
                                 view! {
-                                    <div class="af-surface-inset p-3 space-y-2">
+                                    <div class="af-row space-y-2">
                                         <label class="block text-xs space-y-1">
                                             <span>
                                                 {move || tt_with(
@@ -498,7 +498,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                 }
                                             />
                                         </label>
-                                        <div class="flex flex-wrap gap-3">
+                                        <div class="flex flex-wrap items-center gap-3">
                                             <label class="flex gap-2 text-xs">
                                                 <input
                                                     type="checkbox"
@@ -539,76 +539,81 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                 />
                                                 {move || tt(context, "Regular expression")}
                                             </label>
-                                            <button
-                                                type="button"
-                                                class="af-btn px-2"
-                                                disabled=move || {
-                                                    index == 0 || form.busy.get() || !can_write_policy.get()
-                                                }
-                                                on:click=move |_| {
-                                                    if !can_edit_now() {
-                                                        return;
+                                            <ActionMenu label=Signal::derive(move || {
+                                                let name = format!("{} {}", tt(context, "Rule"), index + 1);
+                                                tt_with(context, "More actions for {name}", &[("name", &name)])
+                                            })>
+                                                <button
+                                                    type="button"
+                                                    class="af-btn"
+                                                    disabled=move || {
+                                                        index == 0 || form.busy.get() || !can_write_policy.get()
                                                     }
-                                                    let mut rules = draft_value(form.draft)["rules"]
-                                                        .as_array()
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    if index > 0 && index < rules.len() {
-                                                        rules.swap(index, index - 1);
-                                                        draft_edit(form.draft, "rules", json!(rules));
+                                                    on:click=move |_| {
+                                                        if !can_edit_now() {
+                                                            return;
+                                                        }
+                                                        let mut rules = draft_value(form.draft)["rules"]
+                                                            .as_array()
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        if index > 0 && index < rules.len() {
+                                                            rules.swap(index, index - 1);
+                                                            draft_edit(form.draft, "rules", json!(rules));
+                                                        }
                                                     }
-                                                }
-                                            >
-                                                {move || tt(context, "Move up")}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="af-btn px-2"
-                                                disabled=move || {
-                                                    form.busy.get()
-                                                        || !can_write_policy.get()
-                                                        || index + 1
-                                                            >= draft_value(form.draft)["rules"]
-                                                                .as_array()
-                                                                .map_or(0, Vec::len)
-                                                }
-                                                on:click=move |_| {
-                                                    if !can_edit_now() {
-                                                        return;
+                                                >
+                                                    {move || tt(context, "Move up")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="af-btn"
+                                                    disabled=move || {
+                                                        form.busy.get()
+                                                            || !can_write_policy.get()
+                                                            || index + 1
+                                                                >= draft_value(form.draft)["rules"]
+                                                                    .as_array()
+                                                                    .map_or(0, Vec::len)
                                                     }
-                                                    let mut rules = draft_value(form.draft)["rules"]
-                                                        .as_array()
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    if index + 1 < rules.len() {
-                                                        rules.swap(index, index + 1);
-                                                        draft_edit(form.draft, "rules", json!(rules));
+                                                    on:click=move |_| {
+                                                        if !can_edit_now() {
+                                                            return;
+                                                        }
+                                                        let mut rules = draft_value(form.draft)["rules"]
+                                                            .as_array()
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        if index + 1 < rules.len() {
+                                                            rules.swap(index, index + 1);
+                                                            draft_edit(form.draft, "rules", json!(rules));
+                                                        }
                                                     }
-                                                }
-                                            >
-                                                {move || tt(context, "Move down")}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="af-btn px-2"
-                                                data-tone="danger"
-                                                disabled=move || form.busy.get() || !can_write_policy.get()
-                                                on:click=move |_| {
-                                                    if !can_edit_now() {
-                                                        return;
+                                                >
+                                                    {move || tt(context, "Move down")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="af-btn"
+                                                    data-tone="danger"
+                                                    disabled=move || form.busy.get() || !can_write_policy.get()
+                                                    on:click=move |_| {
+                                                        if !can_edit_now() {
+                                                            return;
+                                                        }
+                                                        let mut rules = draft_value(form.draft)["rules"]
+                                                            .as_array()
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        if index < rules.len() {
+                                                            rules.remove(index);
+                                                            draft_edit(form.draft, "rules", json!(rules));
+                                                        }
                                                     }
-                                                    let mut rules = draft_value(form.draft)["rules"]
-                                                        .as_array()
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    if index < rules.len() {
-                                                        rules.remove(index);
-                                                        draft_edit(form.draft, "rules", json!(rules));
-                                                    }
-                                                }
-                                            >
-                                                {move || tt(context, "Remove")}
-                                            </button>
+                                                >
+                                                    {move || tt(context, "Remove")}
+                                                </button>
+                                            </ActionMenu>
                                         </div>
                                         <Show when=move || {
                                             draft_value(form.draft)["rules"][index]["regex"] == true
@@ -640,10 +645,10 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                             }
                         />
                     </div>
-                    <div class="flex flex-wrap gap-2">
+                    <div class="flex flex-wrap items-center gap-1">
                         <button
                             type="button"
-                            class="af-btn px-3 py-2"
+                            class="af-btn px-3 py-2 -ml-3"
                             disabled=move || {
                                 form.busy.get()
                                     || !can_write_policy.get()
@@ -688,7 +693,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2"
+                            class="af-btn px-3 py-2"
                             disabled=move || form.busy.get() || !form.dirty() || !can_write_policy.get()
                             on:click=move |_| reset.set(true)
                         >
@@ -720,7 +725,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                     reset.set(false);
                 })
             />
-        </ObsCard>
+        </Section>
     }
 }
 

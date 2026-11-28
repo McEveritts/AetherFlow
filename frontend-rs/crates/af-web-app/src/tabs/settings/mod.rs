@@ -2,7 +2,7 @@ use crate::state::{
     app, json_rows, run_resource_read, use_api_when, ApiResource, PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, ObsCard, TabPanel, TabsBar};
+use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, Section, TabPanel, TabsBar};
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{
     api::{storage_get, storage_set, ApiClient},
@@ -314,7 +314,7 @@ pub fn SettingsTab() -> impl IntoView {
             <Show when=move || !can_read_settings.get()>
                 <p
                     role="status"
-                    class="af-warning-banner text-sm"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -327,7 +327,7 @@ pub fn SettingsTab() -> impl IntoView {
             <TabPanel id_prefix="settings" id=Signal::derive(move || active.get())>
                 <div class="space-y-6">
                     <Show when=move || active.get() == "general">
-                        <ObsCard title=Signal::derive(move || tt(
+                        <Section title=Signal::derive(move || tt(
                             context,
                             "Settings.navigationLocalization",
                         ))>
@@ -410,18 +410,18 @@ pub fn SettingsTab() -> impl IntoView {
                             </div>
                             <nav
                                 aria-label=move || tt(context, "Related settings")
-                                class="mt-5 border-t border-[var(--af-border-hairline)] pt-4 flex flex-wrap items-center gap-3"
+                                class="af-actions mt-5"
                             >
                                 <button
                                     type="button"
-                                    class="af-btn px-4 py-2"
+                                    class="af-btn px-3 py-2"
                                     on:click=move |_| context.select_tab(TabId::Notifications)
                                 >
                                     {move || tt(context, "Navigation.notifications")}
                                 </button>
                                 <button
                                     type="button"
-                                    class="af-btn px-4 py-2"
+                                    class="af-btn px-3 py-2"
                                     on:click=move |_| {
                                         if context.is_admin() {
                                             context.navigate_to_subtab(TabId::McBrowser, "policy");
@@ -457,20 +457,20 @@ pub fn SettingsTab() -> impl IntoView {
                                     })
                                 />
                             </Show>
-                        </ObsCard>
-                        <ObsCard>
-                            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-                                <h2 class="text-lg font-semibold">
+                        </Section>
+                        <Section>
+                            <div class="af-section-head">
+                                <h2>
                                     {move || tt(context, "Settings.interfacePreferences")}
                                 </h2>
-                                <div class="flex flex-wrap items-center gap-2">
+                                <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
                                     <span
                                         data-testid="settings-display-status"
                                         class=move || {
                                             if context.is_high_refresh_active() {
-                                                "af-badge af-badge-indigo font-mono"
+                                                "af-tag af-tag-accent font-mono"
                                             } else {
-                                                "af-badge font-mono"
+                                                "af-tag font-mono"
                                             }
                                         }
                                     >
@@ -495,9 +495,9 @@ pub fn SettingsTab() -> impl IntoView {
                                         data-testid="settings-input-status"
                                         class=move || {
                                             if context.is_touch_mode_active() {
-                                                "af-badge af-badge-indigo font-mono"
+                                                "af-tag af-tag-accent font-mono"
                                             } else {
-                                                "af-badge font-mono"
+                                                "af-tag font-mono"
                                             }
                                         }
                                     >
@@ -512,11 +512,11 @@ pub fn SettingsTab() -> impl IntoView {
                                 </div>
                             </div>
 
-                            <div class="space-y-4 pb-4 border-b border-[var(--af-border-hairline)]">
-                                <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                            <div class="space-y-4 pb-5">
+                                <h3 class="af-caps">
                                     {move || tt(context, "Settings.displayEngineTitle")}
                                 </h3>
-                                <div class="grid md:grid-cols-2 gap-4">
+                                <div class="grid md:grid-cols-2 gap-x-5 gap-y-4">
                                     <div class="space-y-1.5">
                                         <label
                                             for="settings-high-refresh-mode"
@@ -607,14 +607,14 @@ pub fn SettingsTab() -> impl IntoView {
                                     <p
                                         role="status"
                                         data-testid="settings-reduced-motion-hint"
-                                        class="af-warning-banner text-xs"
+                                        class="af-notice af-notice-warn text-xs"
                                     >
                                         {move || tt(context, "Settings.reducedMotionActiveHint")}
                                     </p>
                                 </Show>
                             </div>
 
-                            <div class="pt-3">
+                            <div>
                                 <DraftCheck
                                     draft=preferences
                                     field="sidebarPinned"
@@ -672,7 +672,7 @@ pub fn SettingsTab() -> impl IntoView {
                                 </label>
                             </div>
                             <DraftButtons draft=preferences busy=pref_busy on_save=save_preferences />
-                        </ObsCard>
+                        </Section>
                     </Show>
                     <Show when=move || active.get() == "providers" && context.is_admin()>
                         <ProviderSettings draft busy on_save=save />

@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { clickAction } from './support/menus';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const PEERS_API = '/api/v1/admin/peers';
@@ -581,14 +582,14 @@ test('enforces read-only, multi-area, local-only security, OIDC read-only, and u
     has: page.getByRole('heading', { name: 'Beta Sonarr', exact: true }),
   });
   await expect(card).toBeVisible();
-  const restartBtn = card.getByRole('button', { name: /^Restart$/i });
+  const restartBtn = card.getByRole('button', { name: /^Restart$/i, includeHidden: true });
   await expect(restartBtn).toBeDisabled();
   await expect(restartBtn).toHaveAttribute('title', /Gamma Limited/);
   await expect(card.getByRole('link', { name: /Open App|Launch/i })).toHaveCount(0);
 
   // MediaFlow Blueprint Sync requires Marketplace:Write + Network:Write (peer-limited only has Network:Read).
   await page.getByRole('button', { name: 'MediaFlow', exact: true }).first().click();
-  const syncBtn = page.getByRole('button', { name: /Sync Zero-Touch configuration/i });
+  const syncBtn = page.getByRole('button', { name: /Sync Zero-Touch configuration/i, includeHidden: true });
   await expect(syncBtn).toBeDisabled();
   await expect(syncBtn).toHaveAttribute('title', /Gamma Limited/);
 
@@ -2765,7 +2766,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   await expect(checkUpdatesBtn).toBeDisabled();
   await expect(checkUpdatesBtn).toHaveAttribute('title', /.+/);
   // Separately authorized Services:Write remains enabled.
-  await expect(svcCard.getByRole('button', { name: 'Restart', exact: true })).toBeEnabled();
+  await expect(svcCard.getByRole('button', { name: 'Restart', exact: true, includeHidden: true })).toBeEnabled();
 
   marketplaceGrant = 'write';
   await syncPeers();
@@ -2779,7 +2780,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   await page.getByRole('button', { name: 'Marketplace', exact: true }).first().click();
   const pluginToggleBtn = page.getByTestId('toggle-plugin-demo-plugin');
   await expect(pluginToggleBtn).toBeEnabled();
-  await pluginToggleBtn.click();
+  await clickAction(pluginToggleBtn);
   await pluginToggleHeld.promise;
 
   servicesGrant = 'read';

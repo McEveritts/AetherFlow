@@ -3,7 +3,7 @@ use super::common::*;
 use super::types::*;
 use crate::state::app;
 use crate::tabs::contracts;
-use crate::tabs::l10n::{tt, tt_with, Badge, ConfirmDialog, Drawer, EmptyState, Modal, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, Badge, ConfirmDialog, Drawer, EmptyState, Modal, Section};
 use af_web_core::api::{api_url, percent_encode_header_component, ApiClient};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -192,9 +192,9 @@ fn LiveSession(
         artwork_failed.set(false);
     });
     view! {
-        <article class="af-surface-inset p-4 space-y-3 min-w-0">
+        <article class="af-tile space-y-3">
             <div class="flex items-start gap-3">
-                <div class="af-surface-inset w-16 h-24 overflow-hidden shrink-0 flex items-center justify-center">
+                <div class="af-thumb w-16 h-24 flex items-center justify-center">
                     {move || {
                         let item_name = session.with(|s| display(context, &s.item_name));
                         match artwork_url.get() {
@@ -240,11 +240,7 @@ fn LiveSession(
                     view! {
                         <Badge
                             label=display(context, &session.get().play_method)
-                            tone=if session.with(|s| s.play_method == "Transcode") {
-                                "warning"
-                            } else {
-                                "success"
-                            }
+                            tone="muted"
                         />
                     }
                 }}
@@ -278,12 +274,14 @@ fn LiveSession(
                         })
                 }}
             </p>
-            <button
-                class="af-btn px-3 py-2 text-sm"
-                on:click=move |_| on_inspect.run(serde_json::to_value(session.get_untracked()).unwrap_or_default())
-            >
-                {move || tt(context, "Playback details")}
-            </button>
+            <div class="af-actions">
+                <button
+                    class="af-btn px-3 py-2 text-sm"
+                    on:click=move |_| on_inspect.run(serde_json::to_value(session.get_untracked()).unwrap_or_default())
+                >
+                    {move || tt(context, "Playback details")}
+                </button>
+            </div>
         </article>
     }
 }
@@ -388,7 +386,7 @@ pub(super) fn StreamingDetails(
                 <h3 class="text-lg font-semibold break-words">
                     {move || recorded(&crate::tabs::l10n::locale(context), &session.get(), "itemName")}
                 </h3>
-                <p class="text-sm text-indigo-300">
+                <p class="text-sm text-slate-300">
                     {move || {
                         let row = session.get();
                         let id = text(&row, "serverId");
@@ -468,13 +466,13 @@ pub(super) fn StreamingDetails(
                     <summary class="cursor-pointer">
                         {move || tt(context, "Full playback metadata")}
                     </summary>
-                    <pre class="text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
+                    <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
                         {move || serde_json::to_string_pretty(&session.get()).unwrap_or_default()}
                     </pre>
                 </details>
                 <Show when=controllable>
                     <div class="space-y-3">
-                        <div class="flex gap-2">
+                        <div class="af-actions">
                             <button
                                 class="af-btn px-3 py-2"
                                 disabled=move || busy.get()
@@ -507,13 +505,16 @@ pub(super) fn StreamingDetails(
                                     on:input=move |e| message.set(event_target_value(&e))
                                 />
                             </label>
-                            <button
-                                class="af-btn px-3 py-2"
-                                disabled=move || busy.get() || message.get().trim().is_empty()
-                                on:click=move |_| command.run("message".into())
-                            >
-                                {move || tt(context, "Send on-screen message")}
-                            </button>
+                            <div class="af-actions">
+                                <button
+                                    class="af-btn px-3 py-2"
+                                    data-tone="accent"
+                                    disabled=move || busy.get() || message.get().trim().is_empty()
+                                    on:click=move |_| command.run("message".into())
+                                >
+                                    {move || tt(context, "Send on-screen message")}
+                                </button>
+                            </div>
                         </Show>
                     </div>
                 </Show>
@@ -537,7 +538,7 @@ pub(super) fn ProviderCards(
 ) -> impl IntoView {
     let context = app();
     view! {
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div class="af-hairline-grid grid-cols-1 md:grid-cols-3 empty:hidden">
                 {move || {
                     servers
                         .get()
@@ -546,11 +547,14 @@ pub(super) fn ProviderCards(
                             let selected = server.clone();
                             let server = StoredValue::new(server);
                             view! {
-                                <ObsCard>
+                                <section class="af-tile">
                                     <div class="space-y-2">
                                         <div class="flex flex-wrap justify-between gap-2">
                                             <h3 class="font-semibold">{move || server.with_value(|server| if server.name.trim().is_empty() { tt(context, "Unnamed server") } else { server.name.clone() })}</h3>
-                                            <Badge label=Signal::derive(move || server.with_value(|server| tt(context, server.status_key()))) />
+                                            <Badge
+                                                label=Signal::derive(move || server.with_value(|server| tt(context, server.status_key())))
+                                                tone=server.with_value(|server| server.status_tone())
+                                            />
                                         </div>
                                         <p class="text-xs text-slate-400 break-all">
                                             {move || server.with_value(|server| format!(
@@ -567,6 +571,7 @@ pub(super) fn ProviderCards(
                                             .is_admin()
                                             .then(|| {
                                                 view! {
+                                                    <div class="af-actions">
                                                     <button
                                                         class="af-btn px-3 py-2 text-sm"
                                                         disabled=move || {
@@ -596,10 +601,11 @@ pub(super) fn ProviderCards(
                                                     >
                                                         {move || tt(context, "Connection & identity")}
                                                     </button>
+                                                    </div>
                                                 }
                                             })}
                                     </div>
-                                </ObsCard>
+                                </section>
                             }
                         })
                         .collect_view()
@@ -788,10 +794,10 @@ pub(super) fn DemoTelemetryBanner(
 
     view! {
         <Show when=move || show_banner.get()>
-            <ObsCard>
+            <section class="af-notice af-notice-info">
                 <div class="flex flex-wrap items-center justify-between gap-4">
                     <div class="space-y-1 min-w-0">
-                        <h3 class="text-sm font-semibold">
+                        <h3 class="text-sm font-semibold text-[var(--af-fg-primary)]">
                             {move || {
                                 if is_demo_mode.get() {
                                     tt(
@@ -820,7 +826,8 @@ pub(super) fn DemoTelemetryBanner(
                                 view! {
                                     <button
                                         type="button"
-                                        class="af-btn px-4 py-2 text-sm"
+                                        class="af-btn px-3 py-2 text-sm"
+                                        data-tone="accent"
                                         disabled=move || {
                                             busy.get()
                                                 || dashboard.error.with(Option::is_some)
@@ -845,7 +852,7 @@ pub(super) fn DemoTelemetryBanner(
                         >
                             <button
                                 type="button"
-                                class="af-btn px-4 py-2 text-sm"
+                                class="af-btn px-3 py-2 text-sm"
                                 data-tone="danger"
                                 disabled=move || {
                                     busy.get()
@@ -864,7 +871,7 @@ pub(super) fn DemoTelemetryBanner(
                         </Show>
                     </div>
                 </div>
-            </ObsCard>
+            </section>
         </Show>
         <Modal
             open=confirm_open
@@ -976,7 +983,7 @@ pub(super) fn ActiveSessions(
     let context = app();
     let inspect = on_inspect;
     view! {
-            <ObsCard title="Active playback sessions">
+            <Section title="Active playback sessions">
                 <div class="space-y-4">
                     <p class="text-sm text-slate-400" role="status">
                         {move || {
@@ -990,7 +997,7 @@ pub(super) fn ActiveSessions(
                                 })
                         }}
                     </p>
-                    <div class="grid md:grid-cols-2 gap-4">
+                    <div class="af-hairline-grid md:grid-cols-2 empty:hidden">
                         <For
                             each=move || {
                                 dashboard
@@ -1025,7 +1032,7 @@ pub(super) fn ActiveSessions(
                         />
                     </Show>
                 </div>
-            </ObsCard>
+            </Section>
     }
 }
 

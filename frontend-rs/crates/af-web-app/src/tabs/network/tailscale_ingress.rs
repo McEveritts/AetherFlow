@@ -230,8 +230,8 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
             .unwrap_or_else(|| "Not reported".into())
     };
     view! {
-        <ObsCard title="Automatic subdomain ingress & TLS">
-            <div class="grid lg:grid-cols-2 gap-6">
+        <Section title="Automatic subdomain ingress & TLS">
+            <div class="grid lg:grid-cols-2 gap-x-10 gap-y-6">
                 <div>
                     <DraftInput
                         draft
@@ -294,7 +294,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     </p>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2 -ml-3"
                         disabled=move || {
                             busy.get() || sync.busy.get() || !context.can_write_area(PeerArea::Network)
                         }
@@ -369,7 +369,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
             <ResourceFeedback resource=services />
             <ResourceFeedback resource=configs />
             <Show when=move || focused_app.get().is_some()>
-                <div class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-4 py-3 text-sm">
+                <div class="af-notice af-notice-info mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
                     <span>
                         {move || {
                             focused_app
@@ -397,7 +397,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
             <div
                 role="table"
                 aria-label=move || tt(context, "Application external access")
-                class="divide-y divide-white/10 mt-5"
+                class="divide-y divide-[var(--af-rule-soft)] mt-5"
             >
                 <For
                     each=move || {
@@ -451,7 +451,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     description="Install an application to configure its external access."
                 />
             </Show>
-        </ObsCard>
+        </Section>
     }
 }
 #[component]
@@ -515,7 +515,7 @@ pub(super) fn IngressRow(
         });
     });
     view! {
-        <div role="row" class="py-5 grid lg:grid-cols-2 gap-5 min-w-0">
+        <div role="row" class="py-5 grid lg:grid-cols-2 gap-x-10 gap-y-5 min-w-0">
             <div role="cell" class="space-y-3">
                 <h3 class="font-semibold break-all">{name.get_value()}</h3>
                 <p class="text-xs text-slate-400">

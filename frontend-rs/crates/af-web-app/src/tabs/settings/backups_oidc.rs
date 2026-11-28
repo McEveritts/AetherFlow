@@ -456,9 +456,9 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         }
     });
     view! {
-        <ObsCard title=Signal::derive(move || tt(context, "Settings.backupsRestore"))>
+        <Section title=Signal::derive(move || tt(context, "Settings.backupsRestore"))>
             <Show when=move || !can_read_settings.get()>
-                <p role="status" class="text-xs text-amber-300 mb-3">
+                <p role="status" class="af-notice af-notice-warn text-xs mb-3">
                     {move || {
                         context
                             .area_block_reason(PeerArea::Settings, false)
@@ -472,8 +472,8 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     "Create a WAL-safe database snapshot with a verified SHA-256 manifest. Uploads stage and validate backups; live restore requires the host recovery workflow.",
                 )}
             </p>
-            <section class="af-surface-inset p-4 mb-5 space-y-3" aria-label=move || tt(context, "Automatic backup schedule")>
-                <h3 class="font-semibold">{move || tt(context, "Automatic backup schedule")}</h3>
+            <section class="space-y-3 pt-2 mb-8" aria-label=move || tt(context, "Automatic backup schedule")>
+                <h3 class="af-caps">{move || tt(context, "Automatic backup schedule")}</h3>
                 <ResourceFeedback resource=schedule />
                 <Show when=move || schedule.data.with(|data| matches!(data["mode"].as_str(), Some("manual" | "smart")))>
                     <p class="text-sm" role="status">
@@ -504,7 +504,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     }}
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2 -ml-3"
                         disabled=move || {
                             schedule_busy.get()
                                 || schedule.loading.get()
@@ -524,7 +524,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     </button>
                 </Show>
             </section>
-            <div class="flex flex-wrap gap-3 mb-5">
+            <div class="flex flex-wrap items-end gap-x-2 gap-y-3 mb-5">
                 <button
                     type="button"
                     class="af-btn-primary px-4 py-2"
@@ -542,7 +542,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     disabled=move || !can_read_settings.get()
                     title=move || {
                         context
@@ -559,18 +559,18 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     {move || tt(context, "Common.refresh")}
                 </button>
                 <label
-                    class="af-btn px-4 py-2 cursor-pointer"
+                    class="block text-sm space-y-2 min-w-0 ml-2"
                     title=move || {
                         context
                             .area_block_reason(crate::state::PeerArea::Settings, true)
                             .unwrap_or_default()
                     }
                 >
-                    {move || tt(context, "Stage backup")}
+                    <span class="block text-slate-300">{move || tt(context, "Stage backup")}</span>
                     <input
                         type="file"
                         accept=".sqlite"
-                        class="block mt-2 max-w-full"
+                        class="block max-w-full text-sm text-slate-400"
                         disabled=move || {
                             busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                         }
@@ -617,7 +617,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                 <progress max="100" value=move || progress.get() class="w-full" />
                 <p role="status">{move || tt_with(context, "Staging: {pct}%", &[("pct", &(progress.get()).to_string())])}</p>
             </Show>
-        </ObsCard>
+        </Section>
         <Modal
             open=download_open
             title=Signal::derive(move || {
@@ -646,7 +646,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                         view! {
                             <p
                                 data-testid="remote-backup-stepup-note"
-                                class="text-sm text-cyan-200 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2"
+                                class="af-notice af-notice-info text-sm"
                             >
                                 {move || {
                                     let server = context.active_server_name().unwrap_or_default();

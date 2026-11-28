@@ -13,7 +13,7 @@ use super::{
 };
 use crate::state::{app, owned_resource_reads, run_resource_read, ResourceReads};
 use crate::tabs::busy::{SetBusyGuard, ValueBusyGuard};
-use crate::tabs::l10n::{tt, tt_with, Badge, EmptyState, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, ActionMenu, Badge, EmptyState, Section};
 use af_web_core::charts::{format_duration_span, parse_utc_timestamp_str_ms};
 use af_web_core::i18n::{translate, translate_with};
 use leptos::prelude::*;
@@ -962,7 +962,7 @@ pub fn job_exit_presentation(
         ),
         None => {
             if ended_at.map(str::trim).is_none_or(str::is_empty) {
-                (translate(locale, "Cluster.transcodeJobRunning"), "indigo")
+                (translate(locale, "Cluster.transcodeJobRunning"), "success")
             } else {
                 (
                     translate(locale, "Cluster.transcodeJobExitUnknown"),
@@ -1402,11 +1402,11 @@ pub fn TranscodeSection(
     });
 
     view! {
-        <ObsCard>
+        <Section>
             <div data-testid="cluster-transcode-section" class="space-y-6 min-w-0">
-                <div class="flex flex-wrap justify-between items-start gap-4">
+                <div class="af-section-head items-start">
                     <div class="space-y-1 min-w-0">
-                        <h2 class="text-lg font-semibold">
+                        <h2 class="text-[15px] font-semibold leading-snug">
                             {move || tt(context, "Cluster.transcodeHeading")}
                         </h2>
                         <p class="text-sm text-slate-400">
@@ -1467,7 +1467,7 @@ pub fn TranscodeSection(
                                 <div
                                     role="status"
                                     data-testid="transcode-status-notice"
-                                    class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200 flex items-start justify-between gap-3"
+                                    class="af-notice af-notice-ok text-xs flex items-start justify-between gap-3"
                                 >
                                     <p class="break-words">{message}</p>
                                     <button
@@ -1486,100 +1486,94 @@ pub fn TranscodeSection(
 
                 <Show when=move || config_memo.with(Option::is_some)>
                     // 1. Global dispatcher & local worker service controls + runtime badges
-                    <div class="space-y-4">
-                        <div class="grid md:grid-cols-2 gap-4">
-                            <div class="af-surface-inset p-4 flex items-start justify-between gap-4 min-w-0">
-                                <div class="space-y-1 min-w-0">
-                                    <p class="text-sm font-semibold text-slate-100">
-                                        {move || tt(context, "Cluster.transcodeGlobalEnableLabel")}
-                                    </p>
-                                    <p class="text-xs text-slate-400 break-words">
-                                        {move || tt(context, "Cluster.transcodeGlobalEnableHint")}
-                                    </p>
-                                </div>
-                                <button
-                                    type="button"
-                                    role="switch"
-                                    data-testid="transcode-global-toggle"
-                                    aria-checked=move || {
-                                        if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
-                                            "true"
-                                        } else {
-                                            "false"
-                                        }
-                                    }
-                                    aria-label=move || tt(context, "Cluster.transcodeGlobalEnableLabel")
-                                    disabled=move || is_mutating.get()
-                                    class=move || {
-                                        let on = config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled));
-                                        if on {
-                                            "af-btn-primary px-3 py-1.5 text-xs shrink-0"
-                                        } else {
-                                            "af-btn px-3 py-1.5 text-xs shrink-0"
-                                        }
-                                    }
-                                    on:click=toggle_global
-                                >
-                                    {move || {
-                                        if busy_action.get() == TranscodeAction::ToggleGlobal {
-                                            tt(context, "Cluster.transcodeSwitchUpdating")
-                                        } else if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
-                                            tt(context, "Cluster.transcodeSwitchEnabled")
-                                        } else {
-                                            tt(context, "Cluster.transcodeSwitchDisabled")
-                                        }
-                                    }}
-                                </button>
+                    <div class="min-w-0">
+                        <div class="af-row flex items-start justify-between gap-4 min-w-0">
+                            <div class="space-y-1 min-w-0">
+                                <p class="text-sm font-semibold text-slate-100">
+                                    {move || tt(context, "Cluster.transcodeGlobalEnableLabel")}
+                                </p>
+                                <p class="text-xs text-slate-400 break-words">
+                                    {move || tt(context, "Cluster.transcodeGlobalEnableHint")}
+                                </p>
                             </div>
+                            <button
+                                type="button"
+                                role="switch"
+                                data-testid="transcode-global-toggle"
+                                aria-checked=move || {
+                                    if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
+                                        "true"
+                                    } else {
+                                        "false"
+                                    }
+                                }
+                                aria-label=move || tt(context, "Cluster.transcodeGlobalEnableLabel")
+                                disabled=move || is_mutating.get()
+                                class="af-btn px-3 py-1.5 text-xs shrink-0"
+                                data-tone=move || {
+                                    config_memo
+                                        .with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled))
+                                        .then_some("success")
+                                }
+                                on:click=toggle_global
+                            >
+                                {move || {
+                                    if busy_action.get() == TranscodeAction::ToggleGlobal {
+                                        tt(context, "Cluster.transcodeSwitchUpdating")
+                                    } else if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
+                                        tt(context, "Cluster.transcodeSwitchEnabled")
+                                    } else {
+                                        tt(context, "Cluster.transcodeSwitchDisabled")
+                                    }
+                                }}
+                            </button>
+                        </div>
 
-                            <div class="af-surface-inset p-4 flex items-start justify-between gap-4 min-w-0">
-                                <div class="space-y-1 min-w-0">
-                                    <p class="text-sm font-semibold text-slate-100">
-                                        {move || tt(context, "Cluster.transcodeWorkerServiceLabel")}
-                                    </p>
-                                    <p class="text-xs text-slate-400 break-words">
-                                        {move || tt(context, "Cluster.transcodeWorkerServiceHint")}
-                                    </p>
-                                </div>
-                                <button
-                                    type="button"
-                                    role="switch"
-                                    data-testid="transcode-worker-service-toggle"
-                                    aria-checked=move || {
-                                        if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
-                                            "true"
-                                        } else {
-                                            "false"
-                                        }
-                                    }
-                                    aria-label=move || tt(context, "Cluster.transcodeWorkerServiceLabel")
-                                    disabled=move || is_mutating.get()
-                                    class=move || {
-                                        let on = config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled));
-                                        if on {
-                                            "af-btn-primary px-3 py-1.5 text-xs shrink-0"
-                                        } else {
-                                            "af-btn px-3 py-1.5 text-xs shrink-0"
-                                        }
-                                    }
-                                    on:click=toggle_worker_service
-                                >
-                                    {move || {
-                                        if busy_action.get() == TranscodeAction::ToggleWorkerService {
-                                            tt(context, "Cluster.transcodeSwitchUpdating")
-                                        } else if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
-                                            tt(context, "Cluster.transcodeSwitchEnabled")
-                                        } else {
-                                            tt(context, "Cluster.transcodeSwitchDisabled")
-                                        }
-                                    }}
-                                </button>
+                        <div class="af-row flex items-start justify-between gap-4 min-w-0">
+                            <div class="space-y-1 min-w-0">
+                                <p class="text-sm font-semibold text-slate-100">
+                                    {move || tt(context, "Cluster.transcodeWorkerServiceLabel")}
+                                </p>
+                                <p class="text-xs text-slate-400 break-words">
+                                    {move || tt(context, "Cluster.transcodeWorkerServiceHint")}
+                                </p>
                             </div>
+                            <button
+                                type="button"
+                                role="switch"
+                                data-testid="transcode-worker-service-toggle"
+                                aria-checked=move || {
+                                    if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
+                                        "true"
+                                    } else {
+                                        "false"
+                                    }
+                                }
+                                aria-label=move || tt(context, "Cluster.transcodeWorkerServiceLabel")
+                                disabled=move || is_mutating.get()
+                                class="af-btn px-3 py-1.5 text-xs shrink-0"
+                                data-tone=move || {
+                                    config_memo
+                                        .with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled))
+                                        .then_some("success")
+                                }
+                                on:click=toggle_worker_service
+                            >
+                                {move || {
+                                    if busy_action.get() == TranscodeAction::ToggleWorkerService {
+                                        tt(context, "Cluster.transcodeSwitchUpdating")
+                                    } else if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
+                                        tt(context, "Cluster.transcodeSwitchEnabled")
+                                    } else {
+                                        tt(context, "Cluster.transcodeSwitchDisabled")
+                                    }
+                                }}
+                            </button>
                         </div>
 
                         <form
                             data-testid="transcode-dispatch-policy-panel"
-                            class="af-surface-inset p-4 space-y-3 min-w-0"
+                            class="af-row space-y-3 min-w-0"
                             on:submit=move |event| {
                                 event.prevent_default();
                                 on_save_dispatch_policy(());
@@ -1613,7 +1607,7 @@ pub fn TranscodeSection(
                                         view! {
                                             <span
                                                 data-testid="transcode-local-active-jobs-badge"
-                                                class="af-badge af-badge-indigo font-mono shrink-0"
+                                                class="af-tag font-mono shrink-0"
                                             >
                                                 {badge_text}
                                             </span>
@@ -1764,7 +1758,7 @@ pub fn TranscodeSection(
                             };
 
                             Some(view! {
-                                <div class="af-surface-inset p-3.5 space-y-3">
+                                <div class="af-row space-y-3 min-w-0">
                                     <div class="flex flex-wrap items-center justify-between gap-2">
                                         <div class="flex flex-wrap items-center gap-2">
                                             <Badge label=dispatcher_badge.0 tone=dispatcher_badge.1 />
@@ -1778,7 +1772,7 @@ pub fn TranscodeSection(
                                             })}
                                             {local_adapt_badge.map(|badge_key| {
                                                 view! {
-                                                    <Badge label=badge_key tone="indigo" />
+                                                    <Badge label=badge_key tone="muted" />
                                                 }
                                             })}
                                             {local_vulkan_compute.then(|| {
@@ -1799,7 +1793,7 @@ pub fn TranscodeSection(
                                                         data-testid="transcode-local-vulkan-video-badge"
                                                         title=local_vulkan_video_title
                                                     >
-                                                        <Badge label="Cluster.transcodeVulkanVideoBadge" tone="indigo" />
+                                                        <Badge label="Cluster.transcodeVulkanVideoBadge" tone="muted" />
                                                     </span>
                                                 }
                                             })}
@@ -1861,17 +1855,17 @@ pub fn TranscodeSection(
                                         view! {
                                             <div
                                                 data-testid="transcode-local-hw-decoders"
-                                                class="border-t border-[var(--af-border-hairline)] pt-2.5 space-y-1 text-xs"
+                                                class="space-y-1 text-xs"
                                             >
                                                 <p class="text-slate-400">
                                                     {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
                                                 </p>
-                                                <div class="flex flex-wrap gap-1">
+                                                <div class="flex flex-wrap gap-x-3 gap-y-1">
                                                     {local_hw_decoders
                                                         .into_iter()
                                                         .map(|dec| {
                                                             view! {
-                                                                <span class="px-1.5 py-0.5 rounded border border-[var(--af-border-hairline)] bg-[var(--af-surface-card)] font-mono text-slate-200">
+                                                                <span class="font-mono text-slate-200">
                                                                     {dec}
                                                                 </span>
                                                             }
@@ -1921,7 +1915,7 @@ pub fn TranscodeSection(
                                                     <div
                                                         role="alert"
                                                         data-testid=format!("transcode-mismatch-banner-{link_id}")
-                                                        class="af-warning-banner text-xs font-medium break-words"
+                                                        class="af-notice af-notice-warn text-xs font-medium break-words"
                                                     >
                                                         {msg}
                                                     </div>
@@ -1966,41 +1960,41 @@ pub fn TranscodeSection(
 
                             Some(view! {
                                 <div
-                                    class="af-surface-inset overflow-x-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                                    class="overflow-x-auto -mx-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                                     tabindex="0"
                                     role="region"
                                     aria-label=move || tt(context, "Cluster.transcodeVersionHeading")
                                 >
                                     <table class="w-full text-left text-xs">
-                                        <thead class="border-b border-[var(--af-border-hairline)] text-slate-400">
+                                        <thead class="border-b border-[var(--af-border-hairline)]">
                                             <tr>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeColServer")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeColRole")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeColFfmpegVersion")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeColRenderNode")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeColEncoders")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium text-right">
+                                                <th class="af-caps py-2.5 px-3 text-right">
                                                     {move || tt(context, "Cluster.transcodeColAlignment")}
                                                 </th>
                                             </tr>
                                         </thead>
-                                        <tbody class="divide-y divide-white/10">
+                                        <tbody class="divide-y divide-[var(--af-rule-soft)]">
                                             <tr data-testid="transcode-version-row-local">
                                                 <td class="py-3 px-3 font-semibold text-slate-100">
                                                     {local_name}
                                                 </td>
                                                 <td class="py-3 px-3">
-                                                    <Badge label="Cluster.transcodeRoleLocal" tone="indigo" />
+                                                    <Badge label="Cluster.transcodeRoleLocal" tone="muted" />
                                                 </td>
                                                 <td class="py-3 px-3 font-mono text-slate-200 break-all">
                                                     <div>{local_ver}</div>
@@ -2025,7 +2019,8 @@ pub fn TranscodeSection(
                                                                 <button
                                                                     type="button"
                                                                     data-testid="transcode-align-local-button"
-                                                                    class="af-btn-primary px-2.5 py-1 text-xs"
+                                                                    class="af-btn px-2.5 py-1 text-xs"
+                                                                    data-tone="accent"
                                                                     aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
                                                                     disabled=move || align_busy.with(|set| set.contains("local"))
                                                                     on:click=move |_| {
@@ -2046,7 +2041,7 @@ pub fn TranscodeSection(
                                                         }.into_any()
                                                     } else if any_mismatch {
                                                         view! {
-                                                            <Badge label="Cluster.transcodeAlignLocalNewer" tone="indigo" />
+                                                            <Badge label="Cluster.transcodeAlignLocalNewer" tone="muted" />
                                                         }.into_any()
                                                     } else {
                                                         view! {
@@ -2119,7 +2114,8 @@ pub fn TranscodeSection(
                                                                                 <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
                                                                                 <button
                                                                                     type="button"
-                                                                                    class="af-btn-primary px-2.5 py-1 text-xs"
+                                                                                    class="af-btn px-2.5 py-1 text-xs"
+                                                                                    data-tone="accent"
                                                                                     aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
                                                                                     disabled=move || align_busy.with(|set| set.contains("local"))
                                                                                     on:click=move |_| {
@@ -2154,7 +2150,8 @@ pub fn TranscodeSection(
                                                                                 <button
                                                                                     type="button"
                                                                                     data-testid=test_id
-                                                                                    class="af-btn-primary px-2.5 py-1 text-xs"
+                                                                                    class="af-btn px-2.5 py-1 text-xs"
+                                                                                    data-tone="accent"
                                                                                     aria-label=move || {
                                                                                         tt_with(
                                                                                             context,
@@ -2322,7 +2319,7 @@ pub fn TranscodeSection(
                                 }
                             }
                         >
-                            <div class="space-y-4">
+                            <div class="min-w-0">
                                 <For
                                     each=move || worker_ids.get()
                                     key=|id| id.clone()
@@ -2371,41 +2368,40 @@ pub fn TranscodeSection(
                             let jobs = cfg.recent_jobs.clone();
                             Some(view! {
                                 <div
-                                    class="af-surface-inset overflow-x-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                                    class="overflow-x-auto -mx-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                                     tabindex="0"
                                     role="region"
                                     aria-label=move || tt(context, "Cluster.transcodeJobsHeading")
                                 >
                                     <table class="w-full text-left text-xs">
-                                        <thead class="border-b border-[var(--af-border-hairline)] text-slate-400">
+                                        <thead class="border-b border-[var(--af-border-hairline)]">
                                             <tr>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeJobColTarget")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeJobColStarted")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeJobColEnded")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeJobColDuration")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeJobColExitCode")}
                                                 </th>
-                                                <th class="py-2.5 px-3 font-medium">
+                                                <th class="af-caps py-2.5 px-3">
                                                     {move || tt(context, "Cluster.transcodeJobColRequestId")}
                                                 </th>
                                             </tr>
                                         </thead>
-                                        <tbody class="divide-y divide-white/10">
+                                        <tbody class="divide-y divide-[var(--af-rule-soft)]">
                                             {jobs
                                                 .into_iter()
                                                 .map(|job| {
                                                     let job_id = job.id.clone();
                                                     let target_label = format_job_target(&locale, &job);
-                                                    let target_tone = if job.ran_locally { "muted" } else { "indigo" };
                                                     let started = job.started_at.clone();
                                                     let ended = job
                                                         .ended_at
@@ -2424,6 +2420,12 @@ pub fn TranscodeSection(
                                                         job.exit_code,
                                                         job.ended_at.as_deref(),
                                                     );
+                                                    let exit_class = match exit_tone {
+                                                        "success" => "af-status af-status-ok",
+                                                        "warning" => "af-status af-status-warn",
+                                                        "danger" => "af-status af-status-bad",
+                                                        _ => "af-tag",
+                                                    };
                                                     let request_id = job
                                                         .request_id
                                                         .as_deref()
@@ -2435,7 +2437,7 @@ pub fn TranscodeSection(
                                                     view! {
                                                         <tr data-testid=format!("transcode-job-row-{job_id}")>
                                                             <td class="py-2.5 px-3">
-                                                                <span class=format!("af-badge af-badge-{target_tone}")>
+                                                                <span class="af-tag">
                                                                     {target_label}
                                                                 </span>
                                                             </td>
@@ -2449,7 +2451,7 @@ pub fn TranscodeSection(
                                                                 {duration}
                                                             </td>
                                                             <td class="py-2.5 px-3 whitespace-nowrap">
-                                                                <span class=format!("af-badge af-badge-{exit_tone}")>
+                                                                <span class=exit_class>
                                                                     {exit_label}
                                                                 </span>
                                                             </td>
@@ -2468,7 +2470,7 @@ pub fn TranscodeSection(
                     </div>
                 </Show>
             </div>
-        </ObsCard>
+        </Section>
     }
 }
 
@@ -2620,6 +2622,7 @@ fn TranscodeWorkerCard(
             let peer_for_save_aria = peer_name.clone();
             let peer_for_parity_aria = peer_name.clone();
             let peer_for_parity_banner = peer_name.clone();
+            let peer_for_menu = peer_name.clone();
 
             let enable_id = enable_input_id.clone();
             let enable_id_label = enable_input_id.clone();
@@ -2628,14 +2631,16 @@ fn TranscodeWorkerCard(
             let max_jobs_id = max_jobs_input_id.clone();
             let max_jobs_id_label = max_jobs_input_id.clone();
             let reason_id_el = disabled_reason_id.clone();
-            let reason_id_for_parity = disabled_reason_id.clone();
+            let parity_describedby = disabled_reason
+                .is_some()
+                .then(|| disabled_reason_id.clone());
             let reason_title_parity = disabled_reason.clone().unwrap_or_default();
             let reason_title_enable = disabled_reason.clone().unwrap_or_default();
 
             Some(view! {
                 <article
                     data-testid=format!("transcode-worker-card-{link_id_val}")
-                    class="af-surface-inset p-4 space-y-4 min-w-0"
+                    class="af-row py-5 space-y-4 min-w-0"
                 >
                     <div class="flex flex-wrap items-start justify-between gap-3">
                         <div class="space-y-1.5 min-w-0">
@@ -2653,7 +2658,7 @@ fn TranscodeWorkerCard(
                                 })}
                                 {adapt_badge.map(|badge_key| {
                                     view! {
-                                        <Badge label=badge_key tone="indigo" />
+                                        <Badge label=badge_key tone="muted" />
                                     }
                                 })}
                                 {vulkan_compute.then(|| {
@@ -2674,7 +2679,7 @@ fn TranscodeWorkerCard(
                                             data-testid=worker_vulkan_video_testid
                                             title=vulkan_video_title
                                         >
-                                            <Badge label="Cluster.transcodeVulkanVideoBadge" tone="indigo" />
+                                            <Badge label="Cluster.transcodeVulkanVideoBadge" tone="muted" />
                                         </span>
                                     }
                                 })}
@@ -2707,7 +2712,7 @@ fn TranscodeWorkerCard(
                                 id=same_as_disabled.then(|| reason_id_el.clone())
                                 role="status"
                                 data-testid="transcode-worker-compat-warning"
-                                class="af-warning-banner text-xs break-words"
+                                class="af-notice af-notice-warn text-xs break-words"
                             >
                                 {reason}
                             </div>
@@ -2724,7 +2729,7 @@ fn TranscodeWorkerCard(
                                     id=reason_id_el.clone()
                                     role="status"
                                     data-testid="transcode-worker-disabled-reason"
-                                    class="af-warning-banner text-xs break-words"
+                                    class="af-notice af-notice-warn text-xs break-words"
                                 >
                                     {reason}
                                 </div>
@@ -2733,7 +2738,7 @@ fn TranscodeWorkerCard(
 
                     {mismatch_msg.map(|msg| {
                         view! {
-                            <div role="status" class="af-warning-banner text-xs break-words">
+                            <div role="status" class="af-notice af-notice-warn text-xs break-words">
                                 {msg}
                             </div>
                         }
@@ -2765,7 +2770,7 @@ fn TranscodeWorkerCard(
 
                     {parity_error.map(|err_msg| {
                         view! {
-                            <p role="status" class="af-danger-banner text-xs break-words">
+                            <p role="status" class="af-notice af-notice-danger text-xs break-words">
                                 <span class="font-semibold">
                                     {move || tt(context, "Cluster.transcodeParityErrorLabel")}
                                 </span>
@@ -2784,7 +2789,7 @@ fn TranscodeWorkerCard(
                                     <div
                                         role="status"
                                         data-testid="transcode-parity-result-ok"
-                                        class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 break-words"
+                                        class="af-notice af-notice-ok text-xs break-words"
                                     >
                                         {text}
                                     </div>
@@ -2794,7 +2799,7 @@ fn TranscodeWorkerCard(
                                     <div
                                         role="alert"
                                         data-testid="transcode-parity-result-failed"
-                                        class="af-danger-banner text-xs break-words"
+                                        class="af-notice af-notice-danger text-xs break-words"
                                     >
                                         {text}
                                     </div>
@@ -2833,12 +2838,12 @@ fn TranscodeWorkerCard(
                                     }.into_any()
                                 } else {
                                     view! {
-                                        <div class="flex flex-wrap gap-1">
+                                        <div class="flex flex-wrap gap-x-3 gap-y-1">
                                             {encoders_list
                                                 .into_iter()
                                                 .map(|enc| {
                                                     view! {
-                                                        <span class="px-1.5 py-0.5 rounded border border-[var(--af-border-hairline)] bg-[var(--af-surface-card)] font-mono text-slate-200">
+                                                        <span class="font-mono text-slate-200">
                                                             {enc}
                                                         </span>
                                                     }
@@ -2859,12 +2864,12 @@ fn TranscodeWorkerCard(
                                         {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
                                     </dt>
                                     <dd class="text-slate-200">
-                                        <div class="flex flex-wrap gap-1">
+                                        <div class="flex flex-wrap gap-x-3 gap-y-1">
                                             {hw_decoders_list
                                                 .into_iter()
                                                 .map(|dec| {
                                                     view! {
-                                                        <span class="px-1.5 py-0.5 rounded border border-[var(--af-border-hairline)] bg-[var(--af-surface-card)] font-mono text-slate-200">
+                                                        <span class="font-mono text-slate-200">
                                                             {dec}
                                                         </span>
                                                     }
@@ -2878,7 +2883,7 @@ fn TranscodeWorkerCard(
                     </dl>
 
                     <form
-                        class="border-t border-[var(--af-border-hairline)] pt-3 flex flex-wrap items-end justify-between gap-4"
+                        class="flex flex-wrap items-end justify-between gap-4"
                         on:submit=move |event| {
                             event.prevent_default();
                             on_save.run((link_for_submit.clone(), peer_for_submit.clone()));
@@ -2970,42 +2975,11 @@ fn TranscodeWorkerCard(
                             </div>
                         </div>
 
-                        <div class="flex flex-wrap items-center gap-2 shrink-0">
-                            <button
-                                type="button"
-                                class="af-btn px-3 py-1.5 text-xs"
-                                title=reason_title_parity
-                                aria-describedby=disabled_reason.is_some().then_some(reason_id_for_parity)
-                                aria-label=move || {
-                                    tt_with(
-                                        context,
-                                        "Cluster.transcodeRunParityAria",
-                                        &[("peer", &peer_for_parity_aria)],
-                                    )
-                                }
-                                disabled=move || {
-                                    busy_action.get() != TranscodeAction::Idle || !parity_allowed
-                                }
-                                on:click=move |_| {
-                                    on_run_parity.run((
-                                        link_for_parity.clone(),
-                                        peer_for_parity.clone(),
-                                    ));
-                                }
-                            >
-                                {move || {
-                                    if busy_action.get()
-                                        == TranscodeAction::RunParity(link_for_parity_label.clone())
-                                    {
-                                        tt(context, "Cluster.transcodeRunningParity")
-                                    } else {
-                                        tt(context, "Cluster.transcodeRunParityAction")
-                                    }
-                                }}
-                            </button>
+                        <div class="flex flex-wrap items-center gap-1 shrink-0">
                             <button
                                 type="submit"
-                                class="af-btn-primary px-3 py-1.5 text-xs"
+                                class="af-btn px-3 py-1.5 text-xs"
+                                data-tone="accent"
                                 aria-label=move || {
                                     tt_with(
                                         context,
@@ -3027,6 +3001,42 @@ fn TranscodeWorkerCard(
                                     }
                                 }}
                             </button>
+                            <ActionMenu label=Signal::derive(move || {
+                                tt_with(context, "More actions for {name}", &[("name", &peer_for_menu)])
+                            })>
+                                <button
+                                    type="button"
+                                    class="af-btn"
+                                    title=reason_title_parity
+                                    aria-describedby=parity_describedby
+                                    aria-label=move || {
+                                        tt_with(
+                                            context,
+                                            "Cluster.transcodeRunParityAria",
+                                            &[("peer", &peer_for_parity_aria)],
+                                        )
+                                    }
+                                    disabled=move || {
+                                        busy_action.get() != TranscodeAction::Idle || !parity_allowed
+                                    }
+                                    on:click=move |_| {
+                                        on_run_parity.run((
+                                            link_for_parity.clone(),
+                                            peer_for_parity.clone(),
+                                        ));
+                                    }
+                                >
+                                    {move || {
+                                        if busy_action.get()
+                                            == TranscodeAction::RunParity(link_for_parity_label.clone())
+                                        {
+                                            tt(context, "Cluster.transcodeRunningParity")
+                                        } else {
+                                            tt(context, "Cluster.transcodeRunParityAction")
+                                        }
+                                    }}
+                                </button>
+                            </ActionMenu>
                         </div>
                     </form>
                 </article>
@@ -3588,7 +3598,7 @@ mod tests {
         );
         assert_eq!(
             job_exit_presentation("en", None, None),
-            ("Running".to_string(), "indigo")
+            ("Running".to_string(), "success")
         );
         assert_eq!(
             job_exit_presentation("en", None, Some("2026-11-24T03:00:10Z")),

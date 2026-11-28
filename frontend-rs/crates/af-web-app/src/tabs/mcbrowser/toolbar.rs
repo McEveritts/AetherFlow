@@ -70,22 +70,24 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             <div class="flex-1 min-w-48">
                 <SearchInput value=filter placeholder="Instant filter (worker powered)" />
             </div>
-            <button
-                type="button"
-                class="af-btn px-3 py-2"
-                aria-pressed=move || (!grid.get()).to_string()
-                on:click=move |_| grid.set(false)
-            >
-                {move || tt(context, "McBrowser.list")}
-            </button>
-            <button
-                type="button"
-                class="af-btn px-3 py-2"
-                aria-pressed=move || grid.get().to_string()
-                on:click=move |_| grid.set(true)
-            >
-                {move || tt(context, "McBrowser.grid")}
-            </button>
+            <div class="af-segmented">
+                <button
+                    type="button"
+                    class="af-tab"
+                    aria-pressed=move || (!grid.get()).to_string()
+                    on:click=move |_| grid.set(false)
+                >
+                    {move || tt(context, "McBrowser.list")}
+                </button>
+                <button
+                    type="button"
+                    class="af-tab"
+                    aria-pressed=move || grid.get().to_string()
+                    on:click=move |_| grid.set(true)
+                >
+                    {move || tt(context, "McBrowser.grid")}
+                </button>
+            </div>
             <label class="inline-flex items-center gap-2 text-xs text-slate-400">
                 {move || tt(context, "Sort")}
                 <select
@@ -132,7 +134,8 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             </select>
             <button
                 type="submit"
-                class="af-btn-primary px-4 py-2"
+                class="af-btn px-3 py-2"
+                data-tone="accent"
                 disabled=move || {
                     search_busy.get() || search_query.get().trim().is_empty() || !can("read")
                 }
@@ -158,7 +161,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                 {move || tt(context, "McBrowser.clearSearch")}
             </button>
         </form>
-        <p class="text-xs text-cyan-200 mb-3">
+        <p class="text-xs text-slate-300 mb-3">
             {move || {
                 search_data
                     .get()
@@ -166,14 +169,14 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             }}
         </p>
         <Show when=move || { search_data.get().is_some_and(|data| data["truncated"] == true) }>
-            <p class="text-xs text-amber-200">
+            <p class="af-notice af-notice-warn text-xs">
                 {move || tt(context, "Search results were truncated. Narrow the query.")}
             </p>
         </Show>
         <p role="alert" class="text-sm text-rose-300">
             {move || tt(context, &search_error.get())}
         </p>
-        <div class="flex flex-wrap gap-2 my-4">
+        <div class="af-actions my-4">
             <button
                 type="button"
                 class="af-btn px-3 py-2"
@@ -210,7 +213,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
             </button>
             <button
                 type="button"
-                class="af-btn-primary px-3 py-2"
+                class="af-btn-primary px-4 py-2"
                 disabled=move || {
                     !can("create") || !context.can_write_area(crate::state::PeerArea::Files)
                 }
@@ -241,7 +244,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                     input.set_value("");
                 }
             />
-            <label class="text-xs self-center">
+            <label class="text-xs self-center ml-2">
                 {move || tt(context, "Large upload conflicts")}
                 <select
                     class="af-input px-2 py-1 ml-2"
@@ -255,8 +258,8 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                 </select>
             </label>
         </div>
-        <div class="flex flex-wrap gap-2 mb-4 items-center">
-            <label class="flex gap-2 text-xs">
+        <div class="flex flex-wrap gap-x-1 gap-y-1 mb-4 items-center">
+            <label class="flex gap-2 text-xs mr-2">
                 <input
                     type="checkbox"
                     prop:checked=move || {
@@ -287,7 +290,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                 />
                 {move || tt(context, "Select visible")}
             </label>
-            <span class="text-xs text-slate-400">
+            <span class="text-xs text-slate-400 mr-2">
                 {move || tt_with(
                     context,
                     "{count} selected",
@@ -302,6 +305,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                         <button
                             type="button"
                             class="af-btn px-3 py-2 capitalize"
+                            data-tone=(kind == "delete").then_some("danger")
                             disabled=move || {
                                 let count = selected.with(BTreeSet::len);
                                 count == 0 || actions.busy.get()

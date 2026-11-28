@@ -1,7 +1,9 @@
 use super::contracts::{grid_resource, use_api_typed_when, Records, SharedRecord};
 use crate::state::{app, json_rows, use_api_when, ApiResource, AppContext, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{Badge, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar};
+use crate::tabs::l10n::{
+    ActionMenu, Badge, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar,
+};
 use af_web_core::{
     api::ApiClient,
     models::{MarketplaceApp, MarketplaceJobOutcome, PackageLifecycleRecord},
@@ -242,10 +244,10 @@ pub fn MarketplaceTab() -> impl IntoView {
                         {move || tt(context, "Tabs.marketplaceSubtitle")}
                     </p>
                 </div>
-                <div class="flex flex-wrap gap-3">
+                <div class="flex flex-wrap gap-1">
                     <button
                         type="button"
-                        class="af-btn px-4 py-2 min-h-11"
+                        class="af-btn px-3 py-2"
                         disabled=move || {
                             catalog.loading.get()
                                 || (!can_read_marketplace.get() && !can_read_services.get())
@@ -274,7 +276,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                     <Show when=move || context.is_admin()>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2 min-h-11"
+                            class="af-btn px-3 py-2"
                             disabled=move || {
                                 ops.checking.with(|set| set.contains(""))
                                     || !context.can_write_area(crate::state::PeerArea::Marketplace)
@@ -300,7 +302,7 @@ pub fn MarketplaceTab() -> impl IntoView {
             <Show when=move || !can_read_marketplace.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -315,7 +317,7 @@ pub fn MarketplaceTab() -> impl IntoView {
             }>
                 <div
                     role="status"
-                    class="rounded-xl border border-indigo-400/30 bg-indigo-500/10 p-4 text-sm text-indigo-200"
+                    class="af-notice af-notice-info text-sm"
                 >
                     {move || tt(
                         context,
@@ -354,11 +356,11 @@ pub fn MarketplaceTab() -> impl IntoView {
                         }}
                     </p>
                     <Show when=move || catalog.error.get().is_some()>
-                        <div role="alert" class="af-danger-banner">
+                        <div role="alert" class="af-notice af-notice-danger">
                             {move || catalog.error.get().map(|e| tt(context, &e.message))}
                             <button
                                 type="button"
-                                class="ml-3 underline min-h-9 py-1.5 px-2 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
+                                class="ml-3 underline min-h-9 py-1.5 px-2 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--af-focus-ring)]"
                                 on:click=move |_| catalog.refresh()
                             >
                                 {move || tt(context, "Retry")}
@@ -473,7 +475,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                                                 view! {
                                                     <p
                                                         data-testid="confirm-target-server"
-                                                        class="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200"
+                                                        class="af-notice af-notice-warn mb-4 text-xs font-medium"
                                                     >
                                                         {tt_with(
                                                             context,

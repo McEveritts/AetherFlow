@@ -72,7 +72,7 @@ class TestB13BodyPointerEventsNotBlocked(TestCase):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
         self.assert_true(
             "@layer components" in css
-            and ".af-card" in css
+            and ".af-section" in css
             and ".af-btn" in css
             and ".af-input" in css
             and ".af-modal" in css,
@@ -134,31 +134,36 @@ class TestB14PrefersReducedMotionRespected(TestCase):
 
 class TestB14CardLiftCausesNoLayoutShift(TestCase):
     def __init__(self):
-        super().__init__("T2_B14_02", "F14", 2, "Static .af-card enforces transform: none with zero hover translateY lift")
+        super().__init__("T2_B14_02", "F14", 2, "Sections, tiles, and rows never lift, shadow, or translate on hover")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
-        card_block = _extract_css_block(css, r"\.af-card[^{]*")
+        section_block = _extract_css_block(css, r"\.af-section")
         self.assert_true(
-            "transform: none;" in card_block and "box-shadow: none;" in card_block,
-            "B14: static .af-card must enforce transform: none and box-shadow: none",
+            "box-shadow: none;" in section_block and "border: 0;" in section_block,
+            "B14: .af-section must draw no border box and no shadow",
         )
         self.assert_false(
-            bool(re.search(r"\.af-card:hover\s*\{[^}]*translate", css, flags=re.DOTALL)),
-            "B14: .af-card must not apply hover translateY/translate3d lift",
+            bool(re.search(r"\.af-(?:section|tile|row)[^{,]*:hover[^{]*\{[^}]*(?:translate|box-shadow\s*:\s*0\s+\d)", css, flags=re.DOTALL)),
+            "B14: sections, tiles, and rows must not apply a hover lift or drop shadow",
         )
 
 
 class TestB14GlassSpecularBorderThickness(TestCase):
     def __init__(self):
-        super().__init__("T2_B14_03", "F14", 2, "Flat cards and hairline grids enforce crisp 1px semantic borders")
+        super().__init__("T2_B14_03", "F14", 2, "Rows and hairline grids divide content with crisp 1px semantic rules")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
         self.assert_true(
-            "border: 1px solid var(--af-border-card)" in css
+            "border-top: 1px solid var(--af-rule-soft)" in css
             and "1px solid var(--af-border-hairline)" in css,
-            "B14: flat surfaces and hairline grids must use 1px semantic hairline tokens",
+            "B14: rows and hairline grids must use 1px semantic rule tokens",
+        )
+        self.assert_not_in(
+            "border: 1px solid var(--af-border-card)",
+            css,
+            "B14: the four-sided card border must not return",
         )
 
 
@@ -176,15 +181,20 @@ class TestB14FocusVisibleOutlinesRetained(TestCase):
 
 class TestB14GlassDarkWellsRecessed(TestCase):
     def __init__(self):
-        super().__init__("T2_B14_05", "F14", 2, "Flat inputs, buttons, and inset wells consume semantic surface/control tokens")
+        super().__init__("T2_B14_05", "F14", 2, "Inputs keep a semantic outline and code blocks keep the one permitted tint")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
+        input_block = _extract_css_block(css, r"\.af-input")
+        code_block = _extract_css_block(css, r"\.af-code")
         self.assert_true(
-            "var(--af-input-bg)" in css
-            and "var(--af-control-bg)" in css
-            and "var(--af-surface-inset)" in css,
-            "B14: flat inputs, secondary buttons, and inset wells must consume semantic tokens",
+            "border: 1px solid var(--af-border-control);" in input_block
+            and "background-color: transparent;" in input_block,
+            "B14: .af-input must be an outlined field on the canvas using --af-border-control",
+        )
+        self.assert_true(
+            "var(--af-code-bg)" in code_block,
+            "B14: .af-code must consume the --af-code-bg tint token",
         )
 
 
@@ -389,8 +399,8 @@ class TestB18DisabledButtonState(TestCase):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
         block = _extract_css_block(css, r"\.af-btn:disabled[^{]*")
         self.assert_true(
-            bool(block and "cursor: not-allowed" in block and "--af-control-disabled-bg" in block),
-            "B18: input.css must style disabled .af-btn with semantic disabled tokens and cursor: not-allowed",
+            bool(block and "cursor: not-allowed" in block and "--af-control-disabled-fg" in block),
+            "B18: input.css must style disabled .af-btn with the semantic disabled text token and cursor: not-allowed",
         )
         self.assert_not_in(
             "pointer-events: none",
@@ -429,12 +439,13 @@ class TestB18InputErrorStateContrast(TestCase):
 
 class TestB18ConsentPageUsesGlassContainers(TestCase):
     def __init__(self):
-        super().__init__("T2_B18_04", "F18", 2, "OAuth consent page renders inside ObsCard with flat .af-btn-primary and .af-input controls")
+        super().__init__("T2_B18_04", "F18", 2, "OAuth consent page renders in a boxless Section with flat .af-btn-primary and .af-input controls")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         consent = inspector.read_file(CONSENT_RS) or ""
-        has_surface = "ObsCard" in consent and "af-btn-primary" in consent and "af-input" in consent
-        self.assert_true(has_surface, "B18: OAuth consent route must use ObsCard, af-btn-primary, and af-input")
+        has_surface = "Section" in consent and "af-btn-primary" in consent and "af-input" in consent
+        self.assert_true(has_surface, "B18: OAuth consent route must use Section, af-btn-primary, and af-input")
+        self.assert_not_in("ObsCard", consent, "B18: OAuth consent route must not use the retired ObsCard primitive")
         self.assert_not_in("glass-", consent, "B18: OAuth consent route must not retain legacy glass-* classes")
 
 

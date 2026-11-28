@@ -1,7 +1,7 @@
 //! FlowAI operations console. Proposals are reviewed exclusively in the inbox.
 use crate::state::{app, use_api_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{Badge, EmptyState, ObsCard};
+use crate::tabs::l10n::{ActionMenu, Badge, EmptyState};
 use af_web_core::api::ApiClient;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -567,7 +567,7 @@ pub fn AiChatTab() -> impl IntoView {
                     </p>
                 </div>
                 <button
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     on:click=move |_| context.select_tab(TabId::Settings)
                 >
                     {move || tt(context, "AI Settings")}
@@ -585,14 +585,14 @@ pub fn AiChatTab() -> impl IntoView {
                         }
                     })
             }}
-            <div class="grid grid-cols-2 md:grid-cols-3 gap-3">
+            <div class="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-1">
                 {PROVIDERS
                     .into_iter()
                     .map(|(id, label, key)| {
                         view! {
                             <button
                                 type="button"
-                                class="af-card af-card-interactive p-3 text-left min-w-0"
+                                class="af-option px-3 py-2 text-left min-w-0"
                                 aria-pressed=move || (provider.get() == id).to_string()
                                 on:click=move |_| {
                                     provider.set(id.into());
@@ -613,7 +613,7 @@ pub fn AiChatTab() -> impl IntoView {
                                             "Configure in Settings"
                                         })}
                                 </span>
-                                <span class="text-xs text-indigo-300">
+                                <span class="text-xs text-[var(--af-accent-fg)]">
                                     {move || {
                                         if provider.get() == id {
                                             tt_with(context, "Active · {provider}", &[("provider", &(model.get()).to_string())])
@@ -649,8 +649,10 @@ pub fn AiChatTab() -> impl IntoView {
             </datalist>
             <div class="grid grid-cols-1 lg:grid-cols-4 gap-5 min-w-0">
                 <aside class="space-y-3 min-w-0">
+                    <div class="af-actions">
                     <button
-                        class="af-btn-primary px-4 py-2 w-full"
+                        class="af-btn px-3 py-2"
+                        data-tone="accent"
                         disabled=move || busy.get()
                         on:click=move |_| {
                             let thread = new_thread(&crate::tabs::l10n::locale(context));
@@ -666,12 +668,13 @@ pub fn AiChatTab() -> impl IntoView {
                     >
                         {move || tt(context, "New conversation")}
                     </button>
+                    </div>
                     <p class="text-xs text-slate-400">
                         {move || tt(context, "History saved for your account in this browser.")}
                     </p>
                     <nav
                         aria-label=move || tt(context, "Conversation history")
-                        class="space-y-2 max-h-96 overflow-auto"
+                        class="max-h-96 overflow-auto"
                     >
                         {move || {
                             threads
@@ -681,10 +684,12 @@ pub fn AiChatTab() -> impl IntoView {
                                     let id = text(&thread, "id");
                                     let delete_id = id.clone();
                                     let selected = id.clone();
+                                    let title = text(&thread, "title");
+                                    let menu_name = title.clone();
                                     view! {
-                                        <div class="af-surface-inset p-2 flex gap-2 min-w-0">
+                                        <div class="flex items-center gap-1 min-w-0">
                                             <button
-                                                class="text-left text-sm min-w-0 flex-1 truncate"
+                                                class="af-option px-3 py-2 text-left text-sm min-w-0 flex-1 truncate"
                                                 aria-current=move || {
                                                     if active.get() == selected { "true" } else { "false" }
                                                 }
@@ -693,27 +698,32 @@ pub fn AiChatTab() -> impl IntoView {
                                                     failure.set(None);
                                                 }
                                             >
-                                                {text(&thread, "title")}
+                                                {title}
                                             </button>
-                                            <button
-                                                class="af-btn px-2"
-                                                aria-label=move || tt(context, "Delete conversation")
-                                                disabled=move || busy.get()
-                                                on:click=move |_| {
-                                                    threads
-                                                        .update(|threads| {
-                                                            threads.retain(|t| t["id"] != delete_id);
-                                                            if threads.is_empty() {
-                                                                threads.push(new_thread(&crate::tabs::l10n::locale(context)));
-                                                            }
-                                                        });
-                                                    if active.get_untracked() == delete_id {
-                                                        active.set(threads.with_untracked(|t| text(&t[0], "id")));
+                                            <ActionMenu label=Signal::derive(move || {
+                                                tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                            })>
+                                                <button
+                                                    class="af-btn"
+                                                    data-tone="danger"
+                                                    aria-label=move || tt(context, "Delete conversation")
+                                                    disabled=move || busy.get()
+                                                    on:click=move |_| {
+                                                        threads
+                                                            .update(|threads| {
+                                                                threads.retain(|t| t["id"] != delete_id);
+                                                                if threads.is_empty() {
+                                                                    threads.push(new_thread(&crate::tabs::l10n::locale(context)));
+                                                                }
+                                                            });
+                                                        if active.get_untracked() == delete_id {
+                                                            active.set(threads.with_untracked(|t| text(&t[0], "id")));
+                                                        }
                                                     }
-                                                }
-                                            >
-                                                {move || tt(context, "Delete")}
-                                            </button>
+                                                >
+                                                    {move || tt(context, "Delete")}
+                                                </button>
+                                            </ActionMenu>
                                         </div>
                                     }
                                 })
@@ -722,7 +732,7 @@ pub fn AiChatTab() -> impl IntoView {
                     </nav>
                 </aside>
                 <div class="lg:col-span-3 space-y-4 min-w-0">
-                    <div class="flex flex-wrap gap-2">
+                    <div class="af-actions">
                         {[
                             "Analyze CPU & Memory Pressure",
                             "Inspect Failing Systemd Units",
@@ -766,7 +776,7 @@ pub fn AiChatTab() -> impl IntoView {
                         aria-live="polite"
                         role="log"
                         aria-label=move || tt(context, "FlowAI conversation")
-                        class="space-y-4 max-h-[60vh] overflow-auto min-w-0"
+                        class="space-y-6 max-h-[60vh] overflow-auto min-w-0"
                     >
                         <Show when=move || messages.with(Vec::is_empty)>
                             <EmptyState
@@ -779,19 +789,20 @@ pub fn AiChatTab() -> impl IntoView {
                                 .get()
                                 .into_iter()
                                 .map(|message| {
-                                    let author = if message["role"] == "user" {
-                                        "You"
-                                    } else {
-                                        "FlowAI"
-                                    };
+                                    let own = message["role"] == "user";
+                                    let author = if own { "You" } else { "FlowAI" };
                                     let proposal = message["payload"].clone();
                                     let pending = message["pending_actions"].clone();
                                     let has_actions = proposal.is_object()
                                         || pending.as_array().is_some_and(|v| !v.is_empty())
                                         || pending.as_u64().is_some_and(|n| n > 0);
                                     view! {
-                                        <ObsCard>
-                                            <p class="text-xs text-indigo-300 mb-3">
+                                        <article class=if own {
+                                            "min-w-0 max-w-full border-l-2 border-[var(--af-selection)] pl-3"
+                                        } else {
+                                            "min-w-0 max-w-full"
+                                        }>
+                                            <p class="af-caps mb-2">
                                                 {move || tt(context, author)}
                                             </p>
                                             <af_web_ui::MarkdownView
@@ -803,42 +814,45 @@ pub fn AiChatTab() -> impl IntoView {
                                                     view! {
                                                         <div
                                                             role="status"
-                                                            class="mt-4 p-4 rounded-xl border border-amber-400/50 bg-amber-500/10 space-y-3"
+                                                            class="mt-4 af-notice af-notice-warn space-y-3"
                                                         >
                                                             <Badge label="HUMAN APPROVAL REQUIRED" tone="warning" />
-                                                            <p class="text-sm">
+                                                            <p class="text-sm text-slate-300">
                                                                 {move || tt(
                                                                     context,
                                                                     "Review the current action status, parameters and risk in Approval Inbox before execution.",
                                                                 )}
                                                             </p>
-                                                            <details>
+                                                            <details class="text-slate-300">
                                                                 <summary class="cursor-pointer text-sm">
                                                                     {move || tt(context, "Inspect proposal")}
                                                                 </summary>
-                                                                <pre class="text-xs whitespace-pre-wrap break-all">
+                                                                <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all">
                                                                     {serde_json::to_string_pretty(
                                                                             &json!({"proposal":proposal,"pending_actions":pending}),
                                                                         )
                                                                         .unwrap_or_default()}
                                                                 </pre>
                                                             </details>
-                                                            <button
-                                                                class="af-btn-primary px-4 py-2"
-                                                                on:click=move |_| context.select_tab(TabId::Inbox)
-                                                            >
-                                                                {move || tt(context, "Review in Approval Inbox")}
-                                                            </button>
+                                                            <div class="af-actions">
+                                                                <button
+                                                                    class="af-btn px-3 py-2"
+                                                                    data-tone="accent"
+                                                                    on:click=move |_| context.select_tab(TabId::Inbox)
+                                                                >
+                                                                    {move || tt(context, "Review in Approval Inbox")}
+                                                                </button>
+                                                            </div>
                                                         </div>
                                                     }
                                                 })}
-                                        </ObsCard>
+                                        </article>
                                     }
                                 })
                                 .collect_view()
                         }}
                         <Show when=move || busy.get()>
-                            <p role="status" class="text-indigo-300 animate-pulse">
+                            <p role="status" class="text-sm text-slate-400 animate-pulse">
                                 {move || tt(context, "FlowAI is analyzing…")}
                             </p>
                         </Show>

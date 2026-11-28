@@ -2829,7 +2829,7 @@ const SHOTS = [
       await page.evaluate(() => {
         const main = document.querySelector('#main-content');
         const sectionEl = document.querySelector('[data-testid="cluster-transcode-section"]');
-        const card = sectionEl?.closest('.af-card') || sectionEl;
+        const card = sectionEl?.closest('.af-section') || sectionEl;
         const header = document.querySelector('header.af-header');
         if (main && card) {
           const headerHeight = header ? header.getBoundingClientRect().height : 80;

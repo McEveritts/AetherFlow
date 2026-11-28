@@ -55,9 +55,9 @@ pub(super) fn MetadataSettings() -> impl IntoView {
         was_scanning.set(scanning);
     });
     view! {
-        <ObsCard title=Signal::derive(move || tt(context, "Settings.metadataEnrichment"))>
+        <Section title=Signal::derive(move || tt(context, "Settings.metadataEnrichment"))>
             <Show when=move || !can_read_settings.get()>
-                <p role="status" class="text-xs text-amber-300 mb-3">
+                <p role="status" class="af-notice af-notice-warn text-xs mb-3">
                     {move || {
                         context
                             .area_block_reason(PeerArea::Settings, false)
@@ -66,7 +66,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                 </p>
             </Show>
             <form
-                class="flex flex-wrap gap-4 items-end"
+                class="flex flex-wrap gap-x-2 gap-y-3 items-end"
                 on:submit=move |event| {
                     event.prevent_default();
                     if busy.get_untracked() || !context.can_write_area(PeerArea::Settings) {
@@ -146,7 +146,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                 </button>
             </form>
             <Show when=move || !can_read_files.get()>
-                <p role="status" class="text-xs text-amber-300 mt-2">
+                <p role="status" class="af-notice af-notice-warn text-xs mt-2">
                     {move || {
                         context
                             .area_block_reason(PeerArea::Files, false)
@@ -156,8 +156,8 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             </Show>
             <Modal open=picker title="Browse Directories">
                 <Show when=move || picker.get() && can_read_files.get()>
-                    <p class="break-all">{move || current_path.get()}</p>
-                    <button type="button" class="af-btn px-3 py-2" disabled=move || current_path.get() == "/"
+                    <p class="af-code font-mono text-sm break-all px-3 py-2">{move || current_path.get()}</p>
+                    <button type="button" class="af-btn px-3 py-2 -ml-3" disabled=move || current_path.get() == "/"
                         on:click=move |_| current_path.update(|p| *p = crate::tabs::fileshare::parent_path(p))>{move || tt(context, "Up")}</button>
                     <crate::tabs::fileshare::DirectoryPicker current_path />
                     <button type="button" class="af-btn-primary px-3 py-2" on:click=move |_| {
@@ -192,6 +192,6 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                 ]
                 rows=Signal::derive(move || json_rows(&results.data.get()))
             />
-        </ObsCard>
+        </Section>
     }
 }

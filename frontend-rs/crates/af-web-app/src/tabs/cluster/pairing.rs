@@ -11,7 +11,7 @@ use super::{
 };
 use crate::state::app;
 use crate::tabs::busy::BusyGuard;
-use crate::tabs::l10n::{tt, tt_with, Badge, Modal, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, Badge, Modal, Section};
 use af_web_core::i18n::translate_with;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -803,7 +803,7 @@ pub fn OpenPairingWindowModal(
                             );
                             view! {
                                 <div class="space-y-4">
-                                    <p class="text-sm text-amber-300">
+                                    <p class="af-notice af-notice-warn text-sm">
                                         {move || tt(context, "Cluster.pairingStringPrivateWarning")}
                                     </p>
 
@@ -815,9 +815,9 @@ pub fn OpenPairingWindowModal(
                                             aria-live="off"
                                             class=move || {
                                                 if now_secs.get() >= expires_at {
-                                                    "af-badge af-badge-danger font-mono"
+                                                    "af-status af-status-bad font-mono"
                                                 } else {
-                                                    "af-badge af-badge-warning font-mono"
+                                                    "af-status af-status-warn font-mono"
                                                 }
                                             }
                                         >
@@ -958,10 +958,10 @@ pub fn ActivePairingWindowsCard(
 
     view! {
         <Show when=move || !windows.with(Vec::is_empty)>
-            <ObsCard>
-                <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-                    <div>
-                        <h3 class="text-base font-semibold">
+            <Section>
+                <div class="af-section-head">
+                    <div class="min-w-0">
+                        <h3 class="text-[15px] font-semibold leading-snug">
                             {move || tt(context, "Cluster.activeWindowsHeading")}
                         </h3>
                         <p class="text-xs text-slate-400 mt-0.5">
@@ -971,7 +971,7 @@ pub fn ActivePairingWindowsCard(
                     <Show when=move || { windows.with(Vec::len) > 1 }>
                         <button
                             type="button"
-                            class="af-btn px-3 py-1.5 text-sm"
+                            class="af-btn px-3 py-2 text-sm"
                             data-tone="danger"
                             disabled=move || busy.get()
                             on:click=move |_| close_all()
@@ -986,7 +986,7 @@ pub fn ActivePairingWindowsCard(
                     on_dismiss=Callback::new(move |()| error.set(None))
                 />
 
-                <div role="list" class="space-y-2 mt-3">
+                <div role="list" class="min-w-0">
                     <For
                         each=move || windows.get()
                         key=|win| win.id.clone()
@@ -999,7 +999,7 @@ pub fn ActivePairingWindowsCard(
                             view! {
                                 <div
                                     role="listitem"
-                                    class="af-surface-inset flex flex-wrap items-center justify-between gap-3 p-3 text-sm"
+                                    class="af-row flex flex-wrap items-center justify-between gap-3 text-sm"
                                 >
                                     <div class="flex flex-wrap items-center gap-3 min-w-0">
                                         <span class="font-mono text-slate-200">
@@ -1013,9 +1013,9 @@ pub fn ActivePairingWindowsCard(
                                             aria-live="off"
                                             class=move || {
                                                 if now_secs.get() >= expires_at {
-                                                    "af-badge af-badge-danger font-mono"
+                                                    "af-status af-status-bad font-mono"
                                                 } else {
-                                                    "af-badge af-badge-warning font-mono"
+                                                    "af-status af-status-warn font-mono"
                                                 }
                                             }
                                         >
@@ -1027,7 +1027,7 @@ pub fn ActivePairingWindowsCard(
                                     </div>
                                     <button
                                         type="button"
-                                        class="af-btn px-3 py-1.5 text-xs"
+                                        class="af-btn px-3 py-2 text-xs"
                                         data-tone="danger"
                                         disabled=move || busy.get()
                                         on:click=move |_| close_one(win_id.clone())
@@ -1039,7 +1039,7 @@ pub fn ActivePairingWindowsCard(
                         }
                     </For>
                 </div>
-            </ObsCard>
+            </Section>
         </Show>
     }
 }
@@ -1353,11 +1353,11 @@ pub fn InitiatedPairingCard(
                     let peer_label_desc = pending.remote_server_name.clone();
                     let code = pending.comparison_code.clone();
                     view! {
-                        <ObsCard>
+                        <Section>
                             <div class="space-y-4">
-                                <div class="flex flex-wrap items-start justify-between gap-3">
-                                    <div>
-                                        <h3 class="text-base font-semibold">
+                                <div class="af-section-head items-start">
+                                    <div class="min-w-0">
+                                        <h3 class="text-[15px] font-semibold leading-snug">
                                             {move || tt_with(
                                                 context,
                                                 "Cluster.outgoingPendingHeading",
@@ -1376,9 +1376,9 @@ pub fn InitiatedPairingCard(
                                         aria-live="off"
                                         class=move || {
                                             if now_secs.get() >= expires_at {
-                                                "af-badge af-badge-danger font-mono"
+                                                "af-status af-status-bad font-mono"
                                             } else {
-                                                "af-badge af-badge-warning font-mono"
+                                                "af-status af-status-warn font-mono"
                                             }
                                         }
                                     >
@@ -1389,8 +1389,8 @@ pub fn InitiatedPairingCard(
                                     </span>
                                 </div>
 
-                                <div class="af-surface-inset border-indigo-400/35 p-4 text-center space-y-1">
-                                    <p class="text-xs uppercase tracking-wider text-indigo-300">
+                                <div class="space-y-1 min-w-0">
+                                    <p class="af-caps">
                                         {move || tt(context, "Cluster.comparisonCodeLabel")}
                                     </p>
                                     <p
@@ -1412,10 +1412,10 @@ pub fn InitiatedPairingCard(
                                     on_dismiss=Callback::new(move |()| error.set(None))
                                 />
 
-                                <div class="flex justify-end">
+                                <div class="af-actions">
                                     <button
                                         type="button"
-                                        class="af-btn px-4 py-2 text-sm"
+                                        class="af-btn px-3 py-2 text-sm"
                                         data-tone="danger"
                                         disabled=move || busy.get()
                                         on:click=move |_| cancel_initiated()
@@ -1424,7 +1424,7 @@ pub fn InitiatedPairingCard(
                                     </button>
                                 </div>
                             </div>
-                        </ObsCard>
+                        </Section>
                     }
                 })
             }}
@@ -1539,17 +1539,19 @@ pub fn PendingAttemptsPanel(
 
     view! {
         <Show when=move || !attempts.with(Vec::is_empty)>
-            <ObsCard>
-                <div class="mb-4">
-                    <h3 class="text-base font-semibold">
-                        {move || tt(context, "Cluster.pendingAttemptsHeading")}
-                    </h3>
-                    <p class="text-sm text-slate-400 mt-1">
-                        {move || tt(context, "Cluster.pendingAttemptsIntro")}
-                    </p>
+            <Section>
+                <div class="af-section-head">
+                    <div class="min-w-0">
+                        <h3 class="text-[15px] font-semibold leading-snug">
+                            {move || tt(context, "Cluster.pendingAttemptsHeading")}
+                        </h3>
+                        <p class="text-xs text-slate-400 mt-0.5">
+                            {move || tt(context, "Cluster.pendingAttemptsIntro")}
+                        </p>
+                    </div>
                 </div>
 
-                <div role="list" class="space-y-4">
+                <div role="list" class="min-w-0">
                     <For
                         each=move || attempts.get()
                         key=|attempt| attempt.id.clone()
@@ -1580,11 +1582,11 @@ pub fn PendingAttemptsPanel(
                             view! {
                                 <article
                                     role="listitem"
-                                    class="af-surface-inset border-indigo-400/35 p-4 space-y-4"
+                                    class="af-row py-5 space-y-4"
                                 >
                                     <div class="flex flex-wrap items-start justify-between gap-3">
                                         <div class="space-y-1 min-w-0">
-                                            <div class="flex flex-wrap items-center gap-2">
+                                            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                                                 <h4 class="font-semibold break-all">
                                                     {move || {
                                                         remote_name_heading
@@ -1622,9 +1624,9 @@ pub fn PendingAttemptsPanel(
                                             aria-live="off"
                                             class=move || {
                                                 if now_secs.get() >= expires_at {
-                                                    "af-badge af-badge-danger font-mono"
+                                                    "af-status af-status-bad font-mono"
                                                 } else {
-                                                    "af-badge af-badge-warning font-mono"
+                                                    "af-status af-status-warn font-mono"
                                                 }
                                             }
                                         >
@@ -1635,8 +1637,8 @@ pub fn PendingAttemptsPanel(
                                         </span>
                                     </div>
 
-                                    <div class="af-surface-inset p-3 text-center space-y-1">
-                                        <p class="text-xs uppercase tracking-wider text-indigo-300">
+                                    <div class="space-y-1 min-w-0">
+                                        <p class="af-caps">
                                             {move || tt(context, "Cluster.comparisonCodeLabel")}
                                         </p>
                                         <p
@@ -1710,16 +1712,7 @@ pub fn PendingAttemptsPanel(
                                                 }
                                             />
                                         </div>
-                                        <div class="flex flex-wrap gap-2">
-                                            <button
-                                                type="button"
-                                                class="af-btn px-4 py-2 text-sm"
-                                                data-tone="danger"
-                                                disabled=move || busy_attempt.with(Option::is_some)
-                                                on:click=move |_| cancel(att_id_cancel.clone())
-                                            >
-                                                {move || tt(context, "Cluster.cancelAttemptAction")}
-                                            </button>
+                                        <div class="flex flex-wrap items-center gap-1">
                                             <button
                                                 type="button"
                                                 class="af-btn-primary px-4 py-2 text-sm"
@@ -1740,6 +1733,15 @@ pub fn PendingAttemptsPanel(
                                                     }
                                                 }}
                                             </button>
+                                            <button
+                                                type="button"
+                                                class="af-btn px-3 py-2 text-sm"
+                                                data-tone="danger"
+                                                disabled=move || busy_attempt.with(Option::is_some)
+                                                on:click=move |_| cancel(att_id_cancel.clone())
+                                            >
+                                                {move || tt(context, "Cluster.cancelAttemptAction")}
+                                            </button>
                                         </div>
                                     </div>
                                 </article>
@@ -1747,7 +1749,7 @@ pub fn PendingAttemptsPanel(
                         }
                     </For>
                 </div>
-            </ObsCard>
+            </Section>
         </Show>
     }
 }

@@ -175,14 +175,6 @@ pub const fn access_level_label_key(level: AccessLevel) -> &'static str {
     }
 }
 
-pub const fn access_level_badge_tone(level: AccessLevel) -> &'static str {
-    match level {
-        AccessLevel::None => "muted",
-        AccessLevel::Read => "indigo",
-        AccessLevel::Write => "warning",
-    }
-}
-
 pub fn access_has_write(access: &AccessMapView) -> bool {
     GrantArea::ALL
         .iter()
@@ -766,11 +758,11 @@ pub fn GrantEditorModal(
                         peer.as_ref().and_then(|peer| compatibility_guidance(&locale, peer))
                     });
                     hint.map(|text| view! {
-                        <div role="status" class="af-warning-banner text-xs">{text}</div>
+                        <div role="status" class="af-notice af-notice-warn text-xs">{text}</div>
                     })
                 }}
                 <Show when=move || peer_is_down.get()>
-                    <div role="status" class="af-warning-banner text-xs">
+                    <div role="status" class="af-notice af-notice-warn text-xs">
                         {move || {
                             let peer = peer_name_memo.get();
                             tt_with(context, "Cluster.grantDownWarning", &[("peer", &peer)])
@@ -811,8 +803,8 @@ pub fn GrantEditorModal(
 
                 <Show when=move || load_state.get() == GrantLoadState::Ready>
                     <div class="space-y-5">
-                        <div class="af-surface-inset p-3 space-y-1">
-                            <p class="text-xs font-semibold text-slate-400">
+                        <div class="space-y-1 min-w-0">
+                            <p class="af-caps">
                                 {move || tt(context, "Cluster.grantDirectionOverviewHeading")}
                             </p>
                             <p class="text-sm text-slate-200 break-words">
@@ -853,7 +845,7 @@ pub fn GrantEditorModal(
                                 view! {
                                     <div
                                         role="status"
-                                        class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200 break-words"
+                                        class="af-notice af-notice-ok text-sm break-words"
                                     >
                                         {text}
                                     </div>
@@ -863,7 +855,7 @@ pub fn GrantEditorModal(
 
                         <section
                             aria-labelledby="cluster-grant-inbound-heading"
-                            class="af-surface-inset border-indigo-500/30 p-4 space-y-4"
+                            class="space-y-4 min-w-0"
                         >
                             <div class="space-y-1.5">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -881,7 +873,7 @@ pub fn GrantEditorModal(
                                         }}
                                     </h3>
                                     <div class="flex flex-wrap items-center gap-2 shrink-0">
-                                        <Badge label="Cluster.grantInboundEditableBadge" tone="indigo" />
+                                        <Badge label="Cluster.grantInboundEditableBadge" tone="muted" />
                                         {move || {
                                             if has_inbound.get() {
                                                 view! {
@@ -941,11 +933,6 @@ pub fn GrantEditorModal(
                                             type="button"
                                             data-af-autofocus="true"
                                             class="af-btn px-3 py-1.5 text-xs"
-                                            data-tone=move || {
-                                                (active_preset.get()
-                                                    == Some(GrantPreset::ReadOnlyAll))
-                                                .then_some("primary")
-                                            }
                                             aria-pressed=move || {
                                                 (active_preset.get()
                                                     == Some(GrantPreset::ReadOnlyAll))
@@ -965,11 +952,6 @@ pub fn GrantEditorModal(
                                             id="cluster-grant-preset-rw"
                                             type="button"
                                             class="af-btn px-3 py-1.5 text-xs"
-                                            data-tone=move || {
-                                                (active_preset.get()
-                                                    == Some(GrantPreset::ReadWriteAll))
-                                                .then_some("primary")
-                                            }
                                             aria-pressed=move || {
                                                 (active_preset.get()
                                                     == Some(GrantPreset::ReadWriteAll))
@@ -1051,7 +1033,7 @@ pub fn GrantEditorModal(
                                 </fieldset>
 
                                 <Show when=move || draft_has_write.get()>
-                                    <p class="af-warning-banner text-xs break-words">
+                                    <p class="af-notice af-notice-warn text-xs break-words">
                                         {move || {
                                             let peer = peer_name_memo.get();
                                             tt_with(
@@ -1082,7 +1064,7 @@ pub fn GrantEditorModal(
                             </form>
 
                             <Show when=move || has_inbound.get()>
-                                <div class="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 space-y-2.5">
+                                <div class="af-notice af-notice-danger space-y-2.5">
                                     <div class="space-y-1">
                                         <h4 class="text-xs font-semibold text-rose-300">
                                             {move || tt(context, "Cluster.revokeGrantSectionHeading")}
@@ -1103,7 +1085,7 @@ pub fn GrantEditorModal(
                                         when=move || draft.with(|d| d.confirm_revoke)
                                         fallback=move || {
                                             view! {
-                                                <div class="flex flex-wrap justify-end">
+                                                <div class="af-actions">
                                                     <button
                                                         id="cluster-grant-revoke-open"
                                                         type="button"
@@ -1149,7 +1131,7 @@ pub fn GrantEditorModal(
                                                     )
                                                 }}
                                             </p>
-                                            <div class="flex flex-wrap justify-end gap-2">
+                                            <div class="af-actions">
                                                 <button
                                                     id="cluster-grant-revoke-keep"
                                                     type="button"
@@ -1200,7 +1182,7 @@ pub fn GrantEditorModal(
 
                         <section
                             aria-labelledby="cluster-grant-outbound-heading"
-                            class="af-surface-inset p-4 space-y-4"
+                            class="space-y-4 min-w-0 border-t border-[var(--af-border-hairline)] pt-5"
                         >
                             <div class="space-y-1.5">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1268,19 +1250,18 @@ pub fn GrantEditorModal(
                                                         </p>
                                                     }
                                                 })}
-                                                <dl class="grid sm:grid-cols-2 gap-2 text-xs">
+                                                <dl class="grid sm:grid-cols-2 gap-x-8 text-xs">
                                                     {area_levels
                                                         .into_iter()
                                                         .map(|(label_key, level)| {
                                                             let level_key = access_level_label_key(level);
-                                                            let tone = access_level_badge_tone(level);
                                                             view! {
-                                                                <div class="af-surface-inset flex items-center justify-between gap-2 px-3 py-1.5">
+                                                                <div class="flex items-center justify-between gap-2 py-1.5 min-w-0 border-b border-[var(--af-rule-soft)]">
                                                                     <dt class="text-slate-300">
                                                                         {move || tt(context, label_key)}
                                                                     </dt>
                                                                     <dd>
-                                                                        <Badge label=level_key tone=tone />
+                                                                        <Badge label=level_key tone="muted" />
                                                                     </dd>
                                                                 </div>
                                                             }
@@ -1304,9 +1285,9 @@ pub fn GrantEditorModal(
                                 }
                             }}
 
-                            <div class="af-surface-inset p-3 space-y-2.5">
+                            <div class="space-y-2.5 min-w-0">
                                 <div class="space-y-1">
-                                    <h4 class="text-xs font-semibold text-slate-200">
+                                    <h4 class="af-caps">
                                         {move || tt(context, "Cluster.grantOfferHeading")}
                                     </h4>
                                     <p class="text-xs text-slate-400 break-words">
@@ -1320,11 +1301,12 @@ pub fn GrantEditorModal(
                                         }}
                                     </p>
                                 </div>
-                                <div class="flex flex-wrap justify-end">
+                                <div class="af-actions">
                                     <button
                                         id="cluster-grant-offer"
                                         type="button"
                                         class="af-btn px-3 py-1.5 text-xs"
+                                        data-tone="accent"
                                         disabled=move || gate.is_busy() || !delivery_supported.get()
                                         aria-label=move || {
                                             (active_action.get() != Some(GrantAction::Offer))

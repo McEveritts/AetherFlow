@@ -4,7 +4,7 @@ use super::storage::host_storage;
 use super::types::*;
 use super::upload::{browser_error, stream_upload, upload_id, MAX_UPLOAD_BYTES};
 use crate::state::{app, use_api_when, PeerArea};
-use crate::tabs::l10n::{tt, tt_with, ConfirmDialog, EmptyState, ObsCard};
+use crate::tabs::l10n::{tt, tt_with, ActionMenu, ConfirmDialog, EmptyState, Section};
 use crate::tabs::settings::{bytes, ResourceFeedback};
 use af_web_core::api::{api_url, ApiClient};
 use leptos::prelude::*;
@@ -19,11 +19,11 @@ pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
     );
     view! {
         <div
-            class="af-surface-inset p-3 max-h-64 overflow-auto space-y-1"
+            class="af-subsection obs-scroller max-h-64 overflow-auto"
             aria-label=move || tt(context, "Directory picker")
         >
             <Show when=move || !can_read_files.get()>
-                <p role="status" class="text-xs text-amber-300 p-2">
+                <p role="status" class="af-notice af-notice-warn text-xs">
                     {move || {
                         context
                             .area_block_reason(PeerArea::Files, false)
@@ -44,7 +44,7 @@ pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
                         view! {
                             <button
                                 type="button"
-                                class="block text-left af-btn px-3 py-2 w-full break-all"
+                                class="block text-left af-btn px-3 py-2 w-full break-all -ml-3"
                                 on:click=move |_| {
                                     match child_path(&current_path.get_untracked(), &name) {
                                         Ok(path) => current_path.set(path),
@@ -64,7 +64,7 @@ pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
                     && resource.error.get().is_none()
                     && directory_names(&resource.data.get()).is_empty()
             }>
-                <p class="text-sm text-slate-400 p-2">
+                <p class="text-sm text-slate-400 py-2">
                     {move || tt(context, "No subdirectories in this path.")}
                 </p>
             </Show>
@@ -309,7 +309,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
             <Show when=move || !can_read_files.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -328,7 +328,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         )
                     }}
                 </p>
-                <div class="flex gap-2">
+                <div class="flex flex-wrap items-center gap-1">
                     <button
                         type="button"
                         class="af-btn-primary px-4 py-2"
@@ -352,7 +352,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         aria-label=move || tt(context, "Refresh Directory")
                         disabled=move || !can_read_files.get()
                         title=move || {
@@ -370,9 +370,10 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </button>
                 </div>
             </div>
-            <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.usedCapacity"))>
-                    <p class="text-2xl font-semibold text-cyan-300">
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4">
+                <div class="min-w-0 space-y-1">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.usedCapacity")}</h3>
+                    <p class="text-2xl font-semibold">
                         {move || bytes(used.get() as f64)}
                     </p>
                     <p class="text-xs text-slate-400">
@@ -385,13 +386,14 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         }}
                     </p>
                     <progress
-                        class="w-full accent-cyan-400"
+                        class="w-full"
                         aria-label=move || tt(context, "Used storage capacity")
                         max="100"
                         value=move || used_pct.get()
                     ></progress>
-                </ObsCard>
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.totalCapacity"))>
+                </div>
+                <div class="min-w-0 space-y-1">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.totalCapacity")}</h3>
                     <p class="text-2xl font-semibold">
                         {move || {
                             storage
@@ -409,8 +411,9 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                 .unwrap_or_else(|| tt(context, "Host storage telemetry"))
                         }}
                     </p>
-                </ObsCard>
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.totalFiles"))>
+                </div>
+                <div class="min-w-0 space-y-1">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.totalFiles")}</h3>
                     <p class="text-2xl font-semibold">
                         {move || rows.with(|rows| rows.iter().filter(|file| !file.is_dir).count())}
                     </p>
@@ -425,9 +428,10 @@ pub(super) fn LocalStorage() -> impl IntoView {
                             })
                         }}
                     </p>
-                </ObsCard>
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.uploadStatus"))>
-                    <p class="font-semibold text-cyan-300">
+                </div>
+                <div class="min-w-0 space-y-1">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.uploadStatus")}</h3>
+                    <p class="font-semibold">
                         {move || {
                             if uploading.get() {
                                 tt_with(context, "Fileshare.uploadingProgress", &[("pct", &progress.get().to_string())])
@@ -439,17 +443,17 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     <p class="text-xs text-slate-400">
                         {move || tt(context, "5 MiB Chunk Streaming · 50 MiB Max")}
                     </p>
-                </ObsCard>
+                </div>
             </div>
-            <ObsCard title=Signal::derive(move || tt(context, "Fileshare.directoryNavigation"))>
-                <div class="flex flex-wrap gap-2 mb-4">
+            <Section title=Signal::derive(move || tt(context, "Fileshare.directoryNavigation"))>
+                <div class="af-actions mb-4">
                     {["/", "/mnt", "/srv", "/var/backups", "/home"]
                         .into_iter()
                         .map(|path| {
                             view! {
                                 <button
                                     type="button"
-                                    class="af-btn px-3 py-2 text-sm"
+                                    class="af-btn px-3 py-2 text-sm font-mono"
                                     on:click=move |_| current_path.set(path.into())
                                 >
                                     {path}
@@ -476,12 +480,12 @@ pub(super) fn LocalStorage() -> impl IntoView {
                             on:input=move |event| manual_path.set(event_target_value(&event))
                         />
                     </label>
-                    <button type="submit" class="af-btn px-4 py-2">
+                    <button type="submit" class="af-btn px-3 py-2">
                         {move || tt(context, "Go")}
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         disabled=move || current_path.get() == "/"
                         on:click=move |_| {
                             current_path.set(parent_path(&current_path.get_untracked()))
@@ -491,7 +495,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </button>
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         aria-expanded=move || picker_open.get().to_string()
                         disabled=move || !can_read_files.get()
                         title=move || {
@@ -513,9 +517,9 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         <DirectoryPicker current_path />
                     </div>
                 </Show>
-            </ObsCard>
+            </Section>
             <Show when=move || !context.is_admin()>
-                <p class="text-sm text-amber-300">
+                <p class="af-notice af-notice-warn text-sm">
                     {move || tt(
                         context,
                         "Admin role required for host writes. Browsing and downloads remain available.",
@@ -537,8 +541,11 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 }
             />
             <div
-                class="rounded-xl border-2 border-dashed border-cyan-500/30 p-8 text-center space-y-3"
-                class=("bg-cyan-500/10", move || dragging.get())
+                class="rounded-sm py-2 space-y-2"
+                class=("outline-2", move || dragging.get())
+                class=("outline-dashed", move || dragging.get())
+                class=("outline-offset-4", move || dragging.get())
+                class=("outline-[var(--af-selection)]", move || dragging.get())
                 on:dragover=move |event| {
                     event.prevent_default();
                     dragging.set(true);
@@ -565,7 +572,8 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 </p>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2 -ml-3"
+                    data-tone="accent"
                     disabled=move || {
                         !context.is_admin()
                             || uploading.get()
@@ -593,7 +601,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         ></progress>
                         <button
                             type="button"
-                            class="af-btn px-4 py-2 ml-3"
+                            class="af-btn px-3 py-2 ml-3"
                             on:click=move |_| {
                                 controller
                                     .with_value(|controller| {
@@ -608,7 +616,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </div>
                 </Show>
             </div>
-            <ObsCard title=Signal::derive(move || tt(context, "Fileshare.localFiles"))>
+            <Section title=Signal::derive(move || tt(context, "Fileshare.localFiles"))>
                 <ResourceFeedback resource=listing />
                 {move || {
                     files
@@ -628,12 +636,12 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         <caption class="sr-only">
                             {move || tt(context, "Files and directories in the current path")}
                         </caption>
-                        <thead class="text-slate-400">
-                            <tr>
-                                <th scope="col" class="p-3">{move || tt(context, "Name")}</th>
-                                <th scope="col" class="p-3">{move || tt(context, "Size")}</th>
-                                <th scope="col" class="p-3">{move || tt(context, "Modified")}</th>
-                                <th scope="col" class="p-3">{move || tt(context, "Actions")}</th>
+                        <thead>
+                            <tr class="border-b border-[var(--af-border-hairline)]">
+                                <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Name")}</th>
+                                <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Size")}</th>
+                                <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Modified")}</th>
+                                <th scope="col" class="af-caps py-2.5">{move || tt(context, "Actions")}</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -645,7 +653,52 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                         let enter_name = file.name.clone();
                                         let delete_name = file.name.clone();
                                         let download_name = file.name.clone();
+                                        let menu_name = file.name.clone();
                                         let is_dir = file.is_dir;
+                                        // A directory row opens on click, so its visible Delete must not
+                                        // bubble; a file's Delete sits in the overflow menu, which closes
+                                        // itself when the click reaches it.
+                                        let delete_button = move |class: &'static str| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=class
+                                                    data-tone="danger"
+                                                    disabled=move || {
+                                                        !context.is_admin()
+                                                            || deleting.get()
+                                                            || !context.can_write_area(
+                                                                crate::state::PeerArea::Files,
+                                                            )
+                                                    }
+                                                    title=move || {
+                                                        context
+                                                            .area_block_reason(
+                                                                crate::state::PeerArea::Files,
+                                                                true,
+                                                            )
+                                                            .unwrap_or_else(|| {
+                                                                tt(
+                                                                    context,
+                                                                    "Admin role required for host writes",
+                                                                )
+                                                            })
+                                                    }
+                                                    on:click=move |event| {
+                                                        if is_dir {
+                                                            event.stop_propagation();
+                                                        }
+                                                        delete_target
+                                                            .set(
+                                                                Some((current_path.get_untracked(), delete_name.clone())),
+                                                            );
+                                                        delete_open.set(true);
+                                                    }
+                                                >
+                                                    {move || tt(context, "Delete")}
+                                                </button>
+                                            }
+                                        };
                                         let kind = if is_dir {
                                             "Directory"
                                         } else if file.extension.is_empty() {
@@ -656,7 +709,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                             .to_owned();
                                         view! {
                                             <tr
-                                                class="border-t border-[var(--af-border-hairline)]"
+                                                class="border-t border-[var(--af-rule-soft)]"
                                                 class=("cursor-pointer", is_dir)
                                                 on:click=move |_| {
                                                     if is_dir {
@@ -664,11 +717,12 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                                     }
                                                 }
                                             >
-                                                <td class="p-3 break-all">
-                                                    <span class="text-xs text-cyan-300 mr-2">{move || tt(context, &kind)}</span>
+                                                <td class="py-3 pr-4 break-all">
+                                                    <span class="af-tag mr-2">{move || tt(context, &kind)}</span>
                                                     <button
                                                         type="button"
-                                                        class="text-left underline"
+                                                        class="text-left"
+                                                        class=("underline", is_dir)
                                                         disabled=!is_dir
                                                         on:click=move |event| {
                                                             event.stop_propagation();
@@ -678,7 +732,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                                         {file.name}
                                                     </button>
                                                 </td>
-                                                <td class="p-3 whitespace-nowrap">
+                                                <td class="py-3 pr-4 whitespace-nowrap">
                                                     {move || tt(
                                                         context,
                                                         &(if is_dir {
@@ -688,63 +742,35 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                                         }),
                                                     )}
                                                 </td>
-                                                <td class="p-3">{file.mod_time}</td>
-                                                <td class="p-3">
-                                                    <div class="flex gap-2">
-                                                        {(!is_dir)
-                                                            .then(|| {
-                                                                view! {
-                                                                    <a
-                                                                        class="af-btn px-3 py-2"
-                                                                        href=move || {
-                                                                            context.active_server_id.track();
-                                                                            fileshare_download_url_encoded(
-                                                                                &encode(&download_name),
-                                                                                &encode(&current_path.get()),
-                                                                            )
-                                                                        }
-                                                                        download=""
-                                                                        on:click=move |event| event.stop_propagation()
-                                                                    >
-                                                                        {move || tt(context, "Common.download")}
-                                                                    </a>
-                                                                }
-                                                            })}
-                                                        <button
-                                                            type="button"
-                                                            class="af-btn px-3 py-2"
-                                                            data-tone="danger"
-                                                            disabled=move || {
-                                                                !context.is_admin()
-                                                                    || deleting.get()
-                                                                    || !context.can_write_area(
-                                                                        crate::state::PeerArea::Files,
-                                                                    )
-                                                            }
-                                                            title=move || {
-                                                                context
-                                                                    .area_block_reason(
-                                                                        crate::state::PeerArea::Files,
-                                                                        true,
-                                                                    )
-                                                                    .unwrap_or_else(|| {
-                                                                        tt(
-                                                                            context,
-                                                                            "Admin role required for host writes",
+                                                <td class="py-3 pr-4">{file.mod_time}</td>
+                                                <td class="py-1">
+                                                    <div class="af-actions flex-nowrap">
+                                                        {if is_dir {
+                                                            delete_button("af-btn px-3 py-2").into_any()
+                                                        } else {
+                                                            view! {
+                                                                <a
+                                                                    class="af-btn px-3 py-2"
+                                                                    href=move || {
+                                                                        context.active_server_id.track();
+                                                                        fileshare_download_url_encoded(
+                                                                            &encode(&download_name),
+                                                                            &encode(&current_path.get()),
                                                                         )
-                                                                    })
+                                                                    }
+                                                                    download=""
+                                                                    on:click=move |event| event.stop_propagation()
+                                                                >
+                                                                    {move || tt(context, "Common.download")}
+                                                                </a>
+                                                                <ActionMenu label=Signal::derive(move || {
+                                                                    tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                                })>
+                                                                    {delete_button("af-btn")}
+                                                                </ActionMenu>
                                                             }
-                                                            on:click=move |event| {
-                                                                event.stop_propagation();
-                                                                delete_target
-                                                                    .set(
-                                                                        Some((current_path.get_untracked(), delete_name.clone())),
-                                                                    );
-                                                                delete_open.set(true);
-                                                            }
-                                                        >
-                                                            {move || tt(context, "Delete")}
-                                                        </button>
+                                                            .into_any()
+                                                        }}
                                                     </div>
                                                 </td>
                                             </tr>
@@ -765,7 +791,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         description="Choose another directory or upload a file."
                     />
                 </Show>
-            </ObsCard>
+            </Section>
             {move || {
                 delete_open
                     .get()

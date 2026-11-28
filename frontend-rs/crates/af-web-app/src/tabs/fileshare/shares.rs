@@ -7,7 +7,7 @@ use super::{
 use crate::state::{app, is_valid_public_remote_host, use_api_when, PeerArea};
 use crate::tabs::contracts;
 use crate::tabs::l10n::{
-    tt, tt_with, Badge, ConfirmDialog, EmptyState, Modal, ObsCard, SearchInput,
+    tt, tt_with, ActionMenu, Badge, ConfirmDialog, EmptyState, Modal, SearchInput, Section,
 };
 use af_web_core::api::ApiClient;
 use af_web_ui::{use_worker_rows, QrCodeSvg, SkeletonBox};
@@ -206,7 +206,7 @@ pub(crate) fn ShareLinkDetails(#[prop(into)] url: Signal<String>) -> impl IntoVi
     view! {
         <Show when=move || !url.with(String::is_empty)>
             <div class="space-y-4 min-w-0">
-                <p class="text-sm text-amber-200">
+                <p class="af-notice af-notice-warn text-sm">
                     {move || tt(
                         context,
                         "Save this URL now. It is only returned when the share is created.",
@@ -225,7 +225,7 @@ pub(crate) fn ShareLinkDetails(#[prop(into)] url: Signal<String>) -> impl IntoVi
                         {move || tt(context, "Copy share URL")}
                     </button>
                     <a
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         href=move || url.get()
                         target="_blank"
                         rel="noopener noreferrer"
@@ -405,7 +405,7 @@ pub(crate) fn ShareCreateModal(
                                 <p
                                     role="status"
                                     data-testid="remote-share-origin-unavailable"
-                                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                                    class="af-notice af-notice-warn text-xs"
                                 >
                                     {reason}
                                 </p>
@@ -660,6 +660,18 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
             }
         });
     });
+    // Amber means "needs a person", so the count is only tinted when a link is
+    // actually about to expire.
+    let expiring_soon = Memo::new(move |_| {
+        known.with(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    expires(row)
+                        .is_some_and(|time| time > now.get() && time <= now.get() + 86_400_000.0)
+                })
+                .count()
+        })
+    });
     view! {
         <div class="space-y-5 min-w-0 max-w-full">
             <div class="flex flex-wrap justify-between items-center gap-3">
@@ -671,10 +683,10 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         {move || tt(context, "Control access to your public files and folders.")}
                     </p>
                 </div>
-                <div class="flex gap-2">
+                <div class="flex flex-wrap items-center gap-1">
                     <button
                         type="button"
-                        class="af-btn px-4 py-2"
+                        class="af-btn px-3 py-2"
                         disabled=move || !can_read_files.get()
                         title=move || {
                             context
@@ -718,7 +730,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
             <Show when=move || !can_read_files.get()>
                 <p
                     role="status"
-                    class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                    class="af-notice af-notice-warn text-sm"
                 >
                     {move || {
                         context
@@ -733,16 +745,17 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         <p
                             role="status"
                             data-testid="fileshare-remote-origin-notice"
-                            class="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                            class="af-notice af-notice-warn text-sm"
                         >
                             {reason}
                         </p>
                     }
                 })
             }}
-            <div class="grid grid-cols-2 xl:grid-cols-4 gap-4">
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.activeShares"))>
-                    <p class="text-3xl font-semibold text-cyan-300">
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4">
+                <div class="min-w-0">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.activeShares")}</h3>
+                    <p class="text-3xl font-semibold mt-1">
                         {move || {
                             known
                                 .with(|rows| {
@@ -754,9 +767,10 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                 })
                         }}
                     </p>
-                </ObsCard>
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.passwordProtected"))>
-                    <p class="text-3xl font-semibold text-violet-300">
+                </div>
+                <div class="min-w-0">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.passwordProtected")}</h3>
+                    <p class="text-3xl font-semibold mt-1">
                         {move || {
                             known
                                 .with(|rows| {
@@ -769,31 +783,24 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                 })
                         }}
                     </p>
-                </ObsCard>
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.totalDownloads"))>
-                    <p class="text-sm text-slate-400">
+                </div>
+                <div class="min-w-0">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.totalDownloads")}</h3>
+                    <p class="text-sm text-slate-400 mt-1">
                         {move || tt(context, "Not reported by the server")}
                     </p>
-                </ObsCard>
-                <ObsCard title=Signal::derive(move || tt(context, "Fileshare.expiringSoon"))>
-                    <p class="text-3xl font-semibold text-amber-300">
-                        {move || {
-                            known
-                                .with(|rows| {
-                                    rows.iter()
-                                        .filter(|row| {
-                                            expires(row)
-                                                .is_some_and(|time| {
-                                                    time > now.get() && time <= now.get() + 86_400_000.0
-                                                })
-                                        })
-                                        .count()
-                                })
-                        }}
+                </div>
+                <div class="min-w-0">
+                    <h3 class="af-caps">{move || tt(context, "Fileshare.expiringSoon")}</h3>
+                    <p
+                        class="text-3xl font-semibold mt-1"
+                        class=("text-amber-300", move || expiring_soon.get() != 0)
+                    >
+                        {move || expiring_soon.get()}
                     </p>
-                </ObsCard>
+                </div>
             </div>
-            <ObsCard title=Signal::derive(move || tt(context, "Fileshare.publicShares"))>
+            <Section title=Signal::derive(move || tt(context, "Fileshare.publicShares"))>
                 <div class="flex flex-wrap gap-3 mb-4">
                     <div class="flex-1 min-w-48">
                         <SearchInput value=query placeholder="Filter by name, path or share ID" />
@@ -831,12 +838,12 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                 <div class="overflow-x-auto max-w-full">
                     <table class="w-full text-sm text-left">
                         <thead>
-                            <tr class="text-slate-400">
-                                <th class="p-3">{move || tt(context, "Target / share ID")}</th>
-                                <th class="p-3">{move || tt(context, "Created")}</th>
-                                <th class="p-3">{move || tt(context, "Expires")}</th>
-                                <th class="p-3">{move || tt(context, "Access")}</th>
-                                <th class="p-3">{move || tt(context, "Actions")}</th>
+                            <tr class="border-b border-[var(--af-border-hairline)]">
+                                <th class="af-caps py-2.5 pr-4">{move || tt(context, "Target / share ID")}</th>
+                                <th class="af-caps py-2.5 pr-4">{move || tt(context, "Created")}</th>
+                                <th class="af-caps py-2.5 pr-4">{move || tt(context, "Expires")}</th>
+                                <th class="af-caps py-2.5 pr-4">{move || tt(context, "Access")}</th>
+                                <th class="af-caps py-2.5">{move || tt(context, "Actions")}</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -860,8 +867,8 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                         })
                                     };
                                     view! {
-                                        <tr class="border-t border-[var(--af-border-hairline)] align-top">
-                                            <td class="p-3">
+                                        <tr class="border-t border-[var(--af-rule-soft)] align-top">
+                                            <td class="py-3 pr-4">
                                                 <p class="font-medium break-all">
                                                     {row.with_value(|row| row.path.clone())}
                                                 </p>
@@ -869,29 +876,29 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                                     {row.with_value(|row| row.id.clone())}
                                                 </p>
                                                 <Show when=expired>
-                                                    <Badge label="Expired" tone="amber" />
+                                                    <Badge label="Expired" tone="muted" />
                                                 </Show>
                                             </td>
-                                            <td class="p-3 text-xs">
+                                            <td class="py-3 pr-4 text-xs">
                                                 {row.with_value(|row| row.created_at.clone())}
                                             </td>
-                                            <td class="p-3 text-xs">
+                                            <td class="py-3 pr-4 text-xs">
                                                 {move || row.with_value(|row| tt(context, row.expires_at.as_deref().unwrap_or("No expiry")))}
                                             </td>
-                                            <td class="p-3 space-y-1">
+                                            <td class="py-3 pr-4 space-y-1">
                                                 {row
                                                     .with_value(|row| {
                                                         (row.password_required)
                                                             .then(|| {
-                                                                view! { <Badge label="Password protected" tone="violet" /> }
+                                                                view! { <Badge label="Password protected" tone="muted" /> }
                                                             })
                                                     })}
                                                 <p class="text-xs text-slate-400">
                                                     {move || row.with_value(|row| tt(context, if row.allow_download { "Downloads allowed" } else { "Browsing only" }))}
                                                 </p>
                                             </td>
-                                            <td class="p-3">
-                                                <div class="flex flex-wrap gap-2">
+                                            <td class="py-1">
+                                                <div class="af-actions flex-nowrap">
                                                     <button
                                                         type="button"
                                                         class="af-btn px-3 py-2"
@@ -904,45 +911,50 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                                     >
                                                         {move || tt(context, "Copy URL")}
                                                     </button>
-                                                    <button
-                                                        type="button"
-                                                        class="af-btn px-3 py-2"
-                                                        disabled=move || url().is_none() || expired()
-                                                        on:click=move |_| {
-                                                            if let Some(url) = url() {
-                                                                qr_url.set(url);
-                                                                qr_open.set(true);
+                                                    <ActionMenu label=Signal::derive(move || {
+                                                        let name = row.with_value(|row| row.path.clone());
+                                                        tt_with(context, "More actions for {name}", &[("name", &name)])
+                                                    })>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            disabled=move || url().is_none() || expired()
+                                                            on:click=move |_| {
+                                                                if let Some(url) = url() {
+                                                                    qr_url.set(url);
+                                                                    qr_open.set(true);
+                                                                }
                                                             }
-                                                        }
-                                                    >
-                                                        {move || tt(context, "QR / Preview")}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="af-btn px-3 py-2"
-                                                        data-tone="danger"
-                                                        disabled=move || {
-                                                            busy.get()
-                                                                || !context.can_write_area(
-                                                                    crate::state::PeerArea::Files,
-                                                                )
-                                                        }
-                                                        title=move || {
-                                                            context
-                                                                .area_block_reason(
-                                                                    crate::state::PeerArea::Files,
-                                                                    true,
-                                                                )
-                                                                .unwrap_or_default()
-                                                        }
-                                                        on:click=move |_| {
-                                                            revoke_target.set(row.get_value());
-                                                            revoke_error.set(String::new());
-                                                            revoke_open.set(true);
-                                                        }
-                                                    >
-                                                        {move || tt(context, "Revoke")}
-                                                    </button>
+                                                        >
+                                                            {move || tt(context, "QR / Preview")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            data-tone="danger"
+                                                            disabled=move || {
+                                                                busy.get()
+                                                                    || !context.can_write_area(
+                                                                        crate::state::PeerArea::Files,
+                                                                    )
+                                                            }
+                                                            title=move || {
+                                                                context
+                                                                    .area_block_reason(
+                                                                        crate::state::PeerArea::Files,
+                                                                        true,
+                                                                    )
+                                                                    .unwrap_or_default()
+                                                            }
+                                                            on:click=move |_| {
+                                                                revoke_target.set(row.get_value());
+                                                                revoke_error.set(String::new());
+                                                                revoke_open.set(true);
+                                                            }
+                                                        >
+                                                            {move || tt(context, "Revoke")}
+                                                        </button>
+                                                    </ActionMenu>
                                                 </div>
                                             </td>
                                         </tr>
@@ -961,7 +973,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                 <p role="alert" class="text-sm text-rose-300 mt-3">
                     {move || tt(context, &revoke_error.get())}
                 </p>
-            </ObsCard>
+            </Section>
             <ShareCreateModal open=create_open initial_path on_created=created />
             <Modal open=qr_open title="Share link">
                 <ShareLinkDetails url=qr_url />

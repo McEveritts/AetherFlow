@@ -234,7 +234,7 @@ pub fn AppTopologyMap(
                         when=move || mode.get() == "graph"
                         fallback=move || {
                             view! {
-                                <div class="p-4 space-y-5 bg-[var(--af-topo-canvas-bg)] min-h-[340px]">
+                                <div class="p-4 space-y-5 min-h-[340px]">
                                     <Show
                                         when=move || {
                                             let matches = matching_ids.get();
@@ -319,7 +319,7 @@ pub fn AppTopologyMap(
                                                                                     on:click=move |_| open_inspector(id.clone())
                                                                                 >
                                                                                     <div class="flex items-center gap-3 min-w-0">
-                                                                                        <div class="relative flex items-center justify-center w-9 h-9 rounded-lg border border-[var(--af-topo-icon-well-border)] bg-[var(--af-topo-icon-well-bg)] shrink-0">
+                                                                                        <div class="relative flex items-center justify-center w-9 h-9 shrink-0">
                                                                                             <svg
                                                                                                 width="18"
                                                                                                 height="18"
@@ -627,7 +627,7 @@ pub fn AppTopologyMap(
                                             .collect_view()
                                     }}
 
-                                    // Layer 3: Inline rounded pill labels on edges
+                                    // Layer 3: Inline rounded-sm pill labels on edges
                                     {move || {
                                         let matches = matching_ids.get();
                                         let hovered = hovered_node.get();
@@ -666,7 +666,7 @@ pub fn AppTopologyMap(
                                                             y="-11"
                                                             width=pill_width
                                                             height="22"
-                                                            rx="11"
+                                                            rx="4"
                                                             fill="var(--af-topo-pill-bg)"
                                                             stroke=pill_border
                                                             stroke-width="1.15"
@@ -1018,7 +1018,7 @@ pub fn AppTopologyMap(
                                 </div>
                             </div>
 
-                            <div class="grid gap-3 sm:grid-cols-2 text-xs af-surface-inset p-3">
+                            <div class="grid gap-x-8 gap-y-3 sm:grid-cols-2 text-xs">
                                 <div>
                                     <p class="text-[var(--af-fg-muted)]">{move || ui_t("Tier")}</p>
                                     <p class="font-medium text-[var(--af-fg-primary)] mt-0.5">
@@ -1107,7 +1107,7 @@ pub fn AppTopologyMap(
                                 <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--af-fg-muted)]">
                                     {move || ui_t("Payload")}
                                 </h3>
-                                <pre class="obs-scroller text-xs p-3 rounded-lg af-surface-inset">
+                                <pre class="af-code obs-scroller text-xs p-3">
                                     {payload}
                                 </pre>
                             </div>
@@ -1135,7 +1135,7 @@ fn render_node_card(node: &TopologyCardNode) -> AnyView {
                     y=-half_h
                     width=node.width
                     height=node.height
-                    rx=half_h
+                    rx="4"
                     class="af-topo-card-rect"
                     class:af-topo-card-rect-exception=is_exception
                 />
@@ -1169,17 +1169,17 @@ fn render_node_card(node: &TopologyCardNode) -> AnyView {
                     y=-half_h
                     width=node.width
                     height=node.height
-                    rx="12"
+                    rx="4"
                     class="af-topo-card-rect"
                     class:af-topo-card-rect-exception=is_exception
                 />
-                // Left 36×36 rounded icon well + bottom-right status dot with card-bg cutout ring
+                // Left 36×36 rounded-sm icon well + bottom-right status dot with card-bg cutout ring
                 <rect
                     x=well_x
                     y=well_y
                     width="36"
                     height="36"
-                    rx="8"
+                    rx="4"
                     fill="var(--af-topo-icon-well-bg)"
                     stroke="var(--af-topo-icon-well-border)"
                     stroke-width="1"
@@ -1268,7 +1268,7 @@ fn render_node_card(node: &TopologyCardNode) -> AnyView {
                     y=-half_h
                     width=node.width
                     height=node.height
-                    rx="10"
+                    rx="4"
                     stroke-dasharray=dash
                     class="af-topo-card-rect"
                     class:af-topo-card-rect-exception=is_exception

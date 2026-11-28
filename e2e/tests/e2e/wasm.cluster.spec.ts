@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { clickAction, revealAction } from './support/menus';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const peerApi = '/api/v1/admin/peers';
@@ -250,14 +251,14 @@ test('updates an existing endpoint and confirms revocation before deleting its l
 
   await page.goto('/?tab=cluster');
   await expect(page.getByText(peer.name, { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: `Edit endpoint for ${peer.name}` }).click();
+  await clickAction(page.getByRole('button', { name: `Edit endpoint for ${peer.name}`, includeHidden: true }));
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('textbox', { name: 'Endpoint IP address or hostname' }).fill('192.0.2.22');
   await dialog.getByRole('button', { name: /^(save|save endpoint|update endpoint)$/i }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(peer.endpoint).toBe('192.0.2.22');
 
-  await page.getByRole('button', { name: `Revoke link for ${peer.name}` }).click();
+  await clickAction(page.getByRole('button', { name: `Revoke link for ${peer.name}`, includeHidden: true }));
   await expect(dialog).toBeVisible();
   expect(revocations).toBe(0);
   await dialog.getByRole('button', { name: /^(revoke|revoke link)$/i }).click();
@@ -707,7 +708,7 @@ test('endpoint edit and revoke modals fence stale completions across target swit
   await expect(page.getByText('Backup server', { exact: true })).toBeVisible();
 
   // EditEndpointModal: dismiss peer-a via Escape while busy, switch to peer-b, submit peer-b.
-  await page.getByRole('button', { name: 'Edit endpoint for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Edit endpoint for Media server', includeHidden: true }));
   const dialog = page.getByRole('dialog');
   const hostInput = dialog.locator('#cluster-edit-endpoint-host');
   await hostInput.fill('192.0.2.91');
@@ -716,7 +717,7 @@ test('endpoint edit and revoke modals fence stale completions across target swit
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Edit endpoint for Backup server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Edit endpoint for Backup server', includeHidden: true }));
   await expect(hostInput).toHaveValue('192.0.2.31');
   await expect(hostInput).toBeEnabled();
   await hostInput.fill('192.0.2.92');
@@ -737,14 +738,14 @@ test('endpoint edit and revoke modals fence stale completions across target swit
   await expect(page.getByText('192.0.2.92:51821 · 10.231.0.21')).toBeVisible();
 
   // Stale peer-a edit error dismissed via X does not leak into peer-b's reopened Edit dialog.
-  await page.getByRole('button', { name: 'Edit endpoint for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Edit endpoint for Media server', includeHidden: true }));
   await hostInput.fill('192.0.2.99');
   await dialog.getByRole('button', { name: 'Update endpoint' }).click();
   await expect(dialog.getByRole('button', { name: 'Saving…' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Edit endpoint for Backup server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Edit endpoint for Backup server', includeHidden: true }));
   const staleEditErr = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a/endpoint` && resp.status() === 502,
   );
@@ -756,13 +757,13 @@ test('endpoint edit and revoke modals fence stale completions across target swit
   await expect(dialog).toHaveCount(0);
 
   // RevokeLinkModal: stale peer-a error dismissed via Escape does not leak into peer-b's dialog.
-  await page.getByRole('button', { name: 'Revoke link for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Revoke link for Media server', includeHidden: true }));
   await dialog.getByRole('button', { name: 'Revoke link' }).click();
   await expect(dialog.getByRole('button', { name: 'Revoke link' })).toBeDisabled();
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Revoke link for Backup server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Revoke link for Backup server', includeHidden: true }));
   const staleRevokeErr = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a` && resp.status() === 502,
   );
@@ -774,13 +775,13 @@ test('endpoint edit and revoke modals fence stale completions across target swit
   await expect(dialog).toHaveCount(0);
 
   // RevokeLinkModal: dismiss peer-a via X while busy, switch to peer-b, confirm peer-b.
-  await page.getByRole('button', { name: 'Revoke link for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Revoke link for Media server', includeHidden: true }));
   await dialog.getByRole('button', { name: 'Revoke link' }).click();
   await expect(dialog.getByRole('button', { name: 'Revoke link' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Revoke link for Backup server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Revoke link for Backup server', includeHidden: true }));
   const revokeSubmit = dialog.getByRole('button', { name: 'Revoke link' });
   await expect(revokeSubmit).toBeEnabled();
   await revokeSubmit.click();
@@ -820,7 +821,8 @@ test('peer row preserves keyboard focus and updates live data across 10s health 
   await expect(page.getByText('8.0 ms', { exact: true })).toBeVisible();
   await expect(page.getByText('192.0.2.21:51821 · 10.231.0.21')).toBeVisible();
 
-  const editButton = page.getByRole('button', { name: 'Edit endpoint for Media server' });
+  const editButton = page.getByRole('button', { name: 'Edit endpoint for Media server', includeHidden: true });
+  await revealAction(editButton);
   await editButton.focus();
   await expect(editButton).toBeFocused();
 
@@ -966,16 +968,20 @@ test('grant editor enforces link gating, directional wording, presets, contracts
   await page.goto('/?tab=cluster');
 
   // Limit controls to usable, completed links (and down links that already carry a grant).
-  const grantsTrigger = page.getByRole('button', { name: 'Manage access grants for Media server' });
-  await expect(grantsTrigger).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Manage access grants for Offline granted' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Manage access grants for Pending node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage access grants for Revoked node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage access grants for Legacy node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage access grants for Link-only node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage access grants for Offline empty' })).toHaveCount(0);
+  const grantsTrigger = page.getByRole('button', { name: 'Manage access grants for Media server', includeHidden: true });
+  await expect(grantsTrigger).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Manage access grants for Offline granted', includeHidden: true })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Manage access grants for Pending node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage access grants for Revoked node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage access grants for Legacy node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage access grants for Link-only node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage access grants for Offline empty', includeHidden: true })).toHaveCount(0);
 
   // Open via keyboard and confirm initial focus lands on the primary editor preset once loaded.
+  const grantsMenu = page.getByRole('button', { name: 'More actions for Media server', exact: true });
+  await grantsMenu.focus();
+  await page.keyboard.press('Enter');
+  await expect(grantsTrigger).toBeVisible();
   await grantsTrigger.focus();
   await page.keyboard.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Access grants for Media server' });
@@ -1055,13 +1061,13 @@ test('grant editor enforces link gating, directional wording, presets, contracts
     await expect(dialog.locator(`#cluster-grant-area-${area}`)).toHaveValue('none');
   }
 
-  // Escape dismisses modal and restores keyboard focus to the triggering peer row control.
+  // Escape dismisses modal and restores keyboard focus to the peer row's menu control.
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
-  await expect(grantsTrigger).toBeFocused();
+  await expect(grantsMenu).toBeFocused();
 
   // A link-only peer cannot accept new credentials. Its existing local grant can still be revoked.
-  await page.getByRole('button', { name: 'Manage access grants for Offline granted' }).click();
+  await clickAction(page.getByRole('button', { name: 'Manage access grants for Offline granted', includeHidden: true }));
   const offlineDialog = page.getByRole('dialog', { name: 'Access grants for Offline granted' });
   await expect(offlineDialog.getByText(/Update Offline granted to use missing capabilities/)).toBeVisible();
   await expect(offlineDialog.locator('#cluster-grant-save')).toBeDisabled();
@@ -1111,7 +1117,7 @@ test('grant editor retains form draft on typed PeerError and blocks all-none sav
   });
 
   await page.goto('/?tab=cluster');
-  await page.getByRole('button', { name: 'Manage access grants for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Manage access grants for Media server', includeHidden: true }));
   const dialog = page.getByRole('dialog');
   await expect(dialog.locator('#cluster-grant-preset-ro')).toBeVisible();
 
@@ -1277,8 +1283,8 @@ async function mountGrantRace(page: Page, scenario: 'fetch' | 'save' | 'revoke')
   });
 
   await page.goto('/?tab=cluster');
-  const openA = page.getByRole('button', { name: 'Manage access grants for Media server' });
-  const openB = page.getByRole('button', { name: 'Manage access grants for Backup server' });
+  const openA = page.getByRole('button', { name: 'Manage access grants for Media server', includeHidden: true });
+  const openB = page.getByRole('button', { name: 'Manage access grants for Backup server', includeHidden: true });
   const dialog = page.getByRole('dialog');
 
   return {
@@ -1292,12 +1298,12 @@ test('grant editor fences stale fetches across close and peer switch', async ({ 
   const { openA, openB, dialog, getA1Gate, getA2ErrorGate, getB1Gate } = await mountGrantRace(page, 'fetch');
 
   // Stale GET success for Media server must never populate Backup server while Backup is loading.
-  await openA.click();
+  await clickAction(openA);
   await expect(dialog.getByText('Loading access grants…')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await expect(dialog.getByText('Loading access grants…')).toBeVisible();
   const staleGetAResp = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a/grant` && resp.request().method() === 'GET',
@@ -1315,12 +1321,12 @@ test('grant editor fences stale fetches across close and peer switch', async ({ 
   await expect(dialog).toHaveCount(0);
 
   // Stale GET error for Media server dismissed via X never leaks into Backup server.
-  await openA.click();
+  await clickAction(openA);
   await expect(dialog.getByText('Loading access grants…')).toBeVisible();
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await expect(dialog.locator('#cluster-grant-area-services')).toHaveValue('read');
   const staleGetAErrResp = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a/grant` && resp.status() === 502,
@@ -1339,7 +1345,7 @@ test('grant editor fences stale saves across close and peer switch', async ({ pa
   const { openA, openB, dialog, listReads, putAGate, putAErrorGate, putBGate } = await mountGrantRace(page, 'save');
 
   // Stale PUT success for Media server refreshes peer list without unlocking or clobbering Backup server's PUT.
-  await openA.click();
+  await clickAction(openA);
   await expect(dialog.locator('#cluster-grant-area-services')).toHaveValue('write');
   await dialog.locator('#cluster-grant-preset-ro').click();
   await dialog.locator('#cluster-grant-save').click();
@@ -1347,7 +1353,7 @@ test('grant editor fences stale saves across close and peer switch', async ({ pa
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await dialog.locator('#cluster-grant-area-files').selectOption('write');
   await dialog.locator('#cluster-grant-save').click();
   await expect(dialog.getByRole('button', { name: 'Saving…' })).toBeDisabled();
@@ -1365,14 +1371,14 @@ test('grant editor fences stale saves across close and peer switch', async ({ pa
   await expect(dialog).toHaveCount(0);
 
   // Stale PUT error for Media server dismissed via X never leaks into Backup server.
-  await openA.click();
+  await clickAction(openA);
   await dialog.locator('#cluster-grant-area-updates').selectOption('write');
   await dialog.locator('#cluster-grant-save').click();
   await expect(dialog.getByRole('button', { name: 'Saving…' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await expect(dialog.locator('#cluster-grant-area-files')).toHaveValue('write');
   const stalePutAErrResp = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a/grant`
@@ -1392,14 +1398,14 @@ test('grant editor fences stale revocations and offers across close and peer swi
   const { openA, openB, dialog, listReads, delAGate, offerBGate, offerAGate } = await mountGrantRace(page, 'revoke');
 
   // Stale DELETE for Media server never wipes Backup server's inbound grant or unlocks Backup's offer call.
-  await openA.click();
+  await clickAction(openA);
   await dialog.locator('#cluster-grant-revoke-open').click();
   await dialog.locator('#cluster-grant-revoke-confirm').click();
   await expect(dialog.getByRole('button', { name: 'Revoking…' })).toBeDisabled();
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await dialog.locator('#cluster-grant-offer').click();
   await expect(dialog.getByRole('button', { name: 'Sending offer…' })).toBeDisabled();
 
@@ -1416,13 +1422,13 @@ test('grant editor fences stale revocations and offers across close and peer swi
   await expect(dialog).toHaveCount(0);
 
   // Stale POST /grant-offer for Media server never leaks confirmation banner into Backup server.
-  await openA.click();
+  await clickAction(openA);
   await dialog.locator('#cluster-grant-offer').click();
   await expect(dialog.getByRole('button', { name: 'Sending offer…' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await expect(dialog.locator('#cluster-grant-area-files')).toHaveValue('write');
   const staleOfferResp = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a/grant-offer`,
@@ -1639,23 +1645,27 @@ async function mountStorageControls(
 
   await page.goto('/?tab=cluster');
 
-  const storageTrigger = page.getByRole('button', { name: 'Manage media storage for Media server' });
+  const storageTrigger = page.getByRole('button', { name: 'Manage media storage for Media server', includeHidden: true });
   const dialog = page.getByRole('dialog', { name: 'Media storage for Media server' });
   return { storageTrigger, dialog, exportPostPayloads, exportDeletePayloads, mountPostPayloads, mountDeletePayloads };
 }
 
 test('storage controls enforce link capability gates and show media safety guidance', async ({ page }) => {
   const { storageTrigger, dialog } = await mountStorageControls(page);
-  await expect(storageTrigger).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Manage media storage for P6 stored node' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Manage media storage for Offline stored' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Manage media storage for Pending node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage media storage for Revoked node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage media storage for Legacy node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage media storage for P6 node' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Manage media storage for Offline empty' })).toHaveCount(0);
+  await expect(storageTrigger).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Manage media storage for P6 stored node', includeHidden: true })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Manage media storage for Offline stored', includeHidden: true })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Manage media storage for Pending node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage media storage for Revoked node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage media storage for Legacy node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage media storage for P6 node', includeHidden: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Manage media storage for Offline empty', includeHidden: true })).toHaveCount(0);
 
   // Open via keyboard and confirm initial focus + media safety guidance.
+  const storageMenu = page.getByRole('button', { name: 'More actions for Media server', exact: true });
+  await storageMenu.focus();
+  await page.keyboard.press('Enter');
+  await expect(storageTrigger).toBeVisible();
   await storageTrigger.focus();
   await page.keyboard.press('Enter');
   await expect(dialog).toBeVisible();
@@ -1670,10 +1680,10 @@ test('storage controls enforce link capability gates and show media safety guida
 
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
-  await expect(storageTrigger).toBeFocused();
+  await expect(storageMenu).toBeFocused();
 
   // Older peers can manage existing storage even when creation is unavailable.
-  await page.getByRole('button', { name: 'Manage media storage for P6 stored node' }).click();
+  await clickAction(page.getByRole('button', { name: 'Manage media storage for P6 stored node', includeHidden: true }));
   const p6Dialog = page.getByRole('dialog', { name: 'Media storage for P6 stored node' });
   await expect(p6Dialog.getByTestId('cluster-storage-compat-warning')).toContainText('storage');
   await expect(p6Dialog.locator('#cluster-storage-export-submit')).toBeDisabled();
@@ -1683,7 +1693,7 @@ test('storage controls enforce link capability gates and show media safety guida
 
 test('storage folder picker and explicit write opt-in create an export', async ({ page }) => {
   const { storageTrigger, dialog, exportPostPayloads } = await mountStorageControls(page);
-  await storageTrigger.click();
+  await clickAction(storageTrigger);
 
   // Local folder browser picks a folder without auto-submitting; write opt-in defaults false and shows warning when checked.
   await dialog.locator('#cluster-storage-browse-toggle').click();
@@ -1713,7 +1723,7 @@ test('storage export removal requires confirmation and preserves focus on cancel
   const { storageTrigger, dialog, exportDeletePayloads } = await mountStorageControls(page, {
     exports: [makePeerExport('exp-created-1', 'peer-active', '/srv/media/uploads')],
   });
-  await storageTrigger.click();
+  await clickAction(storageTrigger);
 
   // Two-step export removal keeps focus and sends DELETE { export_id }.
   await dialog.locator('#cluster-storage-export-remove-exp-created-1').click();
@@ -1730,7 +1740,7 @@ test('storage export removal requires confirmation and preserves focus on cancel
 
 test('storage uses catalog mount IDs, explicit write opt-in, and interior library paths', async ({ page }) => {
   const { storageTrigger, dialog, mountPostPayloads } = await mountStorageControls(page);
-  await storageTrigger.click();
+  await clickAction(storageTrigger);
 
   // Remote export catalog: read-only export disables write opt-in; writable export shows warning and resets on switch.
   const mountSelect = dialog.locator('#cluster-storage-mount-export');
@@ -1770,7 +1780,7 @@ test('storage mount removal requires confirmation and preserves focus on cancel'
   const { storageTrigger, dialog, mountDeletePayloads } = await mountStorageControls(page, {
     mounts: [makePeerMount('mnt-rem-ro', 'peer-active', '/srv/media/movies', '/mnt/af-peers/media-server/movies')],
   });
-  await storageTrigger.click();
+  await clickAction(storageTrigger);
 
   // Two-step mount removal sends DELETE { mount_id }.
   await dialog.locator('#cluster-storage-mount-remove-mnt-rem-ro').click();
@@ -1902,7 +1912,7 @@ test('storage keeps stored exports and mounts manageable when remote catalog is 
   await expect(rowSummary.getByTestId('peer-storage-latency-warning')).toContainText('NFS');
 
   // Open Storage modal: remote catalog error displays typed recovery action while stored exports & mounts stay manageable.
-  await page.getByRole('button', { name: 'Manage media storage for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Manage media storage for Media server', includeHidden: true }));
   const dialog = page.getByRole('dialog', { name: 'Media storage for Media server' });
   await expect(dialog.getByTestId('cluster-storage-down-warning')).toBeVisible();
   await expect(dialog.getByTestId('cluster-storage-latency-warning')).toContainText('68.5 ms');
@@ -2011,7 +2021,7 @@ test('storage requests and local folder browsing stay same-origin local while ma
   await expect(page.getByTestId('cluster-local-scope-note')).toBeVisible();
   await expect(page.getByTestId('peer-manage-peer-b')).toHaveAttribute('data-active', 'true');
 
-  await page.getByRole('button', { name: 'Manage media storage for Media server' }).click();
+  await clickAction(page.getByRole('button', { name: 'Manage media storage for Media server', includeHidden: true }));
   const dialog = page.getByRole('dialog', { name: 'Media storage for Media server' });
   await expect(dialog).toBeVisible();
 
@@ -2123,17 +2133,17 @@ test('storage modal fences stale fetches and mutations across close and peer swi
     route.fulfill({ json: { mounts: [], available_exports: [] } }));
 
   await page.goto('/?tab=cluster');
-  const openA = page.getByRole('button', { name: 'Manage media storage for Media server' });
-  const openB = page.getByRole('button', { name: 'Manage media storage for Backup server' });
+  const openA = page.getByRole('button', { name: 'Manage media storage for Media server', includeHidden: true });
+  const openB = page.getByRole('button', { name: 'Manage media storage for Backup server', includeHidden: true });
   const dialog = page.getByRole('dialog');
 
   // 1) Stale GET /exports for Media server must never populate Backup server while Backup is loading.
-  await openA.click();
+  await clickAction(openA);
   await expect(dialog.getByText('Loading local exports…')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await expect(dialog.getByText('Loading local exports…')).toBeVisible();
   const staleGetResp = page.waitForResponse(
     resp => new URL(resp.url()).pathname === `${peerApi}/peer-a/exports` && resp.request().method() === 'GET',
@@ -2149,14 +2159,14 @@ test('storage modal fences stale fetches and mutations across close and peer swi
   await expect(dialog).toHaveCount(0);
 
   // 2) Stale POST /exports error for Media server dismissed via X never leaks into Backup server or unlocks Backup's POST.
-  await openA.click();
+  await clickAction(openA);
   await dialog.locator('#cluster-storage-export-path').fill('/srv/fail-a');
   await dialog.locator('#cluster-storage-export-submit').click();
   await expect(dialog.getByRole('button', { name: 'Exporting…' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await openB.click();
+  await clickAction(openB);
   await dialog.locator('#cluster-storage-export-path').fill('/srv/new-b');
   await dialog.locator('#cluster-storage-export-submit').click();
   await expect(dialog.getByRole('button', { name: 'Exporting…' })).toBeDisabled();

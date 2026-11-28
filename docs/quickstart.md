@@ -83,9 +83,9 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
    ![Step 1 — Enter your administrator credentials in the login form and click Sign in](assets/guides/quickstart/01-sign-in.png)
 
-2. **Tour the Dashboard**: After signing in, locate the main shell controls: the **navigation sidebar (1)** across all 16 tabs, the **Active server switcher (2)** for local or paired peers, the **API status pill (3)**, global **search (4)**, and the dark/light **theme toggle (5)**.
+2. **Tour the Dashboard**: After signing in, locate the main shell controls: the **navigation sidebar (1)** across all 16 tabs, the **Active server switcher (2)** for local or paired peers, the **API status indicator (3)**, global **search (4)**, and the dark/light **theme toggle (5)**.
 
-   ![Step 2 — Overview workspace tour: sidebar (1), server switcher (2), API status pill (3), search (4), and theme toggle (5)](assets/guides/quickstart/02-overview-tour.png)
+   ![Step 2 — Overview workspace tour: sidebar (1), server switcher (2), API status indicator (3), search (4), and theme toggle (5)](assets/guides/quickstart/02-overview-tour.png)
 
 3. **Configure Base Domain**: In the Onboarding Wizard or **Settings → General & Localization**, set `baseDomain` (for example `example.com`) so enabled HTTP apps resolve at `<app>.example.com`.
 4. **Enroll TOTP 2FA (Recommended)**: In **Settings → Security**, scan the QR code with an authenticator app and verify a 6-digit code.
@@ -97,9 +97,9 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
 ## 4. Install Your First Marketplace Application
 
-1. Open the **Marketplace** tab, use the **search bar (1)** or a **category pill (2)** to locate any of the **77 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
+1. Open the **Marketplace** tab, use the **search bar (1)** or a **category tab (2)** to locate any of the **77 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
 
-   ![Step 1 — Use Marketplace search (1) or a category pill (2) to find an app, then click Install (3)](assets/guides/quickstart/03-marketplace-install.png)
+   ![Step 1 — Use Marketplace search (1) or a category tab (2) to find an app, then click Install (3)](assets/guides/quickstart/03-marketplace-install.png)
 
 2. Follow live progress in the **Deployment Status** drawer (logs persist at `/var/log/aetherflow/install-<app>.log`).
 3. Once installed, check the app's allocated loopback `<port>` in **Services**. Complete any first-run app setup over an SSH tunnel (`ssh -L <port>:127.0.0.1:<port> <user>@<host>`) or `http://<app>.aether.local` (after syncing local DNS via `af hosts`; see [Unified Rust Admin CLI](./rust-admin-cli.md)), then enable external HTTPS (`<app>.<baseDomain>`) per app in **Network → External Access** (`external_access_enabled=1`). Non-HTTP packages such as Tailscale, WireGuard, Fail2ban, and XRDP do not use an HTTP subdomain route.

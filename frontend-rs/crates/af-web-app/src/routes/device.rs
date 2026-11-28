@@ -6,7 +6,7 @@ use af_web_core::{
     api::{ApiClient, ApiError},
     navigation::safe_login_return_to,
 };
-use af_web_ui::{Badge, ObsCard};
+use af_web_ui::{Badge, Section};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
@@ -351,7 +351,7 @@ pub fn DevicePage() -> impl IntoView {
                 </header>
 
                 <Show when=move || !error.get().is_empty()>
-                    <p role="alert" class="af-danger-banner">
+                    <p role="alert" class="af-notice af-notice-danger">
                         {move || {
                             let key = error.get();
                             if key.is_empty() {
@@ -370,7 +370,7 @@ pub fn DevicePage() -> impl IntoView {
                             DeviceDecisionOutcome::Denied { client_label } => (false, client_label),
                         };
                         view! {
-                            <ObsCard>
+                            <Section>
                                 <div role="status" class="space-y-4">
                                     <div class="flex items-center gap-2 flex-wrap">
                                         <Badge
@@ -410,7 +410,7 @@ pub fn DevicePage() -> impl IntoView {
                                         </a>
                                     </div>
                                 </div>
-                            </ObsCard>
+                            </Section>
                         }
                         .into_any()
                     } else if let Some(grant) = verified.get() {
@@ -426,13 +426,13 @@ pub fn DevicePage() -> impl IntoView {
                                     {move || context.t("Consent.requestingAccess")}
                                 </p>
                                 {grant_critical.then(|| view! {
-                                    <div role="alert" class="af-danger-banner">
+                                    <div role="alert" class="af-notice af-notice-danger">
                                         <strong>{move || context.t("Consent.critical")}</strong>
                                         <p class="mt-1">{move || context.t("Consent.criticalDescription")}</p>
                                     </div>
                                 })}
-                                <ObsCard title=Signal::derive(move || context.t("Consent.scopes"))>
-                                    <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 mb-4 border-b border-white/10 text-sm">
+                                <Section title=Signal::derive(move || context.t("Consent.scopes"))>
+                                    <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 mb-4 border-b border-[var(--af-border-hairline)] text-sm">
                                         <div>
                                             <dt class="text-xs text-slate-400">{move || context.t("OidcDevice.clientIdLabel")}</dt>
                                             <dd class="font-mono text-slate-200 break-all mt-1">{grant_client_id}</dd>
@@ -442,7 +442,7 @@ pub fn DevicePage() -> impl IntoView {
                                             <dd class="font-mono text-indigo-200 tracking-wider mt-1">{grant_code}</dd>
                                         </div>
                                     </dl>
-                                    <ul class="divide-y divide-white/10">
+                                    <ul class="divide-y divide-[var(--af-rule-soft)]">
                                         {grant_scopes
                                             .into_iter()
                                             .map(|scope| {
@@ -458,7 +458,7 @@ pub fn DevicePage() -> impl IntoView {
                                             })
                                             .collect_view()}
                                     </ul>
-                                </ObsCard>
+                                </Section>
                                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                     <button
                                         type="button"
@@ -501,7 +501,7 @@ pub fn DevicePage() -> impl IntoView {
                         .into_any()
                     } else {
                         view! {
-                            <ObsCard>
+                            <Section>
                                 <form on:submit=on_verify_submit class="space-y-4">
                                     <p class="text-sm text-slate-300">
                                         {move || context.t("OidcDevice.instructions")}
@@ -542,10 +542,10 @@ pub fn DevicePage() -> impl IntoView {
                                         })}
                                     </button>
                                 </form>
-                                <div class="mt-4 pt-4 border-t border-white/10">
+                                <div class="mt-4 pt-4 border-t border-[var(--af-border-hairline)]">
                                     <a href="/" class="text-sm text-indigo-300">{move || context.t("Consent.return")}</a>
                                 </div>
-                            </ObsCard>
+                            </Section>
                         }
                         .into_any()
                     }

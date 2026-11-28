@@ -6,8 +6,8 @@ use crate::state::{
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{
-    Badge, ConfirmDialog, DataGrid, Drawer, EmptyState, Modal, ObsCard, SearchInput, TabPanel,
-    TabsBar,
+    ActionMenu, Badge, ConfirmDialog, DataGrid, Drawer, EmptyState, Modal, SearchInput, Section,
+    TabPanel, TabsBar,
 };
 use af_web_core::{
     api::{ApiClient, ApiError},
@@ -481,7 +481,7 @@ pub fn McBrowserTab() -> impl IntoView {
                 </div>
                 <button
                     type="button"
-                    class="af-btn px-4 py-2"
+                    class="af-btn px-3 py-2"
                     on:click=move |_| queue.open.set(true)
                 >
                     {move || tt_with(
@@ -505,9 +505,9 @@ pub fn McBrowserTab() -> impl IntoView {
             />
             <TabPanel id_prefix="mcbrowser" id=Signal::derive(move || subtab.get())>
                 <Show when=move || subtab.get() == "workspace">
-                    <ObsCard>
+                    <Section>
                         <Show when=move || !can_read_files.get()>
-                            <p role="status" class="text-xs text-amber-300 mb-3">
+                            <p role="status" class="af-notice af-notice-warn text-xs mb-3">
                                 {move || {
                                     context
                                         .area_block_reason(PeerArea::Files, false)
@@ -545,7 +545,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                     }
                                 }}
                             </p>
-                            <div class="flex gap-2">
+                            <div class="flex gap-1">
                                 <button
                                     type="button"
                                     class="af-btn px-3 py-2"
@@ -571,7 +571,7 @@ pub fn McBrowserTab() -> impl IntoView {
                             </div>
                         </div>
                         <progress
-                            class="w-full h-2"
+                            class="w-full"
                             aria-label=move || tt(context, "Storage quota used")
                             max="100"
                             value=move || {
@@ -588,7 +588,7 @@ pub fn McBrowserTab() -> impl IntoView {
                         />
                         <nav
                             aria-label=move || tt(context, "File breadcrumbs")
-                            class="flex flex-wrap gap-2 items-center my-4"
+                            class="af-actions gap-0 my-3"
                         >
                             <button
                                 type="button"
@@ -607,7 +607,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                         prefix = join(&prefix, part);
                                         let target = prefix.clone();
                                         view! {
-                                            <span aria-hidden="true">{move || tt(context, "/")}</span>
+                                            <span aria-hidden="true" class="text-slate-500">{move || tt(context, "/")}</span>
                                             <button
                                                 type="button"
                                                 class="af-btn px-3 py-2"
@@ -646,7 +646,7 @@ pub fn McBrowserTab() -> impl IntoView {
                         <Show when=move || pref_error.get().is_some()>
                             <p
                                 role="alert"
-                                class="text-xs text-amber-300 mb-2 flex flex-wrap items-center gap-3"
+                                class="af-notice af-notice-warn text-xs mb-2 flex flex-wrap items-center gap-3"
                                 data-testid="mcbrowser-prefs-error"
                             >
                                 <span>
@@ -685,8 +685,11 @@ pub fn McBrowserTab() -> impl IntoView {
                             <SkeletonBox class="h-36" />
                         </Show>
                         <div
-                            class="rounded-xl border border-dashed border-[var(--af-border-hairline)] min-h-36 p-3"
-                            class=("bg-cyan-500/10", move || dragging.get())
+                            class="min-h-36 rounded-sm"
+                            class=("outline-2", move || dragging.get())
+                            class=("outline-dashed", move || dragging.get())
+                            class=("outline-offset-4", move || dragging.get())
+                            class=("outline-[var(--af-selection)]", move || dragging.get())
                             on:dragover=move |event: web_sys::DragEvent| {
                                 event.prevent_default();
                                 dragging.set(true);
@@ -712,7 +715,7 @@ pub fn McBrowserTab() -> impl IntoView {
                             </p>
                             <div class=move || {
                                 if grid.get() {
-                                    "grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3"
+                                    "af-hairline-grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
                                 } else {
                                     "flex flex-col"
                                 }
@@ -744,9 +747,9 @@ pub fn McBrowserTab() -> impl IntoView {
                                         view! {
                                             <div class=move || {
                                                 if grid.get() {
-                                                    "af-surface-inset flex flex-col gap-2 p-3 min-w-0"
+                                                    "af-tile p-3 flex flex-col gap-2"
                                                 } else {
-                                                    "flex flex-wrap items-center gap-3 p-3 border-b border-[var(--af-border-hairline)] min-w-0"
+                                                    "af-row flex flex-wrap items-center gap-3"
                                                 }
                                             }>
                                                 {thumb_path.clone().map(|encoded| {
@@ -755,7 +758,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                                         <Show when=move || grid.get() && can("read") && !thumb_failed.get()>
                                                             <button
                                                                 type="button"
-                                                                class="af-surface-inset w-full overflow-hidden"
+                                                                class="af-thumb w-full"
                                                                 on:click=move |_| open_entry.run(row.get_value())
                                                             >
                                                                 <img
@@ -809,7 +812,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                                 <div class="flex-1 min-w-0">
                                                     <button
                                                         type="button"
-                                                        class="text-left font-medium text-sm text-cyan-200 break-all"
+                                                        class="text-left font-medium text-sm break-all hover:underline"
                                                         disabled=move || !can("read")
                                                         on:click=move |_| open_entry.run(row.get_value())
                                                     >
@@ -887,13 +890,13 @@ pub fn McBrowserTab() -> impl IntoView {
                                 />
                             </Show>
                         </div>
-                    </ObsCard>
+                    </Section>
                     <Show when=move || !actions.results.with(Vec::is_empty)>
-                        <ObsCard title=Signal::derive(move || tt(
+                        <Section title=Signal::derive(move || tt(
                             context,
                             "McBrowser.operationResults",
                         ))>
-                            <div class="space-y-3 max-h-80 overflow-auto">
+                            <div class="max-h-80 overflow-auto obs-scroller">
                                 {move || {
                                     actions
                                         .results
@@ -902,7 +905,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                         .map(|result| {
                                             let summary = result.clone();
                                             view! {
-                                                <div class="text-xs border-b border-[var(--af-border-hairline)] pb-2">
+                                                <div class="af-row text-xs space-y-1">
                                                     <p class="font-medium break-all">
                                                         {move || format!(
                                                             "{} · {}",
@@ -910,7 +913,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                                             tt(context, &text(&summary, "status")),
                                                         )}
                                                     </p>
-                                                    <pre class="whitespace-pre-wrap break-words text-slate-400">
+                                                    <pre class="af-code p-2 whitespace-pre-wrap break-words text-slate-400">
                                                         {serde_json::to_string_pretty(
                                                                 result.get("details").unwrap_or(&result),
                                                             )
@@ -922,7 +925,7 @@ pub fn McBrowserTab() -> impl IntoView {
                                         .collect_view()
                                 }}
                             </div>
-                        </ObsCard>
+                        </Section>
                     </Show>
                 </Show>
                 <Show when=move || context.is_admin() && subtab.get() == "policy">
