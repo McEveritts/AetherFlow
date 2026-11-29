@@ -2676,6 +2676,8 @@ printf '{{"fchown_test":"failed"}}' | write_piped_receipt_safely "{target_dir}" 
         cert_func = piped_script[cert_start:cert_end]
 
         exec_block_start = piped_script.index('BUILT_JAR="$(find "${BUILD_DIR}/build/libs"')
+        failure_start = piped_script.index("fail_piped_publication() {")
+        failure_end = piped_script.index("\n}\n", failure_start) + 3
         exec_block_end = piped_script.index('commit_app_versions\n') + len('commit_app_versions\n')
         exec_block = piped_script[exec_block_start:exec_block_end]
 
@@ -2710,6 +2712,7 @@ write_lock() {{ :; }}
 {publish_func}
 {cert_func}
 
+{piped_script[failure_start:failure_end]}
 {exec_block}
 exit_code=$?
 echo "FINAL_EXIT_CODE=$exit_code"

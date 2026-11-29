@@ -246,6 +246,8 @@ if cmd == "runuser":
             sys.exit(subprocess.run([real_git, *inner[1:]]).returncode)
         if inner and inner[0] == "cp":
             sys.exit(subprocess.run(["/bin/cp", *inner[1:]]).returncode)
+        if len(inner) == 5 and inner[:3] == ["python3", "-I", "-"] and inner[3].endswith("/target/release/piped-proxy"):
+            sys.exit(subprocess.run([sys.executable, *inner[1:]]).returncode)
         if inner and inner[0] == "rustc" and "--version" in inner:
             print("rustc 1.90.0 (fixture)")
             sys.exit(0)

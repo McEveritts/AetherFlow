@@ -1,3 +1,7 @@
+## Nightly Patch Notes — November 29, 2026 — Piped installs
+
+Piped now installs the media proxy that Cargo builds. Previously, the installer could roll back after compilation succeeded because Cargo gave the executable two filenames. If copying or verifying a built file fails, the Marketplace reports which file failed.
+
 ## Nightly Patch Notes — November 28, 2026 — One-surface dashboard
 
 The dashboard has been redrawn without cards or pills. Nothing about how AetherFlow works has changed. It looks flatter, and a few buttons have moved.

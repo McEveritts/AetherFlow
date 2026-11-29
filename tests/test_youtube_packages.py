@@ -191,14 +191,20 @@ runuser() {
     if [[ "$1" == cp ]]; then command cp "${@:2}"; return; fi
     if [[ "$clean_environment" == true ]]; then
         if [[ "${MOCK_FAIL_BUILD:-0}" == 1 ]]; then return 42; fi
+        if [[ "$1" == python3 && "$2" == -I && "$3" == - ]]; then command "$@"; return; fi
         if [[ "$1" == rustc && "${2:-}" == --version ]]; then printf 'rustc 1.90.0 (fixture)\n'; return 0; fi
         if [[ "$1" == npm ]]; then return 0; fi
         if [[ "$1" == cargo ]]; then
-            mkdir -p "$INSTALL_DIR/proxy/target/release"
-            touch "$INSTALL_DIR/proxy/target/release/piped-proxy"
+            local release="$INSTALL_DIR/proxy/target/release"
+            mkdir -p "$release/deps"
+            printf 'compiled Piped proxy\n' > "$release/deps/piped_proxy-fixture"
+            ln "$release/deps/piped_proxy-fixture" "$release/piped-proxy"
         elif [[ "$*" == *gradlew* ]]; then
             mkdir -p "${@: -1}/build/libs"
             touch "${@: -1}/build/libs/piped-1.0-all.jar"
+            if [[ "${MOCK_LINKED_JAR:-0}" == 1 ]]; then
+                ln "${@: -1}/build/libs/piped-1.0-all.jar" "${@: -1}/linked.jar"
+            fi
         elif [[ "$*" == *pnpm* ]]; then
             mkdir -p "$INSTALL_DIR/frontend/dist"
             printf 'Piped frontend' > "$INSTALL_DIR/frontend/dist/index.html"
@@ -319,7 +325,7 @@ class YouTubeLifecycleTest(unittest.TestCase):
         runuser_exec.write_text(RUNUSER_MOCK.replace("__TEST_ROOT__", str(self.root)))
         runuser_exec.chmod(0o755)
         self.command_path = os.pathsep.join((str(self.root / "mock-bin"), str(Path(sys.executable).parent), os.environ.get("PATH", "")))
-        helpers = common_functions("safe_config_python", "validate_config_paths", "write_config_file", "set_config_value", "node_build", "write_app_version", "systemd_unit_inactive", "stop_systemd_unit", "purge_systemd_unit", "safe_rm_rf", "backup_postgresql_database", "restore_postgresql_database")
+        helpers = common_functions("af_set_stage", "af_write_failure_receipt", "safe_config_python", "validate_config_paths", "write_config_file", "set_config_value", "node_build", "write_app_version", "systemd_unit_inactive", "stop_systemd_unit", "purge_systemd_unit", "safe_rm_rf", "backup_postgresql_database", "restore_postgresql_database")
         (self.root / "common.sh").write_text(COMMON + self.rewrite(helpers))
         (self.root / "overrides.sh").write_text(OVERRIDES)
         helper = self.rewrite((REPO / "packages/youtube-common.sh").read_text())
@@ -393,6 +399,12 @@ rollback_apt_packages
                 self.assertNotIn(f"PartOf=af-{app}.service", unit)
                 self.assertIn("ProtectSystem=strict", unit)
                 if app == "piped":
+                    proxy_dir = self.root / "opt/piped"
+                    built = proxy_dir / "proxy/target/release/piped-proxy"
+                    deployed = proxy_dir / "piped-proxy"
+                    self.assertEqual(built.stat().st_nlink, 2)
+                    self.assertEqual(deployed.stat().st_nlink, 1)
+                    self.assertEqual(deployed.read_bytes(), built.read_bytes())
                     config = config_dir / "config.properties"
                     config.write_text(config.read_text() + "BG_HELPER_URL:https://tokens.example.com\n")
                     apache = (config_dir / "httpd.conf").read_text()
@@ -465,6 +477,16 @@ rollback_apt_packages
         result = self.run_script("piped", MOCK_STALE_PROXY="1")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("does not match deployed path", result.stdout + result.stderr)
+        self.assertFalse((self.root / "install/.piped.lock").exists())
+
+    def test_piped_publication_failure_receipt_survives_rollback(self):
+        result = self.run_script("piped", MOCK_LINKED_JAR="1")
+        self.assertNotEqual(result.returncode, 0)
+        receipts = [json.loads(line.removeprefix("AF_DIAG_FAILURE="))
+                    for line in result.stderr.splitlines() if line.startswith("AF_DIAG_FAILURE=")]
+        self.assertEqual(len(receipts), 1, result.stderr)
+        self.assertEqual(receipts[0]["stage"], "publish_artifacts")
+        self.assertEqual(receipts[0]["summary"], "Could not publish piped.jar: expected one hard link, found 2")
         self.assertFalse((self.root / "install/.piped.lock").exists())
 
     def test_invalid_saved_companion_key_fails_without_rotation(self):

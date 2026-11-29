@@ -812,6 +812,8 @@ elif command in ('sudo', 'runuser', 'su'):
             while inner and (inner[0].startswith('-') or '=' in inner[0]): inner = inner[1:]
         if inner and inner[0] in ('git', 'cp', 'mkdir', 'tar'):
             sys.exit(subprocess.run(inner).returncode)
+        if app == 'piped' and inner[:3] == ['python3', '-I', '-']:
+            sys.exit(subprocess.run([sys.executable, *inner[1:]], input=program, text=True).returncode)
     if app == 'gitea' and 'create' in arguments and '--random-password' in arguments:
         import contextlib, sqlite3
         database_path = root / 'var/lib/gitea/data/gitea.db'

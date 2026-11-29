@@ -250,25 +250,23 @@ try:
     except (KeyError, TypeError):
         pass
 
-    def verify_stat_and_uid(s):
-        if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
-            return False
-        if os.geteuid() == 0:
-            if expected_uid is not None:
-                return s.st_uid == expected_uid
-            return s.st_uid == 0
-        else:
-            if expected_uid is not None and s.st_uid == expected_uid:
-                return True
-            return s.st_uid == os.geteuid()
+    def validate_source(s):
+        if not stat.S_ISREG(s.st_mode):
+            sys.exit("expected a regular file")
+        if s.st_nlink != 1:
+            sys.exit(f"expected one hard link, found {s.st_nlink}")
+        permitted_uids = (expected_uid, os.geteuid())
+        if os.geteuid() == 0 and expected_uid is not None:
+            permitted_uids = (expected_uid,)
+        if s.st_uid not in permitted_uids:
+            sys.exit("unexpected source file owner")
 
     try:
         pre_st = os.stat(src_name, dir_fd=src_dir_fd, follow_symlinks=False)
     except OSError:
         sys.exit(1)
 
-    if not verify_stat_and_uid(pre_st):
-        sys.exit(1)
+    validate_source(pre_st)
 
     try:
         src_fd = os.open(
@@ -280,8 +278,7 @@ try:
         sys.exit(1)
 
     st = os.fstat(src_fd)
-    if not verify_stat_and_uid(st):
-        sys.exit(1)
+    validate_source(st)
 
     if (st.st_dev, st.st_ino) != (pre_st.st_dev, pre_st.st_ino):
         sys.exit(1)
@@ -603,6 +600,38 @@ run_as_piped_clean_env() {
         "$@"
 }
 
+stage_piped_proxy() {
+    # Cargo links its release binary into deps/. Only the build user reads that
+    # output. The privileged publisher still requires an independent source file.
+    run_as_piped_clean_env "$DATA_DIR" python3 -I - "$1" "$BUILD_DIR" <<'PY'
+import os
+import shutil
+import stat
+import sys
+import tempfile
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            sys.exit("expected a regular file owned by the Piped build user")
+        with tempfile.NamedTemporaryFile(dir=sys.argv[2], prefix=".af-proxy-", delete=False) as staged:
+            shutil.copyfileobj(source, staged)
+    print(staged.name)
+except OSError as error:
+    sys.exit(error.strerror or "artifact copy failed")
+PY
+}
+
+fail_piped_publication() {
+    PIPED_FAILURE_SUMMARY="$1"
+    # Rollback emits this receipt. A second generic ERR receipt would hide it.
+    trap - ERR
+    print_error "$PIPED_FAILURE_SUMMARY"
+    exit 1
+}
+
 TARGET_FRONTEND_REF=""
 TARGET_BACKEND_REF=""
 TARGET_PROXY_REF=""
@@ -750,6 +779,7 @@ PIPED_INSTALL_COMPLETED=0
 PIPED_CERTIFIED=0
 [[ ! -f "$INSTALL_DIR/piped.jar" ]] || RUNTIME_HAD_PREVIOUS=true
 BUILD_DIR=""
+PIPED_FAILURE_SUMMARY=""
 cleanup_piped_install() {
     local rc=$?
     trap - EXIT INT TERM
@@ -758,7 +788,7 @@ cleanup_piped_install() {
     if [[ "${PIPED_INSTALL_COMPLETED:-0}" -ne 1 || "${PIPED_CERTIFIED:-0}" -ne 1 ]]; then
         [[ "$rc" -eq 0 ]] && rc=1
         if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
-            af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-unknown}" "installer" "Piped installation failed at stage ${AF_CURRENT_STAGE:-unknown}"
+            af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-unknown}" "installer" "${PIPED_FAILURE_SUMMARY:-Piped installation failed at stage ${AF_CURRENT_STAGE:-unknown}}"
         fi
         if [[ "${INSTALL_COMMITTED:-false}" != true && "$RUNTIME_CHANGED" == true ]]; then
             if ! quiesce_services_for_rollback af-piped af-piped-api af-piped-proxy; then
@@ -913,37 +943,29 @@ fi
 rm -f "${INSTALL_DIR}/proxy/target/release/piped-proxy" 2>/dev/null || run_as_piped_clean_env "$DATA_DIR" rm -f "${INSTALL_DIR}/proxy/target/release/piped-proxy" 2>/dev/null || true
 af_logged run_as_piped_clean_env "$DATA_DIR" env CARGO_HOME="${DATA_DIR}/.cargo" RUSTC=rustc PATH="$RUST_BUILD_PATH" cargo build --locked --release --manifest-path "${INSTALL_DIR}/proxy/Cargo.toml"
 [[ -z "$RUST_TOOLCHAIN_DIR" ]] || safe_rm_rf "$RUST_TOOLCHAIN_DIR"
+af_set_stage "publish_artifacts" 68
 stop_systemd_unit af-piped-api af-piped-proxy
 
-BUILT_JAR="$(find "${BUILD_DIR}/build/libs" -maxdepth 2 -type f \( -name 'piped-*-all.jar' -o -name 'piped.jar' -o -name 'piped-1.0-all.jar' \) 2>/dev/null | head -n1)"
+BUILT_JAR="$(find "${BUILD_DIR}/build/libs" -maxdepth 2 -type f \( -name 'piped-*-all.jar' -o -name 'piped.jar' \) -print -quit 2>/dev/null || true)"
 if [[ -z "$BUILT_JAR" && -f "${BUILD_DIR}/build/libs/piped-1.0-all.jar" && ! -L "${BUILD_DIR}/build/libs/piped-1.0-all.jar" ]]; then
     BUILT_JAR="${BUILD_DIR}/build/libs/piped-1.0-all.jar"
 fi
 if [[ -z "${BUILT_JAR:-}" || ! -f "$BUILT_JAR" ]]; then
-    echo "ERROR: Built piped backend JAR not found after gradle build" >&2
-    if declare -F print_error >/dev/null 2>&1; then
-        print_error "Built piped backend JAR not found after gradle build in ${BUILD_DIR}/build/libs"
-    fi
-    exit 1
+    fail_piped_publication "Built Piped backend JAR not found after Gradle build"
 fi
-DEPLOYED_BACKEND_SHA256="$(publish_piped_artifact_safely "$BUILT_JAR" "${PIPED_BACKEND_DIR:-${INSTALL_DIR}}/piped.jar" "0644" "root" "$APP_NAME")"
-if [[ -z "${DEPLOYED_BACKEND_SHA256:-}" ]]; then
-    echo "ERROR: Deployed piped backend JAR SHA-256 mismatch or empty" >&2
-    exit 1
+if ! DEPLOYED_BACKEND_SHA256="$(publish_piped_artifact_safely "$BUILT_JAR" "${PIPED_BACKEND_DIR:-${INSTALL_DIR}}/piped.jar" "0644" "root" "$APP_NAME" 2>&1)" || [[ -z "$DEPLOYED_BACKEND_SHA256" ]]; then
+    fail_piped_publication "Could not publish piped.jar: ${DEPLOYED_BACKEND_SHA256:-artifact copy or verification failed}"
 fi
 
-BUILT_PROXY="$(find "${INSTALL_DIR}/proxy/target/release" -maxdepth 1 -type f -name 'piped-proxy' 2>/dev/null | head -n1)"
-if [[ -z "${BUILT_PROXY:-}" || ! -f "$BUILT_PROXY" ]]; then
-    echo "ERROR: Built piped-proxy binary not found after cargo build" >&2
-    if declare -F print_error >/dev/null 2>&1; then
-        print_error "Built piped-proxy binary not found after cargo build in ${INSTALL_DIR}/proxy/target/release"
-    fi
-    exit 1
+BUILT_PROXY="${INSTALL_DIR}/proxy/target/release/piped-proxy"
+if [[ ! -f "$BUILT_PROXY" ]]; then
+    fail_piped_publication "Built piped-proxy binary not found after cargo build"
 fi
-DEPLOYED_PROXY_SHA256="$(publish_piped_artifact_safely "$BUILT_PROXY" "${PIPED_PROXY_DIR:-${INSTALL_DIR}}/piped-proxy" "0755" "root" "$APP_NAME")"
-if [[ -z "${DEPLOYED_PROXY_SHA256:-}" ]]; then
-    echo "ERROR: Deployed piped-proxy binary SHA-256 mismatch or empty" >&2
-    exit 1
+if ! STAGED_PROXY="$(stage_piped_proxy "$BUILT_PROXY" 2>&1)" || [[ -z "$STAGED_PROXY" ]]; then
+    fail_piped_publication "Could not stage piped-proxy: ${STAGED_PROXY:-artifact copy failed}"
+fi
+if ! DEPLOYED_PROXY_SHA256="$(publish_piped_artifact_safely "$STAGED_PROXY" "${PIPED_PROXY_DIR:-${INSTALL_DIR}}/piped-proxy" "0755" "root" "$APP_NAME" 2>&1)" || [[ -z "$DEPLOYED_PROXY_SHA256" ]]; then
+    fail_piped_publication "Could not publish piped-proxy: ${DEPLOYED_PROXY_SHA256:-artifact copy or verification failed}"
 fi
 
 af_set_stage "configure" 70
