@@ -5,7 +5,17 @@
 - In File Share, delete confirmations name the file or folder and its server. In McBrowser, the editor keeps the filename, save status, Save and Find in view, and preserves drafts when the keyboard opens or the server reports a conflict.
 - Services distinguishes a failed inventory request, an empty server and a search with no matches. Services and Marketplace put the next available action on each row and name the service before stopping it.
 - Google sign-in appears when the server has it configured. FlowAI shows members their allowed providers and keeps server credentials private. Settings saves device preferences immediately and gives server edits explicit Save and Discard actions.
-- Marketplace update checks follow the configured Sonarr, Radarr, Lidarr and Prowlarr branches. Installation jobs wait briefly for maintenance locks to clear. Piped installs its compiled media proxy, and Duplicati can verify its vendor package when GitHub release discovery is unavailable.
+- Marketplace update checks follow the configured Sonarr, Radarr, Lidarr and Prowlarr branches. Installation jobs wait briefly for maintenance locks to clear. Piped installs its compiled media proxy, Duplicati can verify its vendor package when GitHub release discovery is unavailable, and Nextcloud/Organizr PHP-FPM configs set `ProxyFCGIBackendType FPM` and unset `PATH_TRANSLATED`.
+- Resolves six CodeQL code-scanning alerts across `af-db`, `af-librespeed`, `af-runner` (4,096-domain cap and HTTPS-only artifact downloads), and `scripts/finalize_wasm_assets.py`.
+
+---
+
+## Release v4.0.3 — November 29, 2026
+
+Promotes `v4.0.3` to `stable` (`master`) so both `stable` and `nightly` are back on equal parity. Ships the one-surface dashboard redesign and phone audit, refreshed FlowAI cloud models and chat layout, Marketplace branch/private update checks and installer fixes (Piped, Duplicati, Nextcloud, Organizr), conditional Google sign-in, and six CodeQL security fixes. No breaking API or CLI changes since `v4.0.2`.
+
+- **Full release notes:** [docs/releases/v4.0.3.md](./docs/releases/v4.0.3.md)
+- **Full compare:** https://github.com/McEveritts/AetherFlow/compare/v4.0.2...v4.0.3
 
 ---
 

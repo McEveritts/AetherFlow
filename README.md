@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/banner.svg?v=4.0.2" alt="AetherFlow — Sovereign bare-metal control plane" width="100%">
+<img src="./docs/assets/banner.svg?v=4.0.3" alt="AetherFlow — Sovereign bare-metal control plane" width="100%">
 
 <br>
 
@@ -15,7 +15,7 @@
 [![OS](https://img.shields.io/badge/Debian_12%2F13_·_Ubuntu_22.04%2F24.04-A81D33?style=flat-square&logo=debian&logoColor=white)](./setup)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square)](./LICENSE.md)
 
-**[Install](#-quick-install)** · **[What's new](#-whats-new-in-v402)** · **[Features](#-features)** · **[Peer Clustering](#-peer-clustering)** · **[Architecture](#-architecture)** · **[Catalog](#-77-app-native-catalog)** · **[Docs](./docs/README.md)** · **[Changelog](./CHANGELOG.md)**
+**[Install](#-quick-install)** · **[What's new](#-whats-new-in-v403)** · **[Features](#-features)** · **[Peer Clustering](#-peer-clustering)** · **[Architecture](#-architecture)** · **[Catalog](#-77-app-native-catalog)** · **[Docs](./docs/README.md)** · **[Changelog](./CHANGELOG.md)**
 
 </div>
 
@@ -24,30 +24,40 @@
 **AetherFlow** turns a bare-metal Linux server into a self-hosted media and infrastructure appliance, with no containers. A memory-safe **Rust control plane** and a **Leptos WebAssembly dashboard** built on the **Unified Flat Surface & Control System** install, update, and supervise **77 native applications** directly through `systemd`. The same dashboard handles real-time hardware telemetry, a scoped file manager, streaming analytics, WireGuard and Tailscale networking, human-approved AI operations, and **peer clustering** across independent servers.
 
 <div align="center">
-  <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/overview.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/overview.png?v=4.0.2-nightly" alt="AetherFlow Overview dashboard showing live CPU, GPU, memory, network, and storage telemetry" width="100%"></picture>
+  <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/overview.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/overview.png?v=4.0.3" alt="AetherFlow Overview dashboard showing live CPU, GPU, memory, network, and storage telemetry" width="100%"></picture>
   <sub><i>Overview: live hardware telemetry, service health, and storage in the Unified Flat Surface &amp; Control System. Screenshots follow your GitHub theme (dark or light); 1440p, fixture data.</i></sub>
 </div>
 
 ---
 
-## ✨ What's new in v4.0.2
+## ✨ What's new in v4.0.3
 
-v4.0.2 is mostly security hardening, with smarter Jellyfin transcoding and a new service topology map. Stable and nightly are back on the same code ([`v4.0.1...v4.0.2`](https://github.com/McEveritts/AetherFlow/compare/v4.0.1...v4.0.2)). There are no breaking API or CLI changes, but a few checks are stricter, so read the [upgrade list](./docs/releases/v4.0.2.md#before-you-upgrade) first.
+v4.0.3 promotes the one-surface dashboard redesign, refreshed FlowAI cloud models and chat layout, Marketplace update-check and installer fixes, and six CodeQL security fixes to `master`. Stable and nightly are back on equal parity ([`v4.0.2...v4.0.3`](https://github.com/McEveritts/AetherFlow/compare/v4.0.2...v4.0.3)) with no breaking API or CLI changes since `v4.0.2`.
 
-| | Since v4.0.1 |
+| | Since v4.0.2 |
 | :--- | :--- |
-| 🛡️ **Security hardening** | Secrets are scrubbed from logs more thoroughly and wiped from memory. Root-run commands have timeouts and output limits, and root no longer follows a service's symlinks into its files. `JWT_SECRET` must be at least 32 bytes, and release configs and plugins must be owned by root. |
+| 🎨 **One-surface dashboard** | Every tab sits directly on the page with plain rows, underlined tabs, colored status dots, one primary action per row with the rest in a **⋯** menu, localized readable values, sentence-case labels across all 6 locales, and CSP-safe table column sizing ([Design System](./docs/design-system.md)). |
+| 📱 **Phone & workflow polish** | On phones, McBrowser puts files above navigation, Streaming shows live sessions first, and MediaFlow puts pending approvals and stalls at the top. The McBrowser editor keeps controls in view and protects drafts on conflicts; File Share and Service/Marketplace confirmations name the target before acting; Settings saves device preferences immediately and adds explicit Save/Discard for server edits. |
+| 🤖 **FlowAI models & layout** | Adds Claude Fable 5.2, Gemini 3.8 Flash, and ChatGPT Instant to the model picker with shared Chat/Settings presets, groups desktop provider controls and history in a side column, puts the phone composer first once a provider is selected, and scopes member provider visibility. |
+| 📦 **Marketplace & installers** | Sonarr, Radarr, Lidarr, and Prowlarr update checks follow configured branches via local APIs; the runner verifies versions in private app directories (FlareSolverr, Invidious, LibreSpeed, Requestrr, Vaultwarden); jobs wait briefly for transient maintenance locks; and Piped, Duplicati, Nextcloud, and Organizr installers are hardened. |
+| 🛡️ **Auth & CodeQL fixes** | Shows Google sign-in only when configured on the server and resolves six CodeQL code-scanning alerts across `af-db`, `af-librespeed`, `af-runner` (4,096-domain cap and HTTPS-only downloads), and `finalize_wasm_assets.py`. |
+
+Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.2 release notes](./docs/releases/v4.0.2.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
+
+<details>
+<summary><b>Previously in v4.0.2 — Security hardening, load-aware transcoding &amp; service topology map</b></summary>
+<br>
+
+| | Shipped in v4.0.2 (`v4.0.1...v4.0.2`) |
+| :--- | :--- |
+| 🛡️ **Security hardening** | Secrets are scrubbed from logs more thoroughly and wiped from memory. Root-run commands have timeouts and output limits, and root no longer follows a service's symlinks into its files. `JWT_SECRET` must be at least 32 bytes, and release configs and plugins must be owned by root ([checklist](./docs/releases/v4.0.2.md#before-you-upgrade)). |
 | 🎞️ **Transcoding** | Workers advertise only the encoders their GPU really supports and are picked by load and latency. New dispatch policies and a local job cap. Vulkan HDR tone-mapping is on by default. |
 | 🗺️ **Topology map** | Overview → Service health shows gateways, services and their dependencies as a map you can search, zoom and pan. |
 | 🌐 **Marketplace** | Removing an app removes its Apache sites, sites waiting on TLS switch to HTTPS once a certificate is issued, and stale "update available" notices are gone. |
 | 🧱 **Shared media** | One sandbox file per app, and group-writable files for media, download and *arr apps so shared libraries and hardlinks work. |
 | 🛠️ **Debian 13** | Autobrr, Gitea, Jellyseerr, KasmVNC, Kavita, Nextcloud and Scrutiny install cleanly again. |
 
-**On the v4.0.3 nightly channel**, the dashboard uses plain rows and underlined tabs. Files, live sessions and approvals are easier to reach on phones. Each service row shows its main action and puts the rest in a **⋯** menu. See the [nightly patch notes](./CHANGELOG.md) and the [design system](./docs/design-system.md).
-
-Marketplace update checks on nightly follow the configured Sonarr, Radarr, Lidarr and Prowlarr branches. The runner verifies installed versions for apps that keep their files private, including LibreSpeed and Vaultwarden.
-
-Full notes: **[v4.0.2 release notes](./docs/releases/v4.0.2.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.1 release notes](./docs/releases/v4.0.1.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
+</details>
 
 <details>
 <summary><b>Previously in v4.0.1 — Unified Flat Design System, installer, ingress & peer hardening</b></summary>
@@ -82,7 +92,7 @@ Full notes: **[v4.0.2 release notes](./docs/releases/v4.0.2.md)** · **[CHANGELO
 </details>
 
 > [!IMPORTANT]
-> **Upgrading a v3.2.x node?** Database Migration 26 removes the legacy master/worker cluster (`CLUSTER_*` settings and `/api/v1/admin/cluster/*` routes). Take a WAL-safe backup first with `sudo af backup create`, then re-pair servers from the **Cluster** tab after the upgrade. Upgrading from `v4.0.x` to `v4.0.2` has no breaking API or CLI changes, but `JWT_SECRET` must be at least 32 bytes, `af release --config` files must be root-owned and use only allowlisted keys, and production plugin trees must be root-owned ([checklist](./docs/releases/v4.0.2.md#before-you-upgrade)). See [Upgrading & Rollbacks](./docs/upgrading.md).
+> **Upgrading a v3.2.x node?** Database Migration 26 removes the legacy master/worker cluster (`CLUSTER_*` settings and `/api/v1/admin/cluster/*` routes). Take a WAL-safe backup first with `sudo af backup create`, then re-pair servers from the **Cluster** tab after the upgrade. Upgrading from `v4.0.2` to `v4.0.3` has no breaking API or CLI changes; if upgrading directly from `v4.0.0` or `v4.0.1`, review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade) (`JWT_SECRET` length, root-owned release configs and plugin trees, transcode peer UIDs, and `TRUSTED_PROXIES`). See [Upgrading & Rollbacks](./docs/upgrading.md).
 
 ---
 
@@ -165,13 +175,13 @@ Manifest-discovered plugins run in isolated `DynamicUser=yes` transient units wi
 
 | **Marketplace** | **Cluster** |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/marketplace.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/marketplace.png?v=4.0.2-nightly" alt="AetherMarketplace catalog of 77 native applications"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/cluster.png?v=4.0.2-nightly" alt="Cluster tab showing paired peers, link health, and grants"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/marketplace.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/marketplace.png?v=4.0.3" alt="AetherMarketplace catalog of 77 native applications"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/cluster.png?v=4.0.3" alt="Cluster tab showing paired peers, link health, and grants"></picture> |
 | 77 native apps in 9 categories with live install progress and certified updates. | Paired servers, link health, protocol compatibility, RTT, grants, and transcode workers. |
 | **Streaming** | **McBrowser** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/streaming.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/streaming.png?v=4.0.2-nightly" alt="Streaming analytics with live sessions and playback history"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/mcbrowser.png?v=4.0.2-nightly" alt="McBrowser scoped file manager"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/streaming.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/streaming.png?v=4.0.3" alt="Streaming analytics with live sessions and playback history"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/mcbrowser.png?v=4.0.3" alt="McBrowser scoped file manager"></picture> |
 | Live sessions, playback history, filters, and distribution charts. | Scoped per-user files, previews, uploads, editing, and shares. |
 | **FlowAI** | **Network** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/flowai.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/flowai.png?v=4.0.2-nightly" alt="FlowAI assistant grounded in live telemetry"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/network.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/network.png?v=4.0.2-nightly" alt="Network tab with WireGuard, Tailscale, and ingress"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/flowai.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/flowai.png?v=4.0.3" alt="FlowAI assistant grounded in live telemetry"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/network.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/network.png?v=4.0.3" alt="Network tab with WireGuard, Tailscale, and ingress"></picture> |
 | Multi-provider diagnostics with the human-approval gate. | WireGuard, Tailscale, interfaces, and external access. |
 
 <details>
@@ -180,25 +190,25 @@ Manifest-discovered plugins run in isolated `DynamicUser=yes` transient units wi
 
 | **Approval Inbox** | **Services** |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/inbox.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/inbox.png?v=4.0.2-nightly" alt="Approval Inbox tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/services.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/services.png?v=4.0.2-nightly" alt="Services tab"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/inbox.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/inbox.png?v=4.0.3" alt="Approval Inbox tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/services.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/services.png?v=4.0.3" alt="Services tab"></picture> |
 | Pending FlowAI and self-heal actions awaiting an administrator decision. | `systemd` status, logs, restart receipts, and update checks. |
 | **File Share** | **MediaFlow** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/fileshare.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/fileshare.png?v=4.0.2-nightly" alt="File Share tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mediaflow.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/mediaflow.png?v=4.0.2-nightly" alt="MediaFlow tab"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/fileshare.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/fileshare.png?v=4.0.3" alt="File Share tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mediaflow.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/mediaflow.png?v=4.0.3" alt="MediaFlow tab"></picture> |
 | Managed share links, uploads, expiry, and download tracking. | Automated media scan and approval queue. |
 | **Users** | **Audit Trail** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/users.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/users.png?v=4.0.2-nightly" alt="Users tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/audit.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/audit.png?v=4.0.2-nightly" alt="Audit Trail tab"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/users.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/users.png?v=4.0.3" alt="Users tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/audit.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/audit.png?v=4.0.3" alt="Audit Trail tab"></picture> |
 | Accounts, roles, quotas, and streaming user links. | Immutable operator, FlowAI, cluster, and auth events with export. |
 | **Settings** | **Security & 2FA** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/settings.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/settings.png?v=4.0.2-nightly" alt="Settings tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/security.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/security.png?v=4.0.2-nightly" alt="Security & 2FA tab"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/settings.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/settings.png?v=4.0.3" alt="Settings tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/security.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/security.png?v=4.0.3" alt="Security & 2FA tab"></picture> |
 | Localization, base domain, interface preferences, and AI configuration. | TOTP, password, storage quota, and session-family revocation. |
 | **Notifications** | **Quotas** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/notifications.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/notifications.png?v=4.0.2-nightly" alt="Notifications tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/quotas.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/quotas.png?v=4.0.2-nightly" alt="Quotas tab"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/notifications.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/notifications.png?v=4.0.3" alt="Notifications tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/quotas.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/quotas.png?v=4.0.3" alt="Quotas tab"></picture> |
 | Inbox, rules, and delivery channels. | Per-user storage quotas backed by Linux `setquota`. |
 | **Sign-In** | **Command Palette (`Ctrl+K`)** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/login.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/login.png?v=4.0.2-nightly" alt="Flat Sign-In route"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/command-palette.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/command-palette.png?v=4.0.2-nightly" alt="Opaque Tier 3 Command Palette modal"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/login.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/login.png?v=4.0.3" alt="Flat Sign-In route"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/command-palette.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/command-palette.png?v=4.0.3" alt="Opaque Tier 3 Command Palette modal"></picture> |
 | Flat authentication shell with unboxed luminous emblem and crisp contrast. | Opaque Tier 3 keyboard command launcher steady on hover. |
 | **McBrowser Code Editor** | **Distributed Transcoding** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser-editor.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/mcbrowser-editor.png?v=4.0.2-nightly" alt="McBrowser native Rust syntax-highlighted editor"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster-transcode.png?v=4.0.2-nightly"><img src="./docs/assets/screenshots/dark/cluster-transcode.png?v=4.0.2-nightly" alt="Cluster distributed Jellyfin transcoding workers and recent jobs"></picture> |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser-editor.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/mcbrowser-editor.png?v=4.0.3" alt="McBrowser native Rust syntax-highlighted editor"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster-transcode.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/cluster-transcode.png?v=4.0.3" alt="Cluster distributed Jellyfin transcoding workers and recent jobs"></picture> |
 | Native Rust/Leptos 45-mode syntax-highlighted editor with cross-polarity contrast. | Paired Jellyfin 12.4 GPU transcode workers, hardware encoders, and job history. |
 
 </details>
@@ -366,7 +376,7 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 
 | Channel | Branch | Cadence |
 | :--- | :--- | :--- |
-| **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.2** |
+| **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.3** |
 | **`nightly`** | `nightly` | Continuous prereleases (`v4.0.3-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.

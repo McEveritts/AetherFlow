@@ -17,15 +17,15 @@ export const navLinks = [
   { label: 'Peer Clustering', href: '#peer-clustering' },
   { label: 'Catalog', href: '#catalog' },
   { label: 'Install', href: '#install' },
-  { label: 'v4.0.2 Notes', href: '#whats-new' },
+  { label: 'v4.0.3 Notes', href: '#whats-new' },
 ] as const;
 
 export const heroContent = {
-  versionPill: 'v4.0.2 • Pure Rust Control Plane & Flat WASM UI',
+  versionPill: 'v4.0.3 • Pure Rust Control Plane & One-Surface WASM UI',
   headlineLead: 'Bare-metal Linux infrastructure,',
   headlineAccent: 'orchestrated in pure Rust.',
   subheadline:
-    'AetherFlow v4.0.2 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on the Unified Flat Surface & Control System. Provision 77 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
+    'AetherFlow v4.0.3 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on a one-surface flat design system. Provision 77 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
   primaryCta: {
     label: 'Explore on GitHub',
     href: REPO_URL,
@@ -35,7 +35,7 @@ export const heroContent = {
     href: `${DOCS_BLOB_BASE}/docs/quickstart.md`,
   },
   releasesCta: {
-    label: 'v4.0.2 Releases',
+    label: 'v4.0.3 Releases',
     href: RELEASES_URL,
   },
   trustPills: [
@@ -632,14 +632,38 @@ export interface ChangelogHighlight {
 
 export const whatsNewHighlights: ChangelogHighlight[] = [
   {
-    badge: 'v4.0.2 Security',
-    title: 'Wave 0–2 Privilege-Boundary Hardening',
+    badge: 'v4.0.3 One-Surface UI',
+    title: 'One-Surface Flat Dashboard & Phone Audit',
     summary:
-      'Linear-time secret redaction, zeroized in-memory secrets, bounded subprocesses, and dirfd/fsuid filesystem confinement across the control plane.',
+      'Every tab sits directly on the page with plain rows, underlined tabs, colored status dots, one primary action per row, and phone-first layouts.',
     bullets: [
-      'UTF-8-safe line-classifier redaction with depth- and byte-budgeted JSON scrubbing',
-      'SecretString/SecretBytes zeroization, 32-byte JWT_SECRET floor, and untrusted forwarding-header stripping',
-      'Process-group-bounded installers, a 31-key release-config allowlist, and root-owned plugin trees',
+      'Sentence-case labels, localized readable values, and CSP-safe table column sizing across all 6 locales',
+      'Phone-first McBrowser files, Streaming live sessions, MediaFlow approvals, and conflict-safe editor drafts',
+      'Explicit target-named confirmations in File Share, Services, and Marketplace plus Settings Save/Discard',
+    ],
+    tone: 'violet',
+  },
+  {
+    badge: 'v4.0.3 FlowAI & Marketplace',
+    title: 'Refreshed FlowAI Models & Marketplace Fixes',
+    summary:
+      'Updated cloud model presets and chat layout in FlowAI alongside branch-aware *arr update checks, private app probes, and installer repairs.',
+    bullets: [
+      'Adds Claude Fable 5.2, Gemini 3.8 Flash, and ChatGPT Instant with shared presets and side-column chat',
+      'Branch-aware Sonarr/Radarr/Lidarr/Prowlarr update checks, runner private-dir probes, and lock waits',
+      'Piped single-link proxy staging, Duplicati verified vendor fallback, and Nextcloud/Organizr FPM fixes',
+    ],
+    tone: 'emerald',
+  },
+  {
+    badge: 'v4.0.3 & v4.0.2 Security',
+    title: 'Privilege-Boundary & CodeQL Hardening',
+    summary:
+      'Six CodeQL security alerts resolved on top of linear-time secret redaction, zeroized in-memory keys, bounded subprocesses, and dirfd/fsuid confinement.',
+    bullets: [
+      'HTTPS-only artifact redirects, 4,096-domain host caps, AeadCore nonce generation, and CSP-safe script tags',
+      'Conditional Google sign-in availability and member-scoped FlowAI provider visibility',
+      'Zeroized secrets, 32-byte JWT_SECRET floor, root-owned plugin trees, and 31-key release-config allowlist',
     ],
     tone: 'amber',
   },
@@ -653,55 +677,31 @@ export const whatsNewHighlights: ChangelogHighlight[] = [
       'Vulkan Compute HDR tone-mapping by default, Mesa shader cache, and cross-vendor backend adaptation',
       'Searchable, zoomable topology map with curved labelled links, a Map/List switcher, and a Service inspector',
     ],
-    tone: 'violet',
-  },
-  {
-    badge: 'v4 Core Subsystem',
-    title: 'Peer Clustering & af-transcode',
-    summary:
-      'Decentralized server-to-server pairing over afpeer0 with zero-access default grants, NFSv4.2 media federation, and Jellyfin 12.4 transcode offload.',
-    bullets: [
-      'Six-digit HTTPS pairing with DNS-pinned SSRF guard and automatic wireguard-tools setup',
-      'Zero-access default across 8 grant areas with < 1s WebSocket & HTTP stream revocation',
-      'Health-gated NFSv4.2 media federation and distributed Jellyfin 12.4 ffmpeg offload',
-    ],
     tone: 'cyan',
   },
   {
+    badge: 'v4 Core Subsystem',
+    title: 'Peer Clustering & Native McBrowser',
+    summary:
+      'Decentralized server-to-server pairing over afpeer0 with zero-access grants, NFSv4.2 media federation, and capability-scoped file management.',
+    bullets: [
+      'Six-digit HTTPS pairing with DNS-pinned SSRF guard and sub-second WebSocket & HTTP stream revocation',
+      'Linux openat2 confinement under 0700 per-user roots, 64 GiB TUS uploads, and 45-mode UTF-8 code editor',
+      'POSIX user disk quotas (af setdisk), password-protected shares, and distributed Jellyfin 12.4 offload',
+    ],
+    tone: 'indigo',
+  },
+  {
     badge: 'Zero-Go Cutover',
-    title: '12-Crate Rust Control Plane & Native LibreSpeed',
+    title: '12-Crate Rust Control Plane & Sigstore v2',
     summary:
-      'Memory-safe Rust binaries replace legacy Go and Redis daemons (0 .go files remain in the repository).',
-    bullets: [
-      'Native af-librespeed (bin/speedtest-backend) with SQLite WAL & BoltDB v2 migration',
-      'Zero-CDN embedded OpenAPI 3.1 explorer and canonical root config/ layout',
-      'Unified af CLI with af provision (14 Rust-native steps) and af cluster diagnose',
-    ],
-    tone: 'indigo',
-  },
-  {
-    badge: 'Storage & Files',
-    title: 'Native McBrowser & POSIX Quotas',
-    summary:
-      'Capability-scoped per-user file management built directly into the control plane via af-files and af-api::mcbrowser.',
-    bullets: [
-      'Linux openat2 confinement under 0700 per-user roots with traversal & symlink guards',
-      '64 GiB resumable TUS uploads, ETag-guarded 10 MiB UTF-8 editor (45 syntax modes), 9 archive formats',
-      'Integrated with Linux POSIX user disk quotas (af setdisk) and password-protected public shares',
-    ],
-    tone: 'indigo',
-  },
-  {
-    badge: 'Security & Supply Chain',
-    title: 'Zero-Sudo Runner, OIDC/PKCE & Sigstore v2',
-    summary:
-      'Hardened privilege boundaries and cryptographic release verification across every artifact.',
+      'Memory-safe Rust binaries replace legacy Go and Redis daemons with cryptographic provenance across every artifact.',
     bullets: [
       'Unprivileged aetherflow-api talking to root aetherflow-runner over /run/aetherflow/runner.sock',
-      'Rekor v1 + v2 Sigstore/SLSA v1 verification, DynamicUser=yes plugin isolation, and bundled SQLite 3.54+',
-      'OIDC provider with PKCE & device authorization flow plus DNS-rebinding SSRF pinning',
+      'Native af-librespeed (bin/speedtest-backend), unified af CLI, and DynamicUser=yes plugin isolation',
+      'Rekor v1 + v2 Sigstore/SLSA v1 verification, OIDC/PKCE & device flow, and bundled SQLite WAL',
     ],
-    tone: 'amber',
+    tone: 'fuchsia',
   },
 ];
 
@@ -730,7 +730,7 @@ export const footerColumns = [
     heading: 'Project & Security',
     links: [
       { label: 'GitHub Repository', href: REPO_URL },
-      { label: 'GitHub Releases (v4.0.2)', href: RELEASES_URL },
+      { label: 'GitHub Releases (v4.0.3)', href: RELEASES_URL },
       { label: 'Changelog', href: `${DOCS_BLOB_BASE}/CHANGELOG.md` },
       { label: 'Security Policy (SECURITY.md)', href: `${DOCS_BLOB_BASE}/SECURITY.md` },
       { label: 'Threat Model', href: `${DOCS_BLOB_BASE}/docs/threat_model.md` },

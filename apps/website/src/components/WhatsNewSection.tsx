@@ -26,16 +26,16 @@ export function WhatsNewSection() {
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
           <div className="max-w-3xl">
             <p className="font-mono text-xs font-semibold uppercase tracking-[0.18em] text-amber-300">
-              Release Highlights · v4.0.2
+              Release Highlights · v4.0.3
             </p>
             <h2
               id="whats-new-heading"
               className="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl lg:text-[2.6rem]"
             >
-              Security hardening, smarter transcoding &amp; topology map
+              One-surface dashboard, refreshed FlowAI &amp; Marketplace fixes
             </h2>
             <p className="mt-3 text-base leading-relaxed text-slate-300">
-              Brings stable and nightly back together: Wave 0–2 privilege-boundary hardening, load-aware distributed transcoding over <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">afpeer0</code>, a tiered service topology map, Apache2 ingress and TLS-pending vhost fixes, group-shared media sandboxes, and Debian 13 installer repairs.
+              Promotes the <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">v4.0.3</code> nightly release to <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">master</code> with full parity: one flat surface without cards or pills, phone-first workflows, refreshed FlowAI cloud models and chat layout, branch-aware Marketplace update checks, installer repairs, and six CodeQL security fixes.
             </p>
           </div>
 
@@ -50,13 +50,13 @@ export function WhatsNewSection() {
               <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
             </a>
             <a
-              href={`${REPO_URL}/compare/v4.0.1...v4.0.2`}
+              href={`${REPO_URL}/compare/v4.0.2...v4.0.3`}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/12 px-4 py-2 text-sm font-medium text-indigo-100 transition-colors hover:bg-indigo-500/20"
             >
               <GitCompare className="h-4 w-4" aria-hidden="true" />
-              <span>v4.0.1...v4.0.2 diff</span>
+              <span>v4.0.2...v4.0.3 diff</span>
             </a>
           </div>
         </div>
