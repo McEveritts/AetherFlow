@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Regression tests for Marketplace archive safety, umask 077 permissions, and installer cleanup."""
+import base64
 import hashlib
 import io
 import json
@@ -608,7 +609,7 @@ printf '%s\\n' "$RELEASE_DIR/Requestrr.WebApi"
 set -euo pipefail
 print_error() {{ printf '%s\\n' "$*" >&2; }}
 LATEST_TAG="v2.1.0"
-RELEASES_JSON={release_json!r}
+RELEASE_JSON={release_json!r}
 AF_ALLOW_RELEASE_FALLBACK={allow_fallback!r}
 {snippet}
 printf '%s\\n' "$DEB_URL"
@@ -656,6 +657,60 @@ printf '%s\\n' "$DEB_URL"
         r_unsupported = run_select("riscv64", all_deb_json)
         self.assertNotEqual(r_unsupported.returncode, 0)
         self.assertIn("Unsupported architecture for Duplicati", r_unsupported.stderr)
+
+    def test_duplicati_rate_limited_install_verifies_the_vendor_asset_and_pin(self):
+        source = (INSTALL_DIR / "installpackage-duplicati").read_text()
+        resolution_and_download = source[source.index("report_progress 45"):source.index("report_progress 75")]
+        script = r'''
+set -euo pipefail
+source packages/lib/logging_archives.sh
+source packages/lib/state_downloads.sh
+PACKAGE_NAME=duplicati
+LOGFILE=/dev/null
+report_progress() { :; }
+dpkg() { echo arm64; }
+af_github_curl() { return 22; }
+curl() {
+    if [[ "${!#}" == "$EXPECTED_MANIFEST" ]]; then
+        printf '%s' "$FEED"
+    elif [[ "$*" == *"$EXPECTED_DEB -o "* ]]; then
+        printf 'deb fixture' > "${!#}"
+    else
+        return 22
+    fi
+}
+''' + resolution_and_download + '\nprintf "%s\\n" "$LATEST_TAG" "$DEB_URL"\n'
+        tag = "2.4.0.1_stable_2026-10-07"
+        key = "linux-arm64-gui.deb"
+        name = f"duplicati-{tag}-{key}"
+        base = "https://updates.duplicati.com/stable"
+        asset = {"url": f"{base}/{name}", "filename": name,
+                 "sha256": base64.b64encode(hashlib.sha256(b"deb fixture").digest()).decode()}
+
+        def run(target="", item=asset, arch_key=key, allow_fallback=False):
+            manifest = "latest-v2-2.4.0.1.json" if target else "latest-v2.json"
+            return subprocess.run(
+                ["bash", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=15,
+                env={**os.environ, "AF_JOB_SCRATCH_ROOT": str(self.root), "AF_TARGET_VERSION": target,
+                     "AF_ALLOW_RELEASE_FALLBACK": str(int(allow_fallback)),
+                     "FEED": json.dumps({arch_key: item}), "EXPECTED_MANIFEST": f"{base}/{manifest}",
+                     "EXPECTED_DEB": asset["url"]},
+            )
+
+        for target in ("", "2.4.0.1", "v" + tag):
+            with self.subTest(target=target):
+                result = run(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["v" + tag, asset["url"]])
+        for invalid in (
+            {"target": "2.4.0.1_stable_2026-01-01"},
+            {"arch_key": "linux-x64-gui.deb"},
+            {"item": {**asset, "url": "https://example.invalid/" + name}},
+            {"item": {**asset, "sha256": ""}},
+            {"item": {**asset, "sha256": base64.b64encode(bytes(32)).decode()}},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(run(**invalid, allow_fallback=True).returncode, 0)
 
     def test_bazarr_fails_closed_when_version_empty_and_has_no_unversioned_latest_url(self):
         source = (INSTALL_DIR / "installpackage-bazarr").read_text(encoding="utf-8")

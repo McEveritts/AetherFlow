@@ -48,7 +48,7 @@ report_progress 10 "Preparing ${APP_NAME} installation..."
 load_master_credentials
 ADMIN_PASS="${MASTER_PASS}"
 
-report_progress 20 "Installing Mono runtime, SQLite, and network utilities..."
+report_progress 20 "Installing SQLite and system dependencies..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
     curl wget jq ca-certificates apt-transport-https libicu-dev sqlite3
@@ -104,23 +104,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 
-report_progress 45 "Resolving latest Duplicati release from GitHub..."
+report_progress 45 "Resolving Duplicati release..."
 if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     _target_clean="${AF_TARGET_VERSION#[vV]}"
-    RELEASES_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
+    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
 else
-    RELEASES_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/duplicati/duplicati/releases/latest 2>/dev/null || true)"
+    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/duplicati/duplicati/releases/latest 2>/dev/null || true)"
 fi
-LATEST_TAG="$(echo "${RELEASES_JSON}" | jq -r '.tag_name // empty' || true)"
-if [[ -z "${LATEST_TAG}" ]]; then
-    if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
-        LATEST_TAG="${AF_TARGET_VERSION:-v2.0.8.1-2.0.8.1_beta_2024-05-07}"
-    else
-        print_error "Failed to discover latest GitHub release for duplicati/duplicati"
-        exit 1
-    fi
-fi
-
+LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
 ARCH="$(dpkg --print-architecture)"
 case "${ARCH}" in
     amd64) D_ARCH="linux-x64" ;;
@@ -132,24 +123,71 @@ case "${ARCH}" in
         ;;
 esac
 
-DEB_URL="$(echo "${RELEASES_JSON}" | jq -r --arg arch "${D_ARCH}.deb" --arg arch_gui "${D_ARCH}-gui.deb" --arg deb_arch "_${ARCH}.deb" '.assets[]? | select(.name | (endswith($arch) or endswith($arch_gui) or endswith($deb_arch))) | .browser_download_url' | head -n1 || true)"
-if [[ -z "${DEB_URL}" ]]; then
-    DEB_URL="$(echo "${RELEASES_JSON}" | jq -r '.assets[]? | select(.name | endswith("_all.deb")) | .browser_download_url' | head -n1 || true)"
-fi
+# The vendor publishes versioned package URLs and SHA-256 digests separately
+# from GitHub. Use its feed when release discovery is unavailable or throttled.
+duplicati_feed_asset() {
+    local target="${AF_TARGET_VERSION:-}" channel=stable manifest=latest-v2.json feed
+    target="${target#[vV]}"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        [[ "$target" =~ ^([0-9]+(\.[0-9]+){3})(_(stable|beta|canary|experimental|debug)_[0-9]{4}-[0-9]{2}-[0-9]{2})?$ ]] || return 2
+        manifest="latest-v2-${BASH_REMATCH[1]}.json"
+        channel="${BASH_REMATCH[4]:-stable}"
+    fi
+    local base="https://updates.duplicati.com/$channel"
+    # Only an unavailable feed permits the explicit legacy release fallback.
+    feed="$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "$base/$manifest")" || return 2
+    python3 -I -c '
+import base64, json, re, sys
+arch, base, channel, target = sys.argv[1:]
+feed = json.load(sys.stdin)
+for variant in ("gui", "cli"):
+    key = f"{arch}-{variant}.deb"
+    if key not in feed:
+        continue
+    asset = feed[key]
+    name = asset["filename"]
+    release = r"((\d+(?:\.\d+){3})_" + channel + r"_\d{4}-\d{2}-\d{2})"
+    match = re.fullmatch("duplicati-" + release + "-" + re.escape(key), name)
+    if not match or (target and target not in match.groups()) or asset["url"] != f"{base}/{name}":
+        sys.exit("Duplicati feed asset does not match the requested release")
+    digest = base64.b64decode(asset["sha256"], validate=True)
+    if len(digest) != 32:
+        sys.exit("Invalid Duplicati feed SHA-256")
+    print("v" + match[1], asset["url"], digest.hex())
+    break
+else:
+    sys.exit("No matching Debian package in the Duplicati feed")
+' "$D_ARCH" "$base" "$channel" "$target" <<< "$feed"
+}
 
-if [[ -z "${DEB_URL}" ]]; then
-    if [[ -z "${RELEASES_JSON}" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
-        DEB_URL="https://github.com/duplicati/duplicati/releases/download/${LATEST_TAG}/duplicati_${LATEST_TAG#v}_all.deb"
-    else
+DEB_SHA256=""
+if [[ -n "$LATEST_TAG" ]]; then
+    DEB_URL="$(jq -r --arg arch "$D_ARCH" --arg deb_arch "_${ARCH}.deb" '
+        first(
+            (.assets[]? | select(.name | endswith($arch + ".deb") or endswith($arch + "-gui.deb") or endswith($deb_arch))),
+            (.assets[]? | select(.name | endswith($arch + "-cli.deb"))),
+            (.assets[]? | select(.name | endswith("_all.deb")))
+        ).browser_download_url // empty
+    ' <<< "$RELEASE_JSON")"
+    if [[ -z "$DEB_URL" ]]; then
         print_error "No compatible Duplicati .deb asset found for architecture ${ARCH} (${D_ARCH}) in release ${LATEST_TAG}"
         exit 1
     fi
+elif feed_asset="$(duplicati_feed_asset)"; then
+    read -r LATEST_TAG DEB_URL DEB_SHA256 <<< "$feed_asset"
+    RELEASE_JSON=""
+elif [[ $? == 2 && -z "$RELEASE_JSON" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+    LATEST_TAG="${AF_TARGET_VERSION:-v2.0.8.1-2.0.8.1_beta_2024-05-07}"
+    DEB_URL="https://github.com/duplicati/duplicati/releases/download/${LATEST_TAG}/duplicati_${LATEST_TAG#v}_all.deb"
+else
+    print_error "Could not resolve the requested Duplicati release from GitHub or the Duplicati download feed"
+    exit 1
 fi
 
 report_progress 65 "Downloading Duplicati package (${LATEST_TAG})..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_DEB="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/duplicati-XXXXXX.deb")"
-af_logged download_file "${DEB_URL}" "${TMP_DEB}"
+af_logged download_file "$DEB_URL" "$TMP_DEB" "$PACKAGE_NAME" "$DEB_SHA256"
 
 report_progress 75 "Installing Duplicati deb package..."
 if [[ "$RUNTIME_HAD_PREVIOUS" -eq 1 ]]; then
