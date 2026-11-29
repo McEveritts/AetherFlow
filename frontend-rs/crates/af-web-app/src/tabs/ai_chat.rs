@@ -2,52 +2,25 @@
 use crate::state::{app, use_api_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, EmptyState};
+use af_models::ai_models::{CLOUD_PRESETS, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
 use af_web_core::api::ApiClient;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
-pub(super) const MODEL_PRESETS: [&str; 33] = [
-    "gemini-4-argon",
-    "gemini-4-carbon",
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
-    "gemini-3.1-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3-pro-image-preview",
-    "gemini-3.1-flash-image-preview",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-pro",
-    "gemini-1.5-flash",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6-astra",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-6-luna",
-    "gpt-4o",
-    "gpt-4o-mini",
-    "o3",
-    "claude-opus-5-6",
-    "claude-fable-5-1",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-    "claude-opus-4-6",
-    "claude-sonnet-4-5",
-    "llama3.2:latest",
-    "qwen2.5-coder-7b-instruct",
-];
+pub(super) fn model_presets() -> impl Iterator<Item = &'static str> {
+    CLOUD_PRESETS
+        .iter()
+        .copied()
+        .chain(["llama3.2:latest", "qwen2.5-coder-7b-instruct"])
+}
 
 fn cloud_provider_for_model(model: &str) -> Option<&'static str> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("gemini-") {
         Some("gemini")
-    } else if lower.starts_with("gpt-")
+    } else if lower == "chat-latest"
+        || lower.starts_with("gpt-")
         || lower.starts_with("o1")
         || lower.starts_with("o3")
         || lower.starts_with("o4")
@@ -113,7 +86,13 @@ fn provider_selectable(settings: &Value, provider: &str, admin: bool) -> bool {
 
 pub(super) fn member_chat_help(settings: &Value) -> &'static str {
     match settings["permittedAiProviders"].as_array() {
-        Some(providers) if providers.iter().any(|id| id == "gemini") => "AiChat.memberCloud",
+        Some(providers)
+            if providers
+                .iter()
+                .any(|id| matches!(id.as_str(), Some("gemini" | "openai" | "anthropic"))) =>
+        {
+            "AiChat.memberCloud"
+        }
         Some(_) => "AiChat.memberLocal",
         None => "AiChat.memberChat",
     }
@@ -137,12 +116,12 @@ pub(super) fn valid_model(model: &str) -> bool {
 }
 fn default_model(provider: &str) -> &'static str {
     match provider {
-        "openai" => "gpt-6-astra",
-        "anthropic" => "claude-fable-5-1",
+        "openai" => DEFAULT_OPENAI,
+        "anthropic" => DEFAULT_CLAUDE,
         "ollama" => "llama3.2:latest",
         "lm-studio" => "qwen2.5-coder-7b-instruct",
         "anthropic-local" => "claude-sonnet-5-5",
-        _ => "gemini-4-argon",
+        _ => DEFAULT_GEMINI,
     }
 }
 fn configured_selection(settings: &Value) -> (String, String) {
@@ -484,6 +463,15 @@ pub fn AiChatTab() -> impl IntoView {
             .with(|data| provider_selectable(data, &id, context.is_admin()))
             && context.can_write_area(PeerArea::Settings)
     });
+    let available_providers = Memo::new(move |_| {
+        let admin = context.is_admin();
+        settings.data.with(|settings| {
+            PROVIDERS
+                .into_iter()
+                .filter(|(id, _, _)| provider_selectable(settings, id, admin))
+                .collect::<Vec<_>>()
+        })
+    });
     let select_provider = move |id: &str| {
         if !context.can_write_area_untracked(PeerArea::Settings) || provider.get_untracked() == id {
             return;
@@ -705,371 +693,346 @@ pub fn AiChatTab() -> impl IntoView {
                     {move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}
                 </p>
             </Show>
-            <div class="grid gap-3 min-w-0 lg:grid-cols-[2fr_1fr]">
-                <details node_ref=provider_tools class="min-w-0">
-                    <summary class="af-disclosure">{move || tt(context, "AiChat.providerAndModel")}</summary>
-                    <div class="space-y-4 pt-3">
-                        <Show when=move || context.is_admin() && context.can_read_area(PeerArea::Settings) && settings.data.with(Value::is_object)>
-                            <div class="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-2">
-                                {PROVIDERS.into_iter().map(|(id, label, _)| {
-                                    let configured = Memo::new(move |_| settings.data.with(|s| provider_selectable(s, id, true)));
-                                    view! {
-                                        <div class="min-w-0">
-                                            <Show when=move || configured.get() fallback=move || view! {
-                                                <span class="block text-sm font-semibold">{move || tt(context, label)}</span>
-                                                <Show when=move || context.can_write_area(PeerArea::Settings) fallback=move || view! {
-                                                    <span class="block text-xs text-slate-400">{move || tt(context, "Not configured")}</span>
-                                                }>
-                                                    <button type="button" class="af-btn" data-tone="accent"
-                                                        aria-label=move || tt_with(context, "AiChat.configureProvider", &[("provider", &tt(context, label))])
-                                                        on:click=move |_| configure_provider(id)>
-                                                        {move || tt(context, "Configure in Settings")}
-                                                    </button>
-                                                </Show>
-                                            }>
-                                                <button type="button" class="af-option px-2 py-2 text-left w-full min-w-0"
-                                                    disabled=move || !context.can_write_area(PeerArea::Settings)
-                                                    aria-pressed=move || (provider.get() == id).to_string()
-                                                    on:click=move |_| select_provider(id)>
-                                                    <span class="block text-sm font-semibold">{move || tt(context, label)}</span>
-                                                    <span class="block text-xs text-slate-400">
-                                                        {move || if provider.get() == id {
-                                                            tt_with(context, "Active · {provider}", &[("provider", &model.get())])
-                                                        } else { tt(context, "Configured") }}
-                                                    </span>
-                                                </button>
-                                            </Show>
-                                        </div>
-                                    }
-                                }).collect_view()}
-                            </div>
-                            <Show when=move || context.can_write_area(PeerArea::Settings)>
-                                <button type="button" class="af-btn" on:click=move |_| configure_provider(&provider.get_untracked())>
-                                    {move || tt(context, "AI Settings")}
+            <div class="af-flowai-layout">
+                <aside class="af-flowai-tools">
+                    <details node_ref=provider_tools class="min-w-0">
+                        <summary class="af-disclosure">{move || tt(context, "AiChat.providerAndModel")}</summary>
+                        <div class="space-y-4 pt-3">
+                            <Show when=move || !context.is_admin()>
+                                <p class="text-sm text-slate-400">{move || tt(context, settings.data.with(member_chat_help))}</p>
+                            </Show>
+                            <Show when=move || !available_providers.with(Vec::is_empty)>
+                                <label class="block text-xs text-slate-400 space-y-1.5">
+                                    <span>{move || tt(context, "Provider")}</span>
+                                    <select class="af-input w-full" prop:value=move || provider.get()
+                                        disabled=move || !context.can_write_area(PeerArea::Settings)
+                                        on:change=move |event| select_provider(&event_target_value(&event))>
+                                        <option value="" disabled selected=move || provider.with(String::is_empty)>{move || tt(context, "AiChat.pickProvider")}</option>
+                                        {move || available_providers.get().into_iter().map(|(id, name, _)| view! {
+                                            <option value=id selected=move || provider.get() == id>{move || tt(context, name)}</option>
+                                        }).collect_view()}
+                                    </select>
+                                </label>
+                            </Show>
+                            <Show when=move || !provider.with(String::is_empty)>
+                                <label class="block text-xs text-slate-400 space-y-1.5">
+                                    <span class="block">{move || tt(context, "Inference model ID")}</span>
+                                    <input
+                                        class="af-input w-full"
+                                        list="flowai-models"
+                                        disabled=move || !context.can_write_area(PeerArea::Settings)
+                                        prop:value=move || model.get()
+                                        on:input=move |e| model.set(event_target_value(&e))
+                                    />
+                                </label>
+                                <datalist id="flowai-models">
+                                    {move || {
+                                        let current = provider.get();
+                                        model_presets().filter(|id| match current.as_str() {
+                                            "gemini" => cloud_provider_for_model(id) == Some("gemini"),
+                                            "openai" => cloud_provider_for_model(id) == Some("openai"),
+                                            "anthropic" => cloud_provider_for_model(id) == Some("anthropic"),
+                                            _ => !matches!(cloud_provider_for_model(id), Some("gemini" | "openai")),
+                                        }).map(|id| view! { <option value=id /> }).collect_view()
+                                    }}
+                                </datalist>
+                            </Show>
+                            <Show when=move || context.is_admin() && settings.data.with(Value::is_object) && context.can_write_area(PeerArea::Settings)>
+                                <button type="button" class="af-btn af-flush-start" data-tone="accent"
+                                    on:click=move |_| configure_provider(&provider.get_untracked())>
+                                    {move || tt(context, if available_providers.with(Vec::is_empty) { "Configure in Settings" } else { "AI Settings" })}
                                 </button>
                             </Show>
-                        </Show>
-                        <Show when=move || !context.is_admin()>
-                            <p class="text-sm text-slate-400">{move || tt(context, settings.data.with(member_chat_help))}</p>
-                        </Show>
-                        <Show when=move || !context.is_admin() && settings.data.with(Value::is_object)>
-                            <label class="block text-xs text-slate-400 space-y-1.5">
-                                <span>{move || tt(context, "Provider")}</span>
-                                <select class="af-input w-full" prop:value=move || provider.get()
-                                    disabled=move || !context.can_write_area(PeerArea::Settings)
-                                    on:change=move |event| select_provider(&event_target_value(&event))>
-                                    <option value="" disabled selected=move || provider.with(String::is_empty)>{move || tt(context, "AiChat.pickProvider")}</option>
-                                    {move || PROVIDERS.into_iter().filter(|(id, _, _)| settings.data.with(|s| provider_selectable(s, id, false))).map(|(id, name, _)| view! {
-                                        <option value=id selected=move || provider.get() == id>{move || tt(context, name)}</option>
-                                    }).collect_view()}
-                                </select>
-                            </label>
-                        </Show>
-                        <Show when=move || !provider.with(String::is_empty)>
-                            <label class="block text-xs text-slate-400 space-y-1.5">
-                                <span class="block">{move || tt(context, "Inference model ID")}</span>
-                                <input
-                                    class="af-input w-full"
-                                    list="flowai-models"
-                                    disabled=move || !context.can_write_area(PeerArea::Settings)
-                                    prop:value=move || model.get()
-                                    on:input=move |e| model.set(event_target_value(&e))
-                                />
-                            </label>
-                            <datalist id="flowai-models">
-                                {move || {
-                                    let current = provider.get();
-                                    MODEL_PRESETS.into_iter().filter(|id| match current.as_str() {
-                                        "gemini" => cloud_provider_for_model(id) == Some("gemini"),
-                                        "openai" => cloud_provider_for_model(id) == Some("openai"),
-                                        "anthropic" => cloud_provider_for_model(id) == Some("anthropic"),
-                                        _ => !matches!(cloud_provider_for_model(id), Some("gemini" | "openai")),
-                                    }).map(|id| view! { <option value=id /> }).collect_view()
-                                }}
-                            </datalist>
-                        </Show>
-                    </div>
-                </details>
-                <details node_ref=history_tools class="min-w-0">
-                    <summary class="af-disclosure">{move || tt(context, "Conversation history")}</summary>
-                    <p class="text-xs text-slate-400">
-                        {move || tt(context, "History saved for your account in this browser.")}
-                    </p>
-                    <nav
-                        aria-label=move || tt(context, "Conversation history")
-                        class="max-h-96 overflow-auto"
-                    >
-                        {move || {
-                            threads
-                                .get()
-                                .into_iter()
-                                .map(|thread| {
-                                    let id = text(&thread, "id");
-                                    let delete_id = id.clone();
-                                    let selected = id.clone();
-                                    let title = text(&thread, "title");
-                                    let menu_name = title.clone();
-                                    let full_title = title.clone();
-                                    view! {
-                                        <div class="flex items-center gap-1 min-w-0">
-                                            <button
-                                                class="af-option px-3 py-2.5 text-left text-sm min-w-0 flex-1 truncate"
-                                                title=full_title
-                                                aria-current=move || {
-                                                    if active.get() == selected { "true" } else { "false" }
-                                                }
-                                                on:click=move |_| {
-                                                    active.set(id.clone());
-                                                    failure.set(None);
-                                                    if let Some(log) = transcript.get_untracked() {
-                                                        let _ = log.focus();
-                                                    }
-                                                }
-                                            >
-                                                {title}
-                                            </button>
-                                            <ActionMenu label=Signal::derive(move || {
-                                                tt_with(context, "More actions for {name}", &[("name", &menu_name)])
-                                            })>
+                        </div>
+                    </details>
+                    <details node_ref=history_tools class="min-w-0">
+                        <summary class="af-disclosure">{move || tt(context, "Conversation history")}</summary>
+                        <p class="text-xs text-slate-400">
+                            {move || tt(context, "History saved for your account in this browser.")}
+                        </p>
+                        <nav
+                            aria-label=move || tt(context, "Conversation history")
+                            class="max-h-96 overflow-auto"
+                        >
+                            {move || {
+                                threads
+                                    .get()
+                                    .into_iter()
+                                    .map(|thread| {
+                                        let id = text(&thread, "id");
+                                        let delete_id = id.clone();
+                                        let selected = id.clone();
+                                        let title = text(&thread, "title");
+                                        let menu_name = title.clone();
+                                        let full_title = title.clone();
+                                        view! {
+                                            <div class="flex items-center gap-1 min-w-0">
                                                 <button
-                                                    class="af-btn"
-                                                    data-tone="danger"
-                                                    aria-label=move || tt(context, "Delete conversation")
-                                                    disabled=move || busy.get()
+                                                    class="af-option px-3 py-2.5 text-left text-sm min-w-0 flex-1 truncate"
+                                                    title=full_title
+                                                    aria-current=move || {
+                                                        if active.get() == selected { "true" } else { "false" }
+                                                    }
                                                     on:click=move |_| {
-                                                        threads
-                                                            .update(|threads| {
-                                                                threads.retain(|t| t["id"] != delete_id);
-                                                                if threads.is_empty() {
-                                                                    threads.push(new_thread(&crate::tabs::l10n::locale(context)));
-                                                                }
-                                                            });
-                                                        if active.get_untracked() == delete_id {
-                                                            active.set(threads.with_untracked(|t| text(&t[0], "id")));
+                                                        active.set(id.clone());
+                                                        failure.set(None);
+                                                        if let Some(log) = transcript.get_untracked() {
+                                                            let _ = log.focus();
                                                         }
                                                     }
                                                 >
-                                                    {move || tt(context, "Delete")}
+                                                    {title}
                                                 </button>
-                                            </ActionMenu>
-                                        </div>
+                                                <ActionMenu label=Signal::derive(move || {
+                                                    tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                })>
+                                                    <button
+                                                        class="af-btn"
+                                                        data-tone="danger"
+                                                        aria-label=move || tt(context, "Delete conversation")
+                                                        disabled=move || busy.get()
+                                                        on:click=move |_| {
+                                                            threads
+                                                                .update(|threads| {
+                                                                    threads.retain(|t| t["id"] != delete_id);
+                                                                    if threads.is_empty() {
+                                                                        threads.push(new_thread(&crate::tabs::l10n::locale(context)));
+                                                                    }
+                                                                });
+                                                            if active.get_untracked() == delete_id {
+                                                                active.set(threads.with_untracked(|t| text(&t[0], "id")));
+                                                            }
+                                                        }
+                                                    >
+                                                        {move || tt(context, "Delete")}
+                                                    </button>
+                                                </ActionMenu>
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </nav>
+                    </details>
+                </aside>
+                <div class="af-flowai-chat">
+                    <div
+                        node_ref=transcript tabindex="-1"
+                        aria-live="polite"
+                        role="log"
+                        aria-label=move || tt(context, "FlowAI conversation")
+                        class="af-flowai-transcript space-y-5"
+                    >
+                        <Show when=move || messages.with(Vec::is_empty)>
+                            <EmptyState
+                                title="Start an operations conversation"
+                                description=Signal::derive(move || if provider_ready.get() {
+                                    "Choose a diagnostic prompt or ask about your infrastructure."
+                                } else if context.is_admin() {
+                                    "AiChat.chooseProvider"
+                                } else {
+                                    "AiChat.pickProvider"
+                                }.to_string())
+                            />
+                        </Show>
+                        {move || {
+                            messages
+                                .get()
+                                .into_iter()
+                                .map(|message| {
+                                    let own = message["role"] == "user";
+                                    let author = if own { "You" } else { "FlowAI" };
+                                    let proposal = message["payload"].clone();
+                                    let pending = message["pending_actions"].clone();
+                                    let has_actions = proposal.is_object()
+                                        || pending.as_array().is_some_and(|v| !v.is_empty())
+                                        || pending.as_u64().is_some_and(|n| n > 0);
+                                    view! {
+                                        <article class="min-w-0 max-w-full">
+                                            <p class="text-sm font-semibold mb-1"
+                                                class:text-slate-400=own class:text-indigo-300=!own>
+                                                {move || tt(context, author)}
+                                            </p>
+                                            <af_web_ui::MarkdownView
+                                                source=text(&message, "text")
+                                                class="break-words overflow-x-auto"
+                                            />
+                                            {has_actions
+                                                .then(|| {
+                                                    view! {
+                                                        <div
+                                                            role="status"
+                                                            class="mt-4 af-notice af-notice-warn space-y-3"
+                                                        >
+                                                            <Badge label="HUMAN APPROVAL REQUIRED" tone="warning" />
+                                                            <p class="text-sm text-slate-300">
+                                                                {move || tt(
+                                                                    context,
+                                                                    "Review the current action status, parameters and risk in Approval Inbox before execution.",
+                                                                )}
+                                                            </p>
+                                                            <details class="text-slate-300">
+                                                                <summary class="af-disclosure">
+                                                                    {move || tt(context, "Inspect proposal")}
+                                                                </summary>
+                                                                <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all">
+                                                                    {serde_json::to_string_pretty(
+                                                                            &json!({"proposal":proposal,"pending_actions":pending}),
+                                                                        )
+                                                                        .unwrap_or_default()}
+                                                                </pre>
+                                                            </details>
+                                                            <div class="af-actions">
+                                                                <button
+                                                                    class="af-btn"
+                                                                    data-tone="accent"
+                                                                    on:click=move |_| context.select_tab(TabId::Inbox)
+                                                                >
+                                                                    {move || tt(context, "Review in Approval Inbox")}
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    }
+                                                })}
+                                        </article>
                                     }
                                 })
                                 .collect_view()
                         }}
-                    </nav>
-                </details>
-            </div>
-            <div class="space-y-4 min-w-0">
-                <details node_ref=prompts>
-                    <summary class="af-disclosure">{move || tt(context, "AiChat.diagnosticPrompts")}</summary>
-                    <div class="af-actions mt-2">
-                    {[
-                        "Analyze CPU & Memory Pressure",
-                        "Inspect Failing Systemd Units",
-                        "Summarize Storage & Quotas",
-                        "Audit Recent Security Events",
-                    ]
-                        .into_iter()
-                        .zip([
-                            "Analyze CPU, memory and disk use and identify resource bottlenecks.",
-                            "Review running services and identify failed or degraded units that need attention.",
-                            "Review storage capacity, quota use and media pipeline bottlenecks.",
-                            "Summarize recent security events and identify any that need investigation.",
-                        ])
-                        .map(|(label, prompt)| {
-                            view! {
-                                <button
-                                    class="af-btn"
-                                    disabled=move || {
-                                        busy.get() || !provider_ready.get() || !valid_model(&model.get())
-                                    }
-                                    title=move || {
-                                        context
-                                            .area_block_reason(
-                                                crate::state::PeerArea::Settings,
-                                                true,
-                                            )
-                                            .unwrap_or_default()
-                                    }
-                                    on:click=move |_| { input.set(tt(context, prompt)); send.run(()); }
-                                >
-                                    {move || tt(context, label)}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
+                        <Show when=move || busy.get()>
+                            <p role="status" class="text-sm text-slate-400 animate-pulse">
+                                {move || tt(context, "FlowAI is analyzing…")}
+                            </p>
+                        </Show>
                     </div>
-                </details>
-                <div
-                    node_ref=transcript tabindex="-1"
-                    aria-live="polite"
-                    role="log"
-                    aria-label=move || tt(context, "FlowAI conversation")
-                    class="space-y-5 max-h-[60vh] overflow-auto min-w-0"
-                >
-                    <Show when=move || messages.with(Vec::is_empty)>
-                        <EmptyState
-                            title="Start an operations conversation"
-                            description="Choose a diagnostic prompt or ask about your infrastructure."
-                        />
-                    </Show>
                     {move || {
-                        messages
+                        failure
                             .get()
-                            .into_iter()
-                            .map(|message| {
-                                let own = message["role"] == "user";
-                                let author = if own { "You" } else { "FlowAI" };
-                                let proposal = message["payload"].clone();
-                                let pending = message["pending_actions"].clone();
-                                let has_actions = proposal.is_object()
-                                    || pending.as_array().is_some_and(|v| !v.is_empty())
-                                    || pending.as_u64().is_some_and(|n| n > 0);
+                            .map(|error| {
                                 view! {
-                                    <article class="min-w-0 max-w-full">
-                                        <p class="text-sm font-semibold mb-1"
-                                            class:text-slate-400=own class:text-indigo-300=!own>
-                                            {move || tt(context, author)}
-                                        </p>
-                                        <af_web_ui::MarkdownView
-                                            source=text(&message, "text")
-                                            class="break-words overflow-x-auto"
-                                        />
-                                        {has_actions
-                                            .then(|| {
-                                                view! {
-                                                    <div
-                                                        role="status"
-                                                        class="mt-4 af-notice af-notice-warn space-y-3"
-                                                    >
-                                                        <Badge label="HUMAN APPROVAL REQUIRED" tone="warning" />
-                                                        <p class="text-sm text-slate-300">
-                                                            {move || tt(
-                                                                context,
-                                                                "Review the current action status, parameters and risk in Approval Inbox before execution.",
-                                                            )}
-                                                        </p>
-                                                        <details class="text-slate-300">
-                                                            <summary class="af-disclosure">
-                                                                {move || tt(context, "Inspect proposal")}
-                                                            </summary>
-                                                            <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all">
-                                                                {serde_json::to_string_pretty(
-                                                                        &json!({"proposal":proposal,"pending_actions":pending}),
-                                                                    )
-                                                                    .unwrap_or_default()}
-                                                            </pre>
-                                                        </details>
-                                                        <div class="af-actions">
-                                                            <button
-                                                                class="af-btn"
-                                                                data-tone="accent"
-                                                                on:click=move |_| context.select_tab(TabId::Inbox)
-                                                            >
-                                                                {move || tt(context, "Review in Approval Inbox")}
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                }
-                                            })}
-                                    </article>
+                                    <p role="alert" class="text-rose-300">
+                                        {move || tt(context, &error)}
+                                    </p>
                                 }
                             })
-                            .collect_view()
                     }}
-                    <Show when=move || busy.get()>
-                        <p role="status" class="text-sm text-slate-400 animate-pulse">
-                            {move || tt(context, "FlowAI is analyzing…")}
-                        </p>
+                    <details node_ref=prompts hidden=move || !provider_ready.get()>
+                        <summary class="af-disclosure">{move || tt(context, "AiChat.diagnosticPrompts")}</summary>
+                        <div class="af-flowai-prompts">
+                            {[
+                                "Analyze CPU & Memory Pressure",
+                                "Inspect Failing Systemd Units",
+                                "Summarize Storage & Quotas",
+                                "Audit Recent Security Events",
+                            ]
+                                .into_iter()
+                                .zip([
+                                    "Analyze CPU, memory and disk use and identify resource bottlenecks.",
+                                    "Review running services and identify failed or degraded units that need attention.",
+                                    "Review storage capacity, quota use and media pipeline bottlenecks.",
+                                    "Summarize recent security events and identify any that need investigation.",
+                                ])
+                                .map(|(label, prompt)| {
+                                    view! {
+                                        <button
+                                            class="af-btn"
+                                            disabled=move || {
+                                                busy.get() || !provider_ready.get() || !valid_model(&model.get())
+                                            }
+                                            title=move || {
+                                                context
+                                                    .area_block_reason(
+                                                        crate::state::PeerArea::Settings,
+                                                        true,
+                                                    )
+                                                    .unwrap_or_default()
+                                            }
+                                            on:click=move |_| { input.set(tt(context, prompt)); send.run(()); }
+                                        >
+                                            {move || tt(context, label)}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    </details>
+                    <Show when=move || context.can_write_area(PeerArea::Settings)
+                        && has_messages.get() && settings.data.with(Value::is_object) && provider.with(String::is_empty)>
+                        <p class="text-sm text-slate-400">{move || tt(context, if context.is_admin() { "AiChat.chooseProvider" } else { "AiChat.pickProvider" })}</p>
                     </Show>
-                </div>
-                {move || {
-                    failure
-                        .get()
-                        .map(|error| {
-                            view! {
-                                <p role="alert" class="text-rose-300">
-                                    {move || tt(context, &error)}
-                                </p>
-                            }
-                        })
-                }}
-                <Show when=move || context.is_admin()>
-                <div class="flex flex-wrap gap-4 items-center text-sm">
-                    <label class="flex gap-2 items-center">
-                        <input
-                            type="checkbox"
-                            prop:checked=move || attach.get()
-                            on:change=move |e| attach.set(context.is_admin() && event_target_checked(&e))
-                        />
-                        {move || tt(context, "Attach live telemetry and service health")}
-                    </label>
-                    <label>
-                        {move || tt(context, "Context ")}
-                        <select
-                            class="af-input"
-                            prop:value=move || context_mode.get()
-                            on:change=move |e| context_mode.set(event_target_value(&e))
-                        >
-                            <option value="full">
-                                {move || tt(context, "Metrics + recent events")}
-                            </option>
-                            <option value="metrics">
-                                {move || tt(context, "Metrics only")}
-                            </option>
-                            <option value="logs">
-                                {move || tt(context, "Recent events only")}
-                            </option>
-                        </select>
-                    </label>
-                </div>
-                </Show>
-                <Show when=move || context.can_write_area(PeerArea::Settings)
-                    && settings.data.with(Value::is_object) && provider.with(String::is_empty)>
-                    <p class="text-sm text-slate-400">{move || tt(context, if context.is_admin() { "AiChat.chooseProvider" } else { "AiChat.pickProvider" })}</p>
-                </Show>
-                <form
-                    class="flex gap-3 items-end"
-                    on:submit=move |e| {
-                        e.prevent_default();
-                        send.run(());
-                    }
-                >
-                    <textarea
-                        class="af-input min-w-0 flex-1"
-                        rows="4"
-                        aria-label=move || tt(context, "Message FlowAI")
-                        placeholder=move || tt(context, "Ask FlowAI…")
-                        prop:value=move || input.get()
-                        on:input=move |e| input.set(event_target_value(&e))
-                        on:keydown=move |e: web_sys::KeyboardEvent| {
-                            if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
-                                e.prevent_default();
-                                send.run(());
-                            }
-                        }
-                    ></textarea>
-                    <button
-                        type="submit"
-                        class="af-btn-primary"
-                        disabled=move || {
-                            busy.get()
-                                || input.get().trim().is_empty()
-                                || !provider_ready.get() || !valid_model(&model.get())
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Settings, true)
-                                .unwrap_or_default()
+                    <form
+                        class="af-flowai-compose"
+                        on:submit=move |e| {
+                            e.prevent_default();
+                            send.run(());
                         }
                     >
-                        {move || tt(context, "Send")}
-                    </button>
-                </form>
-                <p class="text-xs text-slate-400">
-                    {move || tt(context, "Enter to send · Shift+Enter for a new line")}
-                </p>
+                        <textarea
+                            class="af-input w-full"
+                            rows="3"
+                            aria-label=move || tt(context, "Message FlowAI")
+                            placeholder=move || tt(context, "Ask FlowAI…")
+                            prop:value=move || input.get()
+                            on:input=move |e| input.set(event_target_value(&e))
+                            on:keydown=move |e: web_sys::KeyboardEvent| {
+                                if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
+                                    e.prevent_default();
+                                    send.run(());
+                                }
+                            }
+                        ></textarea>
+                        <div class="af-flowai-send">
+                            <span class="text-xs text-slate-400">{move || tt(context, "Enter to send · Shift+Enter for a new line")}</span>
+                            <button
+                                type="submit"
+                                class="af-btn-primary"
+                                disabled=move || {
+                                    busy.get()
+                                        || input.get().trim().is_empty()
+                                        || !provider_ready.get() || !valid_model(&model.get())
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(crate::state::PeerArea::Settings, true)
+                                        .unwrap_or_default()
+                                }
+                            >
+                                {move || tt(context, "Send")}
+                            </button>
+                        </div>
+                    </form>
+                    <Show when=move || context.is_admin() && provider_ready.get()>
+                        <div class="af-flowai-context">
+                            <label class="flex gap-2 items-center">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || attach.get()
+                                    on:change=move |e| attach.set(context.is_admin() && event_target_checked(&e))
+                                />
+                                {move || tt(context, "Attach live telemetry and service health")}
+                            </label>
+                            <label>
+                                {move || tt(context, "Context ")}
+                                <select
+                                    class="af-input"
+                                    disabled=move || !attach.get()
+                                    prop:value=move || context_mode.get()
+                                    on:change=move |e| context_mode.set(event_target_value(&e))
+                                >
+                                    <option value="full">
+                                        {move || tt(context, "Metrics + recent events")}
+                                    </option>
+                                    <option value="metrics">
+                                        {move || tt(context, "Metrics only")}
+                                    </option>
+                                    <option value="logs">
+                                        {move || tt(context, "Recent events only")}
+                                    </option>
+                                </select>
+                            </label>
+                        </div>
+                    </Show>
+                </div>
             </div>
         </section>
     }

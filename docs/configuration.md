@@ -113,8 +113,8 @@ Settings here act as fallback defaults; API keys configured in **Settings → Fl
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | Google AI Studio API key (default model: `gemini-4-argon`). | `(Optional)` |
-| `ANTHROPIC_API_KEY` | Anthropic API key for allowlisted Claude models (`claude-sonnet-5-5`, `claude-opus-5-6`, `claude-sonnet-4-5`, `claude-opus-4-6`, and peers). | `(Optional)` |
-| `OPENAI_API_KEY` | OpenAI API key for allowlisted OpenAI models (`gpt-6.1-sol`, `gpt-6.2-*`, `gpt-4o`, `gpt-4o-mini`, `o3`, and peers). | `(Optional)` |
+| `ANTHROPIC_API_KEY` | Anthropic API key for allowlisted Claude models (including `claude-sonnet-5-5` and `claude-fable-5-2`). | `(Optional)` |
+| `OPENAI_API_KEY` | OpenAI API key for allowlisted OpenAI models (including `gpt-6.2-sol`, `gpt-6.2-astra`, and `chat-latest`). | `(Optional)` |
 | `OLLAMA_ENDPOINT` | Local Ollama endpoint URL. | `http://localhost:11434` |
 | `LM_STUDIO_ENDPOINT` | Local LM Studio endpoint URL. | `http://localhost:1234` |
 | `AF_AI_ALLOW_USER_CLOUD_PROVIDERS` | Allow non-admin users to dispatch paid cloud AI providers (`openai`, `gemini`, cloud `anthropic`) via `/api/v1/auth/ai/chat` (`1` or case-insensitive `true`). By default only administrators may dispatch paid cloud providers (`403 AI_PROVIDER_ADMIN_ONLY`); local runtimes remain available to all authenticated users. | `false` |

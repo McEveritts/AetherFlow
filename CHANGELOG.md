@@ -1,5 +1,6 @@
 ## Nightly Patch Notes — November 29, 2026 — v4.0.3
 
+- FlowAI adds Claude Fable 5.2, Gemini 3.8 Flash and ChatGPT Instant to the model picker. Chat and Settings share the same presets. Desktop chat groups provider controls and history in a side column, and phones put the composer first once a provider is selected.
 - The dashboard uses plain rows and underlined tabs. On phones, McBrowser puts files above the navigation bar, Streaming shows live sessions first, and MediaFlow brings pending approvals and reported stalls to the top.
 - In File Share, delete confirmations name the file or folder and its server. In McBrowser, the editor keeps the filename, save status, Save and Find in view, and preserves drafts when the keyboard opens or the server reports a conflict.
 - Services distinguishes a failed inventory request, an empty server and a search with no matches. Services and Marketplace put the next available action on each row and name the service before stopping it.

@@ -34,7 +34,8 @@ fn model_matches_provider(provider: &str, model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     match provider {
         "openai" => {
-            lower.starts_with("gpt-")
+            lower == "chat-latest"
+                || lower.starts_with("gpt-")
                 || lower == "o3"
                 || lower.starts_with("o3-")
                 || lower == "o4"
@@ -202,7 +203,7 @@ pub(super) fn ProviderSettings(
                         on:input=move |e| edit(draft, "aiModel", json!(event_target_value(&e))) />
                 </label>
                 <datalist id="settings-model-presets">
-                    {crate::tabs::ai_chat::MODEL_PRESETS.into_iter().map(|id| view! { <option value=id /> }).collect_view()}
+                    {crate::tabs::ai_chat::model_presets().map(|id| view! { <option value=id /> }).collect_view()}
                 </datalist>
                 <DraftSelect
                     draft

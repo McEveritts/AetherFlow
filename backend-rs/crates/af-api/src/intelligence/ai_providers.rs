@@ -1,3 +1,4 @@
+use af_models::ai_models::{CLOUD_PRESETS, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -79,11 +80,8 @@ pub(super) fn is_self_target_ai_endpoint_with(
     false
 }
 
-pub(super) static ALLOWED_AI_MODELS: &[&str] = &[
-    "gemini-4-argon",
-    "gemini-4-carbon",
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
+// Older configurations can still request models omitted from the current picker.
+const LEGACY_CLOUD_MODELS: &[&str] = &[
     "gemini-3.1-pro-preview",
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite-preview",
@@ -96,22 +94,19 @@ pub(super) static ALLOWED_AI_MODELS: &[&str] = &[
     "gemini-1.5-pro",
     "gemini-1.5-flash",
     "gpt-6-astra",
-    "gpt-6.2-astra",
     "gpt-6.1-sol",
-    "gpt-6.2-sol",
-    "gpt-6.1-terra",
-    "gpt-6-luna",
     "gpt-4o",
     "gpt-4o-mini",
     "o3",
     "claude-fable-5-1",
     "claude-opus-5-6",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
     "claude-sonnet-4-5",
     "claude-opus-4-6",
 ];
+
+pub(super) fn allowed_cloud_model(model: &str) -> bool {
+    CLOUD_PRESETS.contains(&model) || LEGACY_CLOUD_MODELS.contains(&model)
+}
 
 static FORBIDDEN_MODEL_ALIASES: &[&str] = &[
     "lm-studio",
@@ -256,7 +251,7 @@ pub(super) fn select_gemini_model_from_setting(raw_ai_model: Option<&str>) -> St
             return m.to_string();
         }
     }
-    "gemini-2.5-flash".to_string()
+    DEFAULT_GEMINI.to_string()
 }
 
 pub(super) fn resolve_configured_gemini_model() -> String {
@@ -279,7 +274,7 @@ pub fn resolve_provider_settings() -> ProviderSettings {
         anthropic_endpoint: String::new(),
         lm_studio_endpoint: String::new(),
         ollama_endpoint: String::new(),
-        default_model: "gemini-4-argon".to_string(),
+        default_model: DEFAULT_GEMINI.to_string(),
         local_provider: String::new(),
         local_model: String::new(),
         system_prompt: "You are FlowAI, a helpful server assistant.".to_string(),
@@ -316,7 +311,7 @@ pub fn resolve_provider_settings() -> ProviderSettings {
                                 ps.default_model = trimmed_m.to_string();
                             } else {
                                 ps.default_model = clean_m.to_string();
-                                if !ALLOWED_AI_MODELS.contains(&clean_m)
+                                if !allowed_cloud_model(clean_m)
                                     && is_valid_local_model_id(clean_m)
                                 {
                                     ps.local_model = clean_m.to_string();
@@ -332,7 +327,7 @@ pub fn resolve_provider_settings() -> ProviderSettings {
                         if is_valid_local_model_id(local_model.trim()) {
                             ps.local_model = local_model.trim().to_owned();
                         }
-                        if !ALLOWED_AI_MODELS.contains(&ps.default_model.as_str())
+                        if !allowed_cloud_model(ps.default_model.as_str())
                             && matches!(
                                 local_provider.trim(),
                                 "lm-studio" | "ollama" | "anthropic-local"
@@ -445,7 +440,8 @@ pub(super) fn resolve_provider(provider_hint: &str, model_id: &str) -> &'static 
     }
     if model_id.starts_with("gemini") {
         "gemini"
-    } else if model_id.starts_with("gpt")
+    } else if model_id == "chat-latest"
+        || model_id.starts_with("gpt")
         || model_id == "o3"
         || model_id.starts_with("o3-")
         || model_id.starts_with("o4-")
@@ -453,7 +449,7 @@ pub(super) fn resolve_provider(provider_hint: &str, model_id: &str) -> &'static 
         "openai"
     } else if model_id.starts_with("claude") {
         "anthropic"
-    } else if !ALLOWED_AI_MODELS.contains(&model_id) && is_valid_local_model_id(model_id) {
+    } else if !allowed_cloud_model(model_id) && is_valid_local_model_id(model_id) {
         "localai"
     } else {
         "gemini"
@@ -539,8 +535,8 @@ pub(super) async fn call_gemini_api(
     };
 
     let mut resp = send_for_model(clean_model).await?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND && clean_model == "gemini-4-argon" {
-        resp = send_for_model("gemini-2.5-pro").await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND && clean_model == DEFAULT_GEMINI {
+        resp = send_for_model("gemini-3.8-flash").await?;
     }
 
     let status = resp.status();
@@ -853,14 +849,14 @@ pub(crate) async fn call_configured_ai(
                 let model = if is_valid_gemini_model_id(&ps.default_model) {
                     ps.default_model.as_str()
                 } else {
-                    "gemini-2.5-flash"
+                    DEFAULT_GEMINI
                 };
                 call_gemini_api(&ps.gemini_api_key, model, system_prompt, &[], message).await
             } else if !ps.openai_api_key.is_empty() {
                 call_openai_compatible_api(
                     "https://api.openai.com",
                     &ps.openai_api_key,
-                    "gpt-6.1-sol",
+                    DEFAULT_OPENAI,
                     system_prompt,
                     &[],
                     message,
@@ -870,7 +866,7 @@ pub(crate) async fn call_configured_ai(
                 call_anthropic_api(
                     &ps.anthropic_endpoint,
                     &ps.anthropic_api_key,
-                    "claude-sonnet-5-5",
+                    DEFAULT_CLAUDE,
                     system_prompt,
                     &[],
                     message,

@@ -1,14 +1,15 @@
 use super::ai_providers::{
-    ai_endpoint_origin_tuple, call_anthropic_api, call_gemini_api, call_openai_compatible_api,
-    infer_local_runtime, is_forbidden_model_alias, is_loopback_ai_endpoint,
-    is_self_target_ai_endpoint, is_valid_gemini_model_id, is_valid_local_model_id,
-    member_may_use_provider, resolve_provider, resolve_provider_settings, sanitize_chat_history,
-    split_runtime_prefixed_model, ChatMessage, ProposedAction, ALLOWED_AI_MODELS,
+    ai_endpoint_origin_tuple, allowed_cloud_model, call_anthropic_api, call_gemini_api,
+    call_openai_compatible_api, infer_local_runtime, is_forbidden_model_alias,
+    is_loopback_ai_endpoint, is_self_target_ai_endpoint, is_valid_gemini_model_id,
+    is_valid_local_model_id, member_may_use_provider, resolve_provider, resolve_provider_settings,
+    sanitize_chat_history, split_runtime_prefixed_model, ChatMessage, ProposedAction,
     DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
 };
 use super::telemetry::{get_system_metrics_context, AUDIT_LOG_FALLBACK_SQL};
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::ws::extract_client_ip;
+use af_models::ai_models::{DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -255,7 +256,7 @@ pub(super) async fn run_chat_session(
                 "Invalid AI model. Check settings for available models.",
             );
         }
-    } else if !ALLOWED_AI_MODELS.contains(&ai_model.as_str()) {
+    } else if !allowed_cloud_model(ai_model.as_str()) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
@@ -766,7 +767,11 @@ pub async fn ai_support(req: Request) -> Response {
 
 fn is_openai_model_id(model: &str) -> bool {
     let m = model.trim();
-    m.starts_with("gpt-") || m == "o3" || m.starts_with("o3-") || m.starts_with("o4-")
+    m == "chat-latest"
+        || m.starts_with("gpt-")
+        || m == "o3"
+        || m.starts_with("o3-")
+        || m.starts_with("o4-")
 }
 
 fn is_anthropic_model_id(model: &str) -> bool {
@@ -1016,15 +1021,15 @@ pub async fn test_ai_connection(
                 }
             }
             let model = requested_model.unwrap_or_else(|| {
-                if ALLOWED_AI_MODELS.contains(&ps.default_model.as_str())
+                if allowed_cloud_model(ps.default_model.as_str())
                     && is_openai_model_id(&ps.default_model)
                 {
                     ps.default_model.as_str()
                 } else {
-                    "gpt-6.1-sol"
+                    DEFAULT_OPENAI
                 }
             });
-            if !ALLOWED_AI_MODELS.contains(&model) || !is_openai_model_id(model) {
+            if !allowed_cloud_model(model) || !is_openai_model_id(model) {
                 return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
             }
             call_openai_compatible_api(
@@ -1048,15 +1053,15 @@ pub async fn test_ai_connection(
                 }
             }
             let model = requested_model.unwrap_or_else(|| {
-                if ALLOWED_AI_MODELS.contains(&ps.default_model.as_str())
+                if allowed_cloud_model(ps.default_model.as_str())
                     && is_anthropic_model_id(&ps.default_model)
                 {
                     ps.default_model.as_str()
                 } else {
-                    "claude-sonnet-5-5"
+                    DEFAULT_CLAUDE
                 }
             });
-            if !ALLOWED_AI_MODELS.contains(&model) || !is_anthropic_model_id(model) {
+            if !allowed_cloud_model(model) || !is_anthropic_model_id(model) {
                 return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
             }
             if !ps.anthropic_endpoint.trim().is_empty()
@@ -1086,7 +1091,7 @@ pub async fn test_ai_connection(
             } else if !ps.local_model.is_empty() {
                 ps.local_model.as_str()
             } else if !is_forbidden_model_alias(&ps.default_model)
-                && !ALLOWED_AI_MODELS.contains(&ps.default_model.as_str())
+                && !allowed_cloud_model(ps.default_model.as_str())
             {
                 ps.default_model.as_str()
             } else {
@@ -1182,15 +1187,15 @@ pub async fn test_ai_connection(
                 }
             }
             let model = requested_model.unwrap_or_else(|| {
-                if ALLOWED_AI_MODELS.contains(&ps.default_model.as_str())
+                if allowed_cloud_model(ps.default_model.as_str())
                     && is_valid_gemini_model_id(&ps.default_model)
                 {
                     ps.default_model.as_str()
                 } else {
-                    "gemini-4-argon"
+                    DEFAULT_GEMINI
                 }
             });
-            if !ALLOWED_AI_MODELS.contains(&model) || !is_valid_gemini_model_id(model) {
+            if !allowed_cloud_model(model) || !is_valid_gemini_model_id(model) {
                 return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
             }
             call_gemini_api(

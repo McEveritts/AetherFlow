@@ -1,4 +1,4 @@
-use super::ai_providers::{call_gemini_api, resolve_provider, ALLOWED_AI_MODELS};
+use super::ai_providers::{allowed_cloud_model, call_gemini_api, resolve_provider};
 use super::audit_tests::init_ai_test_settings;
 use super::flowai::{
     build_support_prompt, extract_proposed_action, extract_service_target, run_chat_session,
@@ -15,6 +15,9 @@ async fn ai_models_support_context_modes_and_non_admin_error_sanitization() {
         "gemini-4-carbon",
         "gemini-4-neon",
         "gemini-4-hydrogen",
+        "chat-latest",
+        "gemini-3.8-flash",
+        "claude-fable-5-2",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
         "gpt-4o",
@@ -24,10 +27,11 @@ async fn ai_models_support_context_modes_and_non_admin_error_sanitization() {
         "claude-opus-4-6",
     ] {
         assert!(
-            ALLOWED_AI_MODELS.contains(&model),
-            "expected {model} in ALLOWED_AI_MODELS"
+            allowed_cloud_model(model),
+            "expected {model} in the cloud allowlist"
         );
     }
+    assert_eq!(resolve_provider("", "chat-latest"), "openai");
     assert_eq!(resolve_provider("", "o3"), "openai");
     assert_eq!(resolve_provider("", "gemini-4-hydrogen"), "gemini");
     assert_eq!(resolve_provider("", "claude-opus-4-6"), "anthropic");

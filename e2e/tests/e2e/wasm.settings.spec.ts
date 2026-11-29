@@ -39,24 +39,45 @@ test('Discard restores server fields while device changes apply immediately and 
 test('FlowAI distinguishes configured providers and opens the requested setup field', async ({ page }) => {
   await installAetherFlowMocks(page);
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
-    aiModel: 'gemini-4-argon', geminiApiKey: '****', openaiApiKey: '****',
+    aiModel: 'gemini-4-argon', geminiApiKey: '****', openaiApiKey: '****', anthropicApiKey: '****',
     lmStudioEndpoint: '', setupCompleted: true,
   } }));
   await page.goto('/?tab=ai');
-  await expect(page.getByRole('button', { name: /Google Gemini.*Active/ })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: /OpenAI.*Configured/ }).click();
-  await expect(page.getByRole('button', { name: /OpenAI.*Active/ })).toHaveAttribute('aria-pressed', 'true');
-  const setup = page.getByRole('button', { name: 'Configure LM Studio', exact: true });
-  await expect(setup).not.toHaveAttribute('aria-pressed', /.+/);
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  await expect(provider).toHaveValue('gemini');
+  await expect(provider.locator('option[value="lm-studio"]')).toHaveCount(0);
+  await expect(page.locator('#flowai-models option[value="gemini-3.8-flash"]')).toHaveCount(1);
+  await provider.selectOption('anthropic');
+  await expect(page.getByLabel('Inference model ID')).toHaveValue('claude-sonnet-5-5');
+  await expect(page.locator('#flowai-models option[value="claude-fable-5-2"]')).toHaveCount(1);
+  await provider.selectOption('openai');
+  await expect(page.getByLabel('Inference model ID')).toHaveValue('gpt-6.2-sol');
+  await expect(page.locator('#flowai-models option[value="chat-latest"]')).toHaveCount(1);
+  const setup = page.getByRole('button', { name: 'AI settings', exact: true });
   await setup.focus();
   await page.keyboard.press('Enter');
   const selected = page.getByRole('tab', { name: 'FlowAI providers' });
   await expect(selected).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByLabel('LM Studio endpoint')).toBeFocused();
+  await expect(page.getByLabel('OpenAI API key', { exact: true })).toBeFocused();
   await page.getByTestId('nav-ai').click();
   await page.getByRole('button', { name: 'AI settings', exact: true }).click();
   await expect(selected).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('Gemini API key', { exact: true })).toBeFocused();
+});
+
+test('FlowAI shows a single setup action before the first provider is configured', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    configuredAiProviders: [], setupCompleted: true,
+  } }));
+  await page.goto('/?tab=ai');
+  const setup = page.getByRole('button', { name: 'Configure in Settings' });
+  await expect(setup).toHaveCount(1);
+  await expect(page.getByLabel('Message FlowAI')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+  await expect(page.getByText('Diagnostic prompts', { exact: true })).toBeHidden();
+  await setup.click();
+  await expect(page.getByRole('tab', { name: 'FlowAI providers' })).toHaveAttribute('aria-selected', 'true');
 });
 
 test('member chat offers only permitted providers and sends chat without telemetry', async ({ page }) => {

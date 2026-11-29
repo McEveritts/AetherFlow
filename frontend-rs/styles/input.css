@@ -2645,6 +2645,103 @@ html[data-theme="light"] {
   .af-token-property { color: #fda4af; }
   .af-token-tag { color: #67e8f9; }
 
+  .af-page.af-flowai {
+    max-width: 78rem;
+    margin-inline: auto;
+  }
+
+  .af-flowai-layout,
+  .af-flowai-chat,
+  .af-flowai-compose {
+    display: grid;
+    gap: 1rem;
+    min-width: 0;
+    align-content: start;
+  }
+
+  .af-flowai-tools details {
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--af-border-hairline);
+  }
+
+  .af-flowai-tools details[open] {
+    padding-bottom: 1rem;
+  }
+
+  .af-flowai-transcript {
+    min-width: 0;
+    max-height: 60vh;
+    overflow: auto;
+  }
+
+  .af-flowai-prompts {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  @container dashboard (min-width: 40rem) {
+    .af-flowai-prompts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .af-flowai-prompts .af-btn {
+    justify-content: flex-start;
+    text-align: start;
+    border-bottom: 1px solid var(--af-border-hairline);
+  }
+
+  .af-flowai-send, .af-flowai-context {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    align-items: center;
+  }
+
+  .af-flowai-send {
+    justify-content: space-between;
+  }
+
+  .af-flowai-context {
+    padding-top: 0.875rem;
+    border-top: 1px solid var(--af-border-hairline);
+    color: var(--af-fg-secondary);
+    font-size: 0.8125rem;
+  }
+
+  @container dashboard (max-width: 53.999rem) {
+    .af-flowai .af-page-intro {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .af-flowai-layout:has(#flowai-models) .af-flowai-chat {
+      grid-row: 1;
+    }
+  }
+
+  @container dashboard (min-width: 54rem) {
+    .af-flowai-layout {
+      grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
+      gap: clamp(2rem, 4vw, 4rem);
+    }
+
+    .af-flowai-tools {
+      grid-column: 2;
+      grid-row: 1;
+      border-inline-start: 1px solid var(--af-border-hairline);
+      padding-inline-start: 1.5rem;
+      align-self: start;
+    }
+
+    .af-flowai-chat {
+      grid-column: 1;
+      grid-row: 1;
+    }
+  }
+
   .af-flowai .af-disclosure {
     min-block-size: 44px;
     padding-block: 0.75rem;
@@ -3567,5 +3664,17 @@ html[data-touch-mode="true"] :is(.af-release-link, .af-mediaflow .af-disclosure,
   html:not([data-touch-mode="false"]) :is(.af-release-link, .af-mediaflow .af-disclosure, .af-streaming .af-disclosure) {
     min-inline-size: 44px;
     min-block-size: 44px;
+  }
+}
+
+@layer utilities {
+  .af-flowai-transcript .af-empty {
+    padding-block: clamp(1.5rem, 5vh, 4rem) 1rem;
+  }
+
+  .af-flowai-transcript .af-empty h3 {
+    color: var(--af-fg-primary);
+    font-size: clamp(1.25rem, 2vw, 1.75rem);
+    line-height: 1.25;
   }
 }

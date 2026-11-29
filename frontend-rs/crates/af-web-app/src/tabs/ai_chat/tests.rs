@@ -11,10 +11,12 @@ fn chat_selection_uses_configuration_for_admins_and_permissions_for_members() {
     assert!(!provider_selectable(&Value::Null, "gemini", false));
     assert!(!provider_selectable(&admin, "unknown", true));
     assert_eq!(member_chat_help(&member), "AiChat.memberLocal");
-    assert_eq!(
-        member_chat_help(&json!({"permittedAiProviders": ["gemini"]})),
-        "AiChat.memberCloud"
-    );
+    for provider in ["gemini", "openai", "anthropic"] {
+        assert_eq!(
+            member_chat_help(&json!({"permittedAiProviders": [provider]})),
+            "AiChat.memberCloud"
+        );
+    }
 }
 
 #[test]
@@ -118,6 +120,9 @@ fn provider_selection_respects_explicit_local_and_cloud_models() {
     );
     for (model, expected_provider) in [
         ("gemini-4-argon", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
+        ("claude-fable-5-2", "anthropic"),
+        ("chat-latest", "openai"),
         ("gemini-4-carbon", "gemini"),
         ("gemini-4-neon", "gemini"),
         ("gemini-4-hydrogen", "gemini"),
@@ -138,10 +143,6 @@ fn provider_selection_respects_explicit_local_and_cloud_models() {
         ("claude-sonnet-4-5", "anthropic"),
         ("claude-opus-4-6", "anthropic"),
     ] {
-        assert!(
-            MODEL_PRESETS.contains(&model) || model.starts_with("o1") || model.starts_with("o4"),
-            "{model}"
-        );
         assert_eq!(
             configured_selection(
                 &json!({"aiModel": model, "localProvider": "ollama", "localModel": "qwen3:8b"})

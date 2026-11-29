@@ -522,19 +522,16 @@ async fn p4_bandwidth_unknown_outcome_qbit_dual_rollback_transmission_config_ffp
     assert_eq!(live_up.load(std::sync::atomic::Ordering::SeqCst), 256_000);
     qb_srv.abort();
 
-    // 4. Configured Gemini model selection vs fallback to gemini-2.5-flash
+    // 4. Configured Gemini model selection vs fallback to gemini-4-argon
     assert_eq!(
         select_gemini_model_from_setting(Some("gemini-2.5-pro")),
         "gemini-2.5-pro"
     );
-    assert_eq!(select_gemini_model_from_setting(None), "gemini-2.5-flash");
-    assert_eq!(
-        select_gemini_model_from_setting(Some("")),
-        "gemini-2.5-flash"
-    );
+    assert_eq!(select_gemini_model_from_setting(None), "gemini-4-argon");
+    assert_eq!(select_gemini_model_from_setting(Some("")), "gemini-4-argon");
     assert_eq!(
         select_gemini_model_from_setting(Some("gpt-4o")),
-        "gemini-2.5-flash"
+        "gemini-4-argon"
     );
 
     // 5. Bounded async ffprobe timeout kills hung child cleanly and falls back without wedging
