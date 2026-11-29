@@ -31,7 +31,23 @@ pub async fn apply_hosts_update(req: HostsUpdateRequest) -> Result<RunnerRespons
         .map_err(anyhow::Error::from)?
 }
 
+/// Upper bound on the number of domains (and provider domains) accepted in a single hosts
+/// request. The authoritative reconcile list covers every active app domain, so this sits well
+/// above any realistic install while still bounding allocations sized from request input.
+pub(crate) const MAX_HOSTS_REQUEST_DOMAINS: usize = 4096;
+
+fn check_hosts_request_limits(req: &HostsUpdateRequest) -> Result<(), RunnerError> {
+    let provider_len = req.provider_domains.as_ref().map_or(0, Vec::len);
+    if req.domains.len() > MAX_HOSTS_REQUEST_DOMAINS || provider_len > MAX_HOSTS_REQUEST_DOMAINS {
+        return Err(RunnerError::InvalidRequest(format!(
+            "too many domains: at most {MAX_HOSTS_REQUEST_DOMAINS} allowed per request"
+        )));
+    }
+    Ok(())
+}
+
 fn apply_hosts_update_local(req: HostsUpdateRequest) -> Result<RunnerResponse, RunnerError> {
+    check_hosts_request_limits(&req)?;
     let mut domains = req.domains.clone();
     if domains.is_empty() && !req.domain.is_empty() {
         domains.push(req.domain.clone());
@@ -51,11 +67,10 @@ fn apply_hosts_update_local(req: HostsUpdateRequest) -> Result<RunnerResponse, R
         "127.0.0.1"
     };
 
-    let mut validated_domains = Vec::with_capacity(domains.len());
-    for d in &domains {
-        let val = validate_hosts_domain(d)?;
-        validated_domains.push(val);
-    }
+    let validated_domains = domains
+        .iter()
+        .map(|d| validate_hosts_domain(d))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let effective_provider_ip = if let Some(ref pip) = req.provider_ip {
         validate_hosts_ip(pip)?;
@@ -1043,5 +1058,51 @@ mod isolated_root_dns_tests {
             Some(v) => env::set_var("AETHERFLOW_DNSMASQ_DIR", v),
             None => env::remove_var("AETHERFLOW_DNSMASQ_DIR"),
         }
+    }
+}
+
+#[cfg(test)]
+mod hosts_request_limit_tests {
+    use super::*;
+
+    fn domains(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("app{i}.aether.local")).collect()
+    }
+
+    #[test]
+    fn domain_count_at_limit_is_accepted() {
+        let req = HostsUpdateRequest {
+            action: "update".to_string(),
+            domains: domains(MAX_HOSTS_REQUEST_DOMAINS),
+            provider_domains: Some(domains(MAX_HOSTS_REQUEST_DOMAINS)),
+            ..Default::default()
+        };
+        assert!(check_hosts_request_limits(&req).is_ok());
+    }
+
+    #[test]
+    fn domain_count_over_limit_is_rejected_before_any_work() {
+        let req = HostsUpdateRequest {
+            action: "update".to_string(),
+            domains: domains(MAX_HOSTS_REQUEST_DOMAINS + 1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            apply_hosts_update_local(req),
+            Err(RunnerError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn provider_domain_count_over_limit_is_rejected_before_any_work() {
+        let req = HostsUpdateRequest {
+            action: "reconcile".to_string(),
+            provider_domains: Some(domains(MAX_HOSTS_REQUEST_DOMAINS + 1)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            apply_hosts_update_local(req),
+            Err(RunnerError::InvalidRequest(_))
+        ));
     }
 }

@@ -701,18 +701,24 @@ fn init_or_load_legacy_go_salt(db_path: &Path, conn: &Connection) -> Result<Opti
         }
         let _ = salt_file.set_permissions(fs::Permissions::from_mode(0o600));
         if meta.len() == 4 && imported_from_disk.is_none() {
-            let mut salt = [0u8; 4];
-            if salt_file.read_exact(&mut salt).is_ok() {
-                imported_from_disk = Some(salt);
+            let mut salt_bytes = Vec::with_capacity(4);
+            if (&mut salt_file)
+                .take(4)
+                .read_to_end(&mut salt_bytes)
+                .is_ok()
+            {
+                if let Ok(salt) = <[u8; 4]>::try_from(salt_bytes.as_slice()) {
+                    imported_from_disk = Some(salt);
+                }
             }
         }
     }
 
     if let Some(blob) = stored_salt {
         if blob.len() == 4 {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&blob);
-            return Ok(Some(arr));
+            if let Ok(arr) = <[u8; 4]>::try_from(blob.as_slice()) {
+                return Ok(Some(arr));
+            }
         }
     }
 
