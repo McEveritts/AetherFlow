@@ -1,3 +1,13 @@
+## Nightly Patch Notes — November 29, 2026 — v4.0.3
+
+- The dashboard uses plain rows and underlined tabs. On phones, McBrowser puts files above the navigation bar, Streaming shows live sessions first, and MediaFlow brings pending approvals and reported stalls to the top.
+- In File Share, delete confirmations name the file or folder and its server. In McBrowser, the editor keeps the filename, save status, Save and Find in view, and preserves drafts when the keyboard opens or the server reports a conflict.
+- Services distinguishes a failed inventory request, an empty server and a search with no matches. Services and Marketplace put the next available action on each row and name the service before stopping it.
+- Google sign-in appears when the server has it configured. FlowAI shows members their allowed providers and keeps server credentials private. Settings saves device preferences immediately and gives server edits explicit Save and Discard actions.
+- Marketplace update checks follow the configured Sonarr, Radarr, Lidarr and Prowlarr branches. Installation jobs wait briefly for maintenance locks to clear. Piped installs its compiled media proxy, and Duplicati can verify its vendor package when GitHub release discovery is unavailable.
+
+---
+
 ## Nightly Patch Notes — November 29, 2026 — Marketplace update checks
 
 Marketplace checks Sonarr, Radarr, Lidarr and Prowlarr through each running app’s local API. It follows the configured branch and verifies that an official Linux archive exists for the host before offering an update. Updates still run through the managed installer.

@@ -43,7 +43,7 @@ v4.0.2 is mostly security hardening, with smarter Jellyfin transcoding and a new
 | 🧱 **Shared media** | One sandbox file per app, and group-writable files for media, download and *arr apps so shared libraries and hardlinks work. |
 | 🛠️ **Debian 13** | Autobrr, Gitea, Jellyseerr, KasmVNC, Kavita, Nextcloud and Scrutiny install cleanly again. |
 
-**On the nightly channel:** the dashboard has been redrawn on one flat surface, with no cards and no pills. Each row shows its main action and keeps the rest in a **⋯** menu. See the [CHANGELOG](./CHANGELOG.md) and the [design system](./docs/design-system.md).
+**On the v4.0.3 nightly channel**, the dashboard uses plain rows and underlined tabs. Files, live sessions and approvals are easier to reach on phones. Each service row shows its main action and puts the rest in a **⋯** menu. See the [nightly patch notes](./CHANGELOG.md) and the [design system](./docs/design-system.md).
 
 Marketplace update checks on nightly follow the configured Sonarr, Radarr, Lidarr and Prowlarr branches. The runner verifies installed versions for apps that keep their files private, including LibreSpeed and Vaultwarden.
 
@@ -367,7 +367,7 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 | Channel | Branch | Cadence |
 | :--- | :--- | :--- |
 | **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.2** |
-| **`nightly`** | `nightly` | Continuous prereleases (`v4.0.2-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
+| **`nightly`** | `nightly` | Continuous prereleases (`v4.0.3-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.
 
