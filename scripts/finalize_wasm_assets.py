@@ -17,6 +17,9 @@ from html.parser import HTMLParser
 
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "frontend-rs/crates/af-web-core/catalogs"
 LAZY_LOCALES = ("de", "dk", "es", "fr", "zh")
+# Group 1: start-tag attributes; group 2: body. The end tag tolerates browser-accepted
+# variants such as `</script\t\n bar>`.
+SCRIPT_BLOCK_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\b[^>]*>", re.IGNORECASE | re.DOTALL)
 
 
 def read_wasm_u32(data: bytes, offset: int, end: int) -> tuple[int, int]:
@@ -311,8 +314,7 @@ def finalize(dist: Path):
         return (f'<script type="module" src="/{name}" integrity="sha384-{integrity}" '
                 'crossorigin="anonymous"></script>')
 
-    text = re.sub(r"<script\b([^>]*)>(.*?)</script\s*>", externalize, text,
-                  flags=re.IGNORECASE | re.DOTALL)
+    text = SCRIPT_BLOCK_RE.sub(externalize, text)
     if wasm_preloads != app_wasm:
         raise ValueError("Unmatched application WASM fetch preload in Trunk output")
     def replace_app_preload(match):

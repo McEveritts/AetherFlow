@@ -1,9 +1,8 @@
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
+use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use once_cell::sync::Lazy;
-use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use std::env;
 use std::fs;
@@ -180,14 +179,12 @@ fn read_last_aes_key_from_env_file(path: &Path) -> Option<SecretString> {
 pub(crate) fn encrypt_with_key(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| anyhow::anyhow!("aes cipher creation failed: {}", e))?;
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|e| anyhow::anyhow!("gcm encryption failed: {}", e))?;
     let mut combined = Vec::with_capacity(12 + ciphertext.len());
-    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(nonce.as_slice());
     combined.extend_from_slice(&ciphertext);
     Ok(format!(
         "{}{}",

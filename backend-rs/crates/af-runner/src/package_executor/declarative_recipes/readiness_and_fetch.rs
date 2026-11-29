@@ -750,6 +750,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
 
         // 4. Perform HTTPS download via reqwest with chunked cancellation checks
         let client = reqwest::Client::builder()
+            .https_only(true)
             .timeout(Duration::from_secs(120))
             .user_agent("AetherFlow-PackageExecutor/4.0")
             .build()

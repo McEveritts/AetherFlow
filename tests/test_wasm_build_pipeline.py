@@ -1,5 +1,6 @@
 """Exercise pinned tool discovery and release/frontend build contracts offline."""
 import ast
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -592,6 +593,23 @@ cargo() {
         self.assertIn('${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/aetherflow-wasm-tools', installer)
         self.assertIn('rustup_target=aarch64-unknown-linux-gnu', installer)
         self.assertIn('c64b33db2c6b9385817ec0e49a84bcfe018ed6e328fe755c3c809580cc70ce7a', installer)
+
+    def test_script_block_pattern_matches_end_tags_with_attributes_and_whitespace(self):
+        spec = importlib.util.spec_from_file_location(
+            "finalize_wasm_assets", ROOT / "scripts/finalize_wasm_assets.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        pattern = module.SCRIPT_BLOCK_RE
+        for end_tag in ("</script>", "</SCRIPT >", "</script\t\n bar>"):
+            match = pattern.search(f'a<script type="module">\nlet x;\n{end_tag}b')
+            self.assertIsNotNone(match, end_tag)
+            self.assertEqual(match.group(1), ' type="module"')
+            self.assertEqual(match.group(2), "\nlet x;\n")
+            self.assertEqual(match.group(0), f'<script type="module">\nlet x;\n{end_tag}')
+        # Adjacent blocks stay separate and `<scripts>` is not a script tag.
+        text = "<script>a</script x><script>b</script>"
+        self.assertEqual([m.group(2) for m in pattern.finditer(text)], ["a", "b"])
+        self.assertIsNone(pattern.search("<scripts>a</scripts>"))
 
 
 if __name__ == "__main__":
