@@ -6,6 +6,9 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use std::env;
+use std::time::Duration;
+
+const MARKETPLACE_ADMISSION_WAIT: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 pub(crate) async fn dispatch_package_lifecycle(
@@ -49,12 +52,28 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
     }
     #[allow(clippy::result_large_err)]
     let (pkgs, admission_guard) = match tokio::task::spawn_blocking(|| {
-        let guard = af_runner::acquire_lifecycle_admission_lock(None).map_err(|error| {
-            api_error(
-                StatusCode::CONFLICT,
-                "LIFECYCLE_ADMISSION_UNAVAILABLE",
-                format!("Cannot reserve application lifecycle admission: {}", error),
-            )
+        let guard = af_runner::acquire_lifecycle_admission_lock_with_timeout(
+            None,
+            MARKETPLACE_ADMISSION_WAIT,
+        )
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<af_runner::af_release::ReleaseError>(),
+                Some(af_runner::af_release::ReleaseError::LockBusy { .. })
+            ) {
+                api_error(
+                    StatusCode::CONFLICT,
+                    "LIFECYCLE_ADMISSION_UNAVAILABLE",
+                    "Another host operation is in progress. Retry after it finishes.",
+                )
+            } else {
+                tracing::error!(%error, "Cannot acquire Marketplace admission lock");
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "STATUS_UNAVAILABLE",
+                    "Cannot start the operation. Check the AetherFlow service logs.",
+                )
+            }
         })?;
         af_services::package_job_snapshot()
             .and_then(|_| af_services::reconcile_package_jobs_under_admission())

@@ -44,6 +44,15 @@ impl PackageJob {
             }
         }
     }
+    pub(super) fn reject(&mut self, error: &af_web_core::api::ApiError) {
+        self.active = false;
+        self.status = match (error.status, error.code.as_deref()) {
+            (409, Some("LIFECYCLE_ADMISSION_UNAVAILABLE")) => "idle",
+            _ => "failed",
+        }
+        .into();
+        self.error = Some(error.message.clone());
+    }
     pub(super) fn observe(&mut self, payload: &Value) -> bool {
         if !self.active || !self.accepted {
             return false;
@@ -256,9 +265,7 @@ impl MarketplaceOps {
                 Err(error) => {
                     self.jobs.update(|jobs| {
                         if let Some(job) = jobs.get_mut(&id).filter(|j| j.ticket == ticket) {
-                            job.active = false;
-                            job.status = "failed".into();
-                            job.error = Some(error.message.clone());
+                            job.reject(&error);
                         }
                     });
                     context.toast(tt(context, &error.message), true);

@@ -629,6 +629,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn admission_contention_leaves_the_package_idle_and_retryable() {
+        for (code, expected) in [
+            ("LIFECYCLE_ADMISSION_UNAVAILABLE", "idle"),
+            ("CONFLICT", "failed"),
+        ] {
+            let mut job = PackageJob::new("install", 1, &json!({}));
+            job.reject(&af_web_core::api::ApiError {
+                status: 409,
+                code: Some(code.into()),
+                message: "fixture diagnostic".into(),
+            });
+            assert!(!job.active && !job.accepted);
+            assert_eq!(job.status, expected);
+            assert_eq!(job.error.as_deref(), Some("fixture diagnostic"));
+        }
+    }
+
+    #[test]
     fn permanent_purge_requires_exact_package_id_and_uninstall_action() {
         assert!(!requires_purge_confirmation("install", true));
         assert!(!requires_purge_confirmation("reinstall", true));

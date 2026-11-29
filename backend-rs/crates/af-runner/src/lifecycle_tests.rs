@@ -833,12 +833,19 @@ async fn legacy_detached_helper_does_not_capture_owned_restore_lock() {
         lifecycle_job_id: "owned".into(),
         ..Default::default()
     };
-    let output: Vec<_> = tokio::time::timeout(
-        Duration::from_secs(5),
-        package_executor::execute_package_request_stream(request).collect(),
-    )
-    .await
-    .unwrap();
+    let guard = acquire_lifecycle_admission_lock(Some(&root)).unwrap();
+    let installer = package_executor::execute_package_request_stream(request).collect::<Vec<_>>();
+    tokio::pin!(installer);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut installer)
+            .await
+            .is_err(),
+        "an admitted installer must wait for a short maintenance lock"
+    );
+    drop(guard);
+    let output = tokio::time::timeout(Duration::from_secs(5), installer)
+        .await
+        .unwrap();
     let output = output.into_iter().map(Result::unwrap).collect::<String>();
     assert!(output.contains("installer done"), "{output}");
     assert!(!output.contains("__RUNNER_EXIT_ERROR__"), "{output}");

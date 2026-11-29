@@ -978,12 +978,21 @@ pub(crate) async fn discover_system_update(
 pub fn acquire_lifecycle_admission_lock(
     root: Option<&Path>,
 ) -> anyhow::Result<af_release::ReleaseLockGuard> {
+    acquire_lifecycle_admission_lock_with_timeout(root, Duration::ZERO)
+}
+
+/// A bounded wait for interactive requests. Status probes still use the
+/// nonblocking entry point, including probes made while admission is held.
+pub fn acquire_lifecycle_admission_lock_with_timeout(
+    root: Option<&Path>,
+    timeout: Duration,
+) -> anyhow::Result<af_release::ReleaseLockGuard> {
     let env_root = resolve_self_update_isolated_root_from_env().map_err(|e| anyhow::anyhow!(e))?;
     let root = root.or(env_root.as_deref());
     let conf = af_release::resolve_release_manager_conf_for_root(root);
     let cfg = af_release::ReleaseConfig::load_for_root_from_process_env(root, conf.as_deref())?;
     let path = af_release::ensure_interoperable_maintenance_lock_file(&cfg)?;
-    Ok(af_release::ReleaseLockGuard::acquire(path, Duration::ZERO)?)
+    Ok(af_release::ReleaseLockGuard::acquire(path, timeout)?)
 }
 
 /// Same cross-process lock used by local releases. Order: package process lock,
@@ -1017,9 +1026,16 @@ pub(crate) async fn acquire_package_maintenance_guard(
         af_release::ReleaseConfig::load_for_root_from_process_env(root, conf.as_deref())?
     };
     let path = af_release::ensure_interoperable_maintenance_lock_file(&cfg)?;
-    let owned_restore = !job_id.is_empty()
-        && matches!(target, af_release::lifecycle::ReservationTarget::Service(_));
-    let guard = if owned_restore {
+    // An admitted job can encounter reconciliation again during the handoff
+    // to the installer or during service restoration. Recheck its reservation
+    // under the lock after waiting.
+    let owned_operation = !job_id.is_empty()
+        && matches!(
+            target,
+            af_release::lifecycle::ReservationTarget::Package(_)
+                | af_release::lifecycle::ReservationTarget::Service(_)
+        );
+    let guard = if owned_operation {
         tokio::task::spawn_blocking(move || {
             af_release::ReleaseLockGuard::acquire(path, Duration::from_secs(30))
         })

@@ -1237,9 +1237,10 @@ use sandbox_ops::{
 
 mod self_update;
 pub use self_update::{
-    acquire_lifecycle_admission_lock, acquire_service_maintenance_guard, claim_self_update_job,
-    execute_self_update_request, query_self_update_status_local,
-    validate_self_update_job_unit_name, write_self_update_job_status_atomic,
+    acquire_lifecycle_admission_lock, acquire_lifecycle_admission_lock_with_timeout,
+    acquire_service_maintenance_guard, claim_self_update_job, execute_self_update_request,
+    query_self_update_status_local, validate_self_update_job_unit_name,
+    write_self_update_job_status_atomic,
 };
 pub(crate) use self_update::{
     acquire_owned_lifecycle_snapshot_guard, acquire_package_maintenance_guard,

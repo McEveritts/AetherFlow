@@ -455,6 +455,40 @@ fn test_uninstall_purge_requires_explicit_true() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn package_admission_reports_persistent_contention_without_creating_a_job() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    let (root, connection) = lifecycle_status_fixture();
+    let guard = af_runner::acquire_lifecycle_admission_lock(Some(&root)).unwrap();
+    let response = dispatch_package_lifecycle(
+        "dispatcharr".into(),
+        "install",
+        "installing",
+        false,
+        progress_test_user("admin", None),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["code"], "LIFECYCLE_ADMISSION_UNAVAILABLE");
+    assert!(!payload.to_string().contains(".snapshot.lock"));
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM package_lifecycle_jobs", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(guard);
+    drop(connection);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn package_admission_reconciles_dead_same_package_before_catalog_validation() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {
         return;
@@ -511,15 +545,24 @@ async fn package_admission_reconciles_dead_same_package_before_catalog_validatio
         "installing"
     );
     let execution_blocked = af_services::PACKAGE_LIFECYCLE_MUTEX.lock().await;
-    let response = dispatch_package_lifecycle(
+    let guard = af_runner::acquire_lifecycle_admission_lock(Some(&root)).unwrap();
+    let admission = dispatch_package_lifecycle(
         package_id.into(),
         "install",
         "installing",
         false,
         progress_test_user("admin", None),
         HeaderMap::new(),
-    )
-    .await;
+    );
+    tokio::pin!(admission);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut admission)
+            .await
+            .is_err(),
+        "admission must wait through a short-lived lock"
+    );
+    drop(guard);
+    let response = admission.await;
     let response_status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
