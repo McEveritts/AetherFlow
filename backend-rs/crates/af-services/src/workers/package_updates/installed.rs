@@ -42,8 +42,52 @@ pub async fn probe_package_update(
         .await
         .ok();
     let is_installed = package_is_installed(pkg);
-
-    let installed_res = detect_installed_version(pkg).await;
+    let catalog_key = canonical_update_source_key(github_api_base, pkg);
+    let pkg_name_for_lookup = pkg.name.clone();
+    let prev_record =
+        tokio::task::spawn_blocking(move || get_package_update_map().remove(&pkg_name_for_lookup))
+            .await
+            .ok()
+            .flatten();
+    let native = if is_installed {
+        super::servarr::Servarr::discover(pkg).await
+    } else {
+        Ok(None)
+    };
+    let (catalog_source, _) = effective_update_source_and_apt_package(pkg);
+    let (installed_res, latest_res, expected_source_key, update_source) =
+        if let Ok(Some(app)) = native {
+            (
+                Ok(app.version().to_owned()),
+                app.latest(client, github_api_base, &pkg.update_repo).await,
+                app.source_key(&catalog_key),
+                "servarr",
+            )
+        } else {
+            let installed = detect_installed_version(pkg).await;
+            // An offline instance may track a different branch from the catalog default.
+            let native_prefix = format!("servarr:{catalog_key}|");
+            let previous = prev_record
+                .as_ref()
+                .filter(|r| is_installed && r.source_key.starts_with(&native_prefix));
+            if native.is_err() || previous.is_some() {
+                (
+                    installed,
+                    Err(anyhow::anyhow!("App branch unavailable")),
+                    previous
+                        .map(|r| r.source_key.clone())
+                        .unwrap_or(native_prefix),
+                    "servarr",
+                )
+            } else {
+                (
+                    installed,
+                    detect_latest_version(client, github_api_base, pkg).await,
+                    catalog_key,
+                    catalog_source,
+                )
+            }
+        };
     let installed_failed_early = installed_res.is_err()
         || installed_res
             .as_ref()
@@ -51,21 +95,11 @@ pub async fn probe_package_update(
             .unwrap_or(false);
     let installed_err_msg = installed_res.as_ref().err().map(|e| e.to_string());
 
-    let latest_res = detect_latest_version(client, github_api_base, pkg).await;
-
     let observed_at = match &latest_res {
         Ok((_, _, obs)) => obs.clone(),
         Err(_) => String::new(),
     };
 
-    let expected_source_key = canonical_update_source_key(github_api_base, pkg);
-    let pkg_name_for_lookup = pkg.name.clone();
-    let prev_record =
-        tokio::task::spawn_blocking(move || get_package_update_map().remove(&pkg_name_for_lookup))
-            .await
-            .ok()
-            .flatten();
-    let (update_source, _) = effective_update_source_and_apt_package(pkg);
     let mut record = build_package_update_record_for_source(
         github_api_base,
         update_source,
@@ -93,7 +127,7 @@ pub async fn probe_package_update(
     if record.latest_version.is_empty()
         && latest_res.is_err()
         && !listenarr_arch_unsupported
-        && (pkg.update_source == "github_release" || pkg.update_source == "github")
+        && update_source == "github"
         && !pkg.update_repo.is_empty()
     {
         if let Some((cached_v, cached_u, cached_obs)) = get_cached_github_release_stale_for_channel(
@@ -950,6 +984,24 @@ pub(in crate::workers) fn apt_receipt_matches_live_debian_revision(
 }
 
 pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Result<String> {
+    // These packages keep their binaries, Git checkout or receipts in private service trees.
+    // Compare the live version and receipt together where both are readable.
+    if matches!(
+        pkg.name.as_str(),
+        "sonarr"
+            | "radarr"
+            | "lidarr"
+            | "prowlarr"
+            | "flaresolverr"
+            | "requestrr"
+            | "vaultwarden"
+            | "librespeed"
+            | "invidious"
+    ) && resolve_configured_fs_root().is_none()
+        && af_runner::is_runner_available()
+    {
+        return af_runner::verified_package_version_via_runner(&pkg.name).await;
+    }
     let receipt_opt = read_af_version_receipt(pkg);
     let cmd_only_reads_af_ver = pkg
         .version_command
@@ -991,7 +1043,11 @@ pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Re
     match (live_res, receipt_opt) {
         (Some(Ok(live_ver)), Some(receipt_ver)) => {
             if !af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
-                && !af_release::lifecycle::versions_match_target(&live_ver, &receipt_ver)
+                && !af_release::lifecycle::package_version_matches_target(
+                    &pkg.name,
+                    &live_ver,
+                    &receipt_ver,
+                )
                 && !apt_receipt_matches_live_debian_revision(
                     &pkg.update_source,
                     &receipt_ver,

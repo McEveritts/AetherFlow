@@ -1260,7 +1260,9 @@ impl CoordinatedOperation {
             achieved_ver = resolve_verified_installed_version(&self.request.package_id, &env_cfg);
             let matches = achieved_ver
                 .as_deref()
-                .map(|ach| af_release::lifecycle::versions_match_target(ach, target))
+                .map(|ach| {
+                    af_release::lifecycle::package_version_matches_target(&package_id, ach, target)
+                })
                 .unwrap_or(false);
             if !matches {
                 target_match_failed = true;

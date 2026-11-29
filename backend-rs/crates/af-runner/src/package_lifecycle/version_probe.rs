@@ -1096,7 +1096,11 @@ where
                     })
                     .unwrap_or(false);
                 if !af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
-                    && !af_release::lifecycle::versions_match_target(&live_ver, &receipt_ver)
+                    && !af_release::lifecycle::package_version_matches_target(
+                        package_id,
+                        &live_ver,
+                        &receipt_ver,
+                    )
                     && !apt_legacy_compat
                 {
                     tracing::warn!(

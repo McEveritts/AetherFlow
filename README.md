@@ -45,6 +45,8 @@ v4.0.2 is mostly security hardening, with smarter Jellyfin transcoding and a new
 
 **On the nightly channel:** the dashboard has been redrawn on one flat surface, with no cards and no pills. Each row shows its main action and keeps the rest in a **⋯** menu. See the [CHANGELOG](./CHANGELOG.md) and the [design system](./docs/design-system.md).
 
+Marketplace update checks on nightly follow the configured Sonarr, Radarr, Lidarr and Prowlarr branches. The runner verifies installed versions for apps that keep their files private, including LibreSpeed and Vaultwarden.
+
 Full notes: **[v4.0.2 release notes](./docs/releases/v4.0.2.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.1 release notes](./docs/releases/v4.0.1.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
 
 <details>

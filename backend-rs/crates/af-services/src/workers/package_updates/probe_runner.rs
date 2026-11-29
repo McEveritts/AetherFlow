@@ -138,6 +138,10 @@ pub(in crate::workers) fn build_package_update_record_for_source(
                     "Package 'listenarr' is unsupported on this host architecture; official Listenarrs/Listenarr releases provide Linux x64 assets only",
                 );
                 (String::new(), String::new())
+            } else if effective_update_source == "servarr" {
+                // A saved tag or a catalog release cannot confirm the current app branch.
+                err_parts.push("Latest version could not be confirmed");
+                (String::new(), String::new())
             } else {
                 err_parts.push("Latest version could not be confirmed");
                 let mut prev_ver = valid_prev_upstream
@@ -243,7 +247,14 @@ pub(in crate::workers) fn build_package_update_record_for_source(
         }
     }
 
-    let update_available = if !is_installed {
+    let same_packaged_release = matches!(effective_update_source, "github" | "github_release")
+        && matches!(pkg_name, "kasmvnc" | "notifiarr")
+        && af_release::lifecycle::package_version_matches_target(
+            pkg_name,
+            &installed_version,
+            &latest_version,
+        );
+    let update_available = if !is_installed || same_packaged_release {
         false
     } else if latest_res.is_ok() {
         if installed_res.is_ok()
@@ -591,4 +602,58 @@ pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow
 
 pub(in crate::workers) async fn detect_installed_version(pkg: &Package) -> anyhow::Result<String> {
     probe_installed_package_version_strict(pkg).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_servarr_branch_cannot_offer_a_previously_confirmed_update() {
+        let key = "servarr:github:fixture|repo|stable|develop";
+        let previous = PackageUpdateRecord {
+            source_key: key.into(),
+            installed_version: "1.0.0.1".into(),
+            latest_version: "1.0.0.2".into(),
+            update_available: true,
+            ..Default::default()
+        };
+        let record = build_package_update_record_for_source(
+            "",
+            "servarr",
+            "lidarr",
+            true,
+            Ok(previous.installed_version.clone()),
+            Err(anyhow::anyhow!("App unavailable")),
+            Some(&previous),
+            String::new(),
+            key,
+        );
+        assert_eq!(record.installed_version, "1.0.0.1");
+        assert!(record.latest_version.is_empty());
+        assert!(!record.update_available);
+        assert!(!record.error.is_empty());
+    }
+
+    #[test]
+    fn packaged_revisions_do_not_hide_real_upgrades_or_offer_same_release() {
+        for name in ["kasmvnc", "notifiarr"] {
+            for (target, expected) in [("2.1.0", false), ("2.1.1", true)] {
+                let record = build_package_update_record_for_source(
+                    "",
+                    "github",
+                    name,
+                    true,
+                    Ok("2.1.0-7".into()),
+                    Ok((target.into(), String::new())),
+                    None,
+                    "2030-01-01T00:00:00Z".into(),
+                    "github:fixture|repo|stable",
+                );
+                assert_eq!(record.installed_version, "2.1.0-7");
+                assert_eq!(record.update_available, expected);
+                assert!(record.error.is_empty());
+            }
+        }
+    }
 }

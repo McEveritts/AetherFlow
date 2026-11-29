@@ -891,23 +891,41 @@ download_servarr_archive() {
     local title="${repo##*/}" tag="v$version" prefix asset url resolved
     prefix="https://github.com/$repo/releases/download/$tag/"
     asset="$title.master.$version.linux-core-$arch.tar.gz"
+    if [[ "$title" == "Sonarr" ]]; then
+        asset="$title.main.$version.linux-$arch.tar.gz"
+    fi
     url="$prefix$asset"
 
     if RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/$repo/releases/tags/$tag")" && [[ -n "$RELEASE_JSON" ]]; then
         if resolved="$(python3 -I -c '
-import json, sys
+import json, re, sys
 
-prefix, preferred, alternate = sys.argv[1:]
-assets = {asset.get("name"): asset.get("browser_download_url")
-          for asset in json.load(sys.stdin).get("assets", [])}
-for name in (preferred, alternate):
-    if assets.get(name) == prefix + name:
-        print(prefix + name)
-        break
-' "$prefix" "$asset" "$title.master.$version.linux-$arch.tar.gz" <<< "$RELEASE_JSON")" && [[ -n "$resolved" ]]; then
-            url="$resolved"
+prefix, title, version, arch = sys.argv[1:]
+name_pattern = re.compile(re.escape(title) + r"\.([a-zA-Z0-9_.-]{1,64})\." +
+                          re.escape(version) + r"\.linux(-core)?-" + re.escape(arch) + r"\.tar\.gz")
+branches = {}
+try:
+    release = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)  # Let download_file verify the conventional release URL.
+for item in release.get("assets", []):
+    name = item.get("name") or ""
+    match = name_pattern.fullmatch(name)
+    if match and item.get("browser_download_url") == prefix + name:
+        branches.setdefault(match[1], {})[bool(match[2])] = prefix + name
+if len(branches) > 1:
+    sys.exit("Ambiguous Servarr release branches for this version and architecture")
+if branches:
+    urls = next(iter(branches.values()))
+    print(urls.get(True) or urls[False])
+' "$prefix" "$title" "$version" "$arch" <<< "$RELEASE_JSON")"; then
+            if [[ -n "$resolved" ]]; then
+                url="$resolved"
+            else
+                RELEASE_JSON=""
+            fi
         else
-            RELEASE_JSON=""
+            return 1
         fi
     fi
     download_file "$url" "$destination"

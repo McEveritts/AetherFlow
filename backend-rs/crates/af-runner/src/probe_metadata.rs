@@ -1011,7 +1011,7 @@ pub fn extract_static_package_version(
         }
         "requestrr" => {
             let paths = [rebase_path("/opt/requestrr/Requestrr.WebApi.dll")];
-            return Some(read_dll_version_nofollow(&paths, false).and_then(|o| {
+            return Some(read_dll_version_nofollow(&paths, true).and_then(|o| {
                 o.ok_or_else(|| "unable to read Requestrr.WebApi.dll version".to_string())
             }));
         }
@@ -1105,6 +1105,17 @@ fn inspect_ancestors_trust(
                     && gid != 0
                     && !is_sticky_tmp
                 {
+                    // LibreSpeed keeps writable state beside its executable. The sticky
+                    // directory protects the root-owned entry from replacement by its group.
+                    if ancestors == Path::new("/opt/librespeed")
+                        && path == Path::new("/opt/librespeed/speedtest-backend")
+                        && mode & 0o1000 != 0
+                        && fs::symlink_metadata(path).is_ok_and(|entry| {
+                            entry.is_file() && entry.uid() == 0 && entry.mode() & 0o022 == 0
+                        })
+                    {
+                        continue;
+                    }
                     return Err(format!(
                         "refusing group-writable root probe path '{}' (mode {:o})",
                         ancestors.display(),
@@ -1394,7 +1405,7 @@ fn sandbox_path_for_root(fs_root: Option<&Path>) -> String {
     parts.join(":")
 }
 
-fn apply_sanitized_env_std(cmd: &mut StdCommand, fs_root: Option<&Path>) {
+fn apply_sanitized_env(cmd: &mut StdCommand, prog: &Path, args: &[String], fs_root: Option<&Path>) {
     cmd.env_clear();
     cmd.env("PATH", sandbox_path_for_root(fs_root));
     cmd.env("LANG", "C.UTF-8");
@@ -1404,17 +1415,9 @@ fn apply_sanitized_env_std(cmd: &mut StdCommand, fs_root: Option<&Path>) {
         cmd.env("AETHERFLOW_FS_ROOT", root);
         cmd.env("AETHERFLOW_INSTALL_ROOT", root);
     }
-}
-
-fn apply_sanitized_env_tokio(cmd: &mut TokioCommand, fs_root: Option<&Path>) {
-    cmd.env_clear();
-    cmd.env("PATH", sandbox_path_for_root(fs_root));
-    cmd.env("LANG", "C.UTF-8");
-    cmd.env("LC_ALL", "C.UTF-8");
-    cmd.env("HOME", "/nonexistent");
-    if let Some(root) = fs_root {
-        cmd.env("AETHERFLOW_FS_ROOT", root);
-        cmd.env("AETHERFLOW_INSTALL_ROOT", root);
+    // Vaultwarden reads .env in the inherited working directory even for --version.
+    if prog.ends_with("opt/vaultwarden/vaultwarden") && args == ["--version"] {
+        cmd.current_dir("/");
     }
 }
 
@@ -1452,7 +1455,7 @@ pub fn configure_sandboxed_std_command(
     spec: &ProbeSandboxSpec,
 ) -> Result<(), String> {
     let drop_ugid = validate_and_resolve_probe_sandbox(prog, args, spec)?;
-    apply_sanitized_env_std(cmd, spec.fs_root.as_deref());
+    apply_sanitized_env(cmd, prog, args, spec.fs_root.as_deref());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1472,7 +1475,7 @@ pub fn configure_sandboxed_tokio_command(
     spec: &ProbeSandboxSpec,
 ) -> Result<(), String> {
     let drop_ugid = validate_and_resolve_probe_sandbox(prog, args, spec)?;
-    apply_sanitized_env_tokio(cmd, spec.fs_root.as_deref());
+    apply_sanitized_env(cmd.as_std_mut(), prog, args, spec.fs_root.as_deref());
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(move || install_unix_isolation(drop_ugid));

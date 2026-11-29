@@ -1,6 +1,90 @@
 use super::*;
 
 #[test]
+fn private_app_probes_verify_runtime_and_receipt_together() {
+    if run_in_isolated_subprocess(
+        "package_lifecycle::version_verification_tests::version_probing::private_app_probes_verify_runtime_and_receipt_together",
+        "AF_PRIVATE_APP_VERSION_FIXTURE",
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("af-private-version-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let mut vars = ScopedEnvVars::new();
+    for (var, name, contents) in [
+        (
+            "AETHERFLOW_PACKAGES_CONFIG",
+            "packages.json",
+            crate::EMBEDDED_PACKAGES_JSON,
+        ),
+        (
+            "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+            "package_automation.json",
+            crate::EMBEDDED_AUTOMATION_JSON,
+        ),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, contents).unwrap();
+        vars.set(var, &path);
+    }
+    let env_cfg = crate::PackageExecutionEnv {
+        fs_root: Some(root.clone()),
+        ..Default::default()
+    };
+    for (name, binary, arg, output) in [
+        (
+            "requestrr",
+            "Requestrr.WebApi",
+            "--help",
+            "Requestrr version: v2.3.4",
+        ),
+        (
+            "librespeed",
+            "speedtest-backend",
+            "--version",
+            "speedtest-backend 2.3.4",
+        ),
+        (
+            "vaultwarden",
+            "vaultwarden",
+            "--version",
+            "Vaultwarden 2.3.4\nWeb-Vault 9.9.9",
+        ),
+    ] {
+        let dir = root.join("opt").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let executable = dir.join(binary);
+        let check_cwd = if name == "vaultwarden" {
+            "[ \"$PWD\" = / ] || exit 3\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = '{arg}' ] || exit 2\n{check_cwd}printf '%s\\n' '{output}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join(".af-version"), "2.3.4\n").unwrap();
+        assert_eq!(
+            resolve_verified_installed_version(name, &env_cfg).as_deref(),
+            Some("2.3.4"),
+            "{name}"
+        );
+        std::fs::write(dir.join(".af-version"), "2.3.3\n").unwrap();
+        assert_eq!(
+            resolve_verified_installed_version(name, &env_cfg),
+            None,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn test_cloudplow_version_probe_reads_the_deployed_git_commit() {
     const FIXTURE_CHILD: &str = "AF_CLOUDPLOW_PROBE_TEST_CHILD";
     if std::env::var_os(FIXTURE_CHILD).is_none() {

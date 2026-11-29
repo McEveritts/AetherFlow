@@ -15,8 +15,12 @@ pub(super) use handlers::{
 };
 pub(super) use handlers::{
     handle_app_meta, handle_dispatcharr_credentials, handle_package_version_probe,
+    handle_verified_package_version,
 };
-pub use handlers::{probe_package_version_via_runner, PackageVersionProbeRunnerRequest};
+pub use handlers::{
+    probe_package_version_via_runner, verified_package_version_via_runner,
+    PackageVersionProbeRunnerRequest,
+};
 #[cfg(test)]
 pub(super) use parsers::dispatcharr_runtime_port;
 pub(super) use parsers::{app_metadata_users, resolve_runner_fs_path};

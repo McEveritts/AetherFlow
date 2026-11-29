@@ -37,8 +37,9 @@ pub use version::{
 };
 pub use version_matching::{
     apt_receipt_matches_live_debian_revision, is_valid_component_version,
-    is_valid_target_version_token, matches_component_manifest, parse_apt_policy_candidate,
-    parse_component_manifest, parse_installed_dpkg_status_version, parse_piped_component_manifest,
-    single_version_matches, single_version_matches_target, validate_exact_apt_version,
-    validate_single_version_token, validate_target_version, versions_match_target,
+    is_valid_target_version_token, matches_component_manifest, package_version_matches_target,
+    parse_apt_policy_candidate, parse_component_manifest, parse_installed_dpkg_status_version,
+    parse_piped_component_manifest, single_version_matches, single_version_matches_target,
+    validate_exact_apt_version, validate_single_version_token, validate_target_version,
+    versions_match_target,
 };

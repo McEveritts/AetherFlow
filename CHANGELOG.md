@@ -1,3 +1,11 @@
+## Nightly Patch Notes — November 29, 2026 — Marketplace update checks
+
+Marketplace checks Sonarr, Radarr, Lidarr and Prowlarr through each running app’s local API. It follows the configured branch and verifies that an official Linux archive exists for the host before offering an update. Updates still run through the managed installer.
+
+The runner can now verify installed versions in private application directories. This restores update checks for FlareSolverr, Invidious, LibreSpeed, Requestrr and Vaultwarden. KasmVNC and Notifiarr keep their full installed revision on screen and show an update when the upstream release advances.
+
+---
+
 ## Nightly Patch Notes — November 29, 2026 — Piped installs
 
 Piped now installs the media proxy that Cargo builds. Previously, the installer could roll back after compilation succeeded because Cargo gave the executable two filenames. If copying or verifying a built file fails, the Marketplace reports which file failed.

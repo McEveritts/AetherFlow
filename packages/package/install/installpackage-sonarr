@@ -56,10 +56,9 @@ esac
 
 report_progress 35 "Downloading Sonarr v4 (${SONARR_ARCH})..."
 SONARR_VERSION="$(github_latest_tag "Sonarr/Sonarr" "4.0.12.2823")"
-SONARR_URL="https://github.com/Sonarr/Sonarr/releases/download/v${SONARR_VERSION#v}/Sonarr.main.${SONARR_VERSION#v}.linux-${SONARR_ARCH}.tar.gz"
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/sonarr-XXXXXX.tar.gz")
-af_logged download_file "$SONARR_URL" "$TMP_TAR"
+af_logged download_servarr_archive "Sonarr/Sonarr" "$SONARR_VERSION" "$SONARR_ARCH" "$TMP_TAR"
 
 report_progress 65 "Extracting Sonarr to /opt/Sonarr..."
 stage_app_archive "$TMP_TAR" "/opt/Sonarr" "Sonarr" "/var/lib/sonarr" "${PACKAGE_NAME}"

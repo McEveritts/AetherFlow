@@ -1,6 +1,28 @@
 use super::super::*;
 
 #[test]
+fn numeric_packaging_revisions_certify_only_the_matching_release() {
+    for package in ["kasmvnc", "notifiarr"] {
+        assert!(package_version_matches_target(
+            package, "1.2.3-42", "v1.2.3"
+        ));
+        for (installed, target) in [
+            ("1.2.3-42", "1.2.3-43"),
+            ("1.2.3-42", "1.2.4"),
+            ("1.2.3-rc1", "1.2.3"),
+            ("1.2.3-rc1-42", "1.2.3"),
+        ] {
+            assert!(!package_version_matches_target(package, installed, target));
+        }
+    }
+    assert!(!package_version_matches_target(
+        "another-app",
+        "1.2.3-42",
+        "1.2.3"
+    ));
+}
+
+#[test]
 fn test_strict_hex_commit_and_tokens() {
     // 8-digit decimal date must NOT be treated as hex commit
     assert!(!is_hex_commit("20261108"));

@@ -708,6 +708,10 @@ pub fn build_runner_router() -> Router {
             post(handle_package_version_probe),
         )
         .route(
+            "/v1/package/verified-version",
+            post(handle_verified_package_version),
+        )
+        .route(
             "/v1/dispatcharr-credentials",
             post(handle_dispatcharr_credentials),
         )

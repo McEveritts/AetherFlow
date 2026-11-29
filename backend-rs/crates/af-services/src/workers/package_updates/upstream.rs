@@ -24,6 +24,66 @@ struct GitHubReleaseResponse {
     assets: Vec<GitHubReleaseAsset>,
 }
 
+/// The native feed can announce builds before the managed Linux archive is published.
+/// Only offer an actionable target when the exact tag has the archive our installer uses.
+pub(super) async fn confirm_servarr_archive(
+    github: &reqwest::Client,
+    github_base: &str,
+    repo: &str,
+    version: &str,
+    branch: &str,
+) -> anyhow::Result<String> {
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "arm" => "arm",
+        _ => anyhow::bail!("No managed Servarr archive for this architecture"),
+    };
+    let tag = format!("v{version}");
+    let url = format!(
+        "{}/repos/{repo}/releases/tags/{tag}",
+        github_base.trim_end_matches('/')
+    );
+    let mut response = build_github_api_get_request(github, &url, github_base)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            body.len() + chunk.len() <= 2 * 1024 * 1024,
+            "Release metadata is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let release: GitHubReleaseResponse = serde_json::from_slice(&body)?;
+    let title = repo.rsplit('/').next().unwrap_or(repo);
+    let prefix = format!("https://github.com/{repo}/releases/download/{tag}/");
+    let title_prefix = format!("{title}.");
+    let suffixes = [
+        format!(".{version}.linux-core-{arch}.tar.gz"),
+        format!(".{version}.linux-{arch}.tar.gz"),
+    ];
+    let mut branches = release.assets.iter().filter_map(|asset| {
+        if asset.browser_download_url != format!("{prefix}{}", asset.name) {
+            return None;
+        }
+        let name = asset.name.strip_prefix(&title_prefix)?;
+        suffixes
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .filter(|branch| super::servarr::valid_branch(branch))
+    });
+    anyhow::ensure!(
+        !release.draft
+            && release.tag_name == tag
+            && branches.next() == Some(branch)
+            && branches.all(|b| b == branch),
+        "Managed archive for the branch release could not be confirmed"
+    );
+    Ok(format!("https://github.com/{repo}/releases/tag/{tag}"))
+}
+
 #[derive(Debug, Deserialize)]
 struct PyPiInfo {
     #[serde(default)]

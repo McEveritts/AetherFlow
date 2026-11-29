@@ -674,10 +674,10 @@
     "require_download_sha256": true,
     "update_repo": "dani-garcia/vaultwarden",
     "version_command": [
-      "bash",
-      "-lc",
-      "/opt/vaultwarden/vaultwarden --version 2>/dev/null"
+      "/opt/vaultwarden/vaultwarden",
+      "--version"
     ],
+    "version_regex": "(?im)^Vaultwarden[ \\t]+v?([0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)(?:\\s|$)",
     "sandbox_profile": "native",
     "sandbox_rw_paths": [
       "/var/lib/vaultwarden",
@@ -1085,9 +1085,10 @@
     "require_download_sha256": true,
     "update_repo": "McEveritts/AetherFlow",
     "version_command": [
-      "cat",
-      "/opt/librespeed/.af-version"
+      "/opt/librespeed/speedtest-backend",
+      "--version"
     ],
+    "version_regex": "(?m)^speedtest-backend[ \\t]+v?([0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)\\s*$",
     "sandbox_profile": "native",
     "sandbox_rw_paths": [
       "/opt/librespeed"
@@ -1430,10 +1431,10 @@
     "require_download_sha256": true,
     "update_repo": "thomst08/requestrr",
     "version_command": [
-      "bash",
-      "-lc",
-      "strings /opt/requestrr/Requestrr.WebApi.dll 2>/dev/null | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+' | head -n1"
+      "/opt/requestrr/Requestrr.WebApi",
+      "--help"
     ],
+    "version_regex": "(?im)^Requestrr version:[ \\t]+v?([0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)\\s*$",
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
       "/opt/requestrr",

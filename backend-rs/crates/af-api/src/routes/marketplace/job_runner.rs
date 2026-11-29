@@ -4,7 +4,7 @@ use super::lifecycle::{
     finish_package_lifecycle_with_recovery_and_retention, is_lock_file_present,
     load_authoritative_app_ingress_config, reserve_api_lifecycle_ports,
     run_package_lifecycle_dispatch_gate_with, system_update_lifecycle_block,
-    verified_prior_state_recovery, versions_match_target,
+    verified_prior_state_recovery,
 };
 use super::receipts::{snapshot_candidate_receipts, ReceiptSnapshotEntry};
 #[cfg(test)]
@@ -681,7 +681,9 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
             let matches_target = match achieved_ver.as_deref() {
                 Some(achieved) if !achieved.trim().is_empty() => {
                     if !target.is_empty() {
-                        versions_match_target(achieved, target)
+                        af_runner::af_release::lifecycle::package_version_matches_target(
+                            &clean_id, achieved, target,
+                        )
                     } else {
                         true
                     }

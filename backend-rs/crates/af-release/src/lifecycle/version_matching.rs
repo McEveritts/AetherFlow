@@ -531,3 +531,22 @@ pub fn versions_match_target(achieved: &str, expected: &str) -> bool {
 
     single_version_matches_target(ach, exp)
 }
+
+/// KasmVNC and Notifiarr publish a three-part GitHub tag but report a numeric
+/// package revision/build after a hyphen. An explicitly requested revision stays exact.
+pub fn package_version_matches_target(package: &str, achieved: &str, expected: &str) -> bool {
+    if versions_match_target(achieved, expected) {
+        return true;
+    }
+    if !matches!(package, "kasmvnc" | "notifiarr") {
+        return false;
+    }
+    let Some((release, revision)) = strip_version_prefix(achieved.trim()).rsplit_once('-') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(revision)
+        && release.split('.').count() == 3
+        && release.split('.').all(digits)
+        && versions_match_target(release, expected)
+}

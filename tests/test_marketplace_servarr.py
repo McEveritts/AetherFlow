@@ -494,20 +494,21 @@ class QuiLifecycleTests(ArchiveFixture):
 
 
 class GitHubReleaseDigestAndDnsHandoffTests(ArchiveFixture):
-    def test_radarr_lidarr_prowlarr_resolve_github_releases_and_verify_digest_with_auth_token(self):
+    def test_managed_servarr_archives_resolve_exact_release_across_branches(self):
         repo_map = {
-            'radarr': ('Radarr/Radarr', 'Radarr'),
-            'lidarr': ('Lidarr/Lidarr', 'Lidarr'),
-            'prowlarr': ('Prowlarr/Prowlarr', 'Prowlarr'),
+            'sonarr': ('Sonarr/Sonarr', 'Sonarr', 'develop', 'linux'),
+            'radarr': ('Radarr/Radarr', 'Radarr', 'master', 'linux-core'),
+            'lidarr': ('Lidarr/Lidarr', 'Lidarr', 'develop', 'linux-core'),
+            'prowlarr': ('Prowlarr/Prowlarr', 'Prowlarr', 'master', 'linux'),
         }
-        for package, (repo, title) in repo_map.items():
+        for package, (repo, title, branch, platform) in repo_map.items():
             with self.subTest(package=package):
                 self.setUp()
                 self.prepare(package)
                 archive_bytes = (self.root / 'release.tar.gz').read_bytes()
                 archive_digest = hashlib.sha256(archive_bytes).hexdigest()
                 target_ver = '9.8.7.6543'
-                asset_name = f'{title}.master.{target_ver}.linux-core-x64.tar.gz'
+                asset_name = f'{title}.{branch}.{target_ver}.{platform}-x64.tar.gz'
                 asset_url = f'https://github.com/{repo}/releases/download/v{target_ver}/{asset_name}'
                 release_json = {
                     'tag_name': f'v{target_ver}',

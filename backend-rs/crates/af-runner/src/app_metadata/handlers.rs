@@ -194,6 +194,19 @@ pub struct PackageVersionProbeRunnerRequest {
 pub(crate) async fn handle_package_version_probe(
     Json(req): Json<PackageVersionProbeRunnerRequest>,
 ) -> (StatusCode, Json<RunnerResponse>) {
+    package_version_response(req, false).await
+}
+
+pub(crate) async fn handle_verified_package_version(
+    Json(req): Json<PackageVersionProbeRunnerRequest>,
+) -> (StatusCode, Json<RunnerResponse>) {
+    package_version_response(req, true).await
+}
+
+async fn package_version_response(
+    req: PackageVersionProbeRunnerRequest,
+    verify_receipt: bool,
+) -> (StatusCode, Json<RunnerResponse>) {
     if !SAFE_SCRIPT_NAME.is_match(&req.package_id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -207,6 +220,12 @@ pub(crate) async fn handle_package_version_probe(
     let pkg_id = req.package_id;
     let outcome = tokio::task::spawn_blocking(move || {
         let env_cfg = package_executor::PackageExecutionEnv::default();
+        if verify_receipt {
+            use package_lifecycle::LiveRuntimeProbeOutcome::{Failed, Verified};
+            return package_lifecycle::resolve_verified_installed_version(&pkg_id, &env_cfg)
+                .map(Verified)
+                .unwrap_or_else(|| Failed("Installed version could not be confirmed".into()));
+        }
         package_lifecycle::probe_live_runtime_version(&pkg_id, &env_cfg)
     })
     .await;
@@ -248,11 +267,18 @@ pub(crate) async fn handle_package_version_probe(
 }
 
 pub async fn probe_package_version_via_runner(package_id: &str) -> anyhow::Result<String> {
+    request_package_version(package_id, "/v1/package/probe-version").await
+}
+
+pub async fn verified_package_version_via_runner(package_id: &str) -> anyhow::Result<String> {
+    request_package_version(package_id, "/v1/package/verified-version").await
+}
+
+async fn request_package_version(package_id: &str, route: &str) -> anyhow::Result<String> {
     let req = PackageVersionProbeRunnerRequest {
         package_id: package_id.to_string(),
     };
-    let result =
-        post_runner_json("/v1/package/probe-version", &req, Duration::from_secs(12)).await?;
+    let result = post_runner_json(route, &req, Duration::from_secs(12)).await?;
     if !result.success {
         anyhow::bail!(
             "{}",

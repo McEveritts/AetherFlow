@@ -361,7 +361,7 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://api.github.com".to_string());
         let expected_source_key =
-            af_services::workers::canonical_update_source_key(&github_api_base, &pkg);
+            af_services::workers::current_package_update_source_key(&github_api_base, &pkg).await;
 
         if source_key.trim().is_empty() || source_key.trim() != expected_source_key {
             return api_error(
@@ -377,7 +377,16 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
         let installed_confirmed = !db_installed.is_empty()
             && !db_installed.eq_ignore_ascii_case("unknown")
             && !err.to_ascii_lowercase().contains("installed version");
-        let has_provenance = has_valid_checked_at && installed_confirmed && update_available;
+        let same_packaged_release = matches!(pkg.name.as_str(), "kasmvnc" | "notifiarr")
+            && af_runner::af_release::lifecycle::package_version_matches_target(
+                &pkg.name,
+                db_installed,
+                db_latest,
+            );
+        let has_provenance = has_valid_checked_at
+            && installed_confirmed
+            && update_available
+            && !same_packaged_release;
 
         if !installed_confirmed {
             return api_error(
