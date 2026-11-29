@@ -21,6 +21,7 @@ fn shell_icon(name: &str) -> AnyView {
         "logout" => "M9 3H4v18h5 M9 12h12 M17 8l4 4-4 4",
         "menu" => "M3 6h18 M3 12h18 M3 18h18",
         "search" => "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Z m5.5 13 5 5",
+        "transfers" => "M7 20V4 M3 8l4-4 4 4 M17 4v16 M13 16l4 4 4-4",
         "sun" => "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1.5 1.5 M17.5 17.5 19 19 M5 19l1.5-1.5 M17.5 6.5 19 5",
         "moon" => "M20.9 13a9 9 0 0 1-9.9-9.9A9 9 0 1 0 20.9 13Z",
         "bell" => "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9 M10 21h4",
@@ -426,7 +427,7 @@ fn AuthenticatedShell() -> impl IntoView {
                 <Header/>
                 <ActiveServerBar/>
                 <GlobalBanners/>
-                <div class="af-tab-content min-w-0 max-w-full px-4 md:px-8 pb-8">
+                <div id="dashboard-content" tabindex="-1" class="af-tab-content min-w-0 max-w-full pb-8">
                     <crate::tabs::TabRouter/>
                 </div>
             </main>
@@ -459,7 +460,20 @@ pub fn Sidebar() -> impl IntoView {
                         .ok()
                         .flatten()
                 }) {
-                    active.scroll_into_view_with_bool(false);
+                    // Scrolling the active button into view also moves the browser's
+                    // starting point for Tab. Scroll only the navigation container.
+                    if let Some(nav) = active.parent_element() {
+                        let bounds = nav.get_bounding_client_rect();
+                        let item = active.get_bounding_client_rect();
+                        let delta = if item.top() < bounds.top() {
+                            item.top() - bounds.top()
+                        } else {
+                            (item.bottom() - bounds.bottom()).max(0.0)
+                        };
+                        if delta != 0.0 {
+                            nav.set_scroll_top(nav.scroll_top() + delta.round() as i32);
+                        }
+                    }
                 }
             });
             let _ = window.request_animation_frame(callback.unchecked_ref());
@@ -532,10 +546,11 @@ pub fn Sidebar() -> impl IntoView {
 
 #[component]
 fn MobileNavigation() -> impl IntoView {
+    const DOCK_TABS: [TabId; 3] = [TabId::Overview, TabId::Services, TabId::Streaming];
     let context = app();
     view! {
         <nav class="af-mobile-dock" aria-label=move || context.t("Shell.mobileDock")>
-            {[TabId::Overview, TabId::Services, TabId::Streaming].into_iter().map(|tab| view! {
+            {DOCK_TABS.into_iter().map(|tab| view! {
                 <button
                     class="af-dock-button"
                     aria-label=move || tab.localized_label(&context.locale.get())
@@ -554,6 +569,7 @@ fn MobileNavigation() -> impl IntoView {
                 class="af-dock-button"
                 aria-label=move || context.t("Shell.more")
                 title=move || context.t("Shell.openNavigationMenu")
+                aria-current=move || (!DOCK_TABS.contains(&context.tab.get())).then_some("true")
                 aria-expanded=move || context.mobile_open.get().to_string()
                 on:click=move |_| {
                     context.haptic(8);
@@ -891,20 +907,52 @@ pub fn ActiveServerBar() -> impl IntoView {
 #[component]
 pub fn Header() -> impl IntoView {
     let context = app();
-    let account_open = RwSignal::new(false);
+    let unread = Memo::new(move |_| {
+        context
+            .notifications
+            .with(|notes| notes.iter().filter(|note| note["read"] != true).count())
+    });
+    let account_item = RwSignal::new(None::<usize>);
+    let account_trigger = NodeRef::<leptos::html::Button>::new();
+    let account_items = [(); 3].map(|_| NodeRef::<leptos::html::Button>::new());
+    let last_item = account_items.len() - 1;
+    let close_account = move || {
+        if let Some(button) = account_trigger.get_untracked() {
+            let _ = button.focus();
+        }
+        account_item.set(None);
+    };
+    Effect::new(move |_| {
+        if let Some(button) = account_item
+            .get()
+            .and_then(|index| account_items[index].get())
+        {
+            let _ = button.focus();
+        }
+    });
     let transfers_open = RwSignal::new(false);
+    let transfers_trigger = NodeRef::<leptos::html::Button>::new();
     let avatar_failed = RwSignal::new(false);
+    let apple_keyboard = web_sys::window()
+        .and_then(|window| window.navigator().platform().ok())
+        .is_some_and(|platform| {
+            platform.starts_with("Mac") || matches!(platform.as_str(), "iPad" | "iPhone" | "iPod")
+        });
+    let shortcut = if apple_keyboard { "⌘ K" } else { "Ctrl+K" };
     let escape_listener = StoredValue::new_local(web_sys::window().map(|window| {
         EventListener::new(&window, "keydown", move |event| {
             if event
                 .dyn_ref::<web_sys::KeyboardEvent>()
                 .is_some_and(|key| key.key() == "Escape")
             {
-                if account_open.try_get_untracked() == Some(true) {
-                    account_open.set(false);
+                if account_item.get_untracked().is_some() {
+                    close_account();
                 }
                 if transfers_open.try_get_untracked() == Some(true) {
                     transfers_open.set(false);
+                    if let Some(button) = transfers_trigger.get_untracked() {
+                        let _ = button.focus();
+                    }
                 }
             }
         })
@@ -916,20 +964,18 @@ pub fn Header() -> impl IntoView {
         avatar_failed.set(false);
     });
     view! {
-        <header class="af-header sticky top-0 z-20 flex flex-wrap gap-3 items-center justify-between px-4 md:px-8 py-2 border-b border-[var(--af-border-hairline)]">
-            <div class="af-header-heading flex flex-1 items-center gap-3 min-w-0">
+        <header class="af-header sticky top-0 z-20">
+            <div class="af-header-heading">
                 <button
-                    class="af-hamburger af-btn px-3"
+                    class="af-hamburger af-btn"
                     aria-label=move || context.t("Shell.openNavigation")
                     on:click=move |_| context.mobile_open.set(true)
                 >
                     {shell_icon("menu")}
                 </button>
-                <div class="af-header-title min-w-0">
-                    <p class="af-header-eyebrow text-[10px] leading-4 text-slate-500 uppercase tracking-[.22em]">
-                        {move || context.t("Shell.controlPlane")}
-                    </p>
-                    <h1 class="text-lg leading-6 font-semibold">{move || context.tab.get().localized_label(&context.locale.get())}</h1>
+                <div class="min-w-0">
+                    <h1 class="text-lg leading-6 font-semibold wrap-anywhere">{move || context.tab.get().localized_label(&context.locale.get())}</h1>
+                    <ConnectionStatus state=context.connection locale=context.locale/>
                 </div>
                 // The server switcher sits at the end of the heading row: beside the
                 // other controls on a wide screen, and beside the page title on a
@@ -941,7 +987,7 @@ pub fn Header() -> impl IntoView {
                     <select
                         data-testid="server-switcher"
                         aria-label=move || context.t("PeerSwitch.switchServerLabel")
-                        class="af-server-select af-input max-w-44"
+                        class="af-server-select af-input"
                         prop:value=move || context.active_server_id.get().unwrap_or_default()
                         on:change=move |event| {
                             let val = event_target_value(&event);
@@ -972,21 +1018,21 @@ pub fn Header() -> impl IntoView {
                     </select>
                 </Show>
             </div>
-            <div class="af-header-actions flex items-center gap-2 min-w-0">
-                <ConnectionStatus state=context.connection locale=context.locale/>
+            <div class="af-header-actions">
                 <button
                     class="af-command-button af-btn px-3 text-sm inline-flex items-center gap-2"
                     aria-label=move || context.t("Shell.openCommandPalette")
-                    title=move || context.t("Shell.commandPaletteShortcut")
+                    aria-keyshortcuts="Control+K Meta+K"
+                    title=move || context.t_with("Shell.commandPaletteShortcut", &[("shortcut", shortcut)])
                     on:click=move |_| context.command_open.set(true)
                 >
                     {shell_icon("search")}
                     <span class="af-command-label">{move || context.t("Shell.search")}</span>
-                    <kbd class="text-xs text-slate-400">"⌘ K"</kbd>
+                    <kbd class="text-xs text-slate-400">{shortcut}</kbd>
                 </button>
                 <select
                     aria-label=move || context.t("Shell.locale")
-                    class="af-locale-select af-input px-2 text-sm max-w-24"
+                    class="af-locale-select af-input text-sm"
                     prop:value=move || context.locale.get()
                     on:change=move |event| context.set_locale(&event_target_value(&event))
                 >
@@ -1005,17 +1051,19 @@ pub fn Header() -> impl IntoView {
                     <div class="af-header-popover-anchor relative">
                         <button
                             type="button"
-                            class="af-btn inline-flex items-center gap-1.5"
+                            node_ref=transfers_trigger
+                            class="af-transfer-button af-btn inline-flex items-center gap-1.5"
                             data-testid="header-transfers-trigger"
-                            aria-haspopup="true"
+                            aria-haspopup="dialog"
                             aria-expanded=move || transfers_open.get().to_string()
                             aria-label=move || context.t("Background transfers")
                             on:click=move |_| {
-                                account_open.set(false);
+                                account_item.set(None);
                                 transfers_open.update(|open| *open = !*open);
                             }
                         >
                             <span class="af-header-control-label">{move || context.t("Transfers")}</span>
+                            <span class="af-transfer-icon" aria-hidden="true">{shell_icon("transfers")}</span>
                             <span class="af-count">
                                 {move || context.transfers.with(|rows| {
                                     let active = rows.iter().filter(|r| r.active).count();
@@ -1070,37 +1118,54 @@ pub fn Header() -> impl IntoView {
                 </Show>
                 <button
                     class="af-btn relative"
-                    aria-label=move || context.t("Shell.notifications")
+                    aria-label=move || match unread.get() {
+                        0 => context.t("Shell.notifications"),
+                        count => context.t_with("Shell.notificationsUnread", &[("count", &count.to_string())]),
+                    }
                     on:click=move |_| {
-                        account_open.set(false);
+                        account_item.set(None);
                         transfers_open.set(false);
                         context.notifications_open.set(true);
                     }
                 >
                     {shell_icon("bell")}
-                    <Show when=move || context.notifications.with(|notes| notes.iter().any(|note| note["read"] != true))>
-                        <span class="af-notification-dot"></span>
+                    <Show when=move || { unread.get() > 0 }>
+                        <span class="af-notification-dot" aria-hidden="true"></span>
                     </Show>
                 </button>
                 <div
                     class="af-header-popover-anchor relative"
-                    on:keydown=move |event: web_sys::KeyboardEvent| {
-                        if event.key() == "Escape" {
-                            account_open.set(false);
+                    on:focusout=move |event: web_sys::FocusEvent| {
+                        let anchor = event.current_target().and_then(|el| el.dyn_into::<web_sys::Node>().ok());
+                        let next = event.related_target().and_then(|el| el.dyn_into::<web_sys::Node>().ok());
+                        if !anchor.is_some_and(|el| el.contains(next.as_ref())) {
+                            account_item.set(None);
                         }
                     }
                 >
                     <button
                         type="button"
+                        node_ref=account_trigger
                         class="af-user-badge"
                         data-testid="header-account-menu-trigger"
                         aria-label=move || context.t("Account menu")
                         aria-haspopup="menu"
-                        aria-expanded=move || account_open.get().to_string()
+                        aria-controls=move || account_item.get().is_some().then_some("af-account-menu")
+                        aria-expanded=move || account_item.get().is_some().to_string()
                         title=move || context.typed_user().map(|user| user.role).unwrap_or_else(|| "user".into())
                         on:click=move |_| {
                             transfers_open.set(false);
-                            account_open.update(|open| *open = !*open);
+                            account_item.update(|item| *item = item.is_none().then_some(0));
+                        }
+                        on:keydown=move |event: web_sys::KeyboardEvent| {
+                            let index = match event.key().as_str() {
+                                "ArrowDown" => 0,
+                                "ArrowUp" => last_item,
+                                _ => return,
+                            };
+                            event.prevent_default();
+                            transfers_open.set(false);
+                            account_item.set(Some(index));
                         }
                     >
                         {move || {
@@ -1138,12 +1203,25 @@ pub fn Header() -> impl IntoView {
                         }}
                         <span class="af-header-control-label">{move || context.typed_user().map(|user| user.username).unwrap_or_else(|| context.t("Shell.operator"))}</span>
                     </button>
-                    <Show when=move || account_open.get()>
+                    <Show when=move || account_item.get().is_some()>
                         <div
-                            role="menu"
+                            role="menu" id="af-account-menu"
                             aria-label=move || context.t("Account menu")
                             data-testid="header-account-menu"
                             class="af-popover absolute right-0 mt-2 w-64 p-3 z-40 space-y-2"
+                            on:keydown=move |event: web_sys::KeyboardEvent| {
+                                let index = account_item.get_untracked().unwrap_or(0);
+                                let next = match event.key().as_str() {
+                                    "ArrowDown" => (index + 1) % account_items.len(),
+                                    "ArrowUp" => (index + last_item) % account_items.len(),
+                                    "Home" => 0,
+                                    "End" => last_item,
+                                    "Tab" => { close_account(); return; }
+                                    _ => return,
+                                };
+                                event.prevent_default();
+                                account_item.set(Some(next));
+                            }
                         >
                             <div class="pb-2 border-b border-white/10 space-y-0.5">
                                 <p class="text-sm font-semibold text-slate-100 truncate">
@@ -1164,11 +1242,11 @@ pub fn Header() -> impl IntoView {
                             </div>
                             <button
                                 type="button"
-                                role="menuitem"
+                                role="menuitem" tabindex="-1" node_ref=account_items[0]
                                 class="w-full text-left text-sm px-3 py-2 rounded-sm hover:bg-[var(--af-control-bg-hover)]"
                                 data-testid="header-account-profile"
                                 on:click=move |_| {
-                                    account_open.set(false);
+                                    close_account();
                                     context.navigate_to_subtab(TabId::Settings, "profile");
                                 }
                             >
@@ -1176,10 +1254,10 @@ pub fn Header() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                role="menuitem"
+                                role="menuitem" tabindex="-1" node_ref=account_items[1]
                                 class="w-full text-left text-sm px-3 py-2 rounded-sm hover:bg-[var(--af-control-bg-hover)]"
                                 on:click=move |_| {
-                                    account_open.set(false);
+                                    close_account();
                                     context.navigate_to_subtab(TabId::Settings, "general");
                                 }
                             >
@@ -1187,11 +1265,11 @@ pub fn Header() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                role="menuitem"
+                                role="menuitem" tabindex="-1" node_ref=account_items[2]
                                 class="w-full text-left text-sm px-3 py-2 rounded-sm text-rose-300 hover:bg-rose-500/10"
                                 data-testid="header-account-logout"
                                 on:click=move |_| {
-                                    account_open.set(false);
+                                    close_account();
                                     context.logout();
                                 }
                             >
@@ -1236,7 +1314,6 @@ pub fn GlobalBanners() -> impl IntoView {
 pub fn OnboardingWizard() -> impl IntoView {
     let context = app();
     let open = RwSignal::new(false);
-    let step = RwSignal::new(1u8);
     let domain = RwSignal::new(String::new());
     let dirty = RwSignal::new(false);
     let busy = RwSignal::new(false);
@@ -1279,30 +1356,26 @@ pub fn OnboardingWizard() -> impl IntoView {
     };
     view! {
         <Modal open title=Signal::derive(move || context.t("Onboarding.title"))>
-            <p class="text-slate-400 mb-5">
-                {move || context.t(if step.get() == 1 { "Onboarding.introduction" } else { "Onboarding.domainDescription" })}
-            </p>
-            <Show when=move || step.get() == 2>
+            <form on:submit=move |event| { event.prevent_default(); finish(); }>
                 <label for="onboarding-domain" class="text-sm">{move || context.t("Onboarding.baseDomain")}</label>
+                <p id="onboarding-domain-help" class="text-slate-400 text-sm mt-1">
+                    {move || context.t("Onboarding.domainDescription")}
+                </p>
                 <input
                     id="onboarding-domain" class="af-input w-full my-4"
+                    aria-describedby="onboarding-domain-help"
                     placeholder="example.com" prop:value=move || domain.get()
                     on:input=move |event| {
                         dirty.set(true);
                         domain.set(event_target_value(&event));
                     }
                 />
-            </Show>
-            <div class="flex justify-end">
-                <button
-                    class="af-btn-primary" disabled=move || busy.get()
-                    on:click=move |_| if step.get_untracked() == 1 { step.set(2); } else { finish(); }
-                >
-                    {move || context.t(if busy.get() { "Common.saving" } else if step.get() == 1 {
-                        "Onboarding.continue"
-                    } else { "Onboarding.enterDashboard" })}
-                </button>
-            </div>
+                <div class="flex justify-end">
+                    <button type="submit" class="af-btn-primary" disabled=move || busy.get()>
+                        {move || context.t(if busy.get() { "Common.saving" } else { "Onboarding.enterDashboard" })}
+                    </button>
+                </div>
+            </form>
         </Modal>
     }
 }
@@ -1311,32 +1384,22 @@ pub fn OnboardingWizard() -> impl IntoView {
 pub fn GlobalCommandPalette() -> impl IntoView {
     let context = app();
     let search_input = NodeRef::<leptos::html::Input>::new();
-    Effect::new(move |_| {
-        if context.command_open.get() {
-            // Modal opens its dialog in an effect. Focus in the next task so
-            // showModal's initial focus does not return to the close button.
-            gloo_timers::callback::Timeout::new(0, move || {
-                if context.command_open.try_get_untracked() == Some(true) {
-                    if let Some(input) = search_input.get_untracked() {
-                        let _ = input.focus();
-                    }
-                }
-            })
-            .forget();
-        }
-    });
+    let result_list = NodeRef::<leptos::html::Ul>::new();
     let query = RwSignal::new(String::new());
-    let results = RwSignal::new(Vec::<SearchMatch>::new());
+    let results = RwSignal::new(None::<Vec<SearchMatch>>);
     let focused = RwSignal::new(0usize);
     let generation = RwSignal::new(0u64);
     let pool = StoredValue::new_local(WorkerPool::shared());
     Effect::new(move |_| {
+        generation.update(|g| *g += 1);
+        results.set(None);
+        focused.set(0);
         if !context.command_open.get() {
+            query.set(String::new());
             return;
         }
         let locale = context.locale.get();
         let query = query.get();
-        generation.update(|g| *g += 1);
         let ticket = generation.get_untracked();
         let pool = pool.get_value();
         let items = palette_items(context, &locale);
@@ -1350,8 +1413,10 @@ pub fn GlobalCommandPalette() -> impl IntoView {
                 .await
             {
                 if generation.try_get_untracked() == Some(ticket) {
-                    results.set(items);
-                    focused.set(0);
+                    results.set(Some(items));
+                    if let Some(list) = result_list.get_untracked() {
+                        list.set_scroll_top(0);
+                    }
                 }
             }
         });
@@ -1359,45 +1424,56 @@ pub fn GlobalCommandPalette() -> impl IntoView {
     let select = move |id: &str| {
         dispatch_palette_selection(context, id);
         context.command_open.set(false);
-        query.set(String::new());
     };
     view! {
         <Modal open=context.command_open title=Signal::derive(move || context.t("Shell.commandPalette"))>
-            <div on:keydown=move |event| {
-                let len = results.with(Vec::len);
-                match event.key().as_str() {
-                    "ArrowDown" => {
-                        event.prevent_default();
-                        focused.update(|index| *index = (*index + 1).min(len.saturating_sub(1)));
-                    }
-                    "ArrowUp" => {
-                        event.prevent_default();
-                        focused.update(|index| *index = index.saturating_sub(1));
-                    }
-                    "Enter" => {
-                        event.prevent_default();
-                        if let Some(item) = results.with(|results| results.get(focused.get_untracked()).cloned()) {
-                            select(&item.id);
-                        }
-                    }
-                    _ => {}
-                }
-            }>
+            <div>
                 <input
-                    node_ref=search_input type="search"
+                    node_ref=search_input type="search" data-af-autofocus="true"
                     class="af-input w-full"
                     aria-label=move || context.t("Shell.searchCommands")
                     placeholder=move || context.t("Shell.searchPlaceholder")
                     role="combobox" aria-expanded="true" aria-controls="af-command-results"
                     aria-activedescendant=move || {
-                        let len = results.with(Vec::len);
-                        (len > 0).then(|| format!("af-command-{}", focused.get().min(len - 1)))
+                        results.with(|rows| rows.as_ref().is_some_and(|rows| !rows.is_empty()))
+                            .then(|| format!("af-command-{}", focused.get()))
                     }
                     prop:value=move || query.get()
                     on:input=move |event| query.set(event_target_value(&event))
+                    on:keydown=move |event: web_sys::KeyboardEvent| {
+                        if event.is_composing() { return; }
+                        let index = focused.get_untracked();
+                        let len = results.with_untracked(|rows| rows.as_ref().map_or(0, Vec::len));
+                        if len == 0 { return; }
+                        let next = match event.key().as_str() {
+                            "ArrowDown" => (index + 1).min(len - 1),
+                            "ArrowUp" => index.saturating_sub(1),
+                            "Enter" => {
+                                event.prevent_default();
+                                if let Some(id) = results.with_untracked(|rows| rows.as_ref()?.get(index).map(|item| item.id.clone())) {
+                                    select(&id);
+                                }
+                                return;
+                            }
+                            _ => return,
+                        };
+                        event.prevent_default();
+                        focused.set(next);
+                        if let Some(option) = result_list.get_untracked()
+                            .and_then(|list| list.query_selector(&format!("#af-command-{next}")).ok().flatten())
+                        {
+                            let options = web_sys::ScrollIntoViewOptions::new();
+                            options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                            option.scroll_into_view_with_scroll_into_view_options(&options);
+                        }
+                    }
                 />
-                <ul id="af-command-results" role="listbox" class="max-h-80 overflow-y-auto mt-3">
-                    {move || results.get().into_iter().enumerate().map(|(index, item)| view! {
+                <ul node_ref=result_list id="af-command-results" role="listbox"
+                    aria-label=move || context.t("Shell.searchCommands")
+                    aria-busy=move || results.with(Option::is_none).to_string()
+                    class="max-h-[min(20rem,45dvh)] overflow-y-auto mt-3"
+                >
+                    {move || results.get().unwrap_or_default().into_iter().enumerate().map(|(index, item)| view! {
                         <li
                             role="option" id=format!("af-command-{index}") tabindex="-1"
                             aria-selected=move || (focused.get() == index).to_string()
@@ -1408,6 +1484,18 @@ pub fn GlobalCommandPalette() -> impl IntoView {
                         </li>
                     }).collect_view()}
                 </ul>
+                <p role="status" class="text-sm">{move || {
+                    results.with(|rows| rows.as_ref().is_some_and(Vec::is_empty))
+                        .then(|| context.t("Shell.noMatchingCommands"))
+                }}</p>
+                <Show when=move || results.with(|rows| rows.as_ref().is_some_and(Vec::is_empty))>
+                    <button type="button" class="af-btn af-flush-start" on:click=move |_| {
+                        query.set(String::new());
+                        if let Some(input) = search_input.get_untracked() {
+                            let _ = input.focus();
+                        }
+                    }>{move || context.t("Clear search")}</button>
+                </Show>
             </div>
         </Modal>
     }

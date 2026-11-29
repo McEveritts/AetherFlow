@@ -271,6 +271,7 @@ test('filters storage partitions with pool summary, triages service exceptions, 
       disk_partitions: [
         { mount_point: '/', device: '/dev/nvme0n1p2', fs_type: 'ext4', used_gb: 100, total_gb: 400 },
         { mount_point: '/mnt/media', device: '/dev/md0', fs_type: 'xfs', used_gb: 200, total_gb: 1000 },
+        { mount_point: '/archive', device: 'archive', fs_type: 'fuse.rclone', used_bytes: 250_000_000_000_000, total_bytes: 1_000_000_000_000_000 },
       ],
     },
   }));
@@ -282,12 +283,16 @@ test('filters storage partitions with pool summary, triages service exceptions, 
   }));
 
   await page.goto('/?tab=overview');
-  await expect(page.getByTestId('storage-pool-summary')).toContainText('300.0 / 1400.0 GB · 1100.0 GB free');
-  await expect(page.getByTestId('storage-partition-row')).toHaveCount(2);
+  const pool = page.getByTestId('storage-pool-summary');
+  const rows = page.getByTestId('storage-partition-row');
+  await expect(pool).toContainText('250.3 TB / 1.0 PB · 751.2 TB free');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.filter({ hasText: '/archive' })).toContainText('250.0 TB / 1.0 PB · 750.0 TB free');
 
   await page.getByTestId('storage-partition-filter').selectOption('/mnt/media');
-  await expect(page.getByTestId('storage-partition-row')).toHaveCount(1);
-  await expect(page.getByTestId('storage-pool-summary')).toContainText('200.0 / 1000.0 GB · 800.0 GB free');
+  await expect(rows).toHaveCount(1);
+  await expect(pool).toContainText('214.7 GB / 1.1 TB · 859.0 GB free');
+  await expect(rows).toContainText('214.7 GB / 1.1 TB · 859.0 GB free');
 
   const banner = page.getByTestId('overview-service-exception-banner');
   await expect(banner).toBeVisible();

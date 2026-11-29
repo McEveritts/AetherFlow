@@ -806,11 +806,18 @@ mod browser {
             .ok()?
     }
     pub fn storage_set(key: &str, value: &str) {
-        if let Some(storage) = web_sys::window()
-            .and_then(|w| w.local_storage().ok())
-            .flatten()
-        {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        if let Ok(Some(storage)) = window.local_storage() {
             let _ = storage.set_item(key, value);
+            // The rail and its Settings control share a document, where writes
+            // do not trigger the browser's cross-document storage event.
+            if key == "aetherflow-sidebar-pinned" {
+                if let Ok(event) = web_sys::CustomEvent::new("af:preferences-changed") {
+                    let _ = window.dispatch_event(&event);
+                }
+            }
         }
     }
     pub fn broadcast_login() {

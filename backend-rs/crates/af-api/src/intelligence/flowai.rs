@@ -1,8 +1,8 @@
 use super::ai_providers::{
-    ai_endpoint_origin_tuple, allow_user_cloud_ai_providers, call_anthropic_api, call_gemini_api,
-    call_openai_compatible_api, infer_local_runtime, is_forbidden_model_alias,
-    is_loopback_ai_endpoint, is_self_target_ai_endpoint, is_valid_gemini_model_id,
-    is_valid_local_model_id, resolve_provider, resolve_provider_settings, sanitize_chat_history,
+    ai_endpoint_origin_tuple, call_anthropic_api, call_gemini_api, call_openai_compatible_api,
+    infer_local_runtime, is_forbidden_model_alias, is_loopback_ai_endpoint,
+    is_self_target_ai_endpoint, is_valid_gemini_model_id, is_valid_local_model_id,
+    member_may_use_provider, resolve_provider, resolve_provider_settings, sanitize_chat_history,
     split_runtime_prefixed_model, ChatMessage, ProposedAction, ALLOWED_AI_MODELS,
     DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
 };
@@ -264,17 +264,13 @@ pub(super) async fn run_chat_session(
     }
 
     let is_admin = user.as_ref().is_some_and(|u| u.role == "admin");
-    let uses_paid_cloud_dispatch = match provider_type {
-        "openai" | "gemini" => true,
-        "anthropic" => {
-            !ps.anthropic_api_key.trim().is_empty()
-                || ps.anthropic_endpoint.trim().is_empty()
-                || !is_loopback_ai_endpoint(&ps.anthropic_endpoint)
-        }
-        "localai" => false,
-        _ => true,
-    };
-    if uses_paid_cloud_dispatch && !is_admin && !allow_user_cloud_ai_providers() {
+    if !is_admin
+        && !member_may_use_provider(
+            provider_type,
+            !ps.anthropic_api_key.trim().is_empty(),
+            &ps.anthropic_endpoint,
+        )
+    {
         return api_error(
             StatusCode::FORBIDDEN,
             "AI_PROVIDER_ADMIN_ONLY",

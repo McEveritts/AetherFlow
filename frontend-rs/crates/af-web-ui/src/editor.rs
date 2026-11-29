@@ -267,6 +267,7 @@ pub fn McBrowserCodeEditor(
     #[prop(optional, into)] readonly: Signal<bool>,
     #[prop(optional)] on_save: Option<Callback<String>>,
     #[prop(default = true)] show_save: bool,
+    #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
     let pool = StoredValue::new_local(WorkerPool::shared());
     let active_language = RwSignal::new(language);
@@ -293,6 +294,19 @@ pub fn McBrowserCodeEditor(
     let wrap_lines = RwSignal::new(initial_wrap);
     let preview = RwSignal::new(false);
     let find_open = RwSignal::new(false);
+    let tools_open = RwSignal::new(false);
+    let find_input = NodeRef::<leptos::html::Input>::new();
+    let find_button = NodeRef::<leptos::html::Button>::new();
+    let tools_button = NodeRef::<leptos::html::Button>::new();
+    let open_find = move || {
+        tools_open.set(false);
+        find_open.set(true);
+        request_animation_frame(move || {
+            if let Some(input) = find_input.try_get_untracked().flatten() {
+                let _ = input.focus();
+            }
+        });
+    };
     let find = RwSignal::new(String::new());
     let replacement = RwSignal::new(String::new());
     let regex = RwSignal::new(false);
@@ -580,7 +594,7 @@ pub fn McBrowserCodeEditor(
                         }
                         "f" => {
                             event.prevent_default();
-                            find_open.set(true);
+                            open_find();
                         }
                         "z" => {
                             event.prevent_default();
@@ -592,93 +606,124 @@ pub fn McBrowserCodeEditor(
                         }
                         _ => {}
                     }
-                } else if event.key() == "Escape" {
-                    find_open.set(false);
+                } else if event.key() == "Escape" && (find_open.get_untracked() || tools_open.get_untracked()) {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    if find_open.get_untracked() {
+                        find_open.set(false);
+                        if let Some(button) = find_button.get_untracked() { let _ = button.focus(); }
+                    } else {
+                        tools_open.set(false);
+                        if let Some(button) = tools_button.get_untracked() { let _ = button.focus(); }
+                    }
                 }
             }
         >
-            <div class="af-editor-toolbar flex flex-wrap items-center gap-2 p-2 border-b border-white/10">
-                <button class="af-btn" disabled=move || readonly.get() || undo.with(Vec::is_empty) on:click=move |_| undo_action()>
-                    {move || ui_t("Undo" )}
-                </button>
-                <button class="af-btn" disabled=move || readonly.get() || redo.with(Vec::is_empty) on:click=move |_| redo_action()>
-                    {move || ui_t("Redo" )}
-                </button>
-                <button class="af-btn" on:click=move |_| find_open.update(|open| *open = !*open)>
-                    {move || ui_t("Find / Replace" )}
-                </button>
-                // The size stepper stays together when the toolbar wraps.
-                <span class="inline-flex items-center gap-2 whitespace-nowrap">
-                    <button
-                        class="af-btn" aria-label=move || ui_t("Decrease font size")
-                        disabled=move || { font.get() <= 12 }
-                        on:click=move |_| font.update(|font| *font = font.saturating_sub(1).max(12))
-                    >
-                        "−"
+            <div class="af-editor-toolbar border-b border-white/10">
+                <div class="flex flex-wrap items-center gap-1 px-2">
+                    <button type="button" node_ref=find_button class="af-btn"
+                        aria-expanded=move || find_open.get().to_string()
+                        on:click=move |_| if find_open.get_untracked() { find_open.set(false) } else { open_find() }>
+                        {move || ui_t("Find / Replace")}
                     </button>
-                    <span class="text-xs tabular-nums">{move || ui_t_with("Font {size}px", &[("size", &font.get().to_string())])}</span>
-                    <button
-                        class="af-btn" aria-label=move || ui_t("Increase font size")
-                        disabled=move || { font.get() >= 24 }
-                        on:click=move |_| font.update(|font| *font = (*font + 1).min(24))
-                    >
-                        "+"
+                    <button type="button" node_ref=tools_button class="af-btn"
+                        aria-expanded=move || tools_open.get().to_string()
+                        on:click=move |_| {
+                            find_open.set(false);
+                            tools_open.update(|open| *open = !*open);
+                        }>
+                        {move || ui_t("McBrowser.editorTools")}
                     </button>
-                </span>
-                <button class="af-btn" on:click=move |_| clipboard("copy")>{move || ui_t("Copy")}</button>
-                <button class="af-btn" disabled=move || readonly.get() on:click=move |_| clipboard("cut")>{move || ui_t("Cut")}</button>
-                <button class="af-btn" disabled=move || readonly.get() on:click=move |_| clipboard("paste")>{move || ui_t("Paste")}</button>
-                <select
-                    class="af-input"
-                    data-testid="editor-language-select"
-                    aria-label=move || ui_t("Syntax language")
-                    prop:value=move || active_language.get()
-                    on:change=move |event| active_language.set(event_target_value(&event))
-                >
-                    {EDITOR_LANGUAGES
-                        .iter()
-                        .map(|(code, label)| {
-                            let code_val = (*code).to_owned();
-                            let label_txt = (*label).to_owned();
-                            view! { <option value=code_val>{label_txt}</option> }
-                        })
-                        .collect_view()}
-                </select>
-                <button
-                    class="af-btn"
-                    data-testid="editor-word-wrap"
-                    aria-pressed=move || wrap_lines.get().to_string()
-                    on:click=move |_| wrap_lines.update(|wrap| *wrap = !*wrap)
-                >
-                    {move || ui_t("Word wrap")}
-                </button>
-                <button
-                    class="af-btn" aria-pressed=move || preview.get().to_string()
-                    on:click=move |_| preview.update(|preview| *preview = !*preview)
-                >
-                    {move || ui_t("Markdown preview")}
-                </button>
-                <Show when=move || plain_mode.get()><crate::Badge label="Plain text · >256 KiB" tone="muted"/></Show>
-                <Show when=move || readonly.get()><crate::Badge label="ReadOnly · Locked" tone="warning"/></Show>
-                <Show when=move || show_save && on_save.is_some()>
-                <button
-                    class="af-btn-primary ml-auto" disabled=move || readonly.get()
-                    on:click=move |_| {
-                        if let Some(save) = on_save {
-                            save.run(value.get_untracked());
+                    <Show when=move || show_save && on_save.is_some()>
+                    <button
+                        class="af-btn-primary ml-auto" disabled=move || readonly.get()
+                        on:click=move |_| {
+                            if let Some(save) = on_save {
+                                save.run(value.get_untracked());
+                            }
                         }
-                    }
-                >
-                    {move || ui_t("Save" )}
-                </button>
-                </Show>
+                    >
+                        {move || ui_t("Save" )}
+                    </button>
+                    </Show>
+                </div>
+                <div class="af-editor-options" hidden=move || !tools_open.get()>
+                    <div class="flex flex-wrap items-center gap-2 p-2">
+                        {children.map(|tools| tools())}
+                        <button class="af-btn" disabled=move || readonly.get() || undo.with(Vec::is_empty) on:click=move |_| undo_action()>
+                            {move || ui_t("Undo" )}
+                        </button>
+                        <button class="af-btn" disabled=move || readonly.get() || redo.with(Vec::is_empty) on:click=move |_| redo_action()>
+                            {move || ui_t("Redo" )}
+                        </button>
+                        // The size stepper stays together when the toolbar wraps.
+                        <span class="inline-flex items-center gap-2 whitespace-nowrap">
+                            <button
+                                class="af-btn" aria-label=move || ui_t("Decrease font size")
+                                disabled=move || { font.get() <= 12 }
+                                on:click=move |_| font.update(|font| *font = font.saturating_sub(1).max(12))
+                            >
+                                "−"
+                            </button>
+                            <span class="text-xs tabular-nums">{move || ui_t_with("Font {size}px", &[("size", &font.get().to_string())])}</span>
+                            <button
+                                class="af-btn" aria-label=move || ui_t("Increase font size")
+                                disabled=move || { font.get() >= 24 }
+                                on:click=move |_| font.update(|font| *font = (*font + 1).min(24))
+                            >
+                                "+"
+                            </button>
+                        </span>
+                        <button class="af-btn" on:click=move |_| clipboard("copy")>{move || ui_t("Copy")}</button>
+                        <button class="af-btn" disabled=move || readonly.get() on:click=move |_| clipboard("cut")>{move || ui_t("Cut")}</button>
+                        <button class="af-btn" disabled=move || readonly.get() on:click=move |_| clipboard("paste")>{move || ui_t("Paste")}</button>
+                        <select
+                            class="af-input"
+                            data-testid="editor-language-select"
+                            aria-label=move || ui_t("Syntax language")
+                            prop:value=move || active_language.get()
+                            on:change=move |event| active_language.set(event_target_value(&event))
+                        >
+                            {EDITOR_LANGUAGES
+                                .iter()
+                                .map(|(code, label)| {
+                                    let code_val = (*code).to_owned();
+                                    let label_txt = (*label).to_owned();
+                                    view! { <option value=code_val>{label_txt}</option> }
+                                })
+                                .collect_view()}
+                        </select>
+                        <button
+                            class="af-btn"
+                            data-testid="editor-word-wrap"
+                            aria-pressed=move || wrap_lines.get().to_string()
+                            on:click=move |_| wrap_lines.update(|wrap| *wrap = !*wrap)
+                        >
+                            {move || ui_t("Word wrap")}
+                        </button>
+                        <button
+                            class="af-btn" aria-pressed=move || preview.get().to_string()
+                            on:click=move |_| preview.update(|preview| *preview = !*preview)
+                        >
+                            {move || ui_t("Markdown preview")}
+                        </button>
+                        <Show when=move || plain_mode.get()><crate::Badge label="Plain text · >256 KiB" tone="muted"/></Show>
+                        <Show when=move || readonly.get()><crate::Badge label="ReadOnly · Locked" tone="warning"/></Show>
+                    </div>
+                </div>
             </div>
             <Show when=move || find_open.get()>
                 <div class="af-editor-find flex flex-wrap gap-2 p-3 border-b border-white/10">
                     <input
-                        class="af-input" placeholder=move || ui_t("Find") aria-label=move || ui_t("Find")
+                        node_ref=find_input class="af-input" placeholder=move || ui_t("Find") aria-label=move || ui_t("Find")
                         prop:value=move || find.get()
                         on:input=move |event| find.set(event_target_value(&event))
+                        on:keydown=move |event| {
+                            if event.key() == "Enter" {
+                                event.prevent_default();
+                                run_find(false);
+                            }
+                        }
                     />
                     <input
                         class="af-input" placeholder=move || ui_t("Replace") aria-label=move || ui_t("Replace")

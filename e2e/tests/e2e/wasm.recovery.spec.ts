@@ -47,7 +47,7 @@ const assistantTurn = (text: string): ChatTurn => ({ role: 'assistant', text });
 async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
   await installConnectedMocks(page, mode === 'support' ? 'admin' : 'user');
   await page.route('**/api/v1/auth/settings', route => route.fulfill({
-    json: { aiModel: 'gemini-4-argon', language: 'en', setupCompleted: true },
+    json: { aiModel: 'gemini-4-argon', geminiApiKey: mode === 'support' ? '****' : '', language: 'en', setupCompleted: true },
   }));
   const requests: ChatRequest[] = [];
   const endpoint = `/api/v1/auth/ai/${mode}`;
@@ -76,9 +76,10 @@ async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
   const send = page.getByRole('button', { name: 'Send', exact: true });
   const newConversation = page.getByRole('button', { name: 'New conversation', exact: true });
   const history = page.getByRole('navigation', { name: 'Conversation history', exact: true });
+  const historyToggle = page.locator('summary').filter({ hasText: /^Conversation history$/ });
   const transcript = page.getByRole('log', { name: 'FlowAI conversation', exact: true });
   const error = page.getByRole('alert').filter({ hasText: unavailable });
-  return { requests, endpoint, composer, send, newConversation, history, transcript, error };
+  return { requests, endpoint, composer, send, newConversation, history, historyToggle, transcript, error };
 }
 
 function expectChatRequest(request: ChatRequest, mode: ChatMode, message: string, history: ChatTurn[]) {
@@ -182,7 +183,7 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
   const otherReply = 'The other queue was healthy';
   const otherDraft = 'Keep this draft in the other thread';
   const origin = chat.history.getByRole('button', { name: prompt, exact: true });
-  const other = chat.history.getByRole('button', { name: otherPrompt, exact: true });
+  const other = chat.history.getByRole('button', { name: otherPrompt, exact: true, includeHidden: true });
 
   try {
     await chat.composer.fill(prompt);
@@ -194,17 +195,19 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
     await chat.send.click();
     await expect(chat.transcript.getByText(otherReply, { exact: true })).toBeVisible();
 
+    await chat.historyToggle.click();
     await origin.click();
     await chat.composer.fill(prompt);
     await chat.send.click();
     await expect(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(2);
     await expect(chat.newConversation).toBeDisabled();
+    await chat.historyToggle.click();
     const remove = chat.history.getByRole('button', { name: 'Delete conversation', exact: true, includeHidden: true });
     await expect(remove).toHaveCount(2);
     for (const button of await remove.all()) await expect(button).toBeDisabled();
     await expect(other).toBeEnabled();
     await other.click();
-    await expect(other).toHaveAttribute('aria-current', 'true');
+    await expect(chat.transcript).toBeFocused();
     await expect(chat.transcript.getByText(otherReply, { exact: true })).toBeVisible();
     await chat.composer.fill(otherDraft);
   } finally {
@@ -212,12 +215,13 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
   }
 
   await expect(chat.send).toBeEnabled();
-  await expect(other).toHaveAttribute('aria-current', 'true');
+  await expect(page.getByRole('heading', { name: otherPrompt, exact: true })).toBeVisible();
   await expect(chat.composer).toHaveValue(otherDraft);
   await expect(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(0);
   await chat.send.click();
   await expect(chat.transcript.getByText('The other draft was accepted', { exact: true })).toBeVisible();
 
+  await chat.historyToggle.click();
   await origin.click();
   await expect(chat.transcript.getByText(earlierReply, { exact: true })).toBeVisible();
   await expect.soft(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(1, { timeout: 1_000 });
@@ -289,6 +293,7 @@ async function openFileDraft(page: Page) {
   await page.route('**/api/v1/auth/mcbrowser/usage', route => route.fulfill({ json: { used_bytes: 0, quota_bytes: 0 } }));
   await page.goto('/?tab=mcbrowser');
   await expect(connected(page)).toBeVisible();
+  await page.getByRole('button', { name: 'Folder tools' }).click();
   await page.getByRole('button', { name: 'New empty file', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'File operation', exact: true });
   const input = dialog.getByLabel('New file name', { exact: true });
@@ -344,6 +349,7 @@ for (const marked of [true, false]) {
       await page.goto('/?tab=marketplace');
       await expect(page.locator('.af-user-badge')).toHaveText('admin');
       await expect(connected(page)).toBeVisible();
+      await page.getByRole('tab', { name: 'Installed plugins' }).click();
       await page.getByTestId(`open-plugin-ui-${plugin.id}`).click();
       const iframe = page.getByTestId('plugin-sandbox-iframe');
       await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts');
@@ -407,7 +413,7 @@ for (const marked of [true, false]) {
       await expect(page.locator('html')).not.toHaveAttribute('data-recovery-expiry', 'seen');
       await expect(page.getByText(pluginError, { exact: true })).toHaveCount(0);
       expect(await page.evaluate(() => localStorage.getItem('af_logout_sync'))).toBeNull();
-      await page.getByTestId('close-plugin-sandbox').click();
+      await page.getByRole('dialog', { name: /Plugin sandbox/i }).getByRole('button', { name: 'Close dialog' }).click();
       await expect(iframe).toHaveCount(0);
       await expect(page.locator('.af-user-badge')).toHaveText('admin');
       await expect(connected(page)).toBeVisible();

@@ -96,9 +96,9 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 ### Installing, Updating & Publishing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and category tabs to locate a package in the 77-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 77-app catalog (or run `sudo af package list`).
 
-   ![Step 1 — Filter the Marketplace catalog using the search bar and category tabs](assets/guides/marketplace/01-find-app.png)
+   ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 
 2. **Install the application**: Click **Install** on the selected application (or run `sudo af package install <pkg>`). The UI immediately dispatches `POST /api/v1/admin/packages/{id}/install` with automatic server-side port allocation (no port/configuration form modal is shown; if the default port is already taken, AetherFlow automatically assigns an available fallback port and records it in `app_ingress_configs` and the **Services** view; custom port overrides can be supplied via `sudo af package install <pkg> --port <port>`).
 
@@ -108,9 +108,9 @@ Piped and Invidious are experimental and have [additional installation requireme
 
    ![Step 3 — Track live installation progress bars and logs in the Deployment status drawer](assets/guides/marketplace/03-progress.png)
 
-4. **Update an installed application**: When an upstream update is detected, look for the amber **Update** version link on the application and click the **Update** button (or run `sudo af package update <pkg>`) to run an in-place staged update while preserving configuration, allocated port, and user data.
+4. **Update an installed application.** Open **Release notes** to read about the available version. Choose **Update Audiobookshelf** (or the corresponding action for your app) to start the staged update. The CLI equivalent is `sudo af package update <pkg>`. Both preserve configuration, the allocated port, and user data.
 
-   ![Step 4 — Locate an available upgrade via the Update version link and click Update](assets/guides/marketplace/04-update.png)
+   ![Step 4 — Read the release notes and start the Audiobookshelf update](assets/guides/marketplace/04-update.png)
 
 5. **Configure external HTTPS access (optional)**: After completing initial app setup over loopback or `http://<app>.aether.local`, open the application's **⋯** (More actions) menu in Marketplace and choose **External access** (or toggle **Enable external access** in **Network → Automatic subdomain ingress & TLS**) to publish `<app>.<baseDomain>` through the Apache2 Subdomain Gateway.
 

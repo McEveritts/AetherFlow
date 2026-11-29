@@ -149,38 +149,40 @@ pub(super) fn TelemetrySummary(
             <div class=move || if context.immersive_overview.get() {
                 "af-hairline-grid grid xl:grid-cols-2"
             } else {
-                "af-hairline-grid grid md:grid-cols-2 xl:grid-cols-4"
+                "af-metric-grid af-hairline-grid grid md:grid-cols-2 xl:grid-cols-4"
             }>
                 <section class="af-canvas-section p-5 min-w-0">
-                    <h2 class="font-semibold">{move || tt(context, "Overview.cpuUtilization")}</h2>
-                    <p class="text-3xl text-indigo-200 font-semibold tabular-nums mt-3">
-                        {move || percent(cpu.get())}
-                    </p>
-                    <p class="text-xs text-slate-400 mt-2">
-                        {move || {
-                            context
-                                .metrics
-                                .with(|v| {
-                                    let loads = list(v, &["/load_average"])
-                                        .iter()
-                                        .take(3)
-                                        .map(|value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into()))
-                                        .collect::<Vec<_>>();
-                                    let freq = number(v, &["/cpu_freq_mhz", "/cpu/frequency_mhz"])
-                                        .map(|freq| format!("{freq:.1} MHz"));
-                                    tt_with(
-                                        context,
-                                        if freq.is_some() { "Overview.loadSummary" } else { "Overview.loadOnly" },
-                                        &[
-                                            ("freq", freq.as_deref().unwrap_or("—")),
-                                            ("l1", loads.first().map(String::as_str).unwrap_or("—")),
-                                            ("l5", loads.get(1).map(String::as_str).unwrap_or("—")),
-                                            ("l15", loads.get(2).map(String::as_str).unwrap_or("—")),
-                                        ],
-                                    )
-                                })
-                        }}
-                    </p>
+                    <div>
+                        <h2 class="font-semibold">{move || tt(context, "Overview.cpuUtilization")}</h2>
+                        <p class="text-3xl text-indigo-200 font-semibold tabular-nums mt-3">
+                            {move || percent(cpu.get())}
+                        </p>
+                        <p class="text-xs text-slate-400 mt-2">
+                            {move || {
+                                context
+                                    .metrics
+                                    .with(|v| {
+                                        let loads = list(v, &["/load_average"])
+                                            .iter()
+                                            .take(3)
+                                            .map(|value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into()))
+                                            .collect::<Vec<_>>();
+                                        let freq = number(v, &["/cpu_freq_mhz", "/cpu/frequency_mhz"])
+                                            .map(|freq| format!("{freq:.1} MHz"));
+                                        tt_with(
+                                            context,
+                                            if freq.is_some() { "Overview.loadSummary" } else { "Overview.loadOnly" },
+                                            &[
+                                                ("freq", freq.as_deref().unwrap_or("—")),
+                                                ("l1", loads.first().map(String::as_str).unwrap_or("—")),
+                                                ("l5", loads.get(1).map(String::as_str).unwrap_or("—")),
+                                                ("l15", loads.get(2).map(String::as_str).unwrap_or("—")),
+                                            ],
+                                        )
+                                    })
+                            }}
+                        </p>
+                    </div>
                     <div class="my-4">
                         <TimeSparkline
                             points=cpu_points
@@ -198,69 +200,73 @@ pub(super) fn TelemetrySummary(
                             <p class="text-[11px] font-mono text-slate-400 mt-1">{msg}</p>
                         })}
                     </div>
-                    <details>
-                        <summary class="af-disclosure text-xs">
-                            {move || tt(context, "Per-core utilization")}
-                        </summary>
-                        <div class="af-subsection grid grid-cols-4 gap-2 mt-1">
+                    <div>
+                        <details>
+                            <summary class="af-disclosure text-xs">
+                                {move || tt(context, "Per-core utilization")}
+                            </summary>
+                            <div class="af-subsection grid grid-cols-4 gap-2 mt-1">
+                                {move || {
+                                    context
+                                        .metrics
+                                        .with(|v| {
+                                            list(v, &["/per_core_cpu", "/cpu/cores"])
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(index, core)| {
+                                                    let value = core
+                                                        .as_f64()
+                                                        .or_else(|| number(&core, &["/usage", "/usage_pct"]));
+                                                    view! {
+                                                        <div class="min-w-0">
+                                                            <p class="text-xs text-slate-400">
+                                                                {format!("#{index} {}", percent(value))}
+                                                            </p>
+                                                            <Gauge
+                                                                label=Signal::derive(move || tt_with(context, "Overview.coreGaugeLabel", &[("index", &index.to_string())]))
+                                                                value=Signal::derive(move || value)
+                                                            />
+                                                        </div>
+                                                    }
+                                                })
+                                                .collect_view()
+                                        })
+                                }}
+                            </div>
+                        </details>
+                    </div>
+                </section>
+                <section class="af-canvas-section p-5 min-w-0">
+                    <div>
+                        <h2 class="font-semibold">{move || tt(context, "Overview.memorySwap")}</h2>
+                        <p class="text-3xl text-cyan-200 font-semibold tabular-nums mt-3">
+                            {move || percent(memory.get())}
+                        </p>
+                        <p class="text-xs text-slate-400 mt-2">
                             {move || {
                                 context
                                     .metrics
-                                    .with(|v| {
-                                        list(v, &["/per_core_cpu", "/cpu/cores"])
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(index, core)| {
-                                                let value = core
-                                                    .as_f64()
-                                                    .or_else(|| number(&core, &["/usage", "/usage_pct"]));
-                                                view! {
-                                                    <div class="min-w-0">
-                                                        <p class="text-xs text-slate-400">
-                                                            {format!("#{index} {}", percent(value))}
-                                                        </p>
-                                                        <Gauge
-                                                            label=Signal::derive(move || tt_with(context, "Overview.coreGaugeLabel", &[("index", &index.to_string())]))
-                                                            value=Signal::derive(move || value)
-                                                        />
-                                                    </div>
-                                                }
-                                            })
-                                            .collect_view()
+                                    .with(|v| match (
+                                        gib(v, "memory", "used"),
+                                        gib(v, "memory", "total"),
+                                    ) {
+                                        (Some(used), Some(total)) => {
+                                            tt_with(
+                                                context,
+                                                "Overview.memoryCounter",
+                                                &[
+                                                    ("used", &format!("{used:.1}")),
+                                                    ("total", &format!("{total:.1}")),
+                                                    ("available", &format!("{:.1}", gib(v, "memory", "available").unwrap_or((total - used).max(0.0)))),
+                                                ],
+                                            )
+                                        }
+                                        _ => tt(context, "Overview.memoryWaiting"),
                                     })
                             }}
-                        </div>
-                    </details>
-                </section>
-                <section class="af-canvas-section p-5 min-w-0">
-                    <h2 class="font-semibold">{move || tt(context, "Overview.memorySwap")}</h2>
-                    <p class="text-3xl text-cyan-200 font-semibold tabular-nums mt-3">
-                        {move || percent(memory.get())}
-                    </p>
-                    <p class="text-xs text-slate-400 mt-2">
-                        {move || {
-                            context
-                                .metrics
-                                .with(|v| match (
-                                    gib(v, "memory", "used"),
-                                    gib(v, "memory", "total"),
-                                ) {
-                                    (Some(used), Some(total)) => {
-                                        tt_with(
-                                            context,
-                                            "Overview.memoryCounter",
-                                            &[
-                                                ("used", &format!("{used:.1}")),
-                                                ("total", &format!("{total:.1}")),
-                                                ("available", &format!("{:.1}", gib(v, "memory", "available").unwrap_or((total - used).max(0.0)))),
-                                            ],
-                                        )
-                                    }
-                                    _ => tt(context, "Overview.memoryWaiting"),
-                                })
-                        }}
-                    </p>
-                    <Gauge label="Physical memory pressure" value=memory />
+                        </p>
+                        <Gauge label="Physical memory pressure" value=memory />
+                    </div>
                     <div class="my-4">
                         <TimeSparkline
                             points=memory_points
@@ -278,58 +284,62 @@ pub(super) fn TelemetrySummary(
                             <p class="text-[11px] font-mono text-slate-400 mt-1">{msg}</p>
                         })}
                     </div>
-                    <p class="text-xs text-slate-400">
-                        {move || {
-                            context
-                                .metrics
-                                .with(|v| match (gib(v, "swap", "used"), gib(v, "swap", "total")) {
-                                    (Some(used), Some(total)) if total > 0.0 => {
-                                        tt_with(
-                                            context,
-                                            "Overview.swapCounter",
-                                            &[
-                                                ("used", &format!("{used:.2}")),
-                                                ("total", &format!("{total:.1}")),
-                                                ("pct", &format!("{:.1}%", used / total * 100.0)),
-                                            ],
-                                        )
-                                    }
-                                    (_, Some(0.0)) => tt(context, "Overview.noSwap"),
-                                    _ => tt(context, "Overview.swapUnavailable"),
-                                })
-                        }}
-                    </p>
+                    <div>
+                        <p class="text-xs text-slate-400">
+                            {move || {
+                                context
+                                    .metrics
+                                    .with(|v| match (gib(v, "swap", "used"), gib(v, "swap", "total")) {
+                                        (Some(used), Some(total)) if total > 0.0 => {
+                                            tt_with(
+                                                context,
+                                                "Overview.swapCounter",
+                                                &[
+                                                    ("used", &format!("{used:.2}")),
+                                                    ("total", &format!("{total:.1}")),
+                                                    ("pct", &format!("{:.1}%", used / total * 100.0)),
+                                                ],
+                                            )
+                                        }
+                                        (_, Some(0.0)) => tt(context, "Overview.noSwap"),
+                                        _ => tt(context, "Overview.swapUnavailable"),
+                                    })
+                            }}
+                        </p>
+                    </div>
                 </section>
                 <section class="af-canvas-section p-5 min-w-0">
-                    <h2 class="font-semibold">
-                        {move || tt(context, "Overview.networkBandwidth")}
-                    </h2>
-                    <div class="grid grid-cols-2 gap-3 mt-3">
-                        <div>
-                            <p class="text-xs text-cyan-300 flex items-center gap-1.5">
-                                <span class="inline-block w-2 h-2 rounded-full bg-cyan-400"></span>
-                                {move || tt(context, "Receive")}
-                            </p>
-                            <p class="text-xl text-cyan-200 tabular-nums mt-2">
-                                {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
-                                    let (rx, _) = context.metrics.with(|m| samples.with(|s| live_network_rates(m, s)));
-                                    rate(&locale, rx)
-                                }}
-                            </p>
-                        </div>
-                        <div>
-                            <p class="text-xs text-indigo-300 flex items-center gap-1.5">
-                                <span class="inline-block w-2 h-2 rounded-full bg-indigo-400"></span>
-                                {move || tt(context, "Transmit")}
-                            </p>
-                            <p class="text-xl text-indigo-200 tabular-nums mt-2">
-                                {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
-                                    let (_, tx) = context.metrics.with(|m| samples.with(|s| live_network_rates(m, s)));
-                                    rate(&locale, tx)
-                                }}
-                            </p>
+                    <div>
+                        <h2 class="font-semibold">
+                            {move || tt(context, "Overview.networkBandwidth")}
+                        </h2>
+                        <div class="grid grid-cols-2 gap-3 mt-3">
+                            <div>
+                                <p class="text-xs text-cyan-300 flex items-center gap-1.5">
+                                    <span class="inline-block w-2 h-2 rounded-full bg-cyan-400"></span>
+                                    {move || tt(context, "Receive")}
+                                </p>
+                                <p class="text-xl text-cyan-200 tabular-nums mt-2">
+                                    {move || {
+                                        let locale = crate::tabs::l10n::locale(context);
+                                        let (rx, _) = context.metrics.with(|m| samples.with(|s| live_network_rates(m, s)));
+                                        rate(&locale, rx)
+                                    }}
+                                </p>
+                            </div>
+                            <div>
+                                <p class="text-xs text-indigo-300 flex items-center gap-1.5">
+                                    <span class="inline-block w-2 h-2 rounded-full bg-indigo-400"></span>
+                                    {move || tt(context, "Transmit")}
+                                </p>
+                                <p class="text-xl text-indigo-200 tabular-nums mt-2">
+                                    {move || {
+                                        let locale = crate::tabs::l10n::locale(context);
+                                        let (_, tx) = context.metrics.with(|m| samples.with(|s| live_network_rates(m, s)));
+                                        rate(&locale, tx)
+                                    }}
+                                </p>
+                            </div>
                         </div>
                     </div>
                     <div class="my-4">
@@ -353,105 +363,109 @@ pub(super) fn TelemetrySummary(
                             <p class="text-[11px] font-mono text-slate-400 mt-1">{msg}</p>
                         })}
                     </div>
-                    <p class="text-xs text-slate-400">
-                        {move || {
-                            samples
-                                .with(|s| {
-                                    s.last()
-                                        .map(|s| {
-                                            tt_with(
-                                                context,
-                                                "Overview.sinceBootIo",
-                                                &[("rx", &bytes(&crate::tabs::l10n::locale(context), s.rx_total)), ("tx", &bytes(&crate::tabs::l10n::locale(context), s.tx_total))],
-                                            )
+                    <div>
+                        <p class="text-xs text-slate-400">
+                            {move || {
+                                samples
+                                    .with(|s| {
+                                        s.last()
+                                            .map(|s| {
+                                                tt_with(
+                                                    context,
+                                                    "Overview.sinceBootIo",
+                                                    &[("rx", &bytes(&crate::tabs::l10n::locale(context), s.rx_total)), ("tx", &bytes(&crate::tabs::l10n::locale(context), s.tx_total))],
+                                                )
+                                            })
+                                            .unwrap_or_else(|| tt(context, "Overview.cumulativeUnavailable"))
+                                    })
+                            }}
+                        </p>
+                        <details class="mt-3">
+                            <summary class="af-disclosure text-xs">
+                                {move || tt(context, "Interface breakdown")}
+                            </summary>
+                            <div class="af-subsection mt-1">
+                                <Show when=move || context.metrics.with(|v| list(v, &["/network/interfaces", "/network_interfaces", "/interfaces"]).is_empty())>
+                                    <p class="text-xs text-slate-400">{move || tt(context, "No interface telemetry reported")}</p>
+                                </Show>
+                                {move || {
+                                    context
+                                        .metrics
+                                        .with(|v| {
+                                            list(
+                                                    v,
+                                                    &[
+                                                        "/network/interfaces",
+                                                        "/network_interfaces",
+                                                        "/interfaces",
+                                                    ],
+                                                )
+                                                .into_iter()
+                                                .map(|nic| {
+                                                    view! {
+                                                        <p class="text-xs text-slate-400 py-1 break-words">
+                                                            {move || tt_with(context, "{name} · RX {rx} · TX {tx}", &[("name", &(text(&crate::tabs::l10n::locale(context), &nic, &["/name", "/interface"])).to_string()), ("rx", &(rate(&crate::tabs::l10n::locale(context),
+                                                                    number(&nic, &["/rx_bps"])
+                                                                        .or_else(|| parse_rate(&nic["down"])),
+                                                                )).to_string()), ("tx", &(rate(&crate::tabs::l10n::locale(context),
+                                                                    number(&nic, &["/tx_bps"])
+                                                                        .or_else(|| parse_rate(&nic["up"])),
+                                                                )).to_string())])}
+                                                        </p>
+                                                    }
+                                                })
+                                                .collect_view()
                                         })
-                                        .unwrap_or_else(|| tt(context, "Overview.cumulativeUnavailable"))
-                                })
-                        }}
-                    </p>
-                    <details class="mt-3">
-                        <summary class="af-disclosure text-xs">
-                            {move || tt(context, "Interface breakdown")}
-                        </summary>
-                        <div class="af-subsection mt-1">
-                        <Show when=move || context.metrics.with(|v| list(v, &["/network/interfaces", "/network_interfaces", "/interfaces"]).is_empty())>
-                            <p class="text-xs text-slate-400">{move || tt(context, "No interface telemetry reported")}</p>
-                        </Show>
-                        {move || {
-                            context
-                                .metrics
-                                .with(|v| {
-                                    list(
-                                            v,
-                                            &[
-                                                "/network/interfaces",
-                                                "/network_interfaces",
-                                                "/interfaces",
-                                            ],
-                                        )
-                                        .into_iter()
-                                        .map(|nic| {
-                                            view! {
-                                                <p class="text-xs text-slate-400 py-1 break-words">
-                                                    {move || tt_with(context, "{name} · RX {rx} · TX {tx}", &[("name", &(text(&crate::tabs::l10n::locale(context), &nic, &["/name", "/interface"])).to_string()), ("rx", &(rate(&crate::tabs::l10n::locale(context),
-                                                            number(&nic, &["/rx_bps"])
-                                                                .or_else(|| parse_rate(&nic["down"])),
-                                                        )).to_string()), ("tx", &(rate(&crate::tabs::l10n::locale(context),
-                                                            number(&nic, &["/tx_bps"])
-                                                                .or_else(|| parse_rate(&nic["up"])),
-                                                        )).to_string())])}
-                                                </p>
-                                            }
-                                        })
-                                        .collect_view()
-                                })
-                        }}
-                        </div>
-                    </details>
+                                }}
+                            </div>
+                        </details>
+                    </div>
                 </section>
                 <section class="af-canvas-section p-5 min-w-0" data-testid="disk-io-card">
-                    <div class="flex flex-wrap items-baseline justify-between gap-2">
-                        <h2 class="font-semibold">{move || tt(context, "Disk I/O")}</h2>
-                        <span class="text-xs text-slate-400 tabular-nums">
-                            {move || {
-                                let locale = crate::tabs::l10n::locale(context);
-                                let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
-                                let total = match (r, w) {
-                                    (Some(r), Some(w)) => Some(r + w),
-                                    (Some(r), None) => Some(r),
-                                    (None, Some(w)) => Some(w),
-                                    (None, None) => None,
-                                };
-                                tt_with(context, "Total {rate}", &[("rate", &rate(&locale, total))])
-                            }}
-                        </span>
-                    </div>
-                    <div class="grid grid-cols-2 gap-3 mt-3">
-                        <div>
-                            <p class="text-xs text-violet-300 flex items-center gap-1.5">
-                                <span class="inline-block w-2 h-2 rounded-full bg-violet-400"></span>
-                                {move || tt(context, "Disk Read")}
-                            </p>
-                            <p class="text-xl text-violet-200 tabular-nums mt-2">
+                    <div>
+                        <div class="flex flex-wrap items-baseline justify-between gap-2">
+                            <h2 class="font-semibold">{move || tt(context, "Disk I/O")}</h2>
+                            <span class="text-xs text-slate-400 tabular-nums">
                                 {move || {
                                     let locale = crate::tabs::l10n::locale(context);
-                                    let (r, _) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
-                                    rate(&locale, r)
+                                    let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
+                                    let total = match (r, w) {
+                                        (Some(r), Some(w)) => Some(r + w),
+                                        (Some(r), None) => Some(r),
+                                        (None, Some(w)) => Some(w),
+                                        (None, None) => None,
+                                    };
+                                    tt_with(context, "Total {rate}", &[("rate", &rate(&locale, total))])
                                 }}
-                            </p>
+                            </span>
                         </div>
-                        <div>
-                            <p class="text-xs text-sky-300 flex items-center gap-1.5">
-                                <span class="inline-block w-2 h-2 rounded-full bg-sky-400"></span>
-                                {move || tt(context, "Disk Write")}
-                            </p>
-                            <p class="text-xl text-sky-200 tabular-nums mt-2">
-                                {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
-                                    let (_, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
-                                    rate(&locale, w)
-                                }}
-                            </p>
+                        <div class="grid grid-cols-2 gap-3 mt-3">
+                            <div>
+                                <p class="text-xs text-violet-300 flex items-center gap-1.5">
+                                    <span class="inline-block w-2 h-2 rounded-full bg-violet-400"></span>
+                                    {move || tt(context, "Disk Read")}
+                                </p>
+                                <p class="text-xl text-violet-200 tabular-nums mt-2">
+                                    {move || {
+                                        let locale = crate::tabs::l10n::locale(context);
+                                        let (r, _) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
+                                        rate(&locale, r)
+                                    }}
+                                </p>
+                            </div>
+                            <div>
+                                <p class="text-xs text-sky-300 flex items-center gap-1.5">
+                                    <span class="inline-block w-2 h-2 rounded-full bg-sky-400"></span>
+                                    {move || tt(context, "Disk Write")}
+                                </p>
+                                <p class="text-xl text-sky-200 tabular-nums mt-2">
+                                    {move || {
+                                        let locale = crate::tabs::l10n::locale(context);
+                                        let (_, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
+                                        rate(&locale, w)
+                                    }}
+                                </p>
+                            </div>
                         </div>
                     </div>
                     <div class="my-4">
@@ -475,37 +489,39 @@ pub(super) fn TelemetrySummary(
                             <p class="text-[11px] font-mono text-slate-400 mt-1">{msg}</p>
                         })}
                     </div>
-                    <div
-                        role="group"
-                        aria-label=move || tt(context, "Current disk throughput share")
-                        class="grid grid-cols-2 gap-3 pt-2 text-xs tabular-nums"
-                    >
-                        <div>
-                            <p class="text-slate-400">{move || tt(context, "Read share")}</p>
-                            <p class="font-semibold text-violet-300 mt-1">
-                                {move || {
-                                    let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
-                                    match disk_io_share(r, w).0 {
-                                        Some(pct) => format!("{pct:.0}%"),
-                                        None if r.is_some() || w.is_some() => tt(context, "Idle"),
-                                        None => tt(context, "Unavailable"),
-                                    }
-                                }}
-                            </p>
-                        </div>
-                        <div>
-                            <p class="text-slate-400">{move || tt(context, "Write share")}</p>
-                            <p class="font-semibold text-sky-300 mt-1">
-                                {move || {
-                                    let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
-                                    match disk_io_share(r, w).1 {
-                                        Some(pct) => format!("{pct:.0}%"),
-                                        None if r.is_some() || w.is_some() => tt(context, "Idle"),
-                                        None => tt(context, "Unavailable"),
-                                    }
-                                }}
-                            </p>
-                        </div>
+                    <div>
+                        <div
+                            role="group"
+                            aria-label=move || tt(context, "Current disk throughput share")
+                            class="grid grid-cols-2 gap-3 pt-2 text-xs tabular-nums"
+                        >
+                            <div>
+                                <p class="text-slate-400">{move || tt(context, "Read share")}</p>
+                                <p class="font-semibold text-violet-300 mt-1">
+                                    {move || {
+                                        let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
+                                        match disk_io_share(r, w).0 {
+                                            Some(pct) => format!("{pct:.0}%"),
+                                            None if r.is_some() || w.is_some() => tt(context, "Idle"),
+                                            None => tt(context, "Unavailable"),
+                                        }
+                                    }}
+                                </p>
+                            </div>
+                            <div>
+                                <p class="text-slate-400">{move || tt(context, "Write share")}</p>
+                                <p class="font-semibold text-sky-300 mt-1">
+                                    {move || {
+                                        let (r, w) = context.metrics.with(|m| samples.with(|s| live_disk_rates(m, s)));
+                                        match disk_io_share(r, w).1 {
+                                            Some(pct) => format!("{pct:.0}%"),
+                                            None if r.is_some() || w.is_some() => tt(context, "Idle"),
+                                            None => tt(context, "Unavailable"),
+                                        }
+                                    }}
+                                </p>
+                            </div>
+                    </div>
                     </div>
                 </section>
             </div>
@@ -725,8 +741,30 @@ pub(super) struct StoragePoolSummary {
     pub(super) visible: Vec<StoragePartitionSummary>,
     pub(super) total_gb: Option<f64>,
     pub(super) used_gb: Option<f64>,
-    pub(super) free_gb: Option<f64>,
     pub(super) usage_pct: Option<f64>,
+}
+
+// The hardware collector's *_gb fields are bytes divided by 1024³.
+const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+
+fn storage_capacity_text(locale: &str, used_gib: Option<f64>, total_gib: Option<f64>) -> String {
+    let used = used_gib.map(|n| n * BYTES_PER_GIB);
+    let total = total_gib.map(|n| n * BYTES_PER_GIB);
+    let Some((used, total)) = used.zip(total).filter(|(used, total)| {
+        used.is_finite() && *used >= 0.0 && total.is_finite() && *total >= 0.0
+    }) else {
+        return af_web_core::i18n::translate(locale, "Capacity counters unavailable");
+    };
+    let amount = |bytes| af_web_core::format::format_decimal_bytes(bytes, locale);
+    af_web_core::i18n::translate_with(
+        locale,
+        "{used} / {total} · {free} free",
+        &[
+            ("used", &amount(used)),
+            ("total", &amount(total)),
+            ("free", &amount((total - used).max(0.0))),
+        ],
+    )
 }
 
 pub(super) fn summarize_storage_pool(
@@ -737,10 +775,10 @@ pub(super) fn summarize_storage_pool(
         .iter()
         .map(|disk| {
             let mount = raw_text(disk, &["/mount_point", "/mount", "/path"]).unwrap_or_default();
-            let total_gb = number(disk, &["/total_gb"])
-                .or_else(|| number(disk, &["/total", "/total_bytes"]).map(|n| n / 1_073_741_824.0));
-            let used_gb = number(disk, &["/used_gb"])
-                .or_else(|| number(disk, &["/used", "/used_bytes"]).map(|n| n / 1_073_741_824.0));
+            let total_gb = number(disk, &["/total_gb", "/totalGb"])
+                .or_else(|| number(disk, &["/total", "/total_bytes"]).map(|n| n / BYTES_PER_GIB));
+            let used_gb = number(disk, &["/used_gb", "/usedGb"])
+                .or_else(|| number(disk, &["/used", "/used_bytes"]).map(|n| n / BYTES_PER_GIB));
             let usage_pct =
                 number(disk, &["/used_pct", "/usage_pct"]).or_else(|| ratio(used_gb, total_gb));
             StoragePartitionSummary {
@@ -784,24 +822,14 @@ pub(super) fn summarize_storage_pool(
             }
         }
     }
-    let (total_gb, used_gb, free_gb, usage_pct) = if has_capacity {
-        let free = (total_acc - used_acc).max(0.0);
-        (
-            Some(total_acc),
-            Some(used_acc),
-            Some(free),
-            ratio(Some(used_acc), Some(total_acc)),
-        )
-    } else {
-        (None, None, None, None)
-    };
+    let total_gb = has_capacity.then_some(total_acc);
+    let used_gb = has_capacity.then_some(used_acc);
     StoragePoolSummary {
         mounts,
         visible,
         total_gb,
         used_gb,
-        free_gb,
-        usage_pct,
+        usage_pct: ratio(used_gb, total_gb),
     }
 }
 
@@ -888,18 +916,9 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                             />
                             <p class="text-xs text-slate-400 mt-2 tabular-nums">
                                 {move || {
-                                    pool.with(|summary| match (summary.used_gb, summary.total_gb, summary.free_gb) {
-                                        (Some(used), Some(total), Some(free)) => tt_with(
-                                            context,
-                                            "{used} / {total} GB · {free} GB free",
-                                            &[
-                                                ("used", &format!("{used:.1}")),
-                                                ("total", &format!("{total:.1}")),
-                                                ("free", &format!("{free:.1}")),
-                                            ],
-                                        ),
-                                        _ => tt(context, "Capacity counters unavailable"),
-                                    })
+                                    pool.with(|summary| storage_capacity_text(
+                                        &crate::tabs::l10n::locale(context), summary.used_gb, summary.total_gb,
+                                    ))
                                 }}
                             </p>
                         </div>
@@ -946,18 +965,7 @@ pub(super) fn StorageGpuTelemetry() -> impl IntoView {
                                                 value=Signal::derive(move || usage)
                                             />
                                             <p class="text-xs text-slate-400 mt-2">
-                                                {move || match (used, total) {
-                                                    (Some(used), Some(total)) => tt_with(
-                                                        context,
-                                                        "{used} / {total} GB · {free} GB free",
-                                                        &[
-                                                            ("used", &format!("{used:.1}")),
-                                                            ("total", &format!("{total:.1}")),
-                                                            ("free", &format!("{:.1}", (total - used).max(0.0))),
-                                                        ],
-                                                    ),
-                                                    _ => tt(context, "Capacity counters unavailable"),
-                                                }}
+                                                {move || storage_capacity_text(&crate::tabs::l10n::locale(context), used, total)}
                                             </p>
                                         </article>
                                     }
@@ -1831,7 +1839,10 @@ mod tests {
         assert_eq!(all.visible.len(), 2);
         assert!((all.total_gb.unwrap() - 1400.0).abs() < 1e-6);
         assert!((all.used_gb.unwrap() - 320.0).abs() < 1e-6);
-        assert!((all.free_gb.unwrap() - 1080.0).abs() < 1e-6);
+        assert_eq!(
+            storage_capacity_text("en", all.used_gb, all.total_gb),
+            "343.6 GB / 1.5 TB · 1.2 TB free"
+        );
         assert!((all.usage_pct.unwrap() - (320.0 / 1400.0 * 100.0)).abs() < 1e-4);
 
         let filtered = summarize_storage_pool(&partitions, "/mnt/media");
@@ -1844,6 +1855,22 @@ mod tests {
         let stale = summarize_storage_pool(&partitions, "/mnt/removed");
         assert_eq!(stale.visible.len(), 2);
         assert!((stale.total_gb.unwrap() - 1400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn storage_partition_labels_convert_host_gib_and_keep_missing_counters_distinct() {
+        assert_eq!(
+            storage_capacity_text("en", Some(24_714.2), Some(106_137.9)),
+            "26.5 TB / 114.0 TB · 87.4 TB free"
+        );
+        assert_eq!(
+            storage_capacity_text("fr", Some(695.7), Some(1869.9)),
+            "747,0 Go / 2,0 To · 1,3 To libres"
+        );
+        assert_eq!(
+            storage_capacity_text("en", None, Some(100.0)),
+            "Capacity counters unavailable"
+        );
     }
 
     #[test]

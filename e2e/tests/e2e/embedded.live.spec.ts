@@ -235,7 +235,7 @@ async function signInLive(page: Page, username = ADMIN_USER): Promise<void> {
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
   if (await onboarding.isVisible()) {
-    await page.getByRole('button', { name: /Continue/i }).click();
+    await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);
   }
@@ -306,7 +306,7 @@ for (const serviceWorkers of ['allow', 'block'] as const) {
       });
 
       await page.goto('/login');
-      await expect(page.getByRole('heading', { name: 'Access Nexus', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
       await expect.poll(() => page.evaluate(() => performance.getEntriesByName('af-e2e-app-started').length)).toBe(1);
       const appWasm = await page.locator('meta[name="af-app-wasm-url"]').getAttribute('content');
       expect(appWasm).toBeTruthy();
@@ -399,7 +399,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     }
 
     await page.goto('/login');
-    await expect(page.getByRole('heading', { name: 'Access Nexus', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.locator('script:not([src])')).toHaveCount(0);
     const bootstrap = await page.locator('script[src]').first().getAttribute('src');
     const appJs = await page.locator('link[rel="modulepreload"][href$=".js"]').first().getAttribute('href');
@@ -579,7 +579,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
 
     const onboardingHeading = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
     if (await onboardingHeading.isVisible()) {
-      await page.getByRole('button', { name: /Continue/i }).click();
+      await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
       await page.getByRole('button', { name: /Enter dashboard/i }).click();
       await expect(onboardingHeading).toHaveCount(0);
     }
@@ -943,6 +943,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     await sidebar.hover();
     await sidebar.getByRole('button', { name: /Marketplace/i }).click();
     await expect(page.getByRole('heading', { name: /AetherMarketplace/i })).toBeVisible();
+    await page.getByRole('tab', { name: 'Installed plugins' }).click();
     await expect(page.getByTestId('installed-plugins-section')).toBeVisible();
     const managedPluginCard = page.getByTestId('plugin-card-telemetry-inspector');
     await expect(managedPluginCard).toBeVisible();
@@ -964,14 +965,15 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     await expect(sandboxFrame.getByTestId('telemetry-inspector-bridge-output')).toContainText(`"plugin_id": "${externalPlugin.id}"`);
     await sandboxFrame.getByTestId('telemetry-inspector-probe-btn').click();
     await expect(sandboxFrame.getByTestId('telemetry-inspector-bridge-output')).toContainText('"status": "ok"');
-    await page.getByTestId('close-plugin-sandbox').click();
+    await page.getByRole('dialog', { name: /Plugin sandbox/i }).getByRole('button', { name: 'Close dialog' }).click();
     await expect(iframe).toHaveCount(0);
     await clickAction(page.getByTestId(`toggle-plugin-${externalPlugin.id}`));
     await expect(externalPluginCard.getByText('Stopped', { exact: true })).toBeVisible();
 
     await sidebar.hover();
     await sidebar.getByRole('button', { name: /Settings/i }).click();
-    await expect(page.getByRole('heading', { name: 'Navigation & localization' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Device preferences', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Server settings', exact: true })).toBeVisible();
 
     seedFreshTelemetryHistory();
     await sidebar.hover();
@@ -1046,6 +1048,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       await expect(editorDialog).toBeVisible();
       const editor = editorDialog.locator('.af-editor-body');
       await expect(editor).toHaveClass(/\baf-editor-fs-14\b/);
+      await editorDialog.getByRole('button', { name: 'Editor tools', exact: true }).click();
       await editorDialog.getByRole('button', { name: 'Increase font size', exact: true }).click();
       await expect(editor).toHaveClass(/\baf-editor-fs-15\b/);
       await expect(editor).toHaveCSS('font-size', '15px');
@@ -1097,9 +1100,9 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         has: page.getByRole('heading', { name: `${ADMIN_USER} · #${userId}`, exact: true }),
       });
       await expect(row).toContainText(/100(?:[.,]0)?\s*GiB/);
-      await expect(row.getByLabel('Allocated disk space', { exact: true })).toHaveValue('107374182400B');
+      await expect(row.getByLabel('Allocated disk space', { exact: true })).toHaveValue('100 GiB');
       await page.reload();
-      await expect(row.getByLabel('Allocated disk space', { exact: true })).toHaveValue('107374182400B');
+      await expect(row.getByLabel('Allocated disk space', { exact: true })).toHaveValue('100 GiB');
     });
 
     await test.step('settings save preserves an intervening edit back to the original baseline', async () => {
@@ -1265,10 +1268,10 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       const content = '中文文档 · fichier français\n';
       const pageErrors: string[] = [];
       const recordError = (error: Error) => pageErrors.push(error.message);
-      page.on('pageerror', recordError);
       mkdirSync(persistedDirectory, { recursive: true });
       try {
         await page.goto('/?tab=fileshare');
+        page.on('pageerror', recordError);
         await page.getByLabel('Current directory', { exact: true }).fill(directory);
         const listing = page.waitForResponse((response) => {
           const url = new URL(response.url());
@@ -1292,6 +1295,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         expect(uploadHeaders['x-target-path']).toBeUndefined();
         expect(uploadHeaders['x-file-name']).toBeUndefined();
         expect(readFileSync(join(persistedDirectory, filename), 'utf8')).toBe(content);
+        page.off('pageerror', recordError);
 
         const headers = await mutationHeaders(page);
         const backups = await page.request.get('/api/v1/admin/backup/list');
@@ -1306,10 +1310,11 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         expect(archive).toBeTruthy();
         // Reload after direct fixture mutations so the browser obtains its own CSRF token.
         await page.goto('/?tab=settings', { waitUntil: 'domcontentloaded' });
+        page.on('pageerror', recordError);
         const backupsTab = page.getByRole('tab', { name: 'Backups & restore', exact: true });
         await backupsTab.press('Enter');
         await expect(backupsTab).toHaveAttribute('aria-selected', 'true');
-        await page.getByRole('gridcell', { name: archive!, exact: true }).click();
+        await page.getByRole('button', { name: `Details · ${archive}`, exact: true }).click();
         const dialog = page.getByRole('dialog', { name: 'Download verified backup', exact: true });
         const password = '密码-échec-été';
         await dialog.getByLabel('Current password', { exact: true }).fill(password);
@@ -1348,7 +1353,9 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         await page.goto('/?tab=inbox');
         expect(new URL((await loaded).url()).searchParams.get('status')).toBe('pending');
         await expect(page.getByRole('heading', { name: `${marker} pending`, exact: true })).toBeVisible();
-        await expect(page.getByText(`${pendingBody.total} matching records`, { exact: true })).toBeVisible();
+        const summary = page.getByRole('region', { name: 'Approval queue summary' });
+        const matchingCount = summary.getByText('Matching records', { exact: true }).locator('+ div');
+        await expect(matchingCount).toHaveText(String(pendingBody.total));
         const historyPage = page.waitForResponse((response) => {
           const url = new URL(response.url());
           return url.pathname === '/api/v1/admin/actions/pending'
@@ -1416,7 +1423,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       }
     });
 
-    await test.step('an ordinary user is clamped out of quotas and FlowAI calls chat exclusively', async () => {
+    await test.step('an ordinary user is clamped out of quotas and sees only permitted FlowAI providers', async () => {
       const username = MEMBER_USER;
       const userId = provisionOrdinaryUser(username);
       const memberContext = await browser.newContext({ baseURL: new URL(page.url()).origin, serviceWorkers: 'block' });
@@ -1468,22 +1475,23 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         await member.goto('/?tab=ai', { waitUntil: 'domcontentloaded' });
         const prompt = 'Reply with a brief greeting for the ordinary-user live route test.';
         await member.getByRole('textbox', { name: 'Message FlowAI', exact: true }).fill(prompt);
-        const chat = member.waitForResponse((response) =>
-          new URL(response.url()).pathname === '/api/v1/auth/ai/chat' && response.request().method() === 'POST',
-          { timeout: 30_000 }
-        );
-        await member.getByRole('button', { name: 'Send', exact: true }).click();
-        const reply = await chat;
-        // Default disposable server routes FlowAI to a cloud model; non-admin users must
-        // still call /api/v1/auth/ai/chat (never /support) and be gated with 403 AI_PROVIDER_ADMIN_ONLY
-        // unless AF_AI_ALLOW_USER_CLOUD_PROVIDERS is explicitly enabled.
-        expect(reply.status()).toBe(403);
-        const replyBody = await reply.json();
-        expect(replyBody.code).toBe('AI_PROVIDER_ADMIN_ONLY');
-        expect(reply.request().postDataJSON().message).toBe(prompt);
-        expect(reply.request().postDataJSON()).not.toHaveProperty('metrics_snapshot');
-        expect(aiRequests).toContain('/api/v1/auth/ai/chat');
-        expect(aiRequests.filter((path) => path === '/api/v1/auth/ai/support')).toHaveLength(0);
+        const send = member.getByRole('button', { name: 'Send', exact: true });
+        const provider = member.getByRole('combobox', { name: 'Provider', exact: true });
+        await expect(provider).toBeVisible();
+        await expect(provider.locator('option[value="gemini"]')).toHaveCount(0);
+        await expect(send).toBeDisabled();
+        await provider.selectOption('ollama');
+        await expect(send).toBeEnabled();
+        await expect(member.getByLabel('Attach live telemetry and service health')).toHaveCount(0);
+        expect(aiRequests).toEqual([]);
+
+        // The API must independently enforce cloud policy for existing clients.
+        const deniedCloud = await member.request.post('/api/v1/auth/ai/chat', {
+          headers: await mutationHeaders(member),
+          data: { message: prompt, history: [], provider: 'gemini', model: 'gemini-4-argon' },
+        });
+        expect(deniedCloud.status()).toBe(403);
+        expect((await deniedCloud.json()).code).toBe('AI_PROVIDER_ADMIN_ONLY');
       } catch (error) {
         primaryError = error;
         throw error;
@@ -1514,7 +1522,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         });
         await consent.goto('/oauth/consent?client_id=unregistered-e2e-client&redirect_uri=https%3A%2F%2Fattacker.example%2Fphish&response_type=code&scope=openid&state=probe1');
         await consent.getByRole('button', { name: 'Deny access', exact: true }).click();
-        await expect(consent.getByRole('alert')).toContainText('Authorization denied.');
+        await expect(consent.getByRole('heading', { name: 'Access denied', exact: true })).toBeVisible();
         expect(new URL(consent.url()).host).toBe(new URL(origin).host);
         expect(new URL(consent.url()).hostname).toBe('127.0.0.1');
         expect(externalNavigations).toHaveLength(0);
@@ -1531,6 +1539,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       const live = await (await dashboard).json();
       expect(live.servers.length).toBeGreaterThan(0);
       await expect(page.getByRole('heading', { name: 'Streaming intelligence', exact: true })).toBeVisible();
+      await page.locator('summary').filter({ hasText: 'Provider connections' }).click();
       for (const server of live.servers as { name: string; status: string }[]) {
         await expect(page.getByRole('heading', { name: server.name, exact: true }).first()).toBeVisible();
         if (server.status === 'coming_soon') {
@@ -1827,6 +1836,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       await expect(page.getByRole('heading', { name: 'Streaming intelligence', exact: true })).toBeVisible();
       await page.locator('header select.af-locale-select').selectOption('fr');
       const main = page.locator('main');
+      await main.locator('summary').filter({ hasText: 'Connexions aux fournisseurs' }).click();
       await expect(main.getByRole('heading', { name: 'Jellyfin', exact: true })).toBeVisible();
       await expect(main.getByRole('heading', { name: 'Gelée', exact: true })).toHaveCount(0);
       await expect(main.getByText('Non configuré', { exact: true }).first()).toBeVisible();

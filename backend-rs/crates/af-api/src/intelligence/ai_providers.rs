@@ -12,6 +12,18 @@ pub(super) fn allow_user_cloud_ai_providers() -> bool {
         .is_some_and(|v| v == "1" || v == "true")
 }
 
+pub(crate) fn member_may_use_provider(
+    provider_type: &str,
+    anthropic_has_key: bool,
+    anthropic_endpoint: &str,
+) -> bool {
+    provider_type == "localai"
+        || (provider_type == "anthropic"
+            && !anthropic_has_key
+            && is_loopback_ai_endpoint(anthropic_endpoint))
+        || allow_user_cloud_ai_providers()
+}
+
 pub(crate) fn is_self_target_ai_endpoint(raw: &str) -> bool {
     let api_port = env::var("PORT")
         .ok()
@@ -564,7 +576,7 @@ pub(super) fn ai_endpoint_origin_tuple(raw: &str) -> Option<(String, String, u16
     Some((parsed.scheme().to_ascii_lowercase(), host, port))
 }
 
-pub(super) fn is_loopback_ai_endpoint(raw: &str) -> bool {
+pub(crate) fn is_loopback_ai_endpoint(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
     };

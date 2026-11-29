@@ -31,7 +31,7 @@ test('a thousand tenants stay reachable with bounded editors and keyed drafts th
   await page.goto('/?tab=quotas');
   const rows = page.locator('[data-quota-row="true"]');
   // CSS locators count hidden inputs too, so an invisible full-list DOM fails.
-  const editors = page.locator('input[placeholder="100GB, 2TB or exact bytes"]');
+  const editors = rows.locator('input[type="text"]');
   const pager = page.getByRole('navigation', { name: 'Storage quotas', exact: true });
   const status = pager.getByRole('status');
   const previous = pager.getByRole('button', { name: 'Previous', exact: true });
@@ -58,7 +58,7 @@ test('a thousand tenants stay reachable with bounded editors and keyed drafts th
   await expect(allocated).toContainText('976.6 KiB');
   await expect(previous).toBeDisabled();
   await expect(next).toBeEnabled();
-  await expect(allocation).toHaveValue('1000B');
+  await expect(allocation).toHaveValue('1 kB');
   await recordVisibleIds();
   await allocation.fill('2GB');
 
@@ -120,7 +120,7 @@ test('a thousand tenants stay reachable with bounded editors and keyed drafts th
   await expect(allocation).toHaveValue('2GB');
   expect(await originalInput!.evaluate(input => input.isConnected)).toBe(true);
   await first.getByRole('button', { name: 'Discard changes', exact: true }).click();
-  await expect(allocation).toHaveValue('4000B');
+  await expect(allocation).toHaveValue('4 kB');
   await expect(first.getByRole('button', { name: 'Apply quota', exact: true })).toBeDisabled();
 
   await search.fill('second-draft');
@@ -133,12 +133,12 @@ test('a thousand tenants stay reachable with bounded editors and keyed drafts th
   await expect(allocated).toContainText('7.6 MiB');
   await expect(second.getByLabel('Allocated disk space', { exact: true })).toHaveValue('3GB');
   await second.getByRole('button', { name: 'Discard changes', exact: true }).click();
-  await expect(second.getByLabel('Allocated disk space', { exact: true })).toHaveValue('8000B');
+  await expect(second.getByLabel('Allocated disk space', { exact: true })).toHaveValue('8 kB');
   await search.fill('');
   await expect(status).toHaveText('Page 1 of 40 · 1000 matching records');
   await expect(rows).toHaveCount(PAGE_SIZE);
   await expect(rows.getByRole('heading', { name: 'last-marker-tenant · #1000', exact: true })).toBeVisible();
-  await expect(rows.getByLabel('Allocated disk space', { exact: true }).first()).toHaveValue('8000B');
+  await expect(rows.getByLabel('Allocated disk space', { exact: true }).first()).toHaveValue('8 kB');
 });
 
 test('a quota save keeps newer edits when its row leaves the page and is filtered out before acknowledgement', async ({ page }) => {
@@ -157,7 +157,7 @@ test('a quota save keeps newer edits when its row leaves the page and is filtere
   })) } }));
   await page.route('**/api/v1/admin/quotas/1', async route => {
     expect(route.request().method()).toBe('PUT');
-    expect(route.request().postDataJSON()).toEqual({ quota: '2GB', source: 'manual' });
+    expect(route.request().postDataJSON()).toEqual({ quota_bytes: 2000000000, source: 'manual' });
     started();
     await releaseSave;
     amount = 2_000_000_000;
@@ -198,7 +198,7 @@ test('a quota save keeps newer edits when its row leaves the page and is filtere
     await expect(allocation).toHaveValue('3GB');
     await expect(edited.getByRole('button', { name: 'Apply quota', exact: true })).toBeEnabled();
     await edited.getByRole('button', { name: 'Discard changes', exact: true }).click();
-    await expect(allocation).toHaveValue('2000000000B');
+    await expect(allocation).toHaveValue('2 GB');
   } finally {
     release();
   }
@@ -297,7 +297,7 @@ test('removed tenants and disposed quota views do not retain drafts or accept an
     const rows = page.locator('[data-quota-row="true"]');
     const allocation = rows.getByLabel('Allocated disk space', { exact: true });
     const refresh = page.getByRole('button', { name: 'Refresh quotas', exact: true });
-    await expect(allocation).toHaveValue('1000B');
+    await expect(allocation).toHaveValue('1 kB');
     await allocation.fill('2GB');
     await rows.getByRole('button', { name: 'Apply quota', exact: true }).click();
     await saveStarted;
@@ -307,19 +307,46 @@ test('removed tenants and disposed quota views do not retain drafts or accept an
     present = true;
     amount = 4000;
     await refresh.click();
-    await expect(allocation).toHaveValue('4000B');
+    await expect(allocation).toHaveValue('4 kB');
     const response = page.waitForResponse(response => response.url().endsWith('/api/v1/admin/quotas/1') && response.request().method() === 'PUT');
     release();
     await response;
-    await expect(allocation).toHaveValue('4000B');
+    await expect(allocation).toHaveValue('4 kB');
     await expect(rows.getByRole('button', { name: 'Apply quota', exact: true })).toBeDisabled();
 
     await allocation.fill('5GB');
     await page.getByRole('button', { name: 'Overview', exact: true }).first().click();
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Quotas', exact: true }).first().click();
-    await expect(allocation).toHaveValue('4000B');
+    await expect(allocation).toHaveValue('4 kB');
   } finally {
     release();
   }
+});
+
+test('a soft-limit warning colors the meter and an equivalent quota preserves every byte', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  const exact = 4 * 1024 ** 4 + 1;
+  await page.route('**/api/v1/admin/quotas', route => route.fulfill({ json: { quotas: [
+    { user_id: 7, username: 'north', quota_bytes: exact, used_bytes: 3 * 1024 ** 4,
+      soft_limit_bytes: 2 * 1024 ** 4, status: 'warning', configured: true, source: 'manual' },
+  ] } }));
+  let sent: unknown;
+  await page.route('**/api/v1/admin/quotas/7', route => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.goto('/?tab=quotas');
+  const row = page.locator('[data-quota-row]').filter({ hasText: 'north' });
+  const bar = row.getByRole('progressbar');
+  await expect(bar).toHaveAttribute('data-tone', 'warning');
+  await expect(row.locator('.af-quota-status')).toHaveText('Warning');
+  await expect(bar.locator('rect')).toHaveCSS('fill', await row.locator('.af-quota-status').evaluate(el => getComputedStyle(el).color));
+  await row.locator('summary').click();
+  await expect(row.locator('details')).toContainText(`${exact} B`);
+  const allocation = row.getByLabel('Allocated disk space');
+  await expect(allocation).toHaveValue('4.398046511105 TB');
+  await allocation.fill(`${exact} B`);
+  await row.getByRole('button', { name: 'Apply quota', exact: true }).click();
+  await expect.poll(() => sent).toEqual({ quota_bytes: exact, source: 'manual' });
 });

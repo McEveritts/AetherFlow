@@ -78,6 +78,13 @@ fn fileshare_download_url_encoded(encoded_name: &str, encoded_path: &str) -> Str
     ))
 }
 
+#[derive(Clone)]
+struct DeleteTarget {
+    directory: String,
+    name: String,
+    is_dir: bool,
+}
+
 #[component]
 pub(super) fn LocalStorage() -> impl IntoView {
     let context = app();
@@ -127,7 +134,8 @@ pub(super) fn LocalStorage() -> impl IntoView {
     let deleting = RwSignal::new(false);
     let upload_ticket = RwSignal::new(0u64);
     let delete_ticket = RwSignal::new(0u64);
-    let delete_target = RwSignal::new(None::<(String, String)>);
+    let delete_target = RwSignal::new(None::<DeleteTarget>);
+    let directory_input = NodeRef::<leptos::html::Input>::new();
     Effect::new(move |_| {
         let next = (
             context.session_epoch.get(),
@@ -250,7 +258,12 @@ pub(super) fn LocalStorage() -> impl IntoView {
         {
             return;
         }
-        let Some((path, name)) = delete_target.get_untracked() else {
+        let Some(DeleteTarget {
+            directory: path,
+            name,
+            ..
+        }) = delete_target.get_untracked()
+        else {
             return;
         };
         delete_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
@@ -284,7 +297,15 @@ pub(super) fn LocalStorage() -> impl IntoView {
             busy_guard.release();
             match result {
                 Ok(_) => {
-                    delete_open.set(false);
+                    if delete_open.get_untracked() {
+                        delete_open.set(false);
+                        // The row and its menu disappear after a successful deletion.
+                        request_animation_frame(move || {
+                            if let Some(input) = directory_input.try_get_untracked().flatten() {
+                                let _ = input.focus();
+                            }
+                        });
+                    }
                     context.toast(
                         tt_with(context, "Deleted {name}", &[("name", &(name).to_string())]),
                         false,
@@ -318,208 +339,118 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     }}
                 </p>
             </Show>
-            <div class="flex flex-wrap justify-between gap-3 items-center">
-                <p class="text-sm text-slate-400 break-all">
-                    {move || {
-                        tt_with(
-                            context,
-                            "Fileshare.liveFilesystemSummary",
-                            &[("count", &rows.with(Vec::len).to_string()), ("path", &current_path.get())],
-                        )
-                    }}
-                </p>
-                <div class="af-actions af-actions-end">
-                    <button
-                        type="button"
-                        class="af-btn-primary"
-                        disabled=move || {
-                            !context.is_admin()
-                                || uploading.get()
-                                || !context.can_write_area(PeerArea::Files)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(PeerArea::Files, true)
-                                .unwrap_or_else(|| tt(context, "Admin role required for host writes"))
-                        }
-                        on:click=move |_| {
-                            if let Some(input) = input.get() {
-                                input.click();
-                            }
-                        }
-                    >
-                        {move || tt(context, "Upload File")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn"
-                        aria-label=move || tt(context, "Refresh Directory")
-                        disabled=move || !can_read_files.get()
-                        title=move || {
-                            context
-                                .area_block_reason(PeerArea::Files, false)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if can_read_files.get_untracked() {
-                                listing.refresh();
-                            }
-                        }
-                    >
-                        {move || tt(context, "Common.refresh")}
-                    </button>
-                </div>
-            </div>
-            <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4">
-                <div class="min-w-0 space-y-1">
-                    <h3 class="af-caps">{move || tt(context, "Fileshare.usedCapacity")}</h3>
-                    <p class="text-2xl font-semibold">
-                        {move || bytes(used.get() as f64)}
-                    </p>
-                    <p class="text-xs text-slate-400">
-                        {move || {
-                            storage
-                                .get()
-                                .percent()
-                                .map(|percent| format!("{percent:.1}%"))
-                                .unwrap_or_else(|| tt(context, "Observed file bytes"))
-                        }}
-                    </p>
-                    <progress
-                        class="w-full"
-                        aria-label=move || tt(context, "Used storage capacity")
-                        max="100"
-                        value=move || used_pct.get()
-                    ></progress>
-                </div>
-                <div class="min-w-0 space-y-1">
-                    <h3 class="af-caps">{move || tt(context, "Fileshare.totalCapacity")}</h3>
-                    <p class="text-2xl font-semibold">
-                        {move || {
-                            storage
-                                .get()
-                                .total_bytes
-                                .map(|total| bytes(total as f64))
-                                .unwrap_or_else(|| tt(context, "Unreported capacity"))
-                        }}
-                    </p>
-                    <p class="text-xs text-slate-400">
-                        {move || {
-                            storage
-                                .get()
-                                .source
-                                .unwrap_or_else(|| tt(context, "Host storage telemetry"))
-                        }}
-                    </p>
-                </div>
-                <div class="min-w-0 space-y-1">
-                    <h3 class="af-caps">{move || tt(context, "Fileshare.totalFiles")}</h3>
-                    <p class="text-2xl font-semibold">
-                        {move || rows.with(|rows| rows.iter().filter(|file| !file.is_dir).count())}
-                    </p>
-                    <p class="text-xs text-slate-400">
-                        {move || {
-                            rows.with(|rows| {
-                                tt_with(
-                                    context,
-                                    "Fileshare.subdirectoriesCount",
-                                    &[("count", &rows.iter().filter(|file| file.is_dir).count().to_string())],
-                                )
-                            })
-                        }}
-                    </p>
-                </div>
-                <div class="min-w-0 space-y-1">
-                    <h3 class="af-caps">{move || tt(context, "Fileshare.uploadStatus")}</h3>
-                    <p class="font-semibold">
-                        {move || {
-                            if uploading.get() {
-                                tt_with(context, "Fileshare.uploadingProgress", &[("pct", &progress.get().to_string())])
-                            } else {
-                                tt(context, "Fileshare.readyIdle")
-                            }
-                        }}
-                    </p>
-                    <p class="text-xs text-slate-400">
-                        {move || tt(context, "5 MiB Chunk Streaming · 50 MiB Max")}
-                    </p>
-                </div>
-            </div>
-            <Section title=Signal::derive(move || tt(context, "Fileshare.directoryNavigation"))>
-                <div class="af-actions mb-4">
-                    {["/", "/mnt", "/srv", "/var/backups", "/home"]
-                        .into_iter()
-                        .map(|path| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-btn text-sm font-mono"
-                                    on:click=move |_| current_path.set(path.into())
-                                >
-                                    {path}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
-                </div>
-                <form
-                    class="flex flex-wrap gap-2 items-end"
-                    on:submit=move |event| {
-                        event.prevent_default();
-                        match absolute_path(&manual_path.get_untracked()) {
-                            Ok(path) => current_path.set(path),
-                            Err(error) => context.toast(tt(context, &error), true),
+            <form
+                class="flex flex-wrap gap-2 items-end"
+                on:submit=move |event| {
+                    event.prevent_default();
+                    match absolute_path(&manual_path.get_untracked()) {
+                        Ok(path) => current_path.set(path),
+                        Err(error) => context.toast(tt(context, &error), true),
+                    }
+                }
+            >
+                <label class="flex-1 min-w-32 text-xs text-slate-400 space-y-1">
+                    <span class="block">{move || tt(context, "Current directory")}</span>
+                    <input
+                        node_ref=directory_input
+                        class="af-input w-full"
+                        prop:value=move || manual_path.get()
+                        on:input=move |event| manual_path.set(event_target_value(&event))
+                    />
+                </label>
+                <button type="submit" class="af-btn">{move || tt(context, "Go")}</button>
+                <button
+                    type="button"
+                    class="af-btn-primary"
+                    disabled=move || {
+                        !context.is_admin()
+                            || uploading.get()
+                            || !context.can_write_area(PeerArea::Files)
+                    }
+                    title=move || {
+                        context
+                            .area_block_reason(PeerArea::Files, true)
+                            .or_else(|| (!context.is_admin()).then(|| tt(context, "Admin role required for host writes")))
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| {
+                        if let Some(input) = input.get() {
+                            input.click();
                         }
                     }
                 >
-                    <label class="w-full sm:w-auto sm:flex-1 min-w-0 text-xs text-slate-400 space-y-1.5">
-                        <span class="block">{move || tt(context, "Current directory")}</span>
-                        <input
-                            class="af-input w-full"
-                            prop:value=move || manual_path.get()
-                            on:input=move |event| manual_path.set(event_target_value(&event))
-                        />
-                    </label>
-                    <div class="af-actions af-actions-end">
-                        <button type="submit" class="af-btn">
-                            {move || tt(context, "Go")}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            disabled=move || current_path.get() == "/"
-                            on:click=move |_| {
-                                current_path.set(parent_path(&current_path.get_untracked()))
-                            }
-                        >
-                            {move || tt(context, "Up")}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            aria-expanded=move || picker_open.get().to_string()
-                            disabled=move || !can_read_files.get()
-                            title=move || {
-                                context
-                                    .area_block_reason(PeerArea::Files, false)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| {
-                                if can_read_files.get_untracked() {
-                                    picker_open.update(|open| *open = !*open);
+                    {move || tt(context, "Upload File")}
+                </button>
+            </form>
+            <div class="af-actions">
+                <button
+                    type="button"
+                    class="af-btn"
+                    disabled=move || current_path.get() == "/"
+                    on:click=move |_| {
+                        current_path.set(parent_path(&current_path.get_untracked()))
+                    }
+                >
+                    {move || tt(context, "Up")}
+                </button>
+                <button
+                    type="button"
+                    class="af-btn"
+                    aria-expanded=move || picker_open.get().to_string()
+                    disabled=move || !can_read_files.get()
+                    title=move || {
+                        context
+                            .area_block_reason(PeerArea::Files, false)
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| {
+                        if can_read_files.get_untracked() {
+                            picker_open.update(|open| *open = !*open);
+                        }
+                    }
+                >
+                    {move || tt(context, "Browse Directories")}
+                </button>
+                <button
+                    type="button"
+                    class="af-btn"
+                    aria-label=move || tt(context, "Refresh Directory")
+                    disabled=move || !can_read_files.get()
+                    title=move || {
+                        context
+                            .area_block_reason(PeerArea::Files, false)
+                            .unwrap_or_default()
+                    }
+                    on:click=move |_| {
+                        if can_read_files.get_untracked() {
+                            listing.refresh();
+                        }
+                    }
+                >
+                    {move || tt(context, "Common.refresh")}
+                </button>
+            </div>
+            <Show when=move || picker_open.get() && can_read_files.get()>
+                <div class="space-y-2">
+                    <div class="af-actions">
+                        {["/", "/mnt", "/srv", "/var/backups", "/home"]
+                            .into_iter()
+                            .map(|path| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-btn text-sm font-mono"
+                                        on:click=move |_| current_path.set(path.into())
+                                    >
+                                        {path}
+                                    </button>
                                 }
-                            }
-                        >
-                            {move || tt(context, "Browse Directories")}
-                        </button>
+                            })
+                            .collect_view()}
                     </div>
-                </form>
-                <Show when=move || picker_open.get() && can_read_files.get()>
-                    <div class="mt-3">
-                        <DirectoryPicker current_path />
-                    </div>
-                </Show>
-            </Section>
+                    <DirectoryPicker current_path />
+                </div>
+            </Show>
             <Show when=move || !context.is_admin()>
                 <p class="af-notice af-notice-warn text-sm">
                     {move || tt(
@@ -543,7 +474,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 }
             />
             <div
-                class="rounded-sm py-2 space-y-2"
+                class="space-y-2"
                 class=("outline-2", move || dragging.get())
                 class=("outline-dashed", move || dragging.get())
                 class=("outline-offset-4", move || dragging.get())
@@ -565,35 +496,6 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     }
                 }
             >
-                <h3 class="font-semibold">{move || tt(context, "Drop a file to upload")}</h3>
-                <p class="text-sm text-slate-400">
-                    {move || tt(
-                        context,
-                        "Stream directly to the selected directory in 5 MiB chunks.",
-                    )}
-                </p>
-                <button
-                    type="button"
-                    class="af-btn af-flush-start"
-                    data-tone="accent"
-                    disabled=move || {
-                        !context.is_admin()
-                            || uploading.get()
-                            || !context.can_write_area(crate::state::PeerArea::Files)
-                    }
-                    title=move || {
-                        context
-                            .area_block_reason(crate::state::PeerArea::Files, true)
-                            .unwrap_or_default()
-                    }
-                    on:click=move |_| {
-                        if let Some(input) = input.get() {
-                            input.click();
-                        }
-                    }
-                >
-                    {move || tt(context, "Browse Local Files")}
-                </button>
                 <Show when=move || uploading.get()>
                     <div>
                         <progress
@@ -617,207 +519,225 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         </button>
                     </div>
                 </Show>
-            </div>
-            <Section title=Signal::derive(move || tt(context, "Fileshare.localFiles"))>
-                <ResourceFeedback resource=listing />
-                {move || {
-                    files
-                        .get()
-                        .err()
-                        .map(|error| {
-                            view! {
-                                <p role="alert" class="text-sm text-rose-300">
-                                    {move || tt(context, &error)}
-                                </p>
-                            }
-                        })
-                }}
-                <Show when=move || rows.with(|rows| !rows.is_empty())>
-                <div class="overflow-x-auto max-w-full">
-                    <table class="w-full text-sm text-left">
-                        <caption class="sr-only">
-                            {move || tt(context, "Files and directories in the current path")}
-                        </caption>
-                        <thead>
-                            <tr class="border-b border-[var(--af-border-hairline)]">
-                                <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Name")}</th>
-                                <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Size")}</th>
-                                <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Modified")}</th>
-                                <th scope="col" class="af-caps py-2.5">{move || tt(context, "Actions")}</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {move || {
-                                rows.get()
-                                    .into_iter()
-                                    .map(|file| {
-                                        let row_name = file.name.clone();
-                                        let enter_name = file.name.clone();
-                                        let delete_name = file.name.clone();
-                                        let download_name = file.name.clone();
-                                        let menu_name = file.name.clone();
-                                        let is_dir = file.is_dir;
-                                        // A directory row opens on click, so its visible Delete must not
-                                        // bubble; a file's Delete sits in the overflow menu, which closes
-                                        // itself when the click reaches it.
-                                        let delete_button = move |class: &'static str| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class=class
-                                                    data-tone="danger"
-                                                    disabled=move || {
-                                                        !context.is_admin()
-                                                            || deleting.get()
-                                                            || !context.can_write_area(
-                                                                crate::state::PeerArea::Files,
-                                                            )
-                                                    }
-                                                    title=move || {
-                                                        context
-                                                            .area_block_reason(
-                                                                crate::state::PeerArea::Files,
-                                                                true,
-                                                            )
-                                                            .unwrap_or_else(|| {
-                                                                tt(
-                                                                    context,
-                                                                    "Admin role required for host writes",
-                                                                )
-                                                            })
-                                                    }
-                                                    on:click=move |event| {
-                                                        if is_dir {
-                                                            event.stop_propagation();
-                                                        }
-                                                        delete_target
-                                                            .set(
-                                                                Some((current_path.get_untracked(), delete_name.clone())),
-                                                            );
-                                                        delete_open.set(true);
-                                                    }
-                                                >
-                                                    {move || tt(context, "Delete")}
-                                                </button>
-                                            }
-                                        };
-                                        let kind = if is_dir {
-                                            "Directory"
-                                        } else if file.extension.is_empty() {
-                                            "File"
-                                        } else {
-                                            &file.extension
-                                        }
-                                            .to_owned();
-                                        view! {
-                                            <tr
-                                                class="border-b border-[var(--af-rule-soft)]"
-                                                class=("cursor-pointer", is_dir)
-                                                on:click=move |_| {
-                                                    if is_dir {
-                                                        enter.run(row_name.clone());
-                                                    }
+                <Section title=Signal::derive(move || tt(context, "Fileshare.localFiles"))>
+                    <ResourceFeedback resource=listing />
+                    {move || {
+                        files
+                            .get()
+                            .err()
+                            .map(|error| {
+                                view! {
+                                    <p role="alert" class="text-sm text-rose-300">
+                                        {move || tt(context, &error)}
+                                    </p>
+                                }
+                            })
+                    }}
+                    <Show when=move || rows.with(|rows| !rows.is_empty())>
+                        <div class="overflow-x-auto max-w-full">
+                            <table class="af-local-files w-full text-sm text-left">
+                                <caption class="sr-only">
+                                    {move || tt(context, "Files and directories in the current path")}
+                                </caption>
+                                <thead>
+                                    <tr class="border-b border-[var(--af-border-hairline)]">
+                                        <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Name")}</th>
+                                        <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Size")}</th>
+                                        <th scope="col" class="af-caps py-2.5 pr-4">{move || tt(context, "Modified")}</th>
+                                        <th scope="col" class="af-caps py-2.5">{move || tt(context, "Actions")}</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {move || {
+                                        rows.get()
+                                            .into_iter()
+                                            .map(|file| {
+                                                let action_name = file.name.clone();
+                                                let delete_name = file.name.clone();
+                                                let menu_name = file.name.clone();
+                                                let is_dir = file.is_dir;
+                                                let kind = if is_dir {
+                                                    "Directory"
+                                                } else if file.extension.is_empty() {
+                                                    "File"
+                                                } else {
+                                                    &file.extension
                                                 }
-                                            >
-                                                <td class="py-3 pr-4 break-all">
-                                                    <span class="af-tag mr-2">{move || tt(context, &kind)}</span>
-                                                    <button
-                                                        type="button"
-                                                        class="text-left"
-                                                        class=("underline", is_dir)
-                                                        disabled=!is_dir
-                                                        on:click=move |event| {
-                                                            event.stop_propagation();
-                                                            enter.run(enter_name.clone());
-                                                        }
-                                                    >
-                                                        {file.name}
-                                                    </button>
-                                                </td>
-                                                <td class="py-3 pr-4 whitespace-nowrap">
-                                                    {move || tt(
-                                                        context,
-                                                        &(if is_dir {
-                                                            af_web_core::format::EMPTY_VALUE.into()
-                                                        } else {
-                                                            bytes(file.size as f64)
-                                                        }),
-                                                    )}
-                                                </td>
-                                                <td class="py-3 pr-4 whitespace-nowrap" title=file.mod_time.clone()>{crate::tabs::l10n::fmt_time(context, &file.mod_time)}</td>
-                                                <td class="py-1">
-                                                    <div class="af-actions flex-nowrap">
-                                                        {if is_dir {
-                                                            delete_button("af-btn").into_any()
-                                                        } else {
-                                                            view! {
-                                                                <a
-                                                                    class="af-btn"
-                                                                    href=move || {
-                                                                        context.active_server_id.track();
-                                                                        fileshare_download_url_encoded(
-                                                                            &encode(&download_name),
-                                                                            &encode(&current_path.get()),
-                                                                        )
-                                                                    }
-                                                                    download=""
-                                                                    on:click=move |event| event.stop_propagation()
-                                                                >
-                                                                    {move || tt(context, "Common.download")}
-                                                                </a>
-                                                                <ActionMenu label=Signal::derive(move || {
-                                                                    tt_with(context, "More actions for {name}", &[("name", &menu_name)])
-                                                                })>
-                                                                    {delete_button("af-btn")}
-                                                                </ActionMenu>
-                                                            }
-                                                            .into_any()
-                                                        }}
-                                                    </div>
-                                                </td>
-                                            </tr>
-                                        }
-                                    })
-                                    .collect_view()
-                            }}
-                        </tbody>
-                    </table>
-                </div>
-                </Show>
-                <Show when=move || {
-                    !listing.loading.get() && listing.error.get().is_none() && files.get().is_ok()
-                        && rows.with(Vec::is_empty)
-                }>
-                    <EmptyState
-                        title="This directory is empty"
-                        description="Choose another directory or upload a file."
-                    />
-                </Show>
-            </Section>
-            {move || {
-                delete_open
-                    .get()
-                    .then(|| {
-                        view! {
-                            <ConfirmDialog
-                                open=delete_open
-                                title="Delete local file?"
-                                danger=true
-                                message=delete_target
-                                    .with(|target| {
-                                        target
-                                            .as_ref()
-                                            .map(|(path, name)| {
-                                                tt_with(context, "Permanently delete {name} from {path}?", &[("name", &(name).to_string()), ("path", &(path).to_string())])
+                                                    .to_owned();
+                                                view! {
+                                                    <tr class="border-b border-[var(--af-rule-soft)]">
+                                                        <td class="py-2 pr-2 break-all">
+                                                            <span class="af-tag mr-2">{move || tt(context, &kind)}</span>
+                                                            {if is_dir {
+                                                                view! {
+                                                                    <button type="button" class="text-left font-medium hover:underline"
+                                                                        on:click=move |_| enter.run(action_name.clone())>
+                                                                        {file.name}
+                                                                    </button>
+                                                                }.into_any()
+                                                            } else {
+                                                                view! {
+                                                                    <a class="inline-flex items-center font-medium hover:underline" download=""
+                                                                        href=move || {
+                                                                            context.active_server_id.track();
+                                                                            fileshare_download_url_encoded(&encode(&action_name), &encode(&current_path.get()))
+                                                                        }>
+                                                                        <span class="sr-only">{move || tt(context, "Common.download")}" "</span>{file.name}
+                                                                    </a>
+                                                                }.into_any()
+                                                            }}
+                                                        </td>
+                                                        <td class="py-3 pr-4 whitespace-nowrap">
+                                                            {move || tt(
+                                                                context,
+                                                                &(if is_dir {
+                                                                    af_web_core::format::EMPTY_VALUE.into()
+                                                                } else {
+                                                                    bytes(file.size as f64)
+                                                                }),
+                                                            )}
+                                                        </td>
+                                                        <td class="py-3 pr-2" title=file.mod_time.clone()>{crate::tabs::l10n::fmt_time(context, &file.mod_time)}</td>
+                                                        <td class="py-1 text-end">
+                                                            <ActionMenu label=Signal::derive(move || {
+                                                                tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                            })>
+                                                                <button type="button" class="af-btn" data-tone="danger"
+                                                                    disabled=move || !context.is_admin() || deleting.get() || !context.can_write_area(PeerArea::Files)
+                                                                    title=move || context.area_block_reason(PeerArea::Files, true)
+                                                                        .or_else(|| (!context.is_admin()).then(|| tt(context, "Admin role required for host writes")))
+                                                                        .unwrap_or_default()
+                                                                    on:click=move |_| {
+                                                                        delete_target.set(Some(DeleteTarget {
+                                                                            directory: current_path.get_untracked(), name: delete_name.clone(), is_dir,
+                                                                        }));
+                                                                        delete_open.set(true);
+                                                                    }>
+                                                                    {move || tt(context, if is_dir { "Fileshare.deleteFolder" } else { "Fileshare.deleteFile" })}
+                                                                </button>
+                                                            </ActionMenu>
+                                                        </td>
+                                                    </tr>
+                                                }
                                             })
-                                            .unwrap_or_default()
-                                    })
-                                busy=deleting
-                                on_confirm=remove
-                            />
-                        }
-                    })
-            }}
+                                            .collect_view()
+                                    }}
+                                </tbody>
+                            </table>
+                        </div>
+                    </Show>
+                    <Show when=move || {
+                        !listing.loading.get() && listing.error.get().is_none() && files.get().is_ok()
+                            && rows.with(Vec::is_empty)
+                    }>
+                        <EmptyState
+                            title="This directory is empty"
+                            description="Choose another directory or upload a file."
+                        />
+                    </Show>
+                </Section>
+            </div>
+            <details>
+                <summary class="af-disclosure">{move || tt(context, "Fileshare.storageDetails")}</summary>
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4">
+                    <div class="min-w-0 space-y-1">
+                        <h3 class="af-caps">{move || tt(context, "Fileshare.usedCapacity")}</h3>
+                        <p class="text-2xl font-semibold">
+                            {move || bytes(used.get() as f64)}
+                        </p>
+                        <p class="text-xs text-slate-400">
+                            {move || {
+                                storage
+                                    .get()
+                                    .percent()
+                                    .map(|percent| format!("{percent:.1}%"))
+                                    .unwrap_or_else(|| tt(context, "Observed file bytes"))
+                            }}
+                        </p>
+                        <progress
+                            class="w-full"
+                            aria-label=move || tt(context, "Used storage capacity")
+                            max="100"
+                            value=move || used_pct.get()
+                        ></progress>
+                    </div>
+                    <div class="min-w-0 space-y-1">
+                        <h3 class="af-caps">{move || tt(context, "Fileshare.totalCapacity")}</h3>
+                        <p class="text-2xl font-semibold">
+                            {move || {
+                                storage
+                                    .get()
+                                    .total_bytes
+                                    .map(|total| bytes(total as f64))
+                                    .unwrap_or_else(|| tt(context, "Unreported capacity"))
+                            }}
+                        </p>
+                        <p class="text-xs text-slate-400">
+                            {move || {
+                                storage
+                                    .get()
+                                    .source
+                                    .unwrap_or_else(|| tt(context, "Host storage telemetry"))
+                            }}
+                        </p>
+                    </div>
+                    <div class="min-w-0 space-y-1">
+                        <h3 class="af-caps">{move || tt(context, "Fileshare.totalFiles")}</h3>
+                        <p class="text-2xl font-semibold">
+                            {move || rows.with(|rows| rows.iter().filter(|file| !file.is_dir).count())}
+                        </p>
+                        <p class="text-xs text-slate-400">
+                            {move || {
+                                rows.with(|rows| {
+                                    tt_with(
+                                        context,
+                                        "Fileshare.subdirectoriesCount",
+                                        &[("count", &rows.iter().filter(|file| file.is_dir).count().to_string())],
+                                    )
+                                })
+                            }}
+                        </p>
+                    </div>
+                    <div class="min-w-0 space-y-1">
+                        <h3 class="af-caps">{move || tt(context, "Fileshare.uploadStatus")}</h3>
+                        <p class="font-semibold">
+                            {move || {
+                                if uploading.get() {
+                                    tt_with(context, "Fileshare.uploadingProgress", &[("pct", &progress.get().to_string())])
+                                } else {
+                                    tt(context, "Fileshare.readyIdle")
+                                }
+                            }}
+                        </p>
+                        <p class="text-xs text-slate-400">
+                            {move || tt(context, "5 MiB Chunk Streaming · 50 MiB Max")}
+                        </p>
+                    </div>
+                </div>
+            </details>
+            <ConfirmDialog
+                open=delete_open
+                title=Signal::derive(move || delete_target.with(|target| target.as_ref().map(|target| {
+                    tt(context, if target.is_dir { "Fileshare.deleteFolderTitle" } else { "Fileshare.deleteFileTitle" })
+                        .replace("{name}", &target.name)
+                }).unwrap_or_default()))
+                confirm_label=Signal::derive(move || tt(context, if delete_target.with(|target| target.as_ref().is_some_and(|t| t.is_dir)) {
+                    "Fileshare.deleteFolder"
+                } else {
+                    "Fileshare.deleteFile"
+                }))
+                message=Signal::derive(move || delete_target.with(|target| target.as_ref().map(|target| {
+                    let path = format!("{}/{}", target.directory.trim_end_matches('/'), target.name);
+                    tt(context, if context.active_server_id.get().is_none() {
+                        "Fileshare.deleteLocalPath"
+                    } else {
+                        "Fileshare.deletePath"
+                    }).replace("{path}", &path)
+                }).unwrap_or_default()))
+                danger=true
+                busy=deleting
+                on_confirm=remove
+            />
         </div>
     }
 }

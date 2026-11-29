@@ -63,7 +63,7 @@ Use **Cluster** (`/?tab=cluster`) to link AetherFlow servers over an AetherFlow-
 
    ![Step 4 — Compare the six-digit verification codes on both dashboards and click Approve & link](assets/guides/peer-pairing/04-verify-codes.png)
 
-5. Confirm the link appears healthy on both **Cluster** pages with status, software version, peer protocol compatibility, and RTT.
+5. On both **Cluster** pages, check the peer’s health, connection direction, and RTT. Expand **Access and peer details** to check the software version, protocol compatibility, and grants.
 
    ![Step 5 — Confirm the healthy peer link showing status, version, protocol compatibility, and RTT](assets/guides/peer-pairing/05-linked.png)
 

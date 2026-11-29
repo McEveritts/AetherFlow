@@ -16,6 +16,7 @@ mod token_tests;
 pub use authorize::{oidc_authorize, oidc_consent, AuthorizeQuery, ConsentRequest};
 pub use clients::{create_oidc_client, delete_oidc_client, get_oidc_clients};
 pub use device::{oidc_device_authorize, oidc_device_consent, oidc_device_verify};
+pub(crate) use google::google_login_available;
 pub use google::{google_callback, google_login};
 pub use introspection::{oidc_introspect, oidc_revoke, oidc_userinfo};
 pub use keys::{

@@ -34,10 +34,12 @@ impl Editor {
         }
     }
     pub(super) fn dirty(self) -> bool {
-        self.content.get() != self.baseline.get()
+        self.content
+            .with(|draft| self.baseline.with(|saved| draft != saved))
     }
     pub(super) fn dirty_untracked(self) -> bool {
-        self.content.get_untracked() != self.baseline.get_untracked()
+        self.content
+            .with_untracked(|draft| self.baseline.with_untracked(|saved| draft != saved))
     }
     pub(super) fn load(self, target: String) {
         let context = app();
@@ -242,7 +244,8 @@ pub(super) fn EditorPanel(
 ) -> impl IntoView {
     let context = app();
     let discard = RwSignal::new(false);
-    let markdown_preview = RwSignal::new(false);
+    let host = NodeRef::<leptos::html::Div>::new();
+    let dirty = Memo::new(move |_| editor.dirty());
     let overwrite = RwSignal::new(false);
     let reload = RwSignal::new(false);
     Effect::new(move |_| {
@@ -277,167 +280,180 @@ pub(super) fn EditorPanel(
             discard.set(true);
         }
     });
+    let reload_file = move |_| {
+        if editor.dirty_untracked() {
+            reload.set(true);
+        } else {
+            editor.load(editor.path.get_untracked());
+        }
+    };
+    // Mobile keyboards can shrink and pan the visual viewport without resizing
+    // the layout viewport. Keep the native dialog inside the visible rectangle.
+    Effect::new(move |_| {
+        if !editor.open.get() {
+            return None;
+        }
+        let viewport = web_sys::window()?.visual_viewport()?;
+        let style = web_sys::HtmlElement::style(host.get()?.as_ref());
+        let visible = viewport.clone();
+        let fit = move || {
+            for (property, value) in [
+                ("--af-editor-visible-height", visible.height()),
+                ("--af-editor-visible-width", visible.width()),
+                ("--af-editor-visible-top", visible.offset_top()),
+                ("--af-editor-visible-left", visible.offset_left()),
+            ] {
+                let _ = style.set_property(property, &format!("{value}px"));
+            }
+        };
+        fit();
+        let resize = fit.clone();
+        Some([
+            EventListener::new(&viewport, "resize", move |_| resize()),
+            EventListener::new(&viewport, "scroll", move |_| fit()),
+        ])
+    });
     view! {
-        <Modal open=editor.open title="Code editor">
-            <div class="space-y-3 min-w-0">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                    <p class="font-mono text-sm break-all">{move || editor.path.get()}</p>
-                    <div class="flex flex-wrap items-center gap-2">
-                        <label class="inline-flex items-center gap-1.5 text-xs text-slate-400">
-                            {move || tt(context, "Editor theme")}
-                            <select
-                                id="mcbrowser-editor-theme"
-                                class="af-input text-xs font-mono"
-                                data-testid="editor-theme-select"
-                                aria-label=move || tt(context, "Editor theme")
-                                prop:value=move || editor_theme.get()
-                                on:change=move |event| {
-                                    let next = event_target_value(&event);
-                                    if is_valid_editor_theme(&next) {
-                                        editor_theme.set(next);
-                                    }
-                                }
+        <div class="af-editor-host" node_ref=host>
+            <Modal open=editor.open title="Code editor">
+                <div class="af-file-editor">
+                    <Show when=move || !editor.path.with(String::is_empty)>
+                        <div class="flex items-center gap-2">
+                            <p class="flex-1 min-w-0 truncate font-mono text-sm" title=move || editor.path.get()>
+                                {move || editor.path.with(|path| path.rsplit('/').next().unwrap_or_default().to_owned())}
+                            </p>
+                            <span
+                                role="status"
+                                class="text-xs"
+                                class=("text-amber-200", move || dirty.get())
+                                class=("text-slate-400", move || !dirty.get())
                             >
-                                {move || {
-                                    let current = editor_theme.get();
-                                    let mut options: Vec<String> = EDITOR_THEME_OPTIONS
-                                        .iter()
-                                        .map(|opt| (*opt).to_owned())
-                                        .collect();
-                                    if is_valid_editor_theme(&current)
-                                        && !options.iter().any(|opt| opt == &current)
-                                    {
-                                        options.push(current);
-                                    }
-                                    options
-                                        .into_iter()
-                                        .map(|theme_name| {
-                                            let label = theme_name.clone();
-                                            view! { <option value=theme_name>{label}</option> }
-                                        })
-                                        .collect_view()
-                                }}
-                            </select>
-                        </label>
-                        <Badge label="ETag guarded" tone="muted" />
-                        <span
-                            class="text-xs"
-                            class=("text-amber-200", move || editor.dirty())
-                            class=("text-slate-400", move || !editor.dirty())
-                        >
-                            {move || tt(
-                                context,
-                                if editor.dirty() { "Unsaved changes" } else { "Saved" },
-                            )}
-                        </span>
-                    </div>
-                </div>
-                <Show when=move || editor.loading.get()>
-                    <SkeletonBox class="h-48" />
-                </Show>
-                <p role="alert" class="text-sm text-rose-300">
-                    {move || tt(context, &editor.failure.get())}
-                </p>
-                {move || {
-                    (!editor.path.get().is_empty())
-                        .then(|| {
-                            let path = editor.path.get();
-                            // Re-mount on file changes to reset per-file undo and language.
-                            view! {
-                                <For
-                                    each=move || vec![path.clone()]
-                                    key=|path| path.clone()
-                                    children=move |path| {
-                                        view! {
-                                            <McBrowserCodeEditor
-                                                value=editor.content
-                                                language=language(&path).to_owned()
-                                                theme=Signal::derive(move || editor_theme.get())
-                                                show_save=false
-                                                readonly=Signal::derive(move || {
-                                                    readonly.get() || editor.saving.get()
-                                                        || editor.loading.get()
-                                                })
-                                                on_save=Callback::new(move |_: String| {
-                                                    if !readonly.get_untracked() && editor.dirty_untracked() {
-                                                        editor.save(false);
-                                                    }
-                                                })
-                                            />
-                                        }
-                                    }
-                                />
-                            }
-                        })
-                }}
-                <div class="af-actions af-actions-end">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || {
-                            editor.saving.get() || editor.loading.get()
-                                || editor.path.get().is_empty()
-                        }
-                        on:click=move |_| {
-                            if editor.dirty_untracked() {
-                                reload.set(true);
-                            } else {
-                                editor.load(editor.path.get_untracked());
-                            }
-                        }
-                    >
-                        {move || tt(context, "Reload file")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn-primary"
-                        disabled=move || {
-                            readonly.get() || editor.saving.get() || editor.loading.get()
-                                || !editor.dirty()
-                        }
-                        on:click=move |_| editor.save(false)
-                    >
-                        {move || tt(
-                            context,
-                            if editor.saving.get() { "Saving…" } else { "Save" },
-                        )}
-                    </button>
-                </div>
-                <Show when=move || language(&editor.path.get()) == "markdown">
-                    <button
-                        type="button"
-                        class="af-btn af-flush-start"
-                        on:click=move |_| markdown_preview.update(|open| *open = !*open)
-                    >
-                        {move || tt(context, "Markdown + MathML preview")}
-                    </button>
-                    <Show when=move || markdown_preview.get()>
-                        <af_web_ui::MarkdownView
-                            source=editor.content
-                            class="overflow-auto max-h-[55vh]"
-                        />
+                                {move || tt(
+                                    context,
+                                    if dirty.get() { "Unsaved changes" } else { "Saved" },
+                                )}
+                            </span>
+                            <button
+                                type="button"
+                                class="af-btn-primary"
+                                disabled=move || {
+                                    readonly.get() || editor.saving.get() || editor.loading.get()
+                                        || !dirty.get()
+                                }
+                                on:click=move |_| editor.save(false)
+                            >
+                                {move || tt(
+                                    context,
+                                    if editor.saving.get() { "Saving…" } else { "Save" },
+                                )}
+                            </button>
+                        </div>
                     </Show>
-                </Show>
-                <Show when=move || editor.conflict.get()>
-                    <div class="af-notice af-notice-warn space-y-2">
-                        <p class="text-sm">
-                            {move || tt(
-                                context,
-                                "The file changed on the server. Your draft is intact. Reload to discard it, or replace the current server content with your draft.",
-                            )}
-                        </p>
-                        <button
-                            type="button"
-                            class="af-btn af-flush-start"
-                            disabled=move || readonly.get() || editor.saving.get()
-                            on:click=move |_| overwrite.set(true)
-                        >
-                            {move || tt(context, "Overwrite with my draft…")}
-                        </button>
-                    </div>
-                </Show>
-            </div>
-        </Modal>
+                    <Show when=move || editor.loading.get()>
+                        <SkeletonBox class="h-12" />
+                    </Show>
+                    <p role="alert" class="empty:hidden text-sm text-rose-300">
+                        {move || (!editor.conflict.get()).then(|| tt(context, &editor.failure.get()))}
+                    </p>
+                    <Show when=move || editor.conflict.get()>
+                        <div class="af-editor-conflict af-notice af-notice-warn" role="alert">
+                            <p class="text-sm">
+                                {move || tt(
+                                    context,
+                                    "The file changed on the server. Your draft is intact. Reload to discard it, or replace the current server content with your draft.",
+                                )}
+                            </p>
+                            <div class="af-actions">
+                                <button type="button" class="af-btn" disabled=move || editor.loading.get() || editor.saving.get()
+                                    on:click=reload_file>{move || tt(context, "Reload file")}</button>
+                                <button
+                                    type="button"
+                                    class="af-btn af-flush-start"
+                                    disabled=move || readonly.get() || editor.saving.get()
+                                    on:click=move |_| overwrite.set(true)
+                                >
+                                    {move || tt(context, "Overwrite with my draft…")}
+                                </button>
+                            </div>
+                        </div>
+                    </Show>
+                    <For
+                        each=move || editor.path.with(|path| (!path.is_empty()).then(|| path.clone()))
+                        key=String::clone
+                        children=move |path| {
+                            view! {
+                                <McBrowserCodeEditor
+                                    value=editor.content
+                                    language=language(&path).to_owned()
+                                    theme=Signal::derive(move || editor_theme.get())
+                                    show_save=false
+                                    readonly=Signal::derive(move || {
+                                        readonly.get() || editor.saving.get() || editor.loading.get()
+                                    })
+                                    on_save=Callback::new(move |_: String| {
+                                        if !readonly.get_untracked() && editor.dirty_untracked() {
+                                            editor.save(false);
+                                        }
+                                    })
+                                >
+                                    <p class="basis-full break-all font-mono text-xs">{path}</p>
+                                    <label class="inline-flex items-center gap-1.5 text-xs text-slate-400">
+                                        {move || tt(context, "Editor theme")}
+                                        <select
+                                            id="mcbrowser-editor-theme"
+                                            class="af-input text-xs font-mono"
+                                            data-testid="editor-theme-select"
+                                            aria-label=move || tt(context, "Editor theme")
+                                            prop:value=move || editor_theme.get()
+                                            on:change=move |event| {
+                                                let next = event_target_value(&event);
+                                                if is_valid_editor_theme(&next) {
+                                                    editor_theme.set(next);
+                                                }
+                                            }
+                                        >
+                                            {move || {
+                                                let current = editor_theme.get();
+                                                let mut options: Vec<String> = EDITOR_THEME_OPTIONS
+                                                    .iter()
+                                                    .map(|opt| (*opt).to_owned())
+                                                    .collect();
+                                                if is_valid_editor_theme(&current)
+                                                    && !options.iter().any(|opt| opt == &current)
+                                                {
+                                                    options.push(current);
+                                                }
+                                                options
+                                                    .into_iter()
+                                                    .map(|theme_name| {
+                                                        let label = theme_name.clone();
+                                                        view! { <option value=theme_name>{label}</option> }
+                                                    })
+                                                    .collect_view()
+                                            }}
+                                        </select>
+                                    </label>
+                                    <Badge label="ETag guarded" tone="muted" />
+                                    <Show when=move || !editor.conflict.get()>
+                                        <button
+                                            type="button"
+                                            class="af-btn"
+                                            disabled=move || {
+                                                editor.saving.get() || editor.loading.get()
+                                                    || editor.path.get().is_empty()
+                                            }
+                                            on:click=reload_file
+                                        >
+                                            {move || tt(context, "Reload file")}
+                                        </button>
+                                    </Show>
+                                </McBrowserCodeEditor>
+                            }
+                        }
+                    />
+                </div>
+            </Modal>
+        </div>
         <ConfirmDialog
             open=discard
             title="Discard unsaved changes?"

@@ -18,13 +18,19 @@ pub fn use_worker_rows(
     query: Signal<String>,
     fields: Vec<String>,
 ) -> RwSignal<Vec<Value>> {
-    use_worker_rows_with_fields(rows, query, fields.into())
+    use_worker_rows_indexed(rows, query, move |row| {
+        fields
+            .iter()
+            .map(|key| cell_text(row, key))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
-fn use_worker_rows_with_fields(
+fn use_worker_rows_indexed(
     rows: Signal<Vec<Value>>,
     query: Signal<String>,
-    fields: Signal<Vec<String>>,
+    index_row: impl Fn(&Value) -> String + 'static,
 ) -> RwSignal<Vec<Value>> {
     let filtered = RwSignal::new(Vec::new());
     let pool = StoredValue::new_local(WorkerPool::shared());
@@ -32,7 +38,6 @@ fn use_worker_rows_with_fields(
     Effect::new(move |_| {
         let rows = rows.get();
         let query = query.get();
-        let fields = fields.get();
         generation.update(|g| *g += 1);
         let ticket = generation.get_untracked();
         if query.trim().is_empty() {
@@ -44,11 +49,7 @@ fn use_worker_rows_with_fields(
             .enumerate()
             .map(|(index, row)| SearchItem {
                 id: index.to_string(),
-                text: fields
-                    .iter()
-                    .map(|key| cell_text(row, key))
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                text: index_row(row),
             })
             .collect();
         let pool = pool.get_value();
@@ -219,6 +220,24 @@ pub fn cell_text(row: &Value, key: &str) -> String {
         Some(value) => value.to_string(),
     }
 }
+fn grid_search_text(row: &Value, columns: &[GridColumn], locale: &str) -> String {
+    let mut terms = Vec::with_capacity(columns.len() * 2);
+    for column in columns {
+        let raw = cell_text(row, &column.key);
+        let display = cell_display(row, column, locale);
+        if display != raw {
+            terms.push(display);
+        }
+        terms.push(raw);
+        if let Some(key) = column.key.strip_suffix("_label") {
+            if row.get(key).is_some() {
+                terms.push(cell_text(row, key));
+            }
+        }
+    }
+    terms.join(" ")
+}
+
 /// The width a regular column is designed for, in pixels.
 const REGULAR_COLUMN_WIDTH: usize = 136;
 
@@ -363,15 +382,13 @@ pub fn DataGrid(
     let focused = RwSignal::new(0usize);
     let query = RwSignal::new(String::new());
     let grid_id = NEXT_GRID.fetch_add(1, Ordering::Relaxed);
-    let filtered = use_worker_rows_with_fields(
-        rows,
-        query.into(),
-        Signal::derive(move || {
-            columns.with(|columns| columns.iter().map(|column| column.key.clone()).collect())
-        }),
-    );
-    let has_rows = Memo::new(move |_| rows.with(|rows| !rows.is_empty()));
     let locale = crate::primitives::ui_locale();
+    let filtered = use_worker_rows_indexed(rows, query.into(), move |row| {
+        columns.with(|cols| grid_search_text(row, cols, &locale.get()))
+    });
+    let has_rows = Memo::new(move |_| rows.with(|rows| !rows.is_empty()));
+    let cell_open = RwSignal::new(false);
+    let cell_detail = RwSignal::new((String::new(), String::new()));
     let viewport = NodeRef::<leptos::html::Div>::new();
     let keyboard_target = NodeRef::<leptos::html::Table>::new();
     let size = use_element_size(viewport, (800.0, 440.0));
@@ -463,7 +480,7 @@ pub fn DataGrid(
                             "ArrowUp" => current.saturating_sub(1),
                             "Home" => 0,
                             "End" => len - 1,
-                            "Enter" => {
+                            "Enter" if on_select.is_some() => {
                                 if event.cancelable() { event.prevent_default(); }
                                 if let Some(callback) = on_select {
                                     if let Some(row) = sorted.with(|rows| rows.get(current).cloned()) {
@@ -550,9 +567,23 @@ pub fn DataGrid(
                                             if let Some(callback) = on_select { callback.run(selected.clone()); }
                                         }
                                     >
-                                        {columns.get().into_iter().map(|column| {
+                                        {columns.get().into_iter().enumerate().map(|(col_index, column)| {
                                             let shown = cell_display(&row, &column, &locale.get());
                                             let empty = shown.is_empty();
+                                            let value = if empty { af_web_core::format::EMPTY_VALUE.to_owned() } else { shown };
+                                            let body = if col_index == 0 && on_select.is_some() {
+                                                let name = format!("{} · {}", ui_t("Details"), value);
+                                                view! { <button type="button" class="af-grid-detail" aria-label=name>
+                                                    <span class="truncate">{value}</span><span aria-hidden="true">"›"</span>
+                                                </button> }.into_any()
+                                            } else if on_select.is_none() && !empty && column.width == GridWidth::Wide {
+                                                let detail = (column.label.clone(), value.clone());
+                                                view! { <button type="button" class="af-grid-value truncate" aria-haspopup="dialog"
+                                                    on:click=move |_| { cell_detail.set(detail.clone()); cell_open.set(true); }
+                                                >{value}</button> }.into_any()
+                                            } else {
+                                                value.into_any()
+                                            };
                                             view! {
                                                 <td
                                                     role="gridcell"
@@ -561,7 +592,7 @@ pub fn DataGrid(
                                                     class:tabular-nums=column.numeric
                                                     title=cell_text(&row, &column.key)
                                                 >
-                                                    {if empty { af_web_core::format::EMPTY_VALUE.to_owned() } else { shown }}
+                                                    {body}
                                                 </td>
                                             }
                                         }).collect_view()}
@@ -589,11 +620,21 @@ pub fn DataGrid(
                     {move || {
                         let count = sorted.with(Vec::len);
                         ui_t_with(
-                            if count == 1 { "Grid.footerSummaryOne" } else { "Grid.footerSummary" },
+                            match (on_select.is_some(), count) {
+                                (true, 1) => "Grid.footerSummaryOne",
+                                (true, _) => "Grid.footerSummary",
+                                (false, 1) => "Grid.readOnlyOne",
+                                (false, _) => "Grid.readOnly",
+                            },
                             &[("count", &count.to_string())],
                         )
                     }}
                 </p>
+            </Show>
+            <Show when=move || on_select.is_none() && columns.with(|cols| cols.iter().any(|column| column.width == GridWidth::Wide))>
+                <crate::Modal open=cell_open title=Signal::derive(move || cell_detail.with(|(label, _)| label.clone()))>
+                    <p class="whitespace-pre-wrap break-words">{move || cell_detail.with(|(_, text)| text.clone())}</p>
+                </crate::Modal>
             </Show>
         </div>
     }

@@ -112,6 +112,11 @@ fn NetworkAdminContent() -> impl IntoView {
                         </button>
                     </div>
                 </header>
+                <Show when=move || can_read_network.get() && !context.can_write_area(PeerArea::Network)>
+                    <p role="note" class="af-notice af-notice-info text-sm">
+                        {move || context.area_block_reason(PeerArea::Network, true).unwrap_or_default()}
+                    </p>
+                </Show>
                 <ResourceFeedback resource=status />
                 <WireGuardSettings status />
                 <TailscaleSettings status />

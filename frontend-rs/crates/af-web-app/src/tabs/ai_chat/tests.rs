@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn chat_selection_uses_configuration_for_admins_and_permissions_for_members() {
+    let admin = json!({"configuredAiProviders": ["gemini", "openai", "ollama"]});
+    let member = json!({"permittedAiProviders": ["ollama", "lm-studio", "anthropic-local"]});
+    assert!(provider_selectable(&admin, "gemini", true));
+    assert!(!provider_selectable(&admin, "lm-studio", true));
+    assert!(provider_selectable(&member, "lm-studio", false));
+    assert!(!provider_selectable(&member, "gemini", false));
+    assert!(!provider_selectable(&Value::Null, "gemini", false));
+    assert!(!provider_selectable(&admin, "unknown", true));
+    assert_eq!(member_chat_help(&member), "AiChat.memberLocal");
+    assert_eq!(
+        member_chat_help(&json!({"permittedAiProviders": ["gemini"]})),
+        "AiChat.memberCloud"
+    );
+}
+
+#[test]
+fn older_peers_keep_usable_local_runtimes_and_redacted_member_chat() {
+    let settings = json!({
+        "aiModel": "gemini-4-argon", "geminiApiKey": "****", "openaiApiKey": " ",
+        "anthropicEndpoint": "https://api.anthropic.com/", "localProvider": "ollama",
+    });
+    for id in ["gemini", "ollama"] {
+        assert!(provider_selectable(&settings, id, true));
+    }
+    for id in ["openai", "lm-studio", "anthropic-local", "anthropic"] {
+        assert!(!provider_selectable(&settings, id, true));
+    }
+    assert!(provider_selectable(
+        &json!({"aiModel": "lm-studio:qwen3"}),
+        "lm-studio",
+        true
+    ));
+    assert!(provider_selectable(
+        &json!({"aiModel": "gemini-4-argon"}),
+        "gemini",
+        false
+    ));
+    assert_eq!(member_chat_help(&settings), "AiChat.memberChat");
+}
+
+#[test]
 fn failed_turn_rollback_preserves_identical_committed_history_and_other_threads() {
     let prior = json!({"role":"user","text":"same prompt"});
     let mut threads = vec![

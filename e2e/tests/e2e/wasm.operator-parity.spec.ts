@@ -824,7 +824,7 @@ test.describe('WASM operator parity workflows', () => {
     });
     await page.goto('/?tab=services');
     await expect(page.getByText('def :8989')).toBeVisible();
-    await expect(page.getByRole('link', { name: 'Update v4.0.2' })).toHaveAttribute(
+    await expect(page.getByRole('link', { name: 'Release notes for v4.0.2' })).toHaveAttribute(
       'href',
       'https://github.com/Sonarr/Sonarr/releases/tag/v4.0.2',
     );
@@ -846,10 +846,11 @@ test.describe('WASM operator parity workflows', () => {
     const stopDialog = page.getByRole('dialog', { name: 'Stop Sonarr?' });
     await expect(stopDialog).toBeVisible();
     await stopDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'More actions for Sonarr' })).toBeFocused();
     expect(controlCalls).toHaveLength(0);
 
     await clickAction(sonarrStop);
-    await page.getByRole('dialog', { name: 'Stop Sonarr?' }).getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Stop Sonarr?' }).getByRole('button', { name: 'Stop Sonarr', exact: true }).click();
     await expect.poll(() => controlCalls).toContainEqual({ service: 'sonarr', action: 'stop' });
   });
 
@@ -862,7 +863,7 @@ test.describe('WASM operator parity workflows', () => {
     await clickAction(page.locator('article', { hasText: 'Bazarr' }).getByRole('button', { name: 'Start', exact: true, includeHidden: true }));
     const startGuard = page.getByRole('dialog', { name: 'Start Bazarr after failed install?' });
     await expect(startGuard).toBeVisible();
-    await startGuard.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await startGuard.getByRole('button', { name: 'Start Bazarr', exact: true }).click();
     await expect.poll(() => controlCalls).toContainEqual({ service: 'bazarr', action: 'start' });
   });
 
@@ -889,9 +890,10 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=services');
-    await page.locator('article', { hasText: 'Sonarr' }).locator('ul').getByRole('button', { name: 'Logs', exact: true }).nth(1).click();
+    await clickAction(page.locator('article', { hasText: 'Sonarr' }).locator('.af-menu').getByRole('button', { name: 'Logs', exact: true, includeHidden: true }));
     const logsModal = page.getByRole('dialog', { name: 'Service logs' });
     await expect(logsModal).toBeVisible();
+    await logsModal.getByLabel('Journal unit').selectOption('sonarr-worker.service');
     await expect(logsModal.getByLabel('Journal unit')).toHaveValue('sonarr-worker.service');
     await logsModal.getByRole('button', { name: 'AI auto-debug', exact: true }).click();
     await expect.poll(() => aiSupportBodies.length).toBe(1);

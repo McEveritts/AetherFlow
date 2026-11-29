@@ -90,6 +90,7 @@ test.describe('Rust WASM appliance parity', () => {
     await expect.poll(() => saved).toEqual([changed]);
     await expect(save).toBeDisabled();
     const editor = dialog.locator('.af-editor-body');
+    await dialog.getByRole('button', { name: 'Editor tools' }).click();
     await expect(editor).toHaveClass(/\baf-editor-fs-14\b/);
     await dialog.getByRole('button', { name: 'Increase font size', exact: true }).click();
     await expect(editor).toHaveClass(/\baf-editor-fs-15\b/);
@@ -122,7 +123,7 @@ test.describe('Rust WASM appliance parity', () => {
       await seedThemeBeforeWasm(page, 'light');
       await page.goto(path);
       await expect(page.getByRole('heading', {
-        name: path === '/' ? 'Overview' : 'Access Nexus', exact: true,
+        name: path === '/' ? 'Overview' : 'Sign in', exact: true,
       })).toBeVisible();
 
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
@@ -141,7 +142,7 @@ test.describe('Rust WASM appliance parity', () => {
     expect(await page.evaluate(() => localStorage.getItem('aetherflow-theme'))).toBe('system');
   });
 
-  test('opens the command palette with focus on its search input', async ({ page }) => {
+  test('keeps the keyboard selection visible and starts a fresh command search on reopen', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
@@ -152,6 +153,70 @@ test.describe('Rust WASM appliance parity', () => {
     const search = palette.locator('input[type="search"]');
     await expect(search).toBeFocused();
     await expect(palette.getByRole('button', { name: 'Close dialog' })).not.toBeFocused();
+
+    const list = palette.getByRole('listbox');
+    const options = list.getByRole('option');
+    await expect(options.first()).toBeVisible();
+    const count = await options.count();
+    expect(count).toBeGreaterThan(13);
+    for (let i = 1; i < count; i++) await search.press('ArrowDown');
+    await expect(options.last()).toHaveAttribute('aria-selected', 'true');
+    await expect(search).toHaveAttribute('aria-activedescendant', (await options.last().getAttribute('id'))!);
+    const bounds = await list.boundingBox();
+    const last = await options.last().boundingBox();
+    expect(last!.y).toBeGreaterThanOrEqual(bounds!.y - 1);
+    expect(last!.y + last!.height).toBeLessThanOrEqual(bounds!.y + bounds!.height + 1);
+
+    await search.fill('zzzzzz');
+    await expect(palette.getByRole('status')).toHaveText('No matching commands');
+    await expect(search).not.toHaveAttribute('aria-activedescendant', /.+/);
+    await palette.getByRole('button', { name: 'Clear search' }).click();
+    await expect(search).toBeFocused();
+    await expect(options.first()).toHaveAttribute('aria-selected', 'true');
+    expect(await list.evaluate(el => el.scrollTop)).toBe(0);
+    await search.fill('another nonexistent command');
+    await search.press('Escape');
+    await expect(palette).toBeHidden();
+    await page.keyboard.press('Control+k');
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue('');
+    await search.fill('Quotas');
+    await expect(options.first()).toHaveText('Quotas');
+    await search.press('Enter');
+    await expect(page).toHaveURL(/tab=quotas/);
+    const shortcut = await page.evaluate(() => /^(Mac|iPad|iPhone|iPod)/.test(navigator.platform) ? '⌘ K' : 'Ctrl+K');
+    const trigger = page.getByRole('button', { name: 'Open command palette', exact: true });
+    await expect(trigger.locator('kbd')).toHaveText(shortcut);
+    await expect(trigger).toHaveAttribute('title', `Command palette (${shortcut})`);
+  });
+
+  test('navigates the account menu with the keyboard and returns focus on dismissal', async ({ page }) => {
+    await installAetherFlowMocks(page);
+    await page.goto('/');
+    const trigger = page.getByTestId('header-account-menu-trigger');
+    const items = page.getByTestId('header-account-menu').getByRole('menuitem');
+    await trigger.press('ArrowDown');
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(items.last()).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(items.last()).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await trigger.press('ArrowUp');
+    await expect(items.last()).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+    await trigger.press('Enter');
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.locator('header').getByRole('button', { name: 'Notifications', exact: true })).toBeFocused();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
   test('clamps a non-admin users deep link back to Overview', async ({ page }) => {
@@ -165,6 +230,30 @@ test.describe('Rust WASM appliance parity', () => {
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Users', exact: true })).toHaveCount(0);
     await expect(page).toHaveURL((url) => url.pathname === '/' && !url.searchParams.has('tab'));
+  });
+
+  test('identifies the active mobile destination and announces unread notifications until marked read', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await installAetherFlowMocks(page);
+    await page.route('**/api/v1/auth/notifications', route => route.fulfill({
+      json: [{ id: 'n1', message: 'Backup complete', read: false }, { id: 'n2', message: 'Drive online', read: true }],
+    }));
+    await page.goto('/?tab=quotas');
+    const dock = page.locator('.af-mobile-dock');
+    const more = dock.getByRole('button', { name: 'More', exact: true });
+    await expect(more).toHaveAttribute('aria-current', 'true');
+    const header = page.locator('header.af-header');
+    await expect(header.locator('h1')).toHaveText('Quotas');
+    await expect(header.locator('.af-status-label')).toBeInViewport();
+    await header.getByRole('button', { name: 'Notifications (1 unread)', exact: true }).click();
+    const drawer = page.getByRole('dialog', { name: 'Notifications' });
+    await drawer.getByRole('button', { name: 'Mark all as read' }).click();
+    await drawer.getByRole('button', { name: 'Close dialog' }).click();
+    await expect(header.getByRole('button', { name: 'Notifications', exact: true })).toBeVisible();
+    const services = dock.getByRole('button', { name: 'Services', exact: true });
+    await services.click();
+    await expect(services).toHaveAttribute('aria-current', 'page');
+    await expect(more).not.toHaveAttribute('aria-current', /.+/);
   });
 
   test('keeps a reopened dialog open when an earlier native close event arrives', async ({ page }) => {
@@ -338,7 +427,7 @@ test.describe('Rust WASM appliance parity', () => {
   });
 
   for (const [path, heading] of [
-    ['/login', 'Åbn Nexus'],
+    ['/login', 'Log ind'],
     ['/oauth/consent?client_id=test&response_type=code&redirect_uri=https%3A%2F%2Fexample.com%2Fcallback', 'Operatørhandling påkrævet'],
     ['/share', 'Delt ressource'],
   ]) {

@@ -137,6 +137,7 @@ test('deep-links Settings to McBrowser policy, renders lazy grid thumbnails, and
 
   // 2. Switch to Workspace, toggle Grid view -> persists preference preserving unrelated fields & renders lazy image thumbnail.
   await page.getByRole('tab', { name: 'Workspace', exact: true }).click();
+  await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
   await page.getByRole('button', { name: 'Grid', exact: true }).click();
   await expect.poll(() => prefPuts.length).toBeGreaterThanOrEqual(1);
   expect(prefPuts.at(-1)).toMatchObject({
@@ -322,6 +323,8 @@ test('honors persisted non-dropdown 109.1 editor themes and auto-detects filenam
   await expect(editorRoot).toHaveAttribute('data-editor-tone', 'dark');
   await expect(editorRoot).toHaveClass(/af-editor-theme-nord-dark/);
   await expect(editorRoot).toHaveAttribute('data-editor-language', 'dockerfile');
+  await expect(editorDialog.getByTestId('editor-theme-select')).toBeHidden();
+  await editorDialog.getByRole('button', { name: 'Editor tools', exact: true }).click();
   await expect(editorDialog.getByTestId('editor-theme-select')).toHaveValue('nord_dark');
 
   // Verify dark editor remains WCAG AA readable inside a light outer dashboard.
@@ -415,6 +418,7 @@ test('supports >256 KiB plain-text Find/Replace with word wrap and ETag CAS conf
   // Open >256 KiB large.log -> plain-text mode, word wrap, Find Next + Replace All, ETag 412 conflict & CAS overwrite.
   await page.getByRole('button', { name: /large\.log/ }).click();
   const editorDialog = page.getByRole('dialog', { name: 'Code editor' });
+  await editorDialog.getByRole('button', { name: 'Editor tools', exact: true }).click();
   await expect(editorDialog.getByText('Plain text · >256 KiB')).toBeVisible();
   const wrapToggle = editorDialog.getByTestId('editor-word-wrap');
   await wrapToggle.click();
@@ -433,6 +437,9 @@ test('supports >256 KiB plain-text Find/Replace with word wrap and ETag CAS conf
 
   // First save hits 412 with If-Match: etag-1; draft stays intact; Overwrite re-fetches etag-2 and succeeds.
   await editorDialog.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(editorDialog.getByRole('alert')).toContainText('Your draft is intact');
+  await expect(editorDialog.getByLabel('Editor text')).toHaveValue(/REPLACED two/);
+  await expect(editorDialog.getByRole('button', { name: 'Reload file', exact: true })).toBeEnabled();
   await expect(editorDialog.getByRole('button', { name: 'Overwrite with my draft…', exact: true })).toBeVisible();
   await editorDialog.getByRole('button', { name: 'Overwrite with my draft…', exact: true }).click();
   await page.getByRole('dialog', { name: 'Replace server content?' }).getByRole('button', { name: 'Confirm', exact: true }).click();
@@ -488,6 +495,7 @@ test('serializes and coalesces McBrowser preference PUTs and retries failed save
   await mountMcBrowserBaseRoutes(page, []);
 
   await page.goto('/?tab=mcbrowser');
+  await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Grid', exact: true })).toBeVisible();
 
   // Trigger PUT #1 (held open) then rapidly change sort and direction while PUT #1 is in flight.
@@ -524,4 +532,131 @@ test('serializes and coalesces McBrowser preference PUTs and retries failed save
     editor_theme: 'monokai',
     locale: 'fr',
   });
+});
+
+test('phone workspace shows a real file above the dock and keeps selection separate from opening it', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
+  await mountMcBrowserBaseRoutes(page, [
+    { name: 'Applications', path: 'Applications', kind: 'directory' },
+    { name: 'Photos', path: 'Photos', kind: 'directory' },
+    { name: 'report.txt', path: 'report.txt', kind: 'file', size: 24 },
+  ]);
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/search\?/, route => json(route, {
+    entries: [{ name: 'nested.txt', path: 'Photos/nested.txt', kind: 'file', size: 10 }],
+  }));
+  await page.goto('/?tab=mcbrowser');
+  const panel = page.getByRole('tabpanel', { name: 'Workspace' });
+  const entry = panel.getByRole('button', { name: 'File report.txt', exact: true });
+  await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+  await expect(entry).toBeVisible();
+  await expect(panel.getByRole('searchbox')).toHaveCount(1);
+  await expect(panel.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+  await expect(panel.getByLabel('Large upload conflicts')).toBeHidden();
+  const rowRect = await entry.boundingBox();
+  const dockRect = await page.locator('.af-mobile-dock').boundingBox();
+  expect(rowRect!.y + rowRect!.height).toBeLessThanOrEqual(dockRect!.y);
+  const select = panel.getByRole('checkbox', { name: 'Select report.txt', exact: true });
+  const label = select.locator('..');
+  const hit = await label.boundingBox();
+  expect(hit!.width).toBeGreaterThanOrEqual(44);
+  expect(hit!.height).toBeGreaterThanOrEqual(44);
+  expect(hit!.x + hit!.width).toBeLessThanOrEqual(rowRect!.x);
+  await label.click({ position: { x: 2, y: 2 } });
+  await expect(select).toBeChecked();
+  await expect(panel.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await select.press('Space');
+  await expect(select).not.toBeChecked();
+  await expect(panel.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+
+  const tools = panel.getByRole('button', { name: 'Folder tools', exact: true });
+  await tools.press('Enter');
+  await expect(panel.getByRole('button', { name: 'New empty file' })).toBeEnabled();
+  await expect(panel.getByRole('button', { name: 'New folder' })).toBeEnabled();
+  await panel.getByLabel('Large upload conflicts').selectOption('skip');
+  await tools.press('Enter');
+  const recursive = panel.getByRole('button', { name: 'Recursive search', exact: true });
+  await recursive.press('Enter');
+  await panel.getByPlaceholder('FlowAI: find PDFs modified this week…').fill('nested');
+  await panel.getByRole('button', { name: 'Search recursively', exact: true }).click();
+  await expect(panel.getByRole('button', { name: 'File nested.txt', exact: true })).toBeVisible();
+  await recursive.press('Enter');
+  await expect(entry).toBeVisible();
+  await expect(panel.getByRole('searchbox', { name: 'Search this folder' })).toBeVisible();
+
+  await page.locator('header select.af-locale-select').selectOption('de');
+  const german = page.getByRole('button', { name: 'Datei report.txt', exact: true });
+  await expect(german).toBeVisible();
+  const main = page.locator('#main-content');
+  await expect.poll(() => main.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  const germanCheck = page.locator('.af-file-select').filter({ has: page.locator('input[aria-label*="report.txt"]') });
+  const translatedTarget = await germanCheck.boundingBox();
+  expect(translatedTarget!.width).toBeGreaterThanOrEqual(44);
+  expect(translatedTarget!.height).toBeGreaterThanOrEqual(44);
+});
+
+test('editor fits the visible keyboard area and preserves the draft through landscape and Find', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
+  await mountMcBrowserBaseRoutes(page, [{ name: 'draft.txt', path: 'draft.txt', kind: 'file', size: 9 }]);
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/content\?/, route => json(route, {
+    path: 'draft.txt', content: 'some text', etag: '"first"',
+  }));
+  await page.goto('/?tab=mcbrowser');
+  await page.getByRole('button', { name: 'File draft.txt', exact: true }).press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Code editor', exact: true });
+  const editor = dialog.getByLabel('Editor text');
+  const save = dialog.getByRole('button', { name: 'Save', exact: true });
+  const find = dialog.getByRole('button', { name: 'Find / replace', exact: true });
+  await expect(editor).toHaveValue('some text');
+  await expect(dialog.getByText('draft.txt', { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByTestId('editor-theme-select')).toBeHidden();
+  await expect(save).toBeDisabled();
+  await editor.fill('unsaved text');
+  await expect(dialog.getByText('Unsaved changes', { exact: true })).toBeVisible();
+  const highlightSize = await dialog.locator('.af-editor-highlight').evaluate(el => getComputedStyle(el).fontSize);
+  await expect(editor).toHaveCSS('font-size', highlightSize);
+
+  // Model keyboard resize and pan separately from a layout viewport resize.
+  await page.evaluate(() => {
+    const viewport = window.visualViewport!;
+    Object.defineProperties(viewport, {
+      height: { configurable: true, value: 400 },
+      width: { configurable: true, value: 350 },
+      offsetTop: { configurable: true, value: 50 },
+      offsetLeft: { configurable: true, value: 5 },
+    });
+    viewport.dispatchEvent(new Event('resize'));
+  });
+  await expect.poll(() => dialog.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(450);
+  expect((await dialog.boundingBox())!.y).toBeGreaterThanOrEqual(50);
+  for (const control of [save, find, editor]) {
+    const bounds = await control.boundingBox();
+    expect(bounds!.y).toBeGreaterThanOrEqual(50);
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(450);
+    expect(bounds!.x).toBeGreaterThanOrEqual(5);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(355);
+  }
+  await expect(save).toBeEnabled();
+  await editor.press('Control+f');
+  await expect(dialog.getByLabel('Find', { exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(find).toBeFocused();
+  await expect(editor).toHaveValue('unsaved text');
+
+  await page.evaluate(() => {
+    for (const property of ['height', 'width', 'offsetTop', 'offsetLeft']) {
+      Reflect.deleteProperty(window.visualViewport!, property);
+    }
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  await page.setViewportSize({ width: 700, height: 320 });
+  await expect.poll(() => dialog.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(320);
+  const landscape = await editor.boundingBox();
+  expect(landscape!.height).toBeGreaterThanOrEqual(44);
+  expect(landscape!.y + landscape!.height).toBeLessThanOrEqual(320);
+  await expect(editor).toHaveValue('unsaved text');
 });

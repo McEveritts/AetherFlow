@@ -133,14 +133,15 @@ test('real Users role and Notifications alert changes persist for their server i
       if ((await (await settings).json()).setupCompleted === false) {
         // A stand-alone live run starts with a disposable, unconfigured dashboard.
         const onboarding = page.getByRole('dialog', { name: 'Welcome to AetherFlow', exact: true });
-        await onboarding.getByRole('button', { name: 'Continue', exact: true }).click();
+        await expect(onboarding.getByLabel('Base domain', { exact: true })).toBeVisible();
         await onboarding.getByRole('button', { name: 'Enter dashboard', exact: true }).click();
         await expect(onboarding).toBeHidden();
       }
       const grid = page.getByRole('grid', { name: 'User directory', exact: true });
       const row = grid.getByRole('row').filter({ has: page.getByRole('gridcell', { name: username, exact: true }) });
-      await expect(row.getByRole('gridcell', { name: String(member.id), exact: true })).toBeVisible();
-      await row.click();
+      const details = row.getByRole('button', { name: `Details · ${member.id}`, exact: true });
+      await expect(details).toBeVisible();
+      await details.click();
       const dialog = page.getByRole('dialog', { name: 'Manage user', exact: true });
       const role = dialog.getByRole('combobox', { name: 'Role', exact: true });
       await expect(role).toHaveValue('user');
@@ -204,10 +205,8 @@ test('real Users role and Notifications alert changes persist for their server i
 
       await page.reload();
       const grid = page.getByRole('grid', { name: 'Notification alert rules', exact: true });
-      const row = (label: string) => grid.getByRole('row').filter({
-        has: page.getByRole('gridcell', { name: label, exact: true }),
-      });
-      await row(name).click();
+      const ruleDetails = (label: string) => grid.getByRole('button', { name: `Details · ${label}`, exact: true });
+      await ruleDetails(name).click();
       await expect(ruleName).toHaveValue(name);
       await expect(trigger).toHaveValue('cpu_usage');
       await expect(threshold).toHaveValue('75');
@@ -229,7 +228,7 @@ test('real Users role and Notifications alert changes persist for their server i
       const rules = await readRules(page);
       expect(rules.filter(item => item.name === name || item.name === updatedName)).toMatchObject([rule]);
       await page.reload();
-      await row(updatedName).click();
+      await ruleDetails(updatedName).click();
       await expect(threshold).toHaveValue('90');
       await expect(severity).toHaveValue('critical');
       await expect(enabled).not.toBeChecked();

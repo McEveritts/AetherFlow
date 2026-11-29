@@ -1214,7 +1214,7 @@ pub(super) fn ActiveSessions(
                                         "{active} active · {direct_play} Direct Play · {direct_stream} Direct Stream · {transcode} Transcode · {bandwidth} Mbps · updated {updated}",
                                     ),
                                     &[
-                                        ("active", &counter(s.active_sessions)),
+                                        ("active", &record.active_sessions.len().to_string()),
                                         ("direct_play", &counter(s.direct_play)),
                                         ("direct_stream", &counter(s.direct_stream)),
                                         ("transcode", &counter(s.transcode)),
@@ -1237,6 +1237,19 @@ pub(super) fn ActiveSessions(
                                     </p>
                                 }
                             })
+                    }}
+                    <Show when=move || dashboard.data.with(|d| contracts::decode::<Dashboard>(d).live_summary.is_demo_mode)>
+                        <p class="af-notice af-notice-info text-sm">{move || tt(context, "Demo playback")}</p>
+                    </Show>
+                    {move || {
+                        let issues = servers.with(|servers| servers.iter().filter_map(|server| {
+                            let issue = server.connection_issue()?;
+                            let name = if server.name.trim().is_empty() { fmt_label(&server.provider) } else { server.name.clone() };
+                            Some(format!("{} · {}", name, tt(context, issue)))
+                        }).collect::<Vec<_>>());
+                        (!issues.is_empty()).then(|| view! {
+                            <p class="af-notice af-notice-warn text-sm" role="status">{issues.join(" / ")}</p>
+                        })
                     }}
                     <div class="af-hairline-grid md:grid-cols-2 empty:hidden">
                         <For

@@ -82,7 +82,7 @@ async function signInLive(page: Page, username: string, password: string): Promi
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
   if (await onboarding.isVisible()) {
-    await page.getByRole('button', { name: /Continue/i }).click();
+    await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);
   }

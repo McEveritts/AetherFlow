@@ -321,6 +321,145 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
   });
 }
 
+test.describe('foldable touch layouts', () => {
+  test.use({ hasTouch: true });
+
+  test('keeps the shell, open account menu, active transfer, and draft usable across foldable windows', async ({ page }, testInfo) => {
+    await installAetherFlowMocks(page, { preserveStorage: true });
+    await page.addInitScript(() => {
+      localStorage.setItem('aetherflow-sidebar-pinned', 'true');
+    });
+    const peer = makePeer({ id: 'media', name: 'Media and backup server' });
+    await page.route(`**${PEERS_API}`, route => json(route, peerSnapshot([peer])));
+    await page.route('**/auth/mcbrowser/policy', route => json(route, {
+      scope: 'private', permissions: { read: true, create: true, modify: true }, rules: [],
+    }));
+    await page.route('**/auth/mcbrowser/entries?*', route => json(route, { path: '', entries: [] }));
+    const upload = deferred();
+    await page.route('**/auth/mcbrowser/upload?*', async route => {
+      await upload.promise;
+      await fulfillDelayedRoute(route, { path: 'notes.txt' });
+    });
+
+    try {
+      const cover = { width: 360, height: 800 };
+      await page.setViewportSize(cover);
+      await page.goto('/?tab=mcbrowser');
+      await expect(page.getByRole('button', { name: 'Upload files', exact: true })).toBeEnabled();
+      const uploading = page.waitForRequest('**/auth/mcbrowser/upload?*');
+      await page.getByLabel('Choose files to upload', { exact: true }).setInputFiles({
+        name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('foldable layout'),
+      });
+      await uploading;
+      await page.getByRole('dialog', { name: 'Transfer queue' }).getByRole('button', { name: 'Close dialog' }).tap();
+      const header = page.locator('header.af-header');
+      const account = page.getByTestId('header-account-menu-trigger');
+      await account.tap();
+      await page.getByRole('menuitem', { name: 'Configure Display & Preferences' }).tap();
+      await header.locator('.af-locale-select').selectOption('de');
+      const timezone = page.getByLabel('Zeitzone', { exact: true });
+      await expect(timezone).toHaveValue('UTC');
+      await timezone.fill('Europe/Berlin');
+      await account.press('ArrowDown');
+      const menu = page.getByTestId('header-account-menu');
+      const main = page.locator('main[data-dashboard-main]');
+      const rail = page.locator('#desktop-sidebar-navigation');
+      const geometry: Array<Record<string, number>> = [];
+      await expect(menu.getByRole('menuitem').first()).toBeFocused();
+      await expect(header.locator('h1')).toHaveText('Einstellungen');
+      await expect(header.getByTestId('server-switcher')).toBeVisible();
+      await expect(header.getByTestId('header-transfers-trigger')).toBeVisible();
+      await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+
+      // CSS pixels for cover, inner, landscape and multi-window layouts. Keeping
+      // one page alive catches loss of focus, draft values and in-flight work.
+      for (const size of [cover, { width: 884, height: 842 }, { width: 1024, height: 768 },
+        { width: 768, height: 820 }, { width: 740, height: 360 }, { width: 400, height: 680 },
+        { width: 320, height: 640 }, cover]) {
+        await test.step(`${size.width} × ${size.height}`, async () => {
+          await page.setViewportSize(size);
+          if (size.width >= 768) {
+            await expect(rail.locator('.af-logo-button')).toHaveAttribute('aria-expanded', 'true');
+            await expect(rail).toBeVisible();
+          } else {
+            await expect(page.locator('.af-mobile-dock')).toBeVisible();
+          }
+          await expect(menu.getByRole('menuitem').first()).toBeFocused();
+          await expect(timezone).toHaveValue('Europe/Berlin');
+          const pane = (await main.boundingBox())!;
+          const mainOverflow = await main.evaluate(el => el.scrollWidth - el.clientWidth);
+          expect(mainOverflow).toBeLessThanOrEqual(1);
+          const elements = await header.locator('button, select, h1, .af-connection').evaluateAll(nodes => nodes
+            .filter(el => !el.closest('[role="menu"]') && el.getBoundingClientRect().width > 0)
+            .map(el => ({
+              name: el.getAttribute('aria-label') || el.textContent,
+              control: el.matches('button, select'),
+              rect: el.getBoundingClientRect().toJSON() as DOMRect,
+            })));
+          for (const [i, { name, control, rect }] of elements.entries()) {
+            expect(rect.left, name ?? '').toBeGreaterThanOrEqual(pane.x - 1);
+            expect(rect.right, name ?? '').toBeLessThanOrEqual(pane.x + pane.width + 1);
+            if (control) {
+              expect(rect.width, name ?? '').toBeGreaterThanOrEqual(44);
+              expect(rect.height, name ?? '').toBeGreaterThanOrEqual(44);
+            }
+            for (const other of elements.slice(i + 1)) {
+              const xOverlap = Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left);
+              const yOverlap = Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top);
+              expect(Math.min(xOverlap, yOverlap), `${name} overlaps ${other.name}`).toBeLessThanOrEqual(1);
+            }
+          }
+          const title = header.locator('h1');
+          await expect(title).toBeVisible();
+          const titleBounds = (await title.boundingBox())!;
+          const headerHeight = (await header.boundingBox())!.height;
+          const controls = elements.filter(el => el.control);
+          geometry.push({
+            ...size, paneWidth: pane.width, mainOverflow, headerHeight, titleWidth: titleBounds.width,
+            minControlWidth: Math.min(...controls.map(el => el.rect.width)),
+            minControlHeight: Math.min(...controls.map(el => el.rect.height)),
+          });
+          if (size.width === 320) {
+            expect(titleBounds.height).toBeLessThanOrEqual(24);
+            const heights = elements.map(({ name, rect }) => `${name} at ${rect.y} is ${rect.height}px tall`);
+            expect(headerHeight, heights.join('\n')).toBeLessThanOrEqual(104);
+          }
+          expect(await title.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+          const popover = (await menu.boundingBox())!;
+          expect(popover.x).toBeGreaterThanOrEqual(pane.x);
+          expect(popover.x + popover.width).toBeLessThanOrEqual(pane.x + pane.width + 1);
+          expect(popover.y).toBeGreaterThanOrEqual(0);
+          expect(popover.y + popover.height).toBeLessThanOrEqual(pane.y + pane.height + 1);
+          if (size.width === 884 || size.width === 320) {
+            await testInfo.attach(`fold-${size.width}`, { body: await page.screenshot({ scale: 'css' }), contentType: 'image/png' });
+          }
+        });
+      }
+      await testInfo.attach('fold-geometry', { body: JSON.stringify(geometry, null, 2), contentType: 'application/json' });
+      await page.keyboard.press('Escape');
+      await expect(account).toBeFocused();
+      await header.getByTestId('header-transfers-trigger').tap();
+      const transfers = page.getByTestId('header-transfers-popover');
+      await expect(transfers).toContainText('notes.txt');
+      await expect(transfers).toContainText('Hochladen');
+      await testInfo.attach('fold-360', { body: await page.screenshot({ scale: 'css' }), contentType: 'image/png' });
+      await page.keyboard.press('Escape');
+
+      await page.setViewportSize({ width: 820, height: 820 });
+      const fieldColumns = () => timezone.evaluate(input => {
+        const labels = input.closest('fieldset')!.querySelectorAll('label');
+        return new Set(Array.from(labels, label => Math.round(label.getBoundingClientRect().left))).size;
+      });
+      await expect.poll(fieldColumns).toBe(1);
+      await rail.locator('.af-logo-button').tap();
+      await expect.poll(fieldColumns).toBe(2);
+      await expect(timezone).toHaveValue('Europe/Berlin');
+    } finally {
+      upload.resolve();
+    }
+  });
+});
+
 test('switches servers from Cluster and header switcher with persistent accent bar, local-only peers API, and keyboard exit', async ({ page }) => {
   await installAetherFlowMocks(page);
   const peers = [
@@ -501,8 +640,8 @@ test('retains local session on peer upstream 401/403 and resets active server on
   await expect(page.getByTestId('active-server-bar')).toBeVisible();
   await expect.poll(() => auth401Count).toBeGreaterThanOrEqual(1);
 
-  // Trigger second unmarked 401 (verified via /api/v1/auth/session probe).
-  await page.getByRole('button', { name: 'Refresh services', exact: true }).click();
+  // Retry the failed inventory request, which probes the local session on an unmarked 401.
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect.poll(() => auth401Count).toBeGreaterThanOrEqual(2);
 
   // Local dashboard session must remain intact (not redirected to /login).
@@ -562,12 +701,13 @@ test('enforces read-only, multi-area, local-only security, OIDC read-only, and u
 
   // Open local Plugin sandbox first, then switch to peer-limited -> sandbox must auto-close and unmount iframe.
   await page.goto('/?tab=marketplace');
+  await page.getByRole('tab', { name: 'Installed plugins' }).click();
   await page.getByTestId('open-plugin-ui-demo-plugin').click();
-  await expect(page.getByTestId('close-plugin-sandbox')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: /Plugin sandbox/i })).toBeVisible();
   await expect(page.locator('iframe')).toHaveCount(1);
 
   await page.getByTestId('server-switcher').selectOption('peer-limited', { force: true });
-  await expect(page.getByTestId('close-plugin-sandbox')).toBeHidden();
+  await expect(page.getByRole('dialog', { name: /Plugin sandbox/i })).toBeHidden();
   await expect(page.locator('iframe')).toHaveCount(0);
 
   const bar = page.getByTestId('active-server-bar');
@@ -1416,6 +1556,11 @@ test('enforces least-privilege settings and network fetches, McBrowser checksums
   // MediaFlow launch URLs are server-aware: remote hides localhost/aether.local fallbacks and renders validated public URL.
   await page.getByTestId('server-switcher').selectOption('peer-media');
   await page.getByRole('button', { name: 'MediaFlow', exact: true }).first().click();
+  for (const stage of ['#mediaflow-stage-3', '#mediaflow-stage-4']) {
+    const details = page.locator(stage);
+    await expect(details.locator('summary')).toBeVisible();
+    if (!(await details.evaluate(el => (el as HTMLDetailsElement).open))) await details.locator('summary').click();
+  }
   const sonarrCard = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Sonarr', exact: true }) });
   const radarrCard = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Radarr', exact: true }) });
   const jellyfinCard = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Jellyfin', exact: true }) });
@@ -1925,6 +2070,11 @@ test('keeps remote McBrowser PolicyAdmin empty without local-ID auto-load, clear
   await expect(mktRadarr.getByRole('link', { name: /Open|Launch/i })).toHaveCount(0);
 
   await page.getByRole('button', { name: 'MediaFlow', exact: true }).first().click();
+  for (const stage of ['#mediaflow-stage-3', '#mediaflow-stage-4']) {
+    const details = page.locator(stage);
+    await expect(details.locator('summary')).toBeVisible();
+    if (!(await details.evaluate(el => (el as HTMLDetailsElement).open))) await details.locator('summary').click();
+  }
   const mfJellyfin = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Jellyfin', exact: true }) });
   const mfSonarr = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Sonarr', exact: true }) });
   const mfRadarr = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Radarr', exact: true }) });
@@ -2515,7 +2665,7 @@ test('aborts and invalidates chunked McBrowser TUS uploads across Files Write-to
 
   // Warm up the WASM worker before advancing the fake clock so WebKit's worker
   // boot timeout cannot fire while fast-forwarding the 15s peer poll interval.
-  const filterInput = page.getByPlaceholder('Instant filter (worker powered)');
+  const filterInput = page.getByRole('searchbox', { name: 'Search this folder' });
   await filterInput.fill('alpha');
   await expect(page.getByText('beta.txt')).toHaveCount(0);
   await filterInput.fill('');
@@ -2583,7 +2733,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
     await response;
   };
   await mountPeerDefaults(page, 'peer-xarea', {
-    settings: { language: 'en', timezone: 'UTC', defaultDashboard: 'inbox', setupCompleted: true },
+    settings: { language: 'en', timezone: 'UTC', defaultDashboard: 'inbox', setupCompleted: true, geminiApiKey: '****' },
   });
 
   // --- Route mocks for peer-xarea ---
@@ -2723,7 +2873,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   // --- 1. Inbox ActionDetailModal: Services Write -> Read -> Write ---
   await page.goto('/?tab=inbox');
   await page.getByTestId('server-switcher').selectOption('peer-xarea');
-  await expect(page.getByText('restart:sonarr')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Restart Sonarr', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Inspect action', exact: true }).click();
   const detailModal = page.getByRole('dialog', { name: /Action details/i });
   await expect(detailModal).toBeVisible();
@@ -2778,6 +2928,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   // --- 3. Marketplace cross-area PluginCatalog toggle: Services Write -> Read -> Write ---
   await page.getByRole('button', { name: 'Marketplace', exact: true }).first().click();
+  await page.getByRole('tab', { name: 'Installed plugins' }).click();
   const pluginToggleBtn = page.getByTestId('toggle-plugin-demo-plugin');
   await expect(pluginToggleBtn).toBeEnabled();
   await clickAction(pluginToggleBtn);
@@ -2800,6 +2951,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   settingsGrant = 'read';
   await syncPeers();
   await page.getByRole('button', { name: 'Streaming', exact: true }).first().click();
+  await page.locator('summary').filter({ hasText: 'Provider connections' }).click();
   const connBtn = page.getByRole('button', { name: 'Connection & identity', exact: true });
   await expect(connBtn).toBeVisible();
   await expect(connBtn).toBeDisabled();
@@ -3000,6 +3152,7 @@ test('P6 provider connection clears its draft and ignores stale completion on Se
   await page.goto('/?tab=cluster');
   await page.getByTestId('server-switcher').selectOption(id);
   await page.getByRole('button', { name: 'Streaming', exact: true }).first().click();
+  await page.locator('summary').filter({ hasText: 'Provider connections' }).click();
   const open = page.getByRole('button', { name: 'Connection & identity', exact: true });
   const dialog = page.getByRole('dialog', { name: /Streaming server connection/ });
   const save = dialog.getByRole('button', { name: 'Save connection', exact: true });

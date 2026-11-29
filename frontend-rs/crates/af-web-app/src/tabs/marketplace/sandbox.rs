@@ -31,6 +31,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
     let sandbox = RwSignal::new(false);
     let busy = RwSignal::new(String::new());
     let toggle_ticket = RwSignal::new(0u64);
+    let content_height = RwSignal::new(360u32);
     let iframe = NodeRef::<leptos::html::Iframe>::new();
     let in_flight = Rc::new(Cell::new(0usize));
     let listener = StoredValue::new_local(None::<EventListener>);
@@ -45,8 +46,22 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             let Some(plugin)=mounted.get_untracked()else{return;};
             if message["pluginId"]!=plugin["id"]{return;}
             let id=field(&plugin,&["id"]);
+            if message["type"] == "AF_PLUGIN_SIZE" {
+                if let Some(height) = message["height"].as_u64() {
+                    content_height.set(height.clamp(120, 1600) as u32);
+                }
+                return;
+            }
             if message["type"]=="AF_PLUGIN_READY"{
-                post_plugin(&frame,json!({"type":"AF_PLUGIN_INIT","pluginId":id,"capabilities":plugin["capabilities"],"scopes":plugin["granted_scopes"]}));return;
+                post_plugin(&frame, json!({
+                    "type": "AF_PLUGIN_INIT",
+                    "pluginId": id,
+                    "theme": context.theme.get_untracked(),
+                    "locale": context.locale.get_untracked(),
+                    "capabilities": plugin["capabilities"],
+                    "scopes": plugin["granted_scopes"]
+                }));
+                return;
             }
             if message["type"]!="AF_PLUGIN_PROXY_REQUEST"{return;}
             let request_id=message.get("requestId").cloned().unwrap_or(Value::Null);
@@ -263,6 +278,30 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                             let menu_name = name.clone();
                             let toggle_testid = format!("toggle-plugin-{id}");
                             let description = field(&plugin, &["description"]);
+                            let toggle_button = view! {
+                                <button
+                                    type="button"
+                                    data-testid=toggle_testid
+                                    class="af-btn"
+                                    data-tone=if enabled { "" } else { "accent" }
+                                    disabled=move || {
+                                        !busy.get().is_empty() || resource.loading.get()
+                                            || !context.is_admin()
+                                            || !context.can_write_area(crate::state::PeerArea::Services)
+                                    }
+                                    title=move || {
+                                        context
+                                            .area_block_reason(crate::state::PeerArea::Services, true)
+                                            .unwrap_or_default()
+                                    }
+                                    on:click=move |_| toggle(control.clone())
+                                >
+                                    {move || tt(
+                                        context,
+                                        if enabled { "Stop" } else { "Start" },
+                                    )}
+                                </button>
+                            };
                             view! {
                                 <article
                                     data-testid=format!("plugin-card-{id}")
@@ -319,57 +358,42 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                             .collect_view()}
                                     </div>
                                     <div class="af-actions mt-auto">
-                                        <button
-                                            type="button"
-                                            data-testid=format!("open-plugin-ui-{id}")
-                                            class="af-btn"
-                                            data-tone="accent"
-                                            disabled=move || {
-                                                !enabled
-                                                    || context.is_remote()
-                                                    || !plugin_sandbox_is_local()
-                                            }
-                                            title=move || {
-                                                if context.is_remote() {
-                                                    tt(context, "PeerSwitch.localOnlyControl")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            }
-                                            on:click=move |_| {
-                                                if !context.is_remote_untracked() && plugin_sandbox_is_local() {
-                                                    mounted.set(Some(open_plugin.clone()));
-                                                    sandbox.set(true);
-                                                }
-                                            }
-                                        >
-                                            {move || tt(context, "Open UI")}
-                                        </button>
-                                        <ActionMenu label=Signal::derive(move || {
-                                            tt_with(context, "More actions for {name}", &[("name", &menu_name)])
-                                        })>
-                                            <button
-                                                type="button"
-                                                data-testid=toggle_testid
-                                                class="af-btn"
-                                                disabled=move || {
-                                                    !busy.get().is_empty() || resource.loading.get()
-                                                        || !context.is_admin()
-                                                        || !context.can_write_area(crate::state::PeerArea::Services)
-                                                }
-                                                title=move || {
-                                                    context
-                                                        .area_block_reason(crate::state::PeerArea::Services, true)
-                                                        .unwrap_or_default()
-                                                }
-                                                on:click=move |_| toggle(control.clone())
-                                            >
-                                                {move || tt(
-                                                    context,
-                                                    if enabled { "Stop" } else { "Start" },
-                                                )}
-                                            </button>
-                                        </ActionMenu>
+                                        {if enabled {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    data-testid=format!("open-plugin-ui-{id}")
+                                                    class="af-btn"
+                                                    data-tone="accent"
+                                                    disabled=move || {
+                                                        context.is_remote() || !plugin_sandbox_is_local()
+                                                    }
+                                                    title=move || {
+                                                        if context.is_remote() {
+                                                            tt(context, "PeerSwitch.localOnlyControl")
+                                                        } else {
+                                                            String::new()
+                                                        }
+                                                    }
+                                                    on:click=move |_| {
+                                                        if !context.is_remote_untracked() && plugin_sandbox_is_local() {
+                                                            content_height.set(360);
+                                                            mounted.set(Some(open_plugin.clone()));
+                                                            sandbox.set(true);
+                                                        }
+                                                    }
+                                                >
+                                                    {move || tt(context, "Open UI")}
+                                                </button>
+                                                <ActionMenu label=Signal::derive(move || {
+                                                    tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                })>
+                                                    {toggle_button}
+                                                </ActionMenu>
+                                            }.into_any()
+                                        } else {
+                                            toggle_button.into_any()
+                                        }}
                                     </div>
                                 </article>
                             }
@@ -385,15 +409,10 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             }>
                 <p class="text-sm text-slate-400">{move || tt(context, "No installed plugins")}</p>
             </Show>
-            <Modal open=sandbox title="Plugin Sandbox">
-                <button
-                    type="button"
-                    data-testid="close-plugin-sandbox"
-                    class="af-btn af-flush-start mb-3"
-                    on:click=move |_| sandbox.set(false)
-                >
-                    {move || tt(context, "Close Sandbox")}
-                </button>
+            <Modal open=sandbox title=Signal::derive(move || mounted.with(|plugin| {
+                plugin.as_ref().map(|p| tt_with(context, "Plugin Sandbox: {name}", &[("name", &field(p, &["name", "id"]))]))
+                    .unwrap_or_else(|| tt(context, "Plugin Sandbox"))
+            }))>
                 {move || {
                     if context.is_remote() || !plugin_sandbox_is_local() {
                         return None;
@@ -413,7 +432,8 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                         "/api/v1/auth/plugins/{}/ui",
                                         js_sys::encode_uri_component(&field(&plugin, &["id"])),
                                     )
-                                    class="w-full h-[65vh] rounded-sm bg-slate-950"
+                                    height=move || content_height.get().to_string()
+                                    class="af-plugin-frame"
                                 ></iframe>
                             }
                         })

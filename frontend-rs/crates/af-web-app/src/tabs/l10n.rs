@@ -175,6 +175,7 @@ pub fn ConfirmDialog(
                 <button
                     type="button"
                     class="af-btn"
+                    data-af-autofocus="true"
                     disabled=move || busy.get()
                     on:click=move |_| open.set(false)
                 >

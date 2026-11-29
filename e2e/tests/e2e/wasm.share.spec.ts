@@ -37,8 +37,8 @@ async function installShare(page: Page, entries: (route: Route, path: string) =>
   return downloads;
 }
 
-const report = (page: Page) => page.getByRole('button', { name: /^◇ report\.txt/ });
-const docs = (page: Page) => page.getByRole('button', { name: /^▱ docs/ });
+const report = (page: Page) => page.getByRole('button', { name: 'File report.txt', exact: true });
+const docs = (page: Page) => page.getByRole('button', { name: 'Directory docs', exact: true });
 const parent = (page: Page) => page.getByRole('button', { name: '↑ Parent', exact: true });
 const download = (page: Page) => page.getByRole('link', { name: 'Download', exact: true });
 
@@ -63,7 +63,7 @@ test('entering a shared folder disables old rows until the matching listing comm
     // A queued click on a retained old DOM row cannot reinterpret its filename.
     await report(page).evaluate(button => (button as HTMLButtonElement).click());
     await expect(download(page)).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Preview', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Preview', exact: true })).toHaveCount(0);
     await expect(page.locator('pre')).toHaveCount(0);
     await expect(report(page)).toBeDisabled();
     expect(downloads).toEqual(['report.txt']);
@@ -99,7 +99,7 @@ test('Parent navigation invalidates the selected file while the root listing is 
     await started.promise;
     await report(page).evaluate(button => (button as HTMLButtonElement).click());
     await expect(download(page)).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Preview', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Preview', exact: true })).toHaveCount(0);
     await expect(page.locator('pre')).toHaveCount(0);
     await expect(report(page)).toBeDisabled();
     expect(downloads).toEqual(['docs/report.txt']);
@@ -120,12 +120,15 @@ test('directory shares offer no file transfer before selection and after folder 
   await page.goto(`/share?token=${token}`);
   await expect(report(page)).toBeEnabled();
   const preview = page.getByRole('button', { name: 'Preview', exact: true });
-  await expect(preview).toBeDisabled();
+  await expect(preview).toHaveCount(0);
   await expect(download(page)).toHaveCount(0);
   await report(page).click();
   await expect(page.locator('pre')).toHaveText('Contents of report.txt');
+  await expect(preview).toHaveCount(0);
+  await expect(report(page)).toHaveAttribute('aria-current', 'true');
+  await report(page).press('Enter');
   await docs(page).click();
-  await expect(preview).toBeDisabled();
+  await expect(preview).toHaveCount(0);
   await expect(download(page)).toHaveCount(0);
   await expect(page.locator('pre')).toHaveCount(0);
   await expect(report(page)).toBeEnabled();
@@ -179,7 +182,7 @@ for (const outcome of ['success', 'error'] as const) {
       await parent(page).click();
       await expect(docs(page)).toBeEnabled();
       await docs(page).click();
-      const latest = page.getByRole('button', { name: /^◇ café\.txt/ });
+      const latest = page.getByRole('button', { name: 'File café.txt', exact: true });
       await expect(latest).toBeEnabled();
       const state = await reads(page, entriesPath);
       expect(state.maximum).toBe(1);
@@ -254,3 +257,124 @@ for (const pending of ['metadata', 'listing'] as const) {
     }
   });
 }
+
+test('retrying a public preview loads the selected file once and announces an empty file', async ({ page }) => {
+  await installShare(page, async (route, path) => route.fulfill({ json: listing(path) }));
+  let attempts = 0;
+  await page.route(`**${endpoint}/download?*`, async route => {
+    expect(new URL(route.request().url()).searchParams.get('path')).toBe('report.txt');
+    attempts += 1;
+    await route.fulfill({ status: attempts === 1 ? 503 : 200, contentType: 'text/plain', body: '' });
+  });
+  await page.goto(`/share?token=${token}`);
+  await report(page).press('Enter');
+  const retry = page.getByRole('button', { name: 'Retry preview', exact: true });
+  await expect(page.getByRole('alert')).toContainText('503');
+  await expect(page.getByRole('button', { name: 'Preview', exact: true })).toHaveCount(0);
+  await retry.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('This file is empty.');
+  await expect(retry).toHaveCount(0);
+  await expect(download(page)).toBeVisible();
+  expect(attempts).toBe(2);
+});
+
+test('a direct file share offers one preview and focuses the result', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: false, setupRequired: false });
+  let reads = 0;
+  await page.route(`**${endpoint}**`, async route => {
+    if (new URL(route.request().url()).pathname.endsWith('/download')) {
+      reads += 1;
+      await route.fulfill({ contentType: 'text/plain', body: 'Public notes' });
+    } else {
+      await route.fulfill({ json: { name: 'notes.txt', is_directory: false, allow_download: true } });
+    }
+  });
+  await page.goto(`/share?token=${token}`);
+  const preview = page.getByRole('button', { name: 'Preview', exact: true });
+  await expect(preview).toBeEnabled();
+  expect(reads).toBe(0);
+  await preview.press('Enter');
+  const result = page.getByRole('region', { name: 'Preview', exact: true });
+  await expect(result).toContainText('Public notes');
+  await expect(result).toBeFocused();
+  await expect(preview).toHaveCount(0);
+  await expect(download(page)).toBeEnabled();
+  expect(reads).toBe(1);
+});
+
+test('local storage opens folders first and restores keyboard focus after a named deletion is cancelled', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
+  const mutations: string[] = [];
+  await page.route('**/api/v1/admin/fileshare/**', async route => {
+    mutations.push(route.request().url());
+    await route.fulfill({ json: {} });
+  });
+  await page.route(/\/api\/v1\/auth\/fileshare(?:\?|$)/, async route => {
+    const path = new URL(route.request().url()).searchParams.get('path');
+    await route.fulfill({ json: {
+      files: path === '/' ? [{ name: 'Movies', isDir: true }] : mutations.length ? [] : [{ name: 'notes.txt', size: 24 }],
+    } });
+  });
+  await page.goto('/?tab=fileshare');
+  const folder = page.getByRole('button', { name: 'Movies', exact: true });
+  await expect(folder).toBeVisible();
+  const dock = await page.locator('.af-mobile-dock').boundingBox();
+  const first = await folder.boundingBox();
+  expect(first!.y + first!.height).toBeLessThanOrEqual(dock!.y);
+  await expect(page.getByRole('button', { name: 'Upload file', exact: true })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Browse local files', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Used capacity' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Delete folder' })).toHaveCount(0);
+
+  for (const [name, kind, path] of [['Movies', 'folder', '/Movies'], ['notes.txt', 'file', '/Movies/notes.txt']]) {
+    if (kind === 'file') {
+      await folder.press('Enter');
+      await expect(page.getByLabel('Current directory', { exact: true })).toHaveValue('/Movies');
+      await expect(page.getByRole('link', { name: 'Download notes.txt', exact: true })).toBeVisible();
+    }
+    const menu = page.getByRole('button', { name: `More actions for ${name}`, exact: true });
+    await menu.press('Enter');
+    await page.keyboard.press('Tab');
+    const action = page.getByRole('button', { name: `Delete ${kind}`, exact: true });
+    await expect(action).toBeFocused();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: `Delete ${kind} “${name}”?`, exact: true });
+    await expect(dialog).toContainText(`Permanently delete ${path} from this server?`);
+    const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+    await expect(cancel).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(dialog.getByRole('button', { name: `Delete ${kind}`, exact: true })).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(menu).toBeFocused();
+  }
+  expect(mutations).toEqual([]);
+  await page.getByRole('button', { name: 'More actions for notes.txt' }).click();
+  await page.getByRole('button', { name: 'Delete file', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete file', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'This directory is empty' })).toBeVisible();
+  await expect(page.getByLabel('Current directory', { exact: true })).toBeFocused();
+  expect(mutations.map(url => new URL(url).pathname)).toEqual(['/api/v1/admin/fileshare/notes.txt']);
+  expect(new URL(mutations[0]).searchParams.get('path')).toBe('/Movies');
+});
+
+test('revoking a share names the path and action and returns focus to its menu on Escape', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  await page.route('**/api/v1/auth/mcbrowser/shares', route => route.fulfill({ json: {
+    shares: [{ id: 'shared-report', path: 'docs/report.txt', allow_download: true }],
+  } }));
+  await page.goto('/?tab=fileshare');
+  await page.getByRole('tab', { name: 'Public share links', exact: true }).click();
+  const menu = page.getByRole('button', { name: 'More actions for docs/report.txt', exact: true });
+  await menu.click();
+  await page.getByRole('button', { name: 'Revoke share', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Revoke public share', exact: true });
+  await expect(dialog).toContainText('docs/report.txt');
+  await expect(dialog.getByRole('button', { name: 'Revoke share', exact: true })).toBeEnabled();
+  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+});

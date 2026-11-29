@@ -49,10 +49,121 @@ fn group_failures(failures: &[(String, String)]) -> String {
         .join("; ")
 }
 
+// The API accepts integer quota_bytes. Use integer arithmetic so an existing
+// allocation can be edited and submitted without passing through an f64.
+const QUOTA_UNITS: [(&str, i64, &str, i64); 5] = [
+    ("PiB", 1 << 50, "PB", 1_000_000_000_000_000),
+    ("TiB", 1 << 40, "TB", 1_000_000_000_000),
+    ("GiB", 1 << 30, "GB", 1_000_000_000),
+    ("MiB", 1 << 20, "MB", 1_000_000),
+    ("KiB", 1 << 10, "kB", 1_000),
+];
+
+fn editable_quota(bytes: i64) -> String {
+    for (binary, factor, decimal, scale) in QUOTA_UNITS {
+        let remainder = bytes % factor;
+        if bytes >= factor && remainder * 100 % factor == 0 {
+            let hundredths = remainder * 100 / factor;
+            let fraction = format!(".{hundredths:02}");
+            return format!(
+                "{}{} {binary}",
+                bytes / factor,
+                fraction.trim_end_matches('0').trim_end_matches('.')
+            );
+        }
+        if bytes >= scale {
+            let digits = scale.ilog10() as usize;
+            let fraction = format!(".{:0digits$}", bytes % scale);
+            return format!(
+                "{}{} {decimal}",
+                bytes / scale,
+                fraction.trim_end_matches('0').trim_end_matches('.')
+            );
+        }
+    }
+    format!("{bytes} B")
+}
+
+fn quota_input_bytes(input: &str) -> Option<i64> {
+    let input = input.trim();
+    let unit_start = input.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number, unit) = input.split_at(unit_start);
+    let factor = if unit.eq_ignore_ascii_case("B") {
+        1
+    } else {
+        QUOTA_UNITS
+            .iter()
+            .find_map(|(binary, factor, decimal, scale)| {
+                if unit.eq_ignore_ascii_case(binary) {
+                    Some(*factor)
+                } else if unit.eq_ignore_ascii_case(decimal) {
+                    Some(*scale)
+                } else {
+                    None
+                }
+            })?
+    };
+    let number = number.trim_end();
+    let (whole, fraction) = number.split_once(['.', ',']).unwrap_or((number, ""));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let fraction = fraction.trim_end_matches('0');
+    let divisor = 10i128.checked_pow(fraction.len().try_into().ok()?)?;
+    let part = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i128>().ok()?
+    };
+    let scaled_part = part.checked_mul(factor as i128)?;
+    if scaled_part % divisor != 0 {
+        return None;
+    }
+    let bytes = whole
+        .parse::<i128>()
+        .ok()?
+        .checked_mul(factor as i128)?
+        .checked_add(scaled_part / divisor)?;
+    i64::try_from(bytes).ok().filter(|&amount| amount > 0)
+}
+
+fn quota_state(value: &Value) -> (&str, &str) {
+    let status = value["status"].as_str().unwrap_or_default();
+    let used = value["used_bytes"].as_i64().unwrap_or_default();
+    let hard_limit = value["quota_bytes"].as_i64().unwrap_or_default();
+    let soft_limit = value["soft_limit_bytes"].as_f64().unwrap_or_default();
+    if matches!(
+        status,
+        "exceeded" | "over_quota" | "critical" | "blocked" | "suspended" | "hard_limit"
+    ) {
+        ("danger", status)
+    } else if hard_limit > 0 && used >= hard_limit {
+        ("danger", "Quotas.hardReached")
+    } else if matches!(status, "warning" | "soft_limit" | "grace") {
+        ("warning", status)
+    } else if soft_limit > 0.0 && used as f64 >= soft_limit {
+        ("warning", "Quotas.softReached")
+    } else {
+        (
+            "neutral",
+            if status.is_empty() {
+                "Not reported"
+            } else {
+                status
+            },
+        )
+    }
+}
+
 fn refresh_quota_draft(draft: &mut FormDraft<Value>, value: &Value) {
     let quota = super::contracts::decode::<super::contracts::UserQuota>(value);
     let amount = quota.quota_bytes.unwrap_or(0);
-    draft.apply_server_refresh(json!({"quota": format!("{amount}B")}));
+    draft.apply_server_refresh(json!({"quota": editable_quota(amount)}));
 }
 
 fn quota_snapshot(data: Signal<Value>) -> (Memo<Vec<Value>>, Memo<BTreeMap<i64, Value>>) {
@@ -469,10 +580,10 @@ fn QuotaRow(
             return;
         };
         let sent = draft_value(draft);
-        if text(&sent, "quota").trim().is_empty() {
-            context.toast(tt(context, "Enter a positive storage allocation"), true);
+        let Some(amount) = quota_input_bytes(&text(&sent, "quota")) else {
+            context.toast(tt(context, "Quotas.invalidAmount"), true);
             return;
-        }
+        };
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let users_grant = context.area_revocation_epoch_untracked(PeerArea::Users);
@@ -481,7 +592,7 @@ fn QuotaRow(
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, row_ticket, ticket);
         spawn_local(async move {
-            let payload = json!({"quota":text(&sent,"quota").trim(),"source":"manual"});
+            let payload = json!({"quota_bytes":amount,"source":"manual"});
             let result = ApiClient
                 .put(&format!("/api/v1/admin/quotas/{id}"), Some(&payload))
                 .await;
@@ -551,6 +662,15 @@ fn QuotaRow(
         });
     };
     let percentage = Signal::derive(move || row.with(quota_percentage));
+    let presentation = Memo::new(move |_| {
+        row.with(|value| {
+            let (tone, label) = quota_state(value);
+            (
+                tone.to_owned(),
+                crate::tabs::l10n::fmt_label(&tt(context, label)),
+            )
+        })
+    });
     view! {
         // Filtering and paging hide controls, while this keyed row retains its
         // draft and pending save until the tenant disappears or the view ends.
@@ -573,6 +693,9 @@ fn QuotaRow(
                         })
                     }}
                 </p>
+                <p class="af-quota-status text-sm font-medium" data-tone=move || presentation.with(|(tone, _)| tone.clone())>
+                    {move || presentation.with(|(_, label)| label.clone())}
+                </p>
                 <div
                     role="progressbar"
                     aria-label=move || {
@@ -582,7 +705,7 @@ fn QuotaRow(
                     aria-valuemax="100"
                     aria-valuenow=move || percentage.get().min(100.0)
                     aria-valuetext=move || tt_with(context, "{pct}% used", &[("pct", &format!("{:.1}", percentage.get()))])
-                    class="af-meter"
+                    class="af-meter af-quota-meter" data-tone=move || presentation.with(|(tone, _)| tone.clone())
                 >
                     <svg
                         viewBox="0 0 100 8"
@@ -595,13 +718,6 @@ fn QuotaRow(
                             y="0"
                             height="8"
                             width=move || format!("{:.1}", percentage.get().clamp(0.0, 100.0))
-                            class=move || {
-                                if percentage.get() >= 95.0 {
-                                    "fill-rose-400"
-                                } else {
-                                    "fill-cyan-400"
-                                }
-                            }
                         />
                     </svg>
                 </div>
@@ -610,14 +726,13 @@ fn QuotaRow(
                         row.with(|v| {
                             tt_with(
                                 context,
-                                "Quotas.rowMetaSummary",
+                                "Quotas.limitMeta",
                                 &[
                                     ("soft", &v["soft_limit_bytes"]
                                         .as_f64()
                                         .map(bytes)
                                         .unwrap_or_else(|| tt(context, "Not reported"))),
                                     ("grace", &tt(context, v["grace_status"].as_str().unwrap_or("Not reported"))),
-                                    ("status", &crate::tabs::l10n::fmt_label(&tt(context, &text(v, "status")))),
                                     ("source", &crate::tabs::l10n::fmt_label(&tt(context, &text(v, "source")))),
                                 ],
                             )
@@ -654,11 +769,15 @@ fn QuotaRow(
                     draft
                     field="quota"
                     label="Allocated disk space"
-                    placeholder="100GB, 2TB or exact bytes"
+                    placeholder="Quotas.amountExample"
                     disabled=Signal::derive(move || {
                         sync_busy.get() || !context.can_write_area(crate::state::PeerArea::Users)
                     })
                 />
+                <details class="mt-2 text-xs text-slate-400">
+                    <summary class="af-disclosure">{move || tt(context, "Quotas.exactLimit")}</summary>
+                    <p class="tabular-nums">{move || row.with(|v| format!("{} B", v["quota_bytes"].as_i64().unwrap_or_default()))}</p>
+                </details>
                 <DraftButtons
                     draft
                     busy
@@ -683,6 +802,34 @@ fn QuotaRow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_editor_round_trips_exact_bytes_and_respects_unit_systems() {
+        for value in [1, 1000, 1024, 4_i64 << 40, (4_i64 << 40) + 1, i64::MAX] {
+            assert_eq!(quota_input_bytes(&editable_quota(value)), Some(value));
+        }
+        assert_eq!(editable_quota(4_i64 << 40), "4 TiB");
+        assert_eq!(quota_input_bytes("1.5 TB"), Some(1_500_000_000_000));
+        assert_eq!(quota_input_bytes("1,5 TiB"), Some(3_i64 << 39));
+        for input in [
+            "",
+            "1",
+            "2.5 B",
+            "-4 GB",
+            "0 TB",
+            "inf",
+            "1,2.3 GB",
+            "9223372036854775808B",
+        ] {
+            assert_eq!(quota_input_bytes(input), None);
+        }
+        assert_eq!(
+            quota_state(
+                &json!({"used_bytes":70,"quota_bytes":100,"soft_limit_bytes":65,"status":"warning"})
+            ),
+            ("warning", "warning")
+        );
+    }
 
     #[test]
     fn repeated_failures_are_reported_once_with_everyone_affected() {
@@ -740,7 +887,7 @@ mod tests {
         );
         let mut draft = FormDraft::new(json!({"quota": ""}));
         refresh_quota_draft(&mut draft, &rows[0]);
-        assert_eq!(draft.value().unwrap()["quota"], "107374182400B");
+        assert_eq!(draft.value().unwrap()["quota"], "100 GiB");
         assert_eq!(quota_percentage(&rows[0]), 25.0);
         draft.edit("quota", json!("200GB")).unwrap();
         refresh_quota_draft(&mut draft, &rows[0]);

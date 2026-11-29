@@ -55,7 +55,7 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
 
     await page.getByLabel('Username').fill('alice');
     await page.getByLabel('Password').fill('correct-horse-battery');
-    await page.getByRole('button', { name: 'Unlock the Aether', exact: true }).click();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 
     await expect(page).toHaveURL(/\/oauth\/device\?user_code=BCDF-2345/);
     await expect.poll(() => verifyRequests.length).toBe(1);
@@ -218,7 +218,7 @@ test.describe('WASM OIDC Device Flow & Approval Inbox structured parity', () => 
     await expect(page.getByText('tc qdisc replace dev eth0 root handle 1: htb default 30')).toBeVisible();
 
     // Inspect core restart action: shows Command & blast radius + Core Control-Plane Impact alert.
-    await page.locator('section.af-row', { hasText: 'restart_service:aetherflow-api:systemd' })
+    await page.locator('section.af-row', { hasText: 'Restart AetherFlow API' })
       .getByRole('button', { name: 'Inspect action', exact: true })
       .click();
     const detailDialog = page.getByRole('dialog', { name: 'Action details' });

@@ -117,7 +117,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   });
 
   await page.route(/\/api(\/v1)?(\/public)?\/auth\/setup\/check/, async (route: Route) => {
-    await json(route, { setupRequired: state.setupRequired });
+    await json(route, { setupRequired: state.setupRequired, googleLoginAvailable: false });
   });
 
   await page.route(/\/api(\/v1)?(\/auth)?\/session/, async (route: Route) => {

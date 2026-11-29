@@ -152,7 +152,12 @@ class TestB26NegativeQuotaValueRejected(TestCase):
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         tab = inspector.read_file(QUOTAS_RS)
         self.assert_true(
-            bool(tab and "Enter a positive storage allocation" in tab and "quota_percentage" in tab),
+            bool(
+                tab
+                and "let Some(amount) = quota_input_bytes(" in tab
+                and '"Quotas.invalidAmount"' in tab
+                and "quota_percentage" in tab
+            ),
             "B26: Quota input must validate allocation string and guard percentage bounds",
         )
 

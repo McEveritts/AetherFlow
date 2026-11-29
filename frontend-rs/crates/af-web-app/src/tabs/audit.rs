@@ -28,13 +28,16 @@ pub(crate) fn audit_kpi_counts(total: u64, rows: &[Value]) -> AuditKpiCounts {
     };
     for row in rows {
         let action = text(row, "action");
-        if action.starts_with("action_") {
+        if matches!(action.as_str(), "action_approve" | "action_approved") {
             counts.operator_approvals += 1;
         }
-        if action.contains("ai_") {
+        if action == "ai_action_proposed" {
             counts.ai_proposed += 1;
         }
-        if action.contains("service_") || action.contains("system") || action.contains("user_") {
+        if ["service_", "system_", "user_", "auth_"]
+            .iter()
+            .any(|prefix| action.starts_with(prefix))
+        {
             counts.system_and_auth += 1;
         }
     }
@@ -107,6 +110,10 @@ pub fn AuditTab() -> impl IntoView {
 fn AuditAdminContent() -> impl IntoView {
     let context = app();
     let page = RwSignal::new(0usize);
+    let show_details = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|doc| doc.query_selector("[data-dashboard-main]").ok().flatten())
+        .is_some_and(|main| main.client_width() >= 768);
     let actor = RwSignal::new(String::new());
     let action = RwSignal::new(String::new());
     let category = RwSignal::new(String::new());
@@ -328,39 +335,30 @@ fn AuditAdminContent() -> impl IntoView {
                 </header>
                 <section
                     aria-label=move || tt(context, "Audit summary")
-                    class="af-hairline-grid grid sm:grid-cols-2 xl:grid-cols-4 min-w-0"
+                    class="space-y-2"
                 >
-                    <div class="af-tile">
-                        <h3 class="af-caps">
-                            {move || tt(context, "Total Events")}
-                        </h3>
-                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().total}</p>
-                        <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Recorded audit entries")}</p>
-                    </div>
-                    <div class="af-tile">
-                        <h3 class="af-caps">
-                            {move || tt(context, "Operator Approvals")}
-                        </h3>
-                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().operator_approvals}</p>
-                        <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Manual operator authorizations")}</p>
-                    </div>
-                    <div class="af-tile">
-                        <h3 class="af-caps">
-                            {move || tt(context, "AI Proposed")}
-                        </h3>
-                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().ai_proposed}</p>
-                        <p class="text-xs text-slate-400 mt-1">{move || tt(context, "FlowAI action proposals")}</p>
-                    </div>
-                    <div class="af-tile">
-                        <h3 class="af-caps">
-                            {move || tt(context, "System & Auth")}
-                        </h3>
-                        <p class="text-2xl font-semibold tabular-nums mt-1">{move || kpis.get().system_and_auth}</p>
-                        <p class="text-xs text-slate-400 mt-1">{move || tt(context, "Service, user, and system changes")}</p>
-                    </div>
+                    <p class="text-sm text-slate-300">
+                        {move || tt_with(context, "Audit.serverTotal", &[("count", &kpis.get().total.to_string())])}
+                    </p>
+                    <details open=show_details>
+                        <summary class="af-disclosure">{move || tt(context, "Audit.onPage")}</summary>
+                        <dl class="flex flex-wrap gap-x-8 gap-y-3 mt-2">
+                            {["Operator Approvals", "AI Proposed", "System & Auth"].into_iter().enumerate().map(|(index, label)| view! {
+                                <div>
+                                    <dt class="af-caps">{move || tt(context, label)}</dt>
+                                    <dd class="text-xl font-semibold tabular-nums">{move || {
+                                        let counts = kpis.get();
+                                        [counts.operator_approvals, counts.ai_proposed, counts.system_and_auth][index]
+                                    }}</dd>
+                                </div>
+                            }).collect_view()}
+                        </dl>
+                    </details>
                 </section>
                 <Section>
-                    <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-4 mb-5">
+                    <details open=show_details class="mb-4">
+                    <summary class="af-disclosure">{move || tt(context, "Audit.filters")}</summary>
+                    <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-4 mt-3">
                         <label class="text-xs text-slate-400 space-y-1.5">
                             <span class="block">{move || tt(context, "Actor")}</span>
                             <input
@@ -447,6 +445,7 @@ fn AuditAdminContent() -> impl IntoView {
                             />
                         </label>
                     </div>
+                    </details>
                     <SearchInput
                         value=query
                         placeholder="Worker search: actor, action, target, detail or IP"
@@ -488,7 +487,7 @@ fn AuditAdminContent() -> impl IntoView {
                             disabled=move || export_busy.get()
                             on:click=move |_| export("csv")
                         >
-                            {move || tt(context, "Export CSV")}
+                            {move || tt(context, "Audit.exportCSV")}
                         </button>
                         <button
                             type="button"
@@ -496,7 +495,7 @@ fn AuditAdminContent() -> impl IntoView {
                             disabled=move || export_busy.get()
                             on:click=move |_| export("json")
                         >
-                            {move || tt(context, "Export JSON")}
+                            {move || tt(context, "Audit.exportJSON")}
                         </button>
                     </div>
                     <ResourceFeedback resource=audit />
@@ -734,6 +733,7 @@ mod tests {
         let rows = vec![
             json!({"action": "action_approve"}),
             json!({"action": "action_reject"}),
+            json!({"action": "action_approve_failed"}),
             json!({"action": "ai_action_proposed"}),
             json!({"action": "service_restart"}),
             json!({"action": "user_role_change"}),
@@ -741,7 +741,7 @@ mod tests {
         ];
         let kpis = audit_kpi_counts(42, &rows);
         assert_eq!(kpis.total, 42);
-        assert_eq!(kpis.operator_approvals, 2);
+        assert_eq!(kpis.operator_approvals, 1);
         assert_eq!(kpis.ai_proposed, 1);
         assert_eq!(kpis.system_and_auth, 3);
     }

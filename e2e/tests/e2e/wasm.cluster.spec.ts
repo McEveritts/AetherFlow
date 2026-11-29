@@ -1886,7 +1886,9 @@ test('storage keeps stored exports and mounts manageable when remote catalog is 
 
   await page.goto('/?tab=cluster');
 
-  // Peer row initially shows live Mounted summary with interior library path only.
+  // Open the peer's access and storage details before checking its live mount.
+  await page.locator('[role="listitem"]').filter({ has: page.getByRole('heading', { name: 'Media server', exact: true }) })
+    .getByText('Access and peer details', { exact: true }).click();
   const rowSummary = page.getByTestId('peer-storage-summary-peer-a');
   await expect(rowSummary).toBeVisible();
   await expect(rowSummary.getByText('Mounted', { exact: true })).toBeVisible();

@@ -160,15 +160,13 @@ mod tests {
     #[test]
     fn public_routes_and_onboarding_preserve_english_acceptance_selectors() {
         for (key, expected) in [
-            ("Login.accessNexus", "Access Nexus"),
+            ("Routes.signIn", "Sign in"),
             ("Login.createAdmin", "Create admin account"),
             ("Login.chooseUsername", "Choose a username"),
-            ("Login.choosePassword", "Choose a password (min 8 chars)"),
             ("Login.createEnter", "Create account & enter"),
             ("Login.username", "Username"),
             ("Login.password", "Password"),
-            ("Login.unlock", "Unlock the Aether"),
-            ("Login.google", "Continue with Google OAuth"),
+            ("Login.google", "Continue with Google"),
             ("Routes.consentHeading", "Operator action required"),
             ("Consent.scopes", "Requested scopes"),
             ("Consent.grant", "Grant authorization"),
@@ -180,7 +178,7 @@ mod tests {
             ("Share.preview", "Preview"),
             ("Common.download", "Download"),
             ("Onboarding.title", "Welcome to AetherFlow"),
-            ("Onboarding.continue", "Continue"),
+            ("Onboarding.baseDomain", "Base domain"),
             ("Onboarding.enterDashboard", "Enter dashboard"),
             ("Shell.skipToContent", "Skip to content"),
             ("Common.closeDialog", "Close dialog"),

@@ -539,10 +539,14 @@ fn BreakdownList(title: &'static str, rows: Vec<BreakdownEntry>) -> impl IntoVie
 }
 
 #[component]
-pub(super) fn DashboardDistributions(dashboard: crate::state::ApiResource) -> impl IntoView {
+pub(super) fn DashboardDistributions(
+    dashboard: crate::state::ApiResource,
+    children: Children,
+) -> impl IntoView {
     let context = app();
     view! {
         <Section title="Distribution & Trends">
+            {children()}
             {move || {
                 let analytics = dashboard
                     .data

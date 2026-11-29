@@ -57,7 +57,11 @@ fn check_setup_needed_blocking() -> Response {
             "Failed to query setup state",
         );
     };
-    Json(serde_json::json!({ "setupRequired": count == 0 })).into_response()
+    Json(serde_json::json!({
+        "setupRequired": count == 0,
+        "googleLoginAvailable": count > 0 && crate::oidc::google_login_available(),
+    }))
+    .into_response()
 }
 
 pub fn save_master_credentials(username: &str, password: &str) {

@@ -50,7 +50,7 @@ async function signIn(page: Page) {
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
   if (await onboarding.isVisible()) {
-    await page.getByRole('button', { name: /Continue/i }).click();
+    await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);
   }
@@ -133,6 +133,7 @@ for (const policy of ['skip', 'error', 'overwrite'] as const) {
       createdTarget = true;
       expect(created.status()).toBe(201);
       await page.goto('/?tab=mcbrowser');
+      await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
       await page.getByLabel('Large upload conflicts').selectOption('overwrite');
       const choose = page.getByLabel('Choose files to upload', { exact: true });
       await choose.setInputFiles(fixture);

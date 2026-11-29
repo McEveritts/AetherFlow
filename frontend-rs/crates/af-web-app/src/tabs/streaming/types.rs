@@ -21,6 +21,25 @@ pub(super) struct ProviderStatus {
     pub extra: BTreeMap<String, Value>,
 }
 impl ProviderStatus {
+    pub fn connection_issue(&self) -> Option<&str> {
+        if matches!(
+            self.status.as_str(),
+            "degraded"
+                | "offline"
+                | "unreachable"
+                | "unavailable"
+                | "disconnected"
+                | "failed"
+                | "error"
+        ) {
+            Some(self.status_key())
+        } else {
+            self.error_message
+                .as_deref()
+                .filter(|message| !message.trim().is_empty())
+        }
+    }
+
     pub fn status_key(&self) -> &str {
         match self.status.as_str() {
             "coming_soon" | "Coming soon" => "Coming soon",
@@ -31,6 +50,9 @@ impl ProviderStatus {
             "offline" => "Offline",
             "unreachable" => "Unreachable",
             "unavailable" => "Unavailable",
+            "disconnected" => "Disconnected",
+            "failed" => "Failed",
+            "error" => "Error",
             "disabled" => "Disabled",
             "" => "Unrecorded",
             other => other,
@@ -43,7 +65,9 @@ impl ProviderStatus {
         match self.status.as_str() {
             "connected" => "success",
             "degraded" | "unconfigured" | "Unconfigured" => "warning",
-            "offline" | "unreachable" | "unavailable" => "danger",
+            "offline" | "unreachable" | "unavailable" | "disconnected" | "failed" | "error" => {
+                "danger"
+            }
             _ => "muted",
         }
     }
@@ -546,6 +570,25 @@ pub(super) struct ArchiveManifest {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn connection_summary_surfaces_failures_and_reported_errors() {
+        let provider = |status: &str, error: Option<&str>| ProviderStatus {
+            status: status.to_owned(),
+            error_message: error.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(provider("connected", None).connection_issue(), None);
+        assert_eq!(provider("unconfigured", None).connection_issue(), None);
+        assert_eq!(
+            provider("disconnected", Some("Timed out")).connection_issue(),
+            Some("Disconnected")
+        );
+        assert_eq!(
+            provider("configured", Some("Timed out")).connection_issue(),
+            Some("Timed out")
+        );
+    }
 
     #[test]
     fn provider_tokens_have_human_translation_keys_and_keep_future_metadata() {

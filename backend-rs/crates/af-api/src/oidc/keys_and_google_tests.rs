@@ -21,6 +21,80 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[tokio::test]
+async fn google_login_advertises_only_complete_config_and_prepares_a_private_continuation() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    ensure_shared_test_db();
+    env::set_var("GOOGLE_CLIENT_ID", "test-client");
+    env::set_var("GOOGLE_REDIRECT_URI", "https://panel.example/callback");
+    env::set_var("GOOGLE_CLIENT_SECRET", "fixture-secret");
+    let check = || async {
+        let response = crate::auth::check_setup_needed().await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    assert_eq!(
+        check().await,
+        serde_json::json!({"setupRequired": true, "googleLoginAvailable": false})
+    );
+    af_db::get_conn()
+        .unwrap()
+        .execute(
+            "INSERT INTO users (username, role) VALUES ('fixture', 'admin')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        check().await,
+        serde_json::json!({"setupRequired": false, "googleLoginAvailable": true})
+    );
+
+    let prepare = || {
+        Query(HashMap::from([
+            ("format".into(), "json".into()),
+            ("return_to".into(), "/?tab=settings".into()),
+        ]))
+    };
+    let response = super::google::google_login(prepare()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let cookies: Vec<_> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    assert!(cookies
+        .iter()
+        .any(|s| s.starts_with("oauth2_state=") && s.contains("HttpOnly")));
+    assert!(cookies
+        .iter()
+        .any(|s| s.starts_with("oauth2_return_to=%2F%3Ftab%3Dsettings")));
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let url = url::Url::parse(data["authorizationUrl"].as_str().unwrap()).unwrap();
+    assert_eq!(url.host_str(), Some("accounts.google.com"));
+    assert!(!url.as_str().contains("fixture-secret"));
+    assert!(!url.as_str().contains("settings"));
+
+    env::remove_var("GOOGLE_CLIENT_SECRET");
+    assert_eq!(check().await["googleLoginAvailable"], false);
+    assert_eq!(
+        super::google::google_login(prepare()).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    env::set_var("GOOGLE_CLIENT_SECRET", "fixture-secret");
+    env::set_var("GOOGLE_REDIRECT_URI", "not-a-callback-url");
+    assert_eq!(check().await["googleLoginAvailable"], false);
+}
+
 #[test]
 fn continuation_validation_rejects_external_and_normalized_authorities() {
     for path in [

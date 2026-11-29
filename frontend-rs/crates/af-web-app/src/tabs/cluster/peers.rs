@@ -379,7 +379,23 @@ pub fn direction_summary_for_grants(
 }
 
 pub fn direction_summary(locale: &str, peer: &PeerLinkView) -> String {
-    direction_summary_for_grants(locale, &peer.name, &peer.grants)
+    let has_access = |grant: &Option<GrantSummaryView>| {
+        grant
+            .as_ref()
+            .is_some_and(|grant| grant.access.has_any_access())
+    };
+    translate(
+        locale,
+        match (
+            has_access(&peer.grants.outbound),
+            has_access(&peer.grants.inbound),
+        ) {
+            (true, true) => "Cluster.shortTwoWay",
+            (true, false) => "Cluster.shortOutbound",
+            (false, true) => "Cluster.shortInbound",
+            (false, false) => "Cluster.accessNoGrants",
+        },
+    )
 }
 
 pub fn access_summary(locale: &str, peer: &PeerLinkView) -> String {
@@ -747,7 +763,8 @@ fn PeerRowCard(
                         }}
                         {move || {
                             let (label, tone) = compat_badge.get();
-                            view! { <Badge label=label tone=tone /> }
+                            peer.with(|p| p.as_ref().is_some_and(|p| p.compatibility != "compatible"))
+                                .then(|| view! { <Badge label=label tone=tone /> })
                         }}
                     </div>
                     <p class="text-xs font-mono text-slate-400 break-all">
@@ -914,140 +931,106 @@ fn PeerRowCard(
                 </div>
             </div>
 
-            <dl class="grid sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-3 text-sm">
-                <div class="space-y-0.5 min-w-0">
-                    <dt class="text-xs text-slate-400">
-                        {move || tt(context, "Cluster.colDirection")}
-                    </dt>
-                    <dd class="text-slate-200 break-words">
+            <div class="flex flex-wrap items-baseline gap-x-6 gap-y-1 text-sm">
+                <span>{move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    peer.with(|p| p.as_ref().map(|p| direction_summary(&locale, p)).unwrap_or_default())
+                }}</span>
+                <dl class="flex items-baseline gap-2">
+                    <dt class="text-slate-400">{move || tt(context, "Cluster.colRtt")}</dt>
+                    <dd class="tabular-nums">
                         {move || {
                             let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| {
-                                p.as_ref()
-                                    .map(|p| direction_summary(&locale, p))
-                                    .unwrap_or_default()
-                            })
+                            peer.with(|p| p.as_ref().map(|p| format_rtt(&locale, p.rtt_ms)).unwrap_or_default())
                         }}
+                        {move || peer.with(|p| p.as_ref().is_some_and(|p| p.high_latency)).then(|| view! {
+                            <span class="block text-xs text-amber-300">
+                                {move || tt_with(context, "Cluster.highLatencyWarning",
+                                    &[("threshold", &format!("{:.0}", rtt_warn_ms.get()))])}
+                            </span>
+                        })}
                     </dd>
-                </div>
-                <div class="space-y-0.5 min-w-0">
-                    <dt class="text-xs text-slate-400">
-                        {move || tt(context, "Cluster.colAccess")}
-                    </dt>
-                    <dd class="text-slate-200 break-words">
-                        {move || {
-                            let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| {
-                                p.as_ref()
-                                    .map(|p| access_summary(&locale, p))
-                                    .unwrap_or_default()
-                            })
-                        }}
-                    </dd>
-                </div>
-                <div class="space-y-0.5 min-w-0">
-                    <dt class="text-xs text-slate-400">
-                        {move || tt(context, "Cluster.colStatus")}
-                    </dt>
-                    <dd class="text-slate-200 break-words">
-                        {move || tt(context, status_badge.get().0)}
-                        {move || {
-                            pending_expires.get().map(|exp| {
-                                view! {
-                                    <span
-                                        aria-live="off"
-                                        class="text-xs text-amber-300 ml-2 font-mono"
-                                    >
-                                        {move || {
-                                            let loc = crate::tabs::l10n::locale(context);
-                                            format_countdown(&loc, exp, now_secs.get()).0
-                                        }}
-                                    </span>
-                                }
-                            })
-                        }}
-                    </dd>
-                </div>
-                <div class="space-y-0.5 min-w-0">
-                    <dt class="text-xs text-slate-400">
-                        {move || tt(context, "Cluster.colRtt")}
-                    </dt>
-                    <dd class="text-slate-200 tabular-nums">
-                        {move || {
-                            let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| {
-                                p.as_ref()
-                                    .map(|p| format_rtt(&locale, p.rtt_ms))
-                                    .unwrap_or_default()
-                            })
-                        }}
-                        {move || {
-                            let threshold = rtt_warn_ms.get();
-                            let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| {
-                                p.as_ref().filter(|p| p.high_latency).map(|_| {
-                                    translate_with(
-                                        &locale,
-                                        "Cluster.highLatencyWarning",
-                                        &[("threshold", &format!("{threshold:.0}"))],
-                                    )
+                </dl>
+                {move || {
+                    pending_expires.get().map(|exp| {
+                        view! {
+                            <span
+                                aria-live="off"
+                                class="text-xs text-amber-300 ml-2 font-mono"
+                            >
+                                {move || {
+                                    let loc = crate::tabs::l10n::locale(context);
+                                    format_countdown(&loc, exp, now_secs.get()).0
+                                }}
+                            </span>
+                        }
+                    })
+                }}
+            </div>
+            <details>
+                <summary class="af-disclosure text-xs">{move || tt(context, "Cluster.grantsDetails")}</summary>
+                <dl class="grid sm:grid-cols-2 gap-x-8 gap-y-3 mt-2 text-sm">
+                    <div class="space-y-0.5 min-w-0">
+                        <dt class="text-xs text-slate-400">
+                            {move || tt(context, "Cluster.colAccess")}
+                        </dt>
+                        <dd class="text-slate-200 break-words">
+                            {move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                peer.with(|p| {
+                                    p.as_ref()
+                                        .map(|p| access_summary(&locale, p))
+                                        .unwrap_or_default()
                                 })
-                            })
-                            .map(|warn| {
-                                view! {
-                                    <span class="block text-xs font-sans text-amber-300 mt-0.5">
-                                        {warn}
-                                    </span>
-                                }
-                            })
-                        }}
-                    </dd>
-                </div>
-                <div class="space-y-0.5 min-w-0">
-                    <dt class="text-xs text-slate-400">
-                        {move || tt(context, "Cluster.colVersion")}
-                    </dt>
-                    <dd class="text-slate-200 break-words">
-                        {move || {
-                            let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| {
-                                p.as_ref()
-                                    .map(|p| {
-                                        format_version(
-                                            &locale,
-                                            p.peer_version.as_deref(),
-                                            p.peer_protocol,
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            })
-                        }}
-                    </dd>
-                </div>
-                <div class="space-y-0.5 min-w-0">
-                    <dt class="text-xs text-slate-400">
-                        {move || tt(context, "Cluster.colCompatibility")}
-                    </dt>
-                    <dd class="text-slate-200 break-words">
-                        {move || tt(context, compat_badge.get().0)}
-                        {move || {
-                            let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| {
-                                p.as_ref().and_then(|p| compatibility_guidance(&locale, p))
-                            })
-                            .map(|hint| {
-                                view! {
-                                    <span class="block text-xs text-amber-300 mt-0.5">
-                                        {hint}
-                                    </span>
-                                }
-                            })
-                        }}
-                    </dd>
-                </div>
-            </dl>
+                            }}
+                        </dd>
+                    </div>
+                    <div class="space-y-0.5 min-w-0">
+                        <dt class="text-xs text-slate-400">
+                            {move || tt(context, "Cluster.colVersion")}
+                        </dt>
+                        <dd class="text-slate-200 break-words">
+                            {move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                peer.with(|p| {
+                                    p.as_ref()
+                                        .map(|p| {
+                                            format_version(
+                                                &locale,
+                                                p.peer_version.as_deref(),
+                                                p.peer_protocol,
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                })
+                            }}
+                        </dd>
+                    </div>
+                    <div class="space-y-0.5 min-w-0">
+                        <dt class="text-xs text-slate-400">
+                            {move || tt(context, "Cluster.colCompatibility")}
+                        </dt>
+                        <dd class="text-slate-200 break-words">
+                            {move || tt(context, compat_badge.get().0)}
+                            {move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                peer.with(|p| {
+                                    p.as_ref().and_then(|p| compatibility_guidance(&locale, p))
+                                })
+                                .map(|hint| {
+                                    view! {
+                                        <span class="block text-xs text-amber-300 mt-0.5">
+                                            {hint}
+                                        </span>
+                                    }
+                                })
+                            }}
+                        </dd>
+                    </div>
+                </dl>
 
-            <PeerRowStorageSummary peer=peer rtt_warn_ms=rtt_warn_ms />
+                <PeerRowStorageSummary peer=peer rtt_warn_ms=rtt_warn_ms />
+            </details>
 
             {move || {
                 peer.with(|p| {
@@ -1748,10 +1731,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(
-            direction_summary("en", &peer),
-            "Bidirectional link; management access is granted separately (none granted yet)"
-        );
+        assert_eq!(direction_summary("en", &peer), "No management grants");
         assert_eq!(access_summary("en", &peer), "No management grants");
 
         // Inbound grant only (media-2 can view services on this server).
@@ -1763,10 +1743,7 @@ mod tests {
             },
             ..Default::default()
         });
-        assert_eq!(
-            direction_summary("en", &peer),
-            "One-way access: media-2 can manage this server (Read-only: services); this server has no access on media-2"
-        );
+        assert_eq!(direction_summary("en", &peer), "Inbound management only");
         assert_eq!(
             access_summary("en", &peer),
             "Inbound (media-2): Read-only: services"
@@ -1787,10 +1764,7 @@ mod tests {
             },
             ..Default::default()
         });
-        assert_eq!(
-            direction_summary("en", &peer),
-            "Two-way access: this server can manage media-2 (Read and write (everything)); media-2 can manage this server (Read-only: services)"
-        );
+        assert_eq!(direction_summary("en", &peer), "Two-way management");
         assert_eq!(
             access_summary("en", &peer),
             "Outbound (to media-2): Read and write (everything) · Inbound (media-2): Read-only: services"
@@ -1812,10 +1786,7 @@ mod tests {
             },
             ..Default::default()
         });
-        assert_eq!(
-            direction_summary("en", &peer),
-            "One-way access: this server can manage media-2 (Read-only (everything)); media-2 has no access here"
-        );
+        assert_eq!(direction_summary("en", &peer), "Outbound management only");
     }
 
     #[test]

@@ -109,6 +109,90 @@ pub(super) fn redact_settings_for_role(payload: &mut SettingsPayload, role: &str
     }
 }
 
+fn settings_response(mut settings: SettingsPayload, role: &str) -> Response {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SettingsView {
+        #[serde(flatten)]
+        settings: SettingsPayload,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        configured_ai_providers: Option<Vec<&'static str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        permitted_ai_providers: Option<Vec<&'static str>>,
+    }
+    let from_env = |key| env::var(key).is_ok_and(|value| !value.trim().is_empty());
+    let anthropic_key =
+        !settings.anthropic_api_key.trim().is_empty() || from_env("ANTHROPIC_API_KEY");
+    let has_local_runtime = |id| {
+        settings.local_provider.trim() == id
+            || settings.ai_model.trim().split(':').next() == Some(id)
+    };
+    let (configured, permitted) = if role == "admin" {
+        let providers = [
+            (
+                "gemini",
+                !settings.gemini_api_key.trim().is_empty() || from_env("GEMINI_API_KEY"),
+            ),
+            (
+                "openai",
+                !settings.openai_api_key.trim().is_empty() || from_env("OPENAI_API_KEY"),
+            ),
+            (
+                "anthropic",
+                anthropic_key
+                    || crate::intelligence::is_loopback_ai_endpoint(&settings.anthropic_endpoint),
+            ),
+            (
+                "ollama",
+                !settings.ollama_endpoint.trim().is_empty()
+                    || from_env("OLLAMA_ENDPOINT")
+                    || has_local_runtime("ollama"),
+            ),
+            (
+                "lm-studio",
+                !settings.lm_studio_endpoint.trim().is_empty()
+                    || from_env("LM_STUDIO_ENDPOINT")
+                    || has_local_runtime("lm-studio"),
+            ),
+            (
+                "anthropic-local",
+                !matches!(
+                    settings.anthropic_endpoint.trim().trim_end_matches('/'),
+                    "" | "https://api.anthropic.com"
+                ) || has_local_runtime("anthropic-local"),
+            ),
+        ];
+        (
+            Some(
+                providers
+                    .into_iter()
+                    .filter_map(|(id, configured)| configured.then_some(id))
+                    .collect(),
+            ),
+            None,
+        )
+    } else {
+        // Describe the account's permissions without exposing installation status,
+        // environment values, credentials or endpoints through member settings.
+        let mut allowed = vec!["ollama", "lm-studio", "anthropic-local"];
+        allowed.extend(["gemini", "anthropic", "openai"].into_iter().filter(|id| {
+            crate::intelligence::member_may_use_provider(
+                id,
+                anthropic_key,
+                &settings.anthropic_endpoint,
+            )
+        }));
+        (None, Some(allowed))
+    };
+    redact_settings_for_role(&mut settings, role);
+    Json(SettingsView {
+        settings,
+        configured_ai_providers: configured,
+        permitted_ai_providers: permitted,
+    })
+    .into_response()
+}
+
 pub(super) async fn get_settings(Extension(user): Extension<AuthUser>) -> Response {
     crate::auth::blocking_response(move || get_settings_for_role(&user.role)).await
 }
@@ -162,11 +246,10 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
             if payload.base_domain.is_empty() {
                 payload.base_domain = af_services::resolve_base_domain();
             }
-            redact_settings_for_role(&mut payload, role);
-            Json(payload).into_response()
+            settings_response(payload, role)
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {
-            Json(SettingsPayload::default()).into_response()
+            settings_response(SettingsPayload::default(), role)
         }
         Err(error) => {
             tracing::warn!(%error, "Failed to load settings");
@@ -1219,6 +1302,37 @@ pub(super) async fn synchronize_base_domain_update(
 #[cfg(test)]
 mod settings_payload_debug_tests {
     use super::SettingsPayload;
+
+    #[tokio::test]
+    async fn flowai_settings_report_configuration_to_admins_and_only_permissions_to_members() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        std::env::set_var("GEMINI_API_KEY", "private-fixture-value");
+        std::env::remove_var("AF_AI_ALLOW_USER_CLOUD_PROVIDERS");
+        for role in ["admin", "user"] {
+            let response = super::settings_response(SettingsPayload::default(), role);
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(!data.to_string().contains("private-fixture-value"));
+            assert_eq!(data["geminiApiKey"], "");
+            if role == "admin" {
+                assert!(data["configuredAiProviders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == "gemini"));
+            } else {
+                assert!(data.get("configuredAiProviders").is_none());
+                assert_eq!(
+                    data["permittedAiProviders"],
+                    serde_json::json!(["ollama", "lm-studio", "anthropic-local"])
+                );
+            }
+        }
+    }
 
     #[test]
     fn sec05_settings_payload_debug_redacts_api_keys() {

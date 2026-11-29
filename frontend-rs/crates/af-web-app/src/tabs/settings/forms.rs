@@ -121,6 +121,7 @@ pub fn DraftInput(
     field: &'static str,
     #[prop(into)] label: TextProp,
     #[prop(default = "text")] kind: &'static str,
+    #[prop(optional)] id: Option<&'static str>,
     #[prop(optional, into)] placeholder: TextProp,
     #[prop(optional)] required: bool,
     #[prop(optional, into)] disabled: Signal<bool>,
@@ -132,6 +133,7 @@ pub fn DraftInput(
                 {move || tt(context, &label.get())}
             </span>
             <input
+                id=id
                 class="af-input w-full min-w-0"
                 type=kind
                 placeholder=move || tt(context, &placeholder.get())

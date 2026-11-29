@@ -6282,14 +6282,30 @@ paths:
     get:
       tags:
         - Auth
-      summary: Get auth google login
+      summary: Start Google sign-in
+      parameters:
+        - in: query
+          name: format
+          schema: {type: string, enum: [json]}
+          description: Return the authorization URL to the login page.
+        - in: query
+          name: return_to
+          schema: {type: string}
+          description: Local destination after successful authentication.
       responses:
         '200':
-          description: OK
+          description: Google sign-in prepared
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GenericObject'
+                type: object
+                required: [authorizationUrl]
+                properties:
+                  authorizationUrl: {type: string, format: uri}
+        '307':
+          description: Continue in the browser to Google or back to the local sign-in form.
+        '503':
+          $ref: '#/components/responses/Error'
   /public/auth/login:
     post:
       tags:
@@ -6367,14 +6383,18 @@ paths:
     get:
       tags:
         - Auth
-      summary: Get auth setup check
+      summary: Check initial setup and available sign-in methods
       responses:
         '200':
           description: OK
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GenericObject'
+                type: object
+                required: [setupRequired, googleLoginAvailable]
+                properties:
+                  setupRequired: {type: boolean}
+                  googleLoginAvailable: {type: boolean}
   /public/auth/verify:
     get:
       tags:

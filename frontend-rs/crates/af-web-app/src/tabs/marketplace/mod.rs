@@ -61,14 +61,18 @@ pub fn MarketplaceTab() -> impl IntoView {
     };
     let query = RwSignal::new(String::new());
     let category = RwSignal::new("All".to_string());
-    let rows = Signal::derive(move || {
-        let mut rows = json_rows(&catalog.data.get())
+    let active = RwSignal::new("catalog".to_string());
+    let rows: Signal<Vec<Value>> = Memo::new(move |_| {
+        let mut rows = catalog
+            .data
+            .with(json_rows)
             .into_iter()
             .map(catalog_row)
             .collect::<Vec<_>>();
         rows.sort_by_key(|v| field(v, &["name", "id"]).to_lowercase());
         rows
-    });
+    })
+    .into();
     let matches = use_worker_rows(
         rows,
         query.into(),
@@ -82,14 +86,15 @@ pub fn MarketplaceTab() -> impl IntoView {
     );
     let filtered = Memo::new(move |_| {
         let category = category.get();
+        let active = active.get();
         matches
             .get()
             .into_iter()
-            .filter(|v| match category.as_str() {
-                "All" => true,
-                "Installed" => installed(v),
-                "Updates Available" => v["update_available"] == true,
-                _ => domain(v) == category,
+            .filter(|v| category == "All" || domain(v) == category)
+            .filter(|v| match active.as_str() {
+                "installed" => installed(v),
+                "updates" => v["update_available"] == true,
+                _ => true,
             })
             .collect::<Vec<_>>()
     });
@@ -232,7 +237,7 @@ pub fn MarketplaceTab() -> impl IntoView {
     });
     view! {
         <section class="af-page">
-            <header class="af-page-intro">
+            <header class="af-page-intro af-page-intro-plain">
                 <div class="min-w-0">
                     <p class="af-page-eyebrow">
                         {move || tt(context, "Marketplace.discover")}
@@ -244,158 +249,179 @@ pub fn MarketplaceTab() -> impl IntoView {
                         {move || tt(context, "Tabs.marketplaceSubtitle")}
                     </p>
                 </div>
-                <div class="af-actions">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || {
-                            catalog.loading.get()
-                                || (!can_read_marketplace.get() && !can_read_services.get())
-                        }
-                        title=move || {
-                            if !can_read_marketplace.get() && !can_read_services.get() {
-                                context
-                                    .area_block_reason(PeerArea::Marketplace, false)
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            }
-                        }
-                        on:click=move |_| {
-                            if context.can_read_area_untracked(PeerArea::Marketplace) {
-                                catalog.refresh();
-                            }
-                            if context.can_read_area_untracked(PeerArea::Services) {
-                                plugins.refresh();
-                            }
-                        }
-                        aria-label=move || tt(context, "Refresh catalog")
-                    >
-                        {move || tt(context, "Common.refresh")}
-                    </button>
-                    <Show when=move || context.is_admin()>
+                <Show when=move || active.get() != "plugins">
+                    <div class="af-actions">
                         <button
                             type="button"
                             class="af-btn"
                             disabled=move || {
-                                ops.checking.with(|set| set.contains(""))
-                                    || !context.can_write_area(crate::state::PeerArea::Marketplace)
+                                catalog.loading.get() || !can_read_marketplace.get()
                             }
                             title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Marketplace, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| ops.check_updates(None)
-                        >
-                            {move || {
-                                if ops.checking.with(|set| set.contains("")) {
-                                    tt(context, "Marketplace.checkingUpdates")
+                                if !can_read_marketplace.get() {
+                                    context
+                                        .area_block_reason(PeerArea::Marketplace, false)
+                                        .unwrap_or_default()
                                 } else {
-                                    tt(context, "Marketplace.checkUpdates")
+                                    String::new()
                                 }
-                            }}
-                        </button>
-                    </Show>
-                </div>
-            </header>
-            <Show when=move || !can_read_marketplace.get()>
-                <p
-                    role="status"
-                    class="af-notice af-notice-warn text-sm"
-                >
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Marketplace, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
-            </Show>
-            <Show when=move || {
-                !context.is_admin()
-                    || rows.with(|rows| rows.iter().any(|p| p["inventory_authenticated"] == false))
-            }>
-                <div
-                    role="status"
-                    class="af-notice af-notice-info text-sm"
-                >
-                    {move || tt(
-                        context,
-                        "Application inventory is read-only unless authenticated administrator inventory is available. Install and remove controls are hidden for public inventory or accounts without administrator access.",
-                    )}
-                </div>
-            </Show>
-            <SearchInput value=query placeholder="Search applications" />
-            <TabsBar
-                id_prefix="marketplace"
-                active=category
-                tabs=Signal::derive(move || {
-                    vec![
-                        ("All".into(), tt(context, "Common.all")),
-                        ("Media & IPTV".into(), tt(context, "Marketplace.categoryMedia")),
-                        ("Arr Stack".into(), tt(context, "Marketplace.categoryArr")),
-                        ("Download Clients".into(), tt(context, "Marketplace.categoryDownloads")),
-                        ("Cloud & Storage".into(), tt(context, "Marketplace.categoryCloud")),
-                        ("Network & VPN".into(), tt(context, "Marketplace.categoryNetwork")),
-                        ("Monitoring & Security".into(), tt(context, "Marketplace.categoryMonitoring")),
-                        ("Productivity & Desktop".into(), tt(context, "Marketplace.categoryProductivity")),
-                        ("Installed".into(), tt(context, "Marketplace.installed")),
-                        ("Updates Available".into(), tt(context, "Marketplace.updatesAvailable")),
-                    ]
-                })
-            />
-            <TabPanel id_prefix="marketplace" id=Signal::derive(move || category.get())>
-                <div class="space-y-4">
-                    <p class="text-xs text-slate-400 tabular-nums">
-                        {move || {
-                            tt_with(
-                                context,
-                                "Marketplace.matchingSummary",
-                                &[("matching", &filtered.with(Vec::len).to_string()), ("total", &rows.with(Vec::len).to_string())],
-                            )
-                        }}
-                    </p>
-                    <Show when=move || catalog.error.get().is_some()>
-                        <div
-                            role="alert"
-                            class="af-notice af-notice-danger text-sm flex flex-wrap items-center gap-x-3 gap-y-1"
+                            }
+                            on:click=move |_| {
+                                if context.can_read_area_untracked(PeerArea::Marketplace) {
+                                    catalog.refresh();
+                                }
+                            }
+                            aria-label=move || tt(context, "Refresh catalog")
                         >
-                            <span>{move || catalog.error.get().map(|e| tt(context, &e.message))}</span>
+                            {move || tt(context, "Common.refresh")}
+                        </button>
+                        <Show when=move || context.is_admin()>
                             <button
                                 type="button"
                                 class="af-btn"
-                                on:click=move |_| catalog.refresh()
+                                disabled=move || {
+                                    ops.checking.with(|set| set.contains(""))
+                                        || !context.can_write_area(crate::state::PeerArea::Marketplace)
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(crate::state::PeerArea::Marketplace, true)
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| ops.check_updates(None)
                             >
-                                {move || tt(context, "Retry")}
+                                {move || {
+                                    if ops.checking.with(|set| set.contains("")) {
+                                        tt(context, "Marketplace.checkingUpdates")
+                                    } else {
+                                        tt(context, "Marketplace.checkUpdates")
+                                    }
+                                }}
                             </button>
-                        </div>
-                    </Show>
-                    <Show when=move || catalog.loading.get() && rows.with(Vec::is_empty)>
-                        <p role="status" class="text-sm text-slate-400">
-                            {move || tt(context, "Loading application catalog…")}
-                        </p>
-                    </Show>
-                    // An empty catalog draws no rules: the empty state below stands alone.
-                    <div
-                        class="af-hairline-grid sm:grid-cols-2 xl:grid-cols-3 border-t border-[var(--af-border-hairline)]"
-                        class=("hidden", move || filtered.with(Vec::is_empty))
-                    >
-                        <For
-                            each=move || filtered.get()
-                            key=|v| field(v, &["id"])
-                            children=move |package| {
-                                let id = field(&package, &["id"]);
-                                view! { <PackageCard id rows ops pending confirm /> }
-                            }
-                        />
+                        </Show>
                     </div>
-                    <Show when=move || !catalog.loading.get() && filtered.with(Vec::is_empty)>
-                        <EmptyState
-                            title="No matching applications"
-                            description="Try another category or a shorter search."
-                        />
-                    </Show>
-                </div>
+                </Show>
+            </header>
+            <TabsBar
+                id_prefix="marketplace"
+                active
+                tabs=Signal::derive(move || vec![
+                    ("catalog".into(), tt(context, "Application catalog")),
+                    ("installed".into(), tt(context, "Marketplace.installed")),
+                    ("updates".into(), tt(context, "Marketplace.updatesAvailable")),
+                    ("plugins".into(), tt(context, "Marketplace.installedPlugins")),
+                ])
+            />
+            <TabPanel id_prefix="marketplace" id=Signal::derive(move || active.get())>
+                <Show when=move || active.get() == "plugins">
+                    <PluginCatalog resource=plugins />
+                </Show>
+                <Show when=move || active.get() != "plugins">
+                    <div class="space-y-4">
+                        <Show when=move || !can_read_marketplace.get()>
+                            <p
+                                role="status"
+                                class="af-notice af-notice-warn text-sm"
+                            >
+                                {move || {
+                                    context
+                                        .area_block_reason(PeerArea::Marketplace, false)
+                                        .unwrap_or_default()
+                                }}
+                            </p>
+                        </Show>
+                        <Show when=move || {
+                            !context.is_admin()
+                                || rows.with(|rows| rows.iter().any(|p| p["inventory_authenticated"] == false))
+                        }>
+                            <div
+                                role="status"
+                                class="af-notice af-notice-info text-sm"
+                            >
+                                {move || tt(
+                                    context,
+                                    "Application inventory is read-only unless authenticated administrator inventory is available. Install and remove controls are hidden for public inventory or accounts without administrator access.",
+                                )}
+                            </div>
+                        </Show>
+                        <div class="af-marketplace-filters">
+                            <SearchInput value=query placeholder="Search applications" />
+                            <label>
+                                <span class="sr-only">{move || tt(context, "Category")}</span>
+                                <select class="af-input w-full" prop:value=move || category.get()
+                                    on:change=move |event| category.set(event_target_value(&event))>
+                                    {[
+                                        ("All", "All categories"),
+                                        ("Media & IPTV", "Marketplace.categoryMedia"),
+                                        ("Arr Stack", "Marketplace.categoryArr"),
+                                        ("Download Clients", "Marketplace.categoryDownloads"),
+                                        ("Cloud & Storage", "Marketplace.categoryCloud"),
+                                        ("Network & VPN", "Marketplace.categoryNetwork"),
+                                        ("Monitoring & Security", "Marketplace.categoryMonitoring"),
+                                        ("Productivity & Desktop", "Marketplace.categoryProductivity"),
+                                    ].into_iter().map(|(value, label)| view! {
+                                        <option value=value selected=move || category.get() == value>{move || tt(context, label)}</option>
+                                    }).collect_view()}
+                                </select>
+                            </label>
+                            <Show when=move || !query.with(String::is_empty) || category.get() != "All">
+                                <button type="button" class="af-btn" on:click=move |_| {
+                                    query.set(String::new());
+                                    category.set("All".into());
+                                }>{move || tt(context, "Clear filters")}</button>
+                            </Show>
+                        </div>
+                        <p class="text-xs text-slate-400 tabular-nums">
+                            {move || {
+                                tt_with(
+                                    context,
+                                    "Marketplace.matchingSummary",
+                                    &[("matching", &filtered.with(Vec::len).to_string()), ("total", &rows.with(Vec::len).to_string())],
+                                )
+                            }}
+                        </p>
+                        <Show when=move || catalog.error.get().is_some()>
+                            <div
+                                role="alert"
+                                class="af-notice af-notice-danger text-sm flex flex-wrap items-center gap-x-3 gap-y-1"
+                            >
+                                <span>{move || catalog.error.get().map(|e| tt(context, &e.message))}</span>
+                                <button
+                                    type="button"
+                                    class="af-btn"
+                                    on:click=move |_| catalog.refresh()
+                                >
+                                    {move || tt(context, "Retry")}
+                                </button>
+                            </div>
+                        </Show>
+                        <Show when=move || catalog.loading.get() && rows.with(Vec::is_empty)>
+                            <p role="status" class="text-sm text-slate-400">
+                                {move || tt(context, "Loading application catalog…")}
+                            </p>
+                        </Show>
+                        // An empty catalog draws no rules: the empty state below stands alone.
+                        <div
+                            class="af-hairline-grid sm:grid-cols-2 xl:grid-cols-3 border-t border-[var(--af-border-hairline)]"
+                            class=("hidden", move || filtered.with(Vec::is_empty))
+                        >
+                            <For
+                                each=move || filtered.get()
+                                key=|v| field(v, &["id"])
+                                children=move |package| {
+                                    let id = field(&package, &["id"]);
+                                    view! { <PackageCard id rows ops pending confirm /> }
+                                }
+                            />
+                        </div>
+                        <Show when=move || can_read_marketplace.get() && !catalog.loading.get() && catalog.error.with(Option::is_none) && filtered.with(Vec::is_empty)>
+                            <EmptyState
+                                title="No matching applications"
+                                description="Try another category or a shorter search."
+                            />
+                        </Show>
+                    </div>
+                </Show>
             </TabPanel>
             <Show when=move || {
                 pending.with(Option::is_some)
@@ -619,7 +645,6 @@ pub fn MarketplaceTab() -> impl IntoView {
             <Drawer open=ops.drawer title="Deployment Status">
                 <DeploymentStatus ops />
             </Drawer>
-            <PluginCatalog resource=plugins />
         </section>
     }
 }

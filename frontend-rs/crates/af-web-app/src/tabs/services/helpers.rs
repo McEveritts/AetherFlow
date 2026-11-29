@@ -113,6 +113,7 @@ pub(super) fn running(info: &Value) -> bool {
 pub(super) fn attention(info: &Value) -> bool {
     info["needs_attention"] == true
         || is_service_exception(info)
+        || is_failed_install(info)
         || matches!(info["status"].as_str(), Some("failed" | "unhealthy"))
 }
 pub(super) fn uptime_text(locale: &str, info: &Value) -> String {
@@ -246,6 +247,36 @@ pub(super) fn is_failed_install(info: &Value) -> bool {
         || matches!(info["status"].as_str(), Some("install_failed"))
         || matches!(info["job_status"].as_str(), Some("install_failed"))
 }
+pub(super) fn package_operation(info: &Value) -> Option<&str> {
+    ["job_status", "status"].into_iter().find_map(|key| {
+        info[key].as_str().filter(|status| {
+            matches!(
+                *status,
+                "installing" | "updating" | "reinstalling" | "uninstalling" | "removing" | "queued"
+            )
+        })
+    })
+}
+
+pub(super) fn stopped(info: &Value) -> bool {
+    matches!(
+        info["status"].as_str(),
+        Some("stopped" | "inactive" | "disabled")
+    )
+}
+
+pub(super) fn can_control_runtime(info: &Value, action: &str) -> bool {
+    !shared_vhost(info)
+        && info["managed_by"] != "embedded"
+        && package_operation(info).is_none()
+        && match action {
+            "start" => !running(info),
+            "stop" => !stopped(info),
+            "restart" => true,
+            _ => false,
+        }
+}
+
 pub(super) fn has_available_update(info: &Value) -> bool {
     !core_service(info)
         && info["update_available"] == true
@@ -623,6 +654,30 @@ mod tests {
             ["old-process"]
         );
         assert!(service_units(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn runtime_controls_follow_state_and_package_reservations() {
+        let running = json!({"status":"running"});
+        let stopped = json!({"status":"stopped"});
+        assert!(!can_control_runtime(&running, "start"));
+        assert!(can_control_runtime(&running, "stop"));
+        assert!(can_control_runtime(&stopped, "start"));
+        assert!(!can_control_runtime(&stopped, "stop"));
+        for row in [
+            json!({"status":"running","job_status":"updating"}),
+            json!({"status":"installing"}),
+            json!({"status":"stopped","managed_by":"embedded"}),
+            json!({"status":"stopped","control_scope":"shared-vhost"}),
+        ] {
+            for action in ["start", "stop", "restart"] {
+                assert!(!can_control_runtime(&row, action), "{row} {action}");
+            }
+        }
+        assert!(can_control_runtime(
+            &json!({"status":"install_failed"}),
+            "start"
+        ));
     }
 
     #[test]

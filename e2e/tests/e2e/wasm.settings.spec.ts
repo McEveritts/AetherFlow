@@ -7,6 +7,89 @@ function deferred() {
   return { promise, resolve };
 }
 
+test('Discard restores server fields while device changes apply immediately and survive reload', async ({ page }) => {
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  const writes: unknown[] = [];
+  await page.route('**/api/v1/admin/settings', route => {
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.goto('/?tab=settings');
+  const server = page.locator('section.af-section').filter({ has: page.getByRole('heading', { name: 'Server settings', exact: true }) });
+  const device = page.locator('section.af-section').filter({ has: page.getByRole('heading', { name: 'Device preferences', exact: true }) });
+  const timezone = server.getByLabel('Timezone', { exact: true });
+  await expect(timezone).toHaveValue('UTC');
+  await expect(device.getByRole('button', { name: /Save|Discard/ })).toHaveCount(0);
+  await device.getByLabel('Display theme').selectOption('light');
+  await expect(server.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+  await timezone.fill('Europe/Berlin');
+  await server.getByLabel('Default server language').selectOption('de');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await expect(server.getByRole('button', { name: 'Save settings' })).toBeEnabled();
+  await server.getByRole('button', { name: 'Discard changes' }).click();
+  await expect(timezone).toHaveValue('UTC');
+  await expect(server.getByLabel('Default server language')).toHaveValue('en');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await page.reload();
+  await expect(timezone).toHaveValue('UTC');
+  await expect(device.getByLabel('Display theme')).toHaveValue('light');
+  expect(writes).toEqual([]);
+});
+
+test('FlowAI distinguishes configured providers and opens the requested setup field', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    aiModel: 'gemini-4-argon', geminiApiKey: '****', openaiApiKey: '****',
+    lmStudioEndpoint: '', setupCompleted: true,
+  } }));
+  await page.goto('/?tab=ai');
+  await expect(page.getByRole('button', { name: /Google Gemini.*Active/ })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: /OpenAI.*Configured/ }).click();
+  await expect(page.getByRole('button', { name: /OpenAI.*Active/ })).toHaveAttribute('aria-pressed', 'true');
+  const setup = page.getByRole('button', { name: 'Configure LM Studio', exact: true });
+  await expect(setup).not.toHaveAttribute('aria-pressed', /.+/);
+  await setup.focus();
+  await page.keyboard.press('Enter');
+  const selected = page.getByRole('tab', { name: 'FlowAI providers' });
+  await expect(selected).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByLabel('LM Studio endpoint')).toBeFocused();
+  await page.getByTestId('nav-ai').click();
+  await page.getByRole('button', { name: 'AI settings', exact: true }).click();
+  await expect(selected).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByLabel('Gemini API key', { exact: true })).toBeFocused();
+});
+
+test('member chat offers only permitted providers and sends chat without telemetry', async ({ page }) => {
+  await installAetherFlowMocks(page, { userRole: 'user' });
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    aiModel: 'gemini-4-argon', permittedAiProviders: ['ollama', 'lm-studio', 'anthropic-local'], setupCompleted: true,
+  } }));
+  const requests: string[] = [];
+  await page.route('**/api/v1/auth/ai/*', async route => {
+    requests.push(new URL(route.request().url()).pathname);
+    const body = route.request().postDataJSON();
+    expect(body.provider).toBe('ollama');
+    expect(body).not.toHaveProperty('metrics_snapshot');
+    expect(body).not.toHaveProperty('system_logs');
+    await route.fulfill({ json: { reply: 'The queue is idle.' } });
+  });
+  await page.goto('/?tab=ai');
+  await expect(page.getByText(/You can chat with local models/)).toBeVisible();
+  await expect(page.getByRole('button', { name: /Configure |AI settings/i })).toHaveCount(0);
+  await expect(page.getByLabel('Attach live telemetry and service health')).toHaveCount(0);
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  await expect(provider).toBeVisible();
+  await expect(provider.locator('option[value="gemini"]')).toHaveCount(0);
+  await page.getByLabel('Message FlowAI').fill('How is the queue?');
+  const send = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(send).toBeDisabled();
+  await provider.selectOption('ollama');
+  await expect(page.getByLabel('Inference model ID')).toHaveValue('llama3.2:latest');
+  await send.click();
+  await expect(page.getByRole('log')).toContainText('The queue is idle.');
+  expect(requests).toEqual(['/api/v1/auth/ai/chat']);
+});
+
 for (const editWhileSaving of [false, true]) {
   test(`a successful Settings save rejects older polls${editWhileSaving ? ' and preserves newer edits' : ''}`, async ({ page }) => {
     await page.clock.install({ time: new Date('2026-11-17T11:59:00Z') });
@@ -216,4 +299,43 @@ test('selects a metadata scan directory from server listings without starting a 
   expect(scans).toEqual([]);
   await page.getByRole('button', { name: 'Scan metadata' }).click();
   await expect.poll(() => scans).toEqual(['/media/series']);
+});
+
+test('a saved FlowAI thread keeps its Markdown on the phone canvas in both themes', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    aiModel: 'gemini-4-argon', geminiApiKey: '****', setupCompleted: true,
+  } }));
+  const reply = [
+    'The queue has finished.', '', '```text', 'jobs: 0', '```', '',
+    '| Worker | State |', '| --- | --- |', '| North | Idle |',
+  ].join('\n');
+  await page.route('**/api/v1/auth/ai/support', route => route.fulfill({ json: { reply } }));
+  await page.goto('/?tab=ai');
+  await page.getByLabel('Message FlowAI').fill('Check the worker queue');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const log = page.getByRole('log', { name: 'FlowAI conversation' });
+  await expect(log.getByRole('cell', { name: 'Idle' })).toBeVisible();
+  for (const theme of ['light', 'dark'] as const) {
+    await page.evaluate(value => localStorage.setItem('aetherflow-theme', value), theme);
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await expect(page.getByRole('heading', { name: 'Check the worker queue', exact: true })).toBeVisible();
+    await expect(log.getByText('You', { exact: true })).toBeVisible();
+    await expect(log.getByText('FlowAI', { exact: true })).toBeVisible();
+    await expect(log.getByText('The queue has finished.', { exact: true })).toBeVisible();
+    await expect(log.locator('pre code')).toHaveText(/jobs: 0/);
+    await expect(log.getByRole('cell', { name: 'North' })).toBeVisible();
+    const surfaces = log.locator('.af-markdown-preview');
+    await expect(surfaces).toHaveCount(2);
+    for (const surface of await surfaces.all()) await expect(surface).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    for (const label of ['Provider and model', 'Conversation history', 'Diagnostic prompts']) {
+      const detail = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: label }) });
+      await expect(detail).toHaveJSProperty('open', false);
+    }
+    const firstTurn = await log.locator('article').first().boundingBox();
+    expect(firstTurn!.y).toBeGreaterThanOrEqual(0);
+    expect(firstTurn!.y + firstTurn!.height).toBeLessThan(844);
+  }
 });

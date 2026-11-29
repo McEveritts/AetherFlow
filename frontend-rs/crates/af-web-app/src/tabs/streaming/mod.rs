@@ -100,7 +100,7 @@ pub fn StreamingTab() -> impl IntoView {
             .with(|d| contracts::decode::<Dashboard>(d).servers)
     });
     view! {
-        <section class="af-page">
+        <section class="af-page af-streaming">
             <header class="af-page-intro af-page-intro-plain">
                 <div class="min-w-0">
                     <h2 class="af-page-title">
@@ -176,52 +176,63 @@ pub fn StreamingTab() -> impl IntoView {
             <TabPanel id_prefix="streaming" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "live">
                     <div class="space-y-6">
-                    <DemoTelemetryBanner dashboard servers on_changed=changed />
-                    <div class="grid sm:grid-cols-3 gap-x-6 gap-y-4" role="group" aria-label=move || tt(context, "Telemetry filters")>
-                        <label class="block min-w-0 text-xs text-slate-400">
-                            <span class="block mb-1.5">{move || tt(context, "Estimate window ")}</span>
-                            <select
-                                class="af-input w-full"
-                                prop:value=move || window.get()
-                                on:change=move |e| window.set(event_target_value(&e))
-                            >
-                                <option value="7">{move || tt(context, "7 days")}</option>
-                                <option value="30">{move || tt(context, "30 days")}</option>
-                                <option value="90">{move || tt(context, "90 days")}</option>
-                                <option value="all">{move || tt(context, "All time")}</option>
-                            </select>
-                        </label>
-                        <label class="block min-w-0 text-xs text-slate-400">
-                            <span class="block mb-1.5">{move || tt(context, "Play method")}</span>
-                            <select
-                                class="af-input w-full"
-                                prop:value=move || play_method.get()
-                                on:change=move |e| play_method.set(event_target_value(&e))
-                            >
-                                <option value="all">{move || tt(context, "All Methods")}</option>
-                                <option value="DirectPlay">{move || tt(context, "Direct Play")}</option>
-                                <option value="DirectStream">{move || tt(context, "Direct Stream")}</option>
-                                <option value="Transcode">{move || tt(context, "Transcode")}</option>
-                                <option value="Unknown">{move || tt(context, "Unknown")}</option>
-                            </select>
-                        </label>
-                        <label class="block min-w-0 text-xs text-slate-400">
-                            <span class="block mb-1.5">{move || tt(context, "Media type")}</span>
-                            <select
-                                class="af-input w-full"
-                                prop:value=move || media_type.get()
-                                on:change=move |e| media_type.set(event_target_value(&e))
-                            >
-                                <option value="all">{move || tt(context, "All Media")}</option>
-                                <option value="Movie">{move || tt(context, "Movies")}</option>
-                                <option value="Episode">{move || tt(context, "Episodes")}</option>
-                                <option value="Audio">{move || tt(context, "Audio")}</option>
-                            </select>
-                        </label>
-                    </div>
-                    <ProviderCards servers config config_open />
                     <ActiveSessions dashboard servers on_inspect=inspect />
-                    <DashboardDistributions dashboard />
+                    <Show when=move || !servers.with(Vec::is_empty)>
+                        <details>
+                            <summary class="af-disclosure">
+                                {move || servers.with(|servers| tt_with(context, "Provider connections · {connected}/{total} connected", &[
+                                    ("connected", &servers.iter().filter(|s| s.status == "connected").count().to_string()),
+                                    ("total", &servers.len().to_string()),
+                                ]))}
+                            </summary>
+                            <ProviderCards servers config config_open />
+                        </details>
+                    </Show>
+                    <DemoTelemetryBanner dashboard servers on_changed=changed />
+                    <DashboardDistributions dashboard>
+                        <div class="grid sm:grid-cols-3 gap-x-6 gap-y-4 mb-4" role="group" aria-label=move || tt(context, "Telemetry filters")>
+                            <label class="block min-w-0 text-xs text-slate-400">
+                                <span class="block mb-1.5">{move || tt(context, "Estimate window ")}</span>
+                                <select
+                                    class="af-input w-full"
+                                    prop:value=move || window.get()
+                                    on:change=move |e| window.set(event_target_value(&e))
+                                >
+                                    <option value="7">{move || tt(context, "7 days")}</option>
+                                    <option value="30">{move || tt(context, "30 days")}</option>
+                                    <option value="90">{move || tt(context, "90 days")}</option>
+                                    <option value="all">{move || tt(context, "All time")}</option>
+                                </select>
+                            </label>
+                            <label class="block min-w-0 text-xs text-slate-400">
+                                <span class="block mb-1.5">{move || tt(context, "Play method")}</span>
+                                <select
+                                    class="af-input w-full"
+                                    prop:value=move || play_method.get()
+                                    on:change=move |e| play_method.set(event_target_value(&e))
+                                >
+                                    <option value="all">{move || tt(context, "All Methods")}</option>
+                                    <option value="DirectPlay">{move || tt(context, "Direct Play")}</option>
+                                    <option value="DirectStream">{move || tt(context, "Direct Stream")}</option>
+                                    <option value="Transcode">{move || tt(context, "Transcode")}</option>
+                                    <option value="Unknown">{move || tt(context, "Unknown")}</option>
+                                </select>
+                            </label>
+                            <label class="block min-w-0 text-xs text-slate-400">
+                                <span class="block mb-1.5">{move || tt(context, "Media type")}</span>
+                                <select
+                                    class="af-input w-full"
+                                    prop:value=move || media_type.get()
+                                    on:change=move |e| media_type.set(event_target_value(&e))
+                                >
+                                    <option value="all">{move || tt(context, "All Media")}</option>
+                                    <option value="Movie">{move || tt(context, "Movies")}</option>
+                                    <option value="Episode">{move || tt(context, "Episodes")}</option>
+                                    <option value="Audio">{move || tt(context, "Audio")}</option>
+                                </select>
+                            </label>
+                        </div>
+                    </DashboardDistributions>
                     </div>
                 </Show>
                 <Show when=move || active.get() == "history">

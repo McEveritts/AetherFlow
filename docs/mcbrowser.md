@@ -4,7 +4,7 @@ McBrowser is a core AetherFlow dashboard tab backed by the Rust API (`backend-rs
 
 ## Quick Walkthrough
 
-1. **Upload files**: Open **McBrowser** (`/?tab=mcbrowser`) and click the **Upload** button or drop files onto the upload drop zone (files `<= 64 MiB` upload directly; larger files enter the resumable TUS queue up to 64 GiB).
+1. **Upload files.** Open **McBrowser** (`/?tab=mcbrowser`) and choose **Upload files**, or drag files onto the folder listing. The drop target appears as you drag. Files up to 64 MiB upload directly. Larger files enter the resumable TUS queue, up to 64 GiB.
 
    ![Step 1 — Upload files via the McBrowser Upload button or drag-and-drop zone](assets/guides/mcbrowser/01-upload.png)
 

@@ -25,7 +25,30 @@ pub fn App() -> impl IntoView {
     let path = web_sys::window()
         .and_then(|w| w.location().pathname().ok())
         .unwrap_or_else(|| "/".into());
-    view! {<a href="#main-content" class="af-skip-link">{move || context.t("Shell.skipToContent")}</a>{match path.trim_end_matches('/'){
+    let public_title = match path.trim_end_matches('/') {
+        "/login" => Some("Routes.signIn"),
+        "/oauth/consent" => Some("Routes.consentHeading"),
+        "/oauth/device" => Some("Routes.deviceHeading"),
+        "/share" => Some("Routes.shareHeading"),
+        _ => None,
+    };
+    Effect::new(move |_| {
+        context.catalog_revision.track();
+        let title = match public_title {
+            Some(key) => context.t(key),
+            None => state::clamp_tab_for_role(context.tab.get(), context.is_admin())
+                .localized_label(&context.locale.get()),
+        };
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            document.set_title(&format!("{title} · AetherFlow"));
+        }
+    });
+    let skip_target = if public_title.is_some() {
+        "#main-content"
+    } else {
+        "#dashboard-content"
+    };
+    view! {<a href=skip_target class="af-skip-link">{move || context.t("Shell.skipToContent")}</a>{match path.trim_end_matches('/'){
         "/login"=>view!{<routes::LoginPage/>}.into_any(),
         "/oauth/consent"=>view!{<routes::ConsentPage/>}.into_any(),
         "/oauth/device"=>view!{<shell::AuthGuard><routes::DevicePage/></shell::AuthGuard>}.into_any(),

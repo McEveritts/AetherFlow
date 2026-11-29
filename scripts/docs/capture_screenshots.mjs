@@ -2210,6 +2210,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
 
   // Seed theme, expanded desktop sidebar, FlowAI sessions, and visual polish styles.
   await page.addInitScript(({ threads, themeMode }) => {
+    if (window !== window.top) return;
     window.localStorage.setItem('aetherflow-theme', themeMode);
     window.localStorage.setItem('aetherflow-language', 'en');
     window.localStorage.setItem('aetherflow-sidebar-pinned', 'true');
@@ -2622,8 +2623,8 @@ const SHOTS = [
     name: 'inbox',
     url: '/?tab=inbox',
     ready: async (page) => {
-      await page.getByText('restart_service:jellyfin:systemd').first().waitFor({ timeout: 20_000 });
-      await page.getByText('prune_transcode_cache').first().waitFor({ timeout: 15_000 });
+      await page.getByRole('heading', { name: 'Restart Jellyfin', exact: true }).waitFor({ timeout: 20_000 });
+      await page.getByRole('heading', { name: 'Prune transcode cache', exact: true }).waitFor({ timeout: 15_000 });
     },
   },
   {
@@ -2668,7 +2669,7 @@ const SHOTS = [
     name: 'mediaflow',
     url: '/?tab=mediaflow',
     ready: async (page) => {
-      await page.getByText('Jellyseerr').first().waitFor({ timeout: 20_000 });
+      await page.locator('#mediaflow-stage-0 summary').waitFor({ timeout: 20_000 });
       await page.getByText('Orbital.Drift.S02E08.2160p.REMUX.mkv').first().waitFor({ timeout: 15_000 });
     },
   },

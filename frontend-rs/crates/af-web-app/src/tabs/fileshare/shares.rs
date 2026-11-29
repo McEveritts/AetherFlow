@@ -612,6 +612,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
             qr_url.set(String::new());
         }
     });
+    let share_filter = NodeRef::<leptos::html::Select>::new();
     let revoke = Callback::new(move |()| {
         if busy.get_untracked() || !context.can_write_area_untracked(PeerArea::Files) {
             return;
@@ -651,7 +652,14 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         });
                     }
                     known.update(|rows| rows.retain(|row| row.id != id));
-                    revoke_open.set(false);
+                    if revoke_open.get_untracked() {
+                        revoke_open.set(false);
+                        request_animation_frame(move || {
+                            if let Some(filter) = share_filter.try_get_untracked().flatten() {
+                                let _ = filter.focus();
+                            }
+                        });
+                    }
                     resource.refresh();
                     context.toast(tt(context, "Share revoked"), false);
                 }
@@ -808,6 +816,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         <SearchInput value=query placeholder="Filter by name, path or share ID" />
                     </div>
                     <select
+                        node_ref=share_filter
                         class="af-input"
                         aria-label=move || tt(context, "Share status")
                         prop:value=move || filter.get()
@@ -957,7 +966,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                                                 revoke_open.set(true);
                                                             }
                                                         >
-                                                            {move || tt(context, "Revoke")}
+                                                            {move || tt(context, "Fileshare.revokeShare")}
                                                         </button>
                                                     </ActionMenu>
                                                 </div>
@@ -991,8 +1000,16 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                             <ConfirmDialog
                                 open=revoke_open
                                 title="Revoke public share"
+                                confirm_label="Fileshare.revokeShare"
                                 danger=true
-                                message=Signal::derive(move || tt_with(context, "Disable public access to {name}? Existing copies of the URL will stop working.", &[("name", &(revoke_target.get().path).to_string())]))
+                                message=Signal::derive(move || {
+                                    let key = if context.active_server_id.get().is_none() {
+                                        "Fileshare.revokeLocalMessage"
+                                    } else {
+                                        "Disable public access to {name}? Existing copies of the URL will stop working."
+                                    };
+                                    tt(context, key).replace("{name}", &revoke_target.get().path)
+                                })
                                 on_confirm=revoke
                                 busy=busy
                             />

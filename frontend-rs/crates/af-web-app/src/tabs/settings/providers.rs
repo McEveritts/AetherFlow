@@ -103,11 +103,32 @@ pub(super) fn ProviderSettings(
     draft: JsonDraft,
     busy: RwSignal<bool>,
     on_save: Callback<()>,
+    focus_provider: RwSignal<Option<&'static str>>,
 ) -> impl IntoView {
     let context = app();
     let testing = RwSignal::new(false);
     let test_ticket = RwSignal::new(0u64);
     let test_provider = RwSignal::new("gemini".to_string());
+    Effect::new(move |_| {
+        let Some(id) = focus_provider.get() else {
+            return;
+        };
+        let Some((_, _, field)) = crate::tabs::ai_chat::PROVIDERS
+            .iter()
+            .find(|(provider, _, _)| *provider == id)
+        else {
+            return;
+        };
+        test_provider.set(id.into());
+        if let Some(input) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|doc| doc.get_element_by_id(field))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+        {
+            let _ = input.focus();
+        }
+        focus_provider.set(None);
+    });
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -169,6 +190,10 @@ pub(super) fn ProviderSettings(
             <h2 class="af-section-title">
                 {move || tt(context, "Settings.flowAIEngine")}
             </h2>
+            <Show when=move || !context.can_write_area(PeerArea::Settings)>
+                <p class="af-notice af-notice-warn">{move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}</p>
+            </Show>
+            <fieldset class="min-w-0" disabled=move || !context.can_write_area(PeerArea::Settings)>
             <div class="grid sm:grid-cols-2 gap-5">
                 <label class="block text-xs text-slate-400 space-y-1.5">
                     <span class="block">{move || tt(context, "Settings.defaultModel")}</span>
@@ -196,11 +221,12 @@ pub(super) fn ProviderSettings(
                     label="Local model"
                     placeholder="Installed model identifier"
                 />
-                <DraftInput draft field="ollamaEndpoint" label="Ollama endpoint" kind="url" />
-                <DraftInput draft field="lmStudioEndpoint" label="LM Studio endpoint" kind="url" />
+                <DraftInput draft id="ollamaEndpoint" field="ollamaEndpoint" label="Ollama endpoint" kind="url" />
+                <DraftInput draft id="lmStudioEndpoint" field="lmStudioEndpoint" label="LM Studio endpoint" kind="url" />
                 <DraftInput
                     draft
                     field="anthropicEndpoint"
+                    id="anthropicEndpoint"
                     label="Claude / Anthropic endpoint"
                     kind="url"
                 />
@@ -237,6 +263,7 @@ pub(super) fn ProviderSettings(
                                         }}
                                     </span>
                                     <input
+                                        id=field
                                         type=move || if visible.get() { "text" } else { "password" }
                                         autocomplete="new-password"
                                         class="af-input w-full"
@@ -406,6 +433,7 @@ pub(super) fn ProviderSettings(
                         .unwrap_or_default()
                 })
             />
+            </fieldset>
         </Section>
     }
 }

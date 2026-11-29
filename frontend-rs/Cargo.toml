@@ -23,7 +23,8 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 gloo-events = "0.2"
 web-sys = { version = "=0.3.107", features = [
   "Window", "Document", "HtmlDocument", "Location", "History", "Storage", "StorageEvent", "Navigator",
-  "Event", "EventTarget", "CustomEvent", "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "InputEvent", "SubmitEvent",
+  "Event", "EventTarget", "CustomEvent", "KeyboardEvent", "FocusEvent", "MouseEvent", "PointerEvent", "WheelEvent", "InputEvent", "SubmitEvent",
+  "ScrollIntoViewOptions", "ScrollLogicalPosition",
   "HtmlElement", "Element", "Node", "NodeList", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement",
   "HtmlDialogElement", "HtmlAnchorElement", "HtmlFormElement", "HtmlIFrameElement", "DomRect", "CssStyleDeclaration",
   "Request", "RequestInit", "RequestCredentials", "RequestCache", "Headers", "Response", "AbortSignal", "AbortController",

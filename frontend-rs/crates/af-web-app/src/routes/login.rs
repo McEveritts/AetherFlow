@@ -41,12 +41,16 @@ fn setup_password_is_valid(password: &str) -> bool {
     password.len() >= 8
 }
 
+const PASSWORD_RULE: &str = "Password must be at least 8 characters";
+
 fn login_error_message(error: ApiError, endpoint: &str) -> String {
     let message = error.message.to_lowercase();
     if error.code.as_deref() == Some("WEAK_PASSWORD")
         || (error.status == 400 && message == "password must be at least 8 characters")
     {
-        "Password must be at least 8 characters".into()
+        PASSWORD_RULE.into()
+    } else if error.code.as_deref() == Some("SETUP_TOKEN_REQUIRED") {
+        "Login.bootstrapHelp".into()
     } else if error.code.as_deref() == Some("INVALID_CREDENTIALS")
         || (error.status == 401
             && matches!(endpoint, "/api/v1/auth/login" | "/api/v1/public/auth/login"))
@@ -65,7 +69,9 @@ pub fn LoginPage() -> impl IntoView {
     let setup = use_api("/api/v1/public/auth/setup/check".to_string());
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let password_input = NodeRef::<leptos::html::Input>::new();
     let setup_token = RwSignal::new(String::new());
+    let server_requires_token = RwSignal::new(false);
     let code = RwSignal::new(String::new());
     let is_remote_origin = web_sys::window()
         .and_then(|w| w.location().hostname().ok())
@@ -74,6 +80,7 @@ pub fn LoginPage() -> impl IntoView {
     let setup_mfa = RwSignal::new(false);
     let qr = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
+    let google_busy = RwSignal::new(false);
     let authentication_error = StoredValue::new(
         query_param("error")
             .map(|error| error.replace('_', " "))
@@ -81,6 +88,8 @@ pub fn LoginPage() -> impl IntoView {
     );
     let error = RwSignal::new(if authentication_error.with_value(String::is_empty) {
         String::new()
+    } else if authentication_error.with_value(|error| error == "google unavailable") {
+        "Login.googleUnavailable".into()
     } else {
         "Login.authenticationFailed".into()
     });
@@ -119,7 +128,7 @@ pub fn LoginPage() -> impl IntoView {
     };
     let submit = move |event: web_sys::SubmitEvent| {
         event.prevent_default();
-        if busy.get_untracked() {
+        if busy.get_untracked() || google_busy.get_untracked() {
             return;
         }
         busy.set(true);
@@ -134,7 +143,10 @@ pub fn LoginPage() -> impl IntoView {
             && !mfa_setup
             && !setup_password_is_valid(&password.get_untracked())
         {
-            error.set("Password must be at least 8 characters".into());
+            error.set(PASSWORD_RULE.into());
+            if let Some(input) = password_input.get_untracked() {
+                let _ = input.focus();
+            }
             busy.set(false);
             return;
         }
@@ -186,9 +198,53 @@ pub fn LoginPage() -> impl IntoView {
                         finish();
                     }
                 }
-                Err(e) => error.set(login_error_message(e, endpoint)),
+                Err(e) => {
+                    let message = login_error_message(e, endpoint);
+                    if message == "Login.bootstrapHelp" {
+                        server_requires_token.set(true);
+                    }
+                    if message == PASSWORD_RULE {
+                        if let Some(input) = password_input.get_untracked() {
+                            let _ = input.focus();
+                        }
+                    }
+                    error.set(message);
+                }
             }
             busy.set(false);
+        });
+    };
+    let start_google = move |_| {
+        if busy.get_untracked() || google_busy.get_untracked() {
+            return;
+        }
+        google_busy.set(true);
+        error.set(String::new());
+        let destination = destination.get_value();
+        let mut path = "/api/v1/public/auth/google/login?format=json".to_string();
+        if destination != "/" {
+            path.push_str(&format!(
+                "&return_to={}",
+                js_sys::encode_uri_component(&destination)
+            ));
+        }
+        spawn_local(async move {
+            let result = ApiClient.get(&path).await;
+            if google_busy.try_get_untracked().is_none() {
+                return;
+            }
+            if let Some(url) = result
+                .as_ref()
+                .ok()
+                .and_then(|data| data["authorizationUrl"].as_str())
+                .filter(|url| url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"))
+            {
+                if web_sys::window().is_some_and(|window| window.location().assign(url).is_ok()) {
+                    return;
+                }
+            }
+            error.set("Login.googleUnavailable".into());
+            google_busy.set(false);
         });
     };
     view! {
@@ -204,7 +260,7 @@ pub fn LoginPage() -> impl IntoView {
                         />
                     </div>
                     <p class="text-indigo-300 text-xs uppercase tracking-[.25em] mb-3">
-                        {move || context.t("Routes.loginSubtitle")}
+                        "AetherFlow"
                     </p>
                     <h1 class="text-3xl font-semibold">
                         {move || context.t(if setup_mfa.get() {
@@ -214,10 +270,9 @@ pub fn LoginPage() -> impl IntoView {
                         } else if setup.data.with(|value| value["setupRequired"] == true) {
                             "Login.createAdmin"
                         } else {
-                            "Login.accessNexus"
+                            "Routes.signIn"
                         })}
                     </h1>
-                    <p class="text-slate-400 text-sm mt-3">{move || context.t("Login.tagline")}</p>
                 </header>
                 <div class="af-login-form min-w-0">
                     <Show
@@ -245,6 +300,7 @@ pub fn LoginPage() -> impl IntoView {
                                         prop:value=move || code.get()
                                         on:input=move |event| code.set(event_target_value(&event))
                                     />
+                                    <Show when=move || !setup_mfa.get()>
                                     <button
                                         type="button"
                                         class="af-btn text-sm py-2 -ml-px" data-tone="accent"
@@ -255,6 +311,7 @@ pub fn LoginPage() -> impl IntoView {
                                     >
                                         {move || context.t(if recovery.get() { "Login.useAuthenticator" } else { "Login.useRecovery" })}
                                     </button>
+                                    </Show>
                                 }
                             >
                                 <label class="block text-sm text-slate-300" for="username">
@@ -273,35 +330,56 @@ pub fn LoginPage() -> impl IntoView {
                                     {move || context.t("Login.password")}
                                 </label>
                                 <input
-                                    id="password" type="password" required=true
+                                    node_ref=password_input id="password" type="password" required=true
+                                    aria-describedby=move || setup.data.with(|v| (v["setupRequired"] == true).then_some("setup-password-rule"))
+                                    aria-invalid=move || error.with(|msg| (msg == PASSWORD_RULE).then_some("true"))
                                     autocomplete=move || if setup.data.with(|value| value["setupRequired"] == true) { "new-password" } else { "current-password" }
                                     class="af-input w-full px-3 py-3"
-                                    placeholder=move || context.t(if setup.data.with(|value| value["setupRequired"] == true) {
-                                        "Login.choosePassword"
-                                    } else { "Login.password" })
+                                    placeholder=move || context.t("Login.password")
                                     prop:value=move || password.get()
-                                    on:input=move |event| password.set(event_target_value(&event))
+                                    on:input=move |event| {
+                                        let value = event_target_value(&event);
+                                        if setup_password_is_valid(&value) && error.with_untracked(|e| e == PASSWORD_RULE) {
+                                            error.set(String::new());
+                                        }
+                                        password.set(value);
+                                    }
                                 />
+                                <Show when=move || setup.data.with(|value| value["setupRequired"] == true)>
+                                    <p id="setup-password-rule" class="text-sm"
+                                        class:text-rose-300=move || error.with(|msg| msg == PASSWORD_RULE)
+                                        class:text-slate-400=move || error.with(|msg| msg != PASSWORD_RULE)
+                                        role=move || error.with(|msg| (msg == PASSWORD_RULE).then_some("alert"))>
+                                        {move || context.t(PASSWORD_RULE)}
+                                    </p>
+                                </Show>
                                 <Show when=move || setup.data.with(|value| value["setupRequired"] == true)
-                                    && (is_remote_origin || !setup_token.get().is_empty())>
+                                    && (is_remote_origin || server_requires_token.get())>
                                     <label class="block text-sm text-slate-300" for="setup-token">
-                                        {"Setup Bootstrap Token"}
+                                        {move || context.t("Login.bootstrapToken")}
                                     </label>
                                     <input
                                         id="setup-token"
                                         type="password"
                                         autocomplete="off"
                                         class="af-input w-full px-3 py-3 font-mono"
-                                        placeholder="Optional unless required by remote bootstrap"
+                                        aria-describedby="setup-token-help"
+                                        aria-invalid=move || error.with(|msg| (msg == "Login.bootstrapHelp").then_some("true"))
                                         prop:value=move || setup_token.get()
-                                        on:input=move |event| setup_token.set(event_target_value(&event))
+                                        on:input=move |event| {
+                                            setup_token.set(event_target_value(&event));
+                                            if error.with_untracked(|msg| msg == "Login.bootstrapHelp") {
+                                                error.set(String::new());
+                                            }
+                                        }
                                     />
-                                    <p class="text-xs text-slate-400">
-                                        {"Required when bootstrapping from a non-localhost origin if a setup token is configured."}
+                                    <p id="setup-token-help" class="text-xs text-slate-400"
+                                        role=move || error.with(|msg| (msg == "Login.bootstrapHelp").then_some("alert"))>
+                                        {move || context.t("Login.bootstrapHelp")}
                                     </p>
                                 </Show>
                             </Show>
-                            <Show when=move || !error.get().is_empty()>
+                            <Show when=move || error.with(|msg| !msg.is_empty() && msg != PASSWORD_RULE && msg != "Login.bootstrapHelp")>
                                 <p role="alert" class="text-rose-300 text-sm">{move || {
                                     let msg = error.get();
                                     if msg.is_empty() {
@@ -316,7 +394,7 @@ pub fn LoginPage() -> impl IntoView {
                             <button
                                 type="submit"
                                 class="af-btn-primary w-full py-3"
-                                disabled=move || busy.get()
+                                disabled=move || busy.get() || google_busy.get()
                             >
                                 {move || context.t(if busy.get() {
                                     "Login.verifying"
@@ -324,7 +402,7 @@ pub fn LoginPage() -> impl IntoView {
                                     "Login.verifyEnter"
                                 } else if setup.data.with(|value| value["setupRequired"] == true) {
                                     "Login.createEnter"
-                                } else { "Login.unlock" })}
+                                } else { "Routes.signIn" })}
                             </button>
                         </form>
                         <Show when=move || setup.error.get().is_some()>
@@ -335,19 +413,15 @@ pub fn LoginPage() -> impl IntoView {
                                 {move || context.t("Common.retry")}
                             </button>
                         </Show>
-                        <Show when=move || !setup.data.with(|value| value["setupRequired"] == true)
+                        <Show when=move || setup.data.with(|value| value["setupRequired"] == false && value["googleLoginAvailable"] == true)
                             && challenge.get().is_empty() && !setup_mfa.get()>
                             <div class="border-t border-[var(--af-border-hairline)] mt-6 pt-4 space-y-3">
                                 <button
                                     type="button"
                                     class="af-btn w-full py-3"
-                                    on:click=move |_| {
-                                        let destination = destination.get_value();
-                                        let query = if destination == "/" { String::new() } else {
-                                            format!("?return_to={}", js_sys::encode_uri_component(&destination))
-                                        };
-                                        navigate(&format!("/api/v1/public/auth/google/login{query}"));
-                                    }
+                                    disabled=move || busy.get() || google_busy.get()
+                                    aria-busy=move || google_busy.get().to_string()
+                                    on:click=start_google
                                 >
                                     {move || context.t("Login.google")}
                                 </button>
@@ -355,7 +429,6 @@ pub fn LoginPage() -> impl IntoView {
                         </Show>
                     </Show>
                 </div>
-                <p class="text-center text-xs text-slate-400 mt-6">{move || context.t("Login.footer")}</p>
             </div>
         </main>
     }

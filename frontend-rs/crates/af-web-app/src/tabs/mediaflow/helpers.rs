@@ -22,6 +22,7 @@ pub(super) fn queue_status_tone(status: &str) -> &'static str {
         // act, rose means it broke; everything else is a plain fact.
         "COMPLETED" | "PROCESSING" => "success",
         "FAILED" => "danger",
+        "STALLED" => "warning",
         "PENDING_APPROVAL" | "NEEDS_RESCAN" => "warning",
         "APPROVED" | "CANCELLED" => "muted",
         _ => "",
@@ -93,6 +94,70 @@ pub(super) const STAGES: [(&str, &[&str]); 5] = [
     ),
     ("5 · Media Server", &["jellyfin", "plex", "emby"]),
 ];
+#[derive(Clone, PartialEq)]
+pub(super) struct StageService {
+    pub service: Value,
+    pub has_blueprint: bool,
+    pub wired: Option<bool>,
+    pub has_key: bool,
+    pub running: bool,
+    pub issue: Option<String>,
+}
+
+impl StageService {
+    pub fn new(service: &Value, blueprints: &Value) -> Self {
+        let contract = crate::tabs::contracts::decode::<
+            crate::tabs::contracts::MediaFlowServiceContract,
+        >(service);
+        let blueprint = blueprints["blueprints"].as_array().and_then(|all| {
+            all.iter().find(|entry| {
+                let spec = entry.get("blueprint").unwrap_or(entry);
+                spec["app_name"] == contract.id || spec["appName"] == contract.id
+            })
+        });
+        let wired = contract
+            .wired
+            .or(contract.auto_configured)
+            .or_else(|| blueprint.and_then(|b| b["config_applied"].as_bool()));
+        let status = contract.status.to_ascii_lowercase();
+        let running = matches!(status.as_str(), "running" | "active");
+        let health = service["health"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let issue = if matches!(status.as_str(), "stalled" | "stalleddl") || health == "stalled" {
+            Some("Stalled")
+        } else if matches!(status.as_str(), "stopped" | "inactive") {
+            Some("Stopped")
+        } else if matches!(status.as_str(), "failed" | "install_failed") || health == "failed" {
+            Some("Failed")
+        } else if matches!(health.as_str(), "degraded" | "unhealthy") {
+            Some("Degraded")
+        } else if af_web_core::topology::is_service_exception(service)
+            || service["needs_attention"] == true
+        {
+            Some("Needs attention")
+        } else if !running && !status.is_empty() && status != "installed" {
+            Some(contract.status.as_str())
+        } else if wired == Some(false) {
+            Some("API wiring requires configuration")
+        } else {
+            None
+        };
+        Self {
+            service: service.clone(),
+            has_blueprint: blueprint.is_some(),
+            has_key: contract
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty()),
+            wired,
+            running,
+            issue: issue.map(str::to_owned),
+        }
+    }
+}
+
 pub(super) fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
@@ -320,6 +385,30 @@ mod tests {
                 "remote launch must reject local fallback: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn pipeline_exceptions_prefer_reported_failures_and_respect_confirmed_wiring() {
+        let blueprint =
+            json!({"blueprints":[{"blueprint":{"app_name":"qbittorrent"},"config_applied":false}]});
+        let reported = |row| StageService::new(&row, &blueprint).issue;
+        assert_eq!(
+            reported(json!({"id":"qbittorrent","status":"running","wired":true})),
+            None
+        );
+        assert_eq!(
+            reported(json!({"id":"qbittorrent","status":"running"})).as_deref(),
+            Some("API wiring requires configuration")
+        );
+        assert_eq!(
+            reported(json!({"id":"qbittorrent","status":"stalledDL"})).as_deref(),
+            Some("Stalled")
+        );
+        assert_eq!(
+            reported(json!({"id":"qbittorrent","status":"running","health":"STALLED"})).as_deref(),
+            Some("Stalled")
+        );
+        assert_eq!(reported(json!({"id":"sonarr","status":"installed"})), None);
     }
 
     #[test]

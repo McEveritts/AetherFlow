@@ -225,6 +225,20 @@ fn parse_service_gate_command(raw_action: &str) -> Option<ParsedServiceGate> {
     None
 }
 
+fn decision_title(locale: &str, raw_action: &str) -> String {
+    let Some(gate) = parse_service_gate_command(raw_action) else {
+        return af_web_core::format::humanize_identifier(raw_action);
+    };
+    let key = match gate.operation.as_str() {
+        "restart" => "Inbox.restartService",
+        "start" => "Inbox.startService",
+        _ => "Inbox.stopService",
+    };
+    let name =
+        af_web_core::topology::format_service_name(gate.service.trim_end_matches(".service"));
+    af_web_core::i18n::translate_with(locale, key, &[("service", &name)])
+}
+
 fn is_core_deferred_restart(operation: &str, target: &str) -> bool {
     operation.eq_ignore_ascii_case("restart")
         && matches!(
@@ -319,6 +333,9 @@ fn extract_action_parameters(value: &Value) -> Vec<(String, String)> {
             Value::Object(map) => {
                 for (k, v) in map {
                     if let Some(formatted) = format_parameter_value(v) {
+                        if entries.get(k) == Some(&formatted) {
+                            continue;
+                        }
                         let key = if entries.contains_key(k) {
                             format!("payload.{k}")
                         } else {
@@ -344,15 +361,6 @@ fn extract_action_parameters(value: &Value) -> Vec<(String, String)> {
                 if let Some(formatted) = format_parameter_value(v) {
                     entries.insert(k.clone(), formatted);
                 }
-            }
-        }
-    }
-    if entries.is_empty() {
-        if let Some(parsed) = parse_service_gate_command(&text(value, "action")) {
-            entries.insert("operation".into(), parsed.operation);
-            entries.insert("service".into(), parsed.service);
-            if let Some(mgr) = parsed.manager {
-                entries.insert("manager".into(), mgr);
             }
         }
     }
@@ -411,7 +419,15 @@ fn analyze_action(value: &Value) -> ActionBreakdown {
         }
     };
     let core_impact = executable_gate && is_core_deferred_restart(&operation, &target);
-    let parameters = extract_action_parameters(value);
+    let mut parameters = extract_action_parameters(value);
+    parameters.retain(|(key, val)| match key.as_str() {
+        "operation" | "action" => val != &operation,
+        "manager" | "managed_by" => manager.as_ref() != Some(val),
+        "service" | "resource" | "target" => {
+            val.trim_end_matches(".service") != target.trim_end_matches(".service")
+        }
+        _ => true,
+    });
     ActionBreakdown {
         risk_level,
         raw_classification,
@@ -738,6 +754,7 @@ fn ApprovalInbox() -> impl IntoView {
             <p role="status" class="text-sm text-amber-300">
                 {move || tt_with(context, "Inbox.awaitingApprovalCount", &[("count", &context.pending.get().to_string())])}
             </p>
+            <Show when=move || { total.get() > 0 }>
             <div
                 role="region"
                 aria-label=move || tt(context, "Inbox.summaryRegion")
@@ -776,6 +793,7 @@ fn ApprovalInbox() -> impl IntoView {
                     </div>
                 </div>
             </div>
+            </Show>
             <TabsBar
                 id_prefix="inbox"
                 tabs=vec![
@@ -832,6 +850,8 @@ fn ApprovalInbox() -> impl IntoView {
                                 let status_str = text(&action, "status");
                                 let exec_log = text(&action, "execution_log");
                                 let job_unit = text(&action, "job_unit");
+                                let title = decision_title(&crate::tabs::l10n::locale(context), &text(&action, "action"));
+                                let target = target_summary(&action);
                                 let review = action.clone();
                                 let source_action = action.clone();
                                 view! {
@@ -839,14 +859,15 @@ fn ApprovalInbox() -> impl IntoView {
                                         <div class="flex flex-wrap items-start justify-between gap-4">
                                             <div class="min-w-0 flex-1 space-y-2">
                                                 <h3 class="font-semibold break-words">
-                                                    {text(&action, "action")}
+                                                    {title}
                                                 </h3>
                                                 <div class="flex flex-wrap gap-x-3 gap-y-1 items-center text-xs text-slate-400">
+                                                    <span>{tt(context, &target)}</span>
                                                     <span class=risk_tag_class(classification)>
                                                         {move || tt(context, classification)}
                                                     </span>
                                                     <Badge
-                                                        label=status_str.clone()
+                                                        label=crate::tabs::l10n::fmt_label(&status_str)
                                                         tone=status_tone(&status_str)
                                                     />
                                                     <span>
@@ -861,7 +882,7 @@ fn ApprovalInbox() -> impl IntoView {
                                                     {text(&action, "reason")}
                                                 </p>
                                                 <p class="text-xs text-slate-400">
-                                                    {move || tt_with(context, "Created {created} · Target: {target}", &[("created", &(text(&action, "created_at")).to_string()), ("target", &tt(context, &target_summary(&action)))])}
+                                                    {move || crate::tabs::l10n::fmt_time(context, &text(&action, "created_at"))}
                                                 </p>
                                                 {(!job_unit.trim().is_empty()).then(|| view! {
                                                     <p class="text-xs font-mono text-slate-300 break-all">
@@ -893,9 +914,6 @@ fn ApprovalInbox() -> impl IntoView {
                             .collect_view()
                     }}
                 </div>
-                <p role="status" class="text-sm text-slate-400">
-                    {move || tt_with(context, "{count} matching records", &[("count", &total.get().to_string())])}
-                </p>
                 <Show when=move || { total.get() > PAGE_SIZE }>
                     <nav class="flex flex-wrap items-center justify-between gap-3" aria-label=move || tt(context, "Approval inbox pagination")>
                         <button
@@ -1136,7 +1154,7 @@ fn ActionDetailModal(
                         })
                 }}
                 <h3 class="text-[15px] font-semibold leading-snug break-words">
-                    {move || text(&action.get(), "action")}
+                    {move || decision_title(&crate::tabs::l10n::locale(context), &text(&action.get(), "action"))}
                 </h3>
                 {move || {
                     let current = action.get();
@@ -1172,7 +1190,7 @@ fn ActionDetailModal(
                                 })}
                                 {(!status_str.is_empty()).then(|| view! {
                                     <Badge
-                                        label=status_str.clone()
+                                        label=crate::tabs::l10n::fmt_label(&status_str)
                                         tone=status_tone(&status_str)
                                     />
                                 })}
@@ -1269,7 +1287,7 @@ fn ActionDetailModal(
                             <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm pt-4 border-t border-[var(--af-rule-soft)]">
                                 <div>
                                     <dt class="text-xs text-slate-400">{tt(context, "Status")}</dt>
-                                    <dd class="break-words">{crate::tabs::l10n::fmt_label(&tt(context, &status_str))}</dd>
+                                    <dd class="break-words">{tt(context, &crate::tabs::l10n::fmt_label(&status_str))}</dd>
                                 </div>
                                 <div>
                                     <dt class="text-xs text-slate-400">{tt(context, "Source")}</dt>
@@ -1632,13 +1650,19 @@ mod tests {
         assert_eq!(core.manager.as_deref(), Some("systemd"));
         assert!(core.executable_gate);
         assert!(core.core_impact);
+        assert!(core.parameters.is_empty());
+        let fixture = json!({
+            "action": "restart_service:jellyfin:systemd", "target": "jellyfin.service",
+            "parameters": {"service":"jellyfin","manager":"systemd","grace_seconds":30},
+            "payload": {"service":"jellyfin","manager":"systemd","grace_seconds":30}
+        });
         assert_eq!(
-            core.parameters,
-            vec![
-                ("manager".into(), "systemd".into()),
-                ("operation".into(), "restart".into()),
-                ("service".into(), "aetherflow-api".into()),
-            ]
+            decision_title("fr", &text(&fixture, "action")),
+            "Redémarrer Jellyfin"
+        );
+        assert_eq!(
+            analyze_action(&fixture).parameters,
+            vec![("grace_seconds".into(), "30".into())]
         );
 
         let rich = analyze_action(&json!({

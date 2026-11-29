@@ -24,7 +24,7 @@ test('navigates between overview, services, marketplace, and settings', async ({
 
   await page.getByRole('button', { name: 'Marketplace' }).click();
   await expect(page.getByText('AetherMarketplace')).toBeVisible();
-  await expect(page.getByText('Sonarr')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sonarr', exact: true })).toBeVisible();
 
   await collapseLogo.click();
   await expect(expandLogo).toHaveAttribute('aria-expanded', 'false');

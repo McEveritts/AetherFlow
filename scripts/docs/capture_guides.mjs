@@ -723,14 +723,14 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const searchInput = page.locator('#main-content input[type="search"], #main-content input[placeholder*="Search" i]').first();
-        const mediaPill = page.locator('#main-content button', { hasText: 'Media & IPTV' }).first();
+        const category = page.getByRole('combobox', { name: 'Category' });
         const autobrrCard = page.locator('#main-content article', { hasText: 'Autobrr' }).first();
         const installBtn = autobrrCard.getByRole('button', { name: 'Install', exact: true });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: searchInput, placement: 'top-left' },
-            { num: 2, locator: mediaPill, placement: 'bottom' },
+            { num: 2, locator: category, placement: 'bottom' },
             { num: 3, locator: installBtn, placement: 'right' },
           ],
           contextLocators: [searchInput, autobrrCard, page.locator('#main-content article', { hasText: 'AdGuard Home' }).first()],
@@ -755,20 +755,19 @@ const GUIDE_STEPS = [
       try {
         await page.goto(`${baseUrl}/?tab=marketplace`, { waitUntil: 'domcontentloaded' });
         await page.getByRole('heading', { name: 'Audiobookshelf', exact: true }).waitFor({ timeout: 20_000 });
-        const mediaPill = page.locator('#main-content button', { hasText: 'Media & IPTV' }).first();
-        await mediaPill.click();
+        const category = page.getByRole('combobox', { name: 'Category' });
+        await category.selectOption('Media & IPTV');
         await waitForSettle(page);
 
         const searchInput = page.locator('#main-content input[type="search"], #main-content input[placeholder*="Search" i]').first();
-        const pillBar = mediaPill.locator('..');
         const firstCard = page.locator('#main-content article').first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: searchInput, placement: 'top-left' },
-            { num: 2, locator: pillBar, placement: 'bottom-left' },
+            { num: 2, locator: category, placement: 'bottom-left' },
           ],
-          contextLocators: [searchInput, pillBar, firstCard],
+          contextLocators: [searchInput, category, firstCard],
           minWidth: 1860,
           minHeight: 740,
           padX: 60,
@@ -854,8 +853,7 @@ const GUIDE_STEPS = [
         await prog.waitFor({ state: 'visible', timeout: 20_000 });
         await waitForSettle(page);
 
-        const logMenu = await openActionMenu(autobrrCard);
-        const logBtn = logMenu.getByRole('button', { name: /Deployment logs/i });
+        const logBtn = autobrrCard.getByRole('button', { name: 'Deployment logs' });
         const neighbor = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
 
         return await annotateAndCrop(page, outPath, {
@@ -884,14 +882,14 @@ const GUIDE_STEPS = [
         await absCard.waitFor({ state: 'visible', timeout: 20_000 });
         await waitForSettle(page);
 
-        const badge = absCard.getByText(/Update v2\.20\.0/i).first();
-        const updateBtn = absCard.getByRole('button', { name: 'Update', exact: true });
+        const releaseNotes = absCard.getByRole('link', { name: 'Release notes for v2.20.0' });
+        const updateBtn = absCard.getByRole('button', { name: 'Update Audiobookshelf', exact: true });
         const leftNeighbor = page.locator('#main-content article', { hasText: 'AdGuard Home' }).first();
         const rightNeighbor = page.locator('#main-content article', { hasText: 'Autobrr' }).first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: badge, placement: 'top' },
+            { num: 1, locator: releaseNotes, placement: 'top' },
             { num: 2, locator: updateBtn, placement: 'bottom-left' },
           ],
           contextLocators: [leftNeighbor, absCard, rightNeighbor],
@@ -1148,6 +1146,7 @@ const GUIDE_STEPS = [
 
         const novaCard = main.locator('[role="listitem"]').filter({ hasText: 'nova.example.com' }).first();
         const statusBadge = novaCard.getByText('Linked, healthy').first();
+        await novaCard.locator('summary').filter({ hasText: 'Access and peer details' }).click();
         const versionEl = novaCard.getByText(/4\.0\.\d+.*protocol v1/i).first();
         const rttEl = novaCard.getByText('4.2 ms').first();
 
@@ -1604,6 +1603,9 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, conciseFx, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=ai`, { waitUntil: 'domcontentloaded' });
+        const prompts = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: 'Diagnostic prompts' }) });
+        await prompts.waitFor();
+        if (!(await prompts.evaluate(element => element.open))) await prompts.locator('summary').click();
         const quickBtn = page.getByRole('button', { name: /Analyze CPU & memory pressure/i }).first();
         await quickBtn.waitFor({ state: 'visible', timeout: 20_000 });
         const promptInput = page.locator('#main-content textarea').first();
@@ -1667,7 +1669,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=inbox`, { waitUntil: 'domcontentloaded' });
-        const pruneCard = page.locator('#main-content .af-tab-content').getByText('prune_transcode_cache').first().locator(ROW_ANCESTOR);
+        const pruneCard = page.locator('#main-content .af-tab-content').getByRole('heading', { name: 'Prune transcode cache', exact: true }).locator(ROW_ANCESTOR);
         await pruneCard.waitFor({ state: 'visible', timeout: 20_000 });
         await pruneCard.getByRole('button', { name: 'Inspect action', exact: true }).click();
 
@@ -1711,8 +1713,9 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const uploadBtn = page.getByRole('button', { name: 'Upload files', exact: true }).first();
-        const dropText = page.getByText(/Drop files here to upload/i).first();
         const firstRow = page.getByText('atlas-cluster-policy.toml').first();
+        await firstRow.dispatchEvent('dragover');
+        const dropText = page.getByText(/Drop files here to upload/i);
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
@@ -1739,8 +1742,7 @@ const GUIDE_STEPS = [
         await page.goto(`${baseUrl}/?tab=mcbrowser`, { waitUntil: 'domcontentloaded' });
         await page.getByText('atlas-cluster-policy.toml').first().waitFor({ timeout: 20_000 });
 
-        // Select the first file row checkbox (index 0 is "Select visible").
-        await page.locator('#main-content input[type="checkbox"]').nth(1).check();
+        await page.getByRole('checkbox', { name: 'Select atlas-cluster-policy.toml', exact: true }).check();
         await page.locator('#main-content button', { hasText: /^Share/ }).first().click();
 
         const dialog = page.getByRole('dialog').first();
@@ -1809,9 +1811,9 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=mcbrowser`, { waitUntil: 'domcontentloaded' });
-        const fileItem = page.locator('#main-content').getByText('atlas-cluster-policy.toml').first();
+        const fileItem = page.getByRole('button', { name: 'File atlas-cluster-policy.toml', exact: true });
         await fileItem.waitFor({ state: 'visible', timeout: 20_000 });
-        await fileItem.dblclick();
+        await fileItem.click();
 
         const dialog = page.getByRole('dialog').first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });

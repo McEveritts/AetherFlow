@@ -7,7 +7,6 @@ use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{
     api::{storage_get, storage_set, ApiClient},
     draft::FormDraft,
-    i18n::LOCALES,
     models::SelfUpdateJobStatus,
 };
 use af_web_ui::{GridColumn, QrCodeSvg};
@@ -31,6 +30,15 @@ mod oidc;
 use oidc::*;
 mod metadata;
 use metadata::*;
+
+const LANGUAGES: [(&str, &str); 6] = [
+    ("en", "English"),
+    ("de", "Deutsch"),
+    ("dk", "Dansk"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("zh", "中文"),
+];
 
 fn settings_value(server: Value) -> Value {
     let mut value = json!({
@@ -151,21 +159,39 @@ pub fn SettingsTab() -> impl IntoView {
     )));
     let busy = RwSignal::new(false);
     let save_ticket = RwSignal::new(0u64);
-    let active = RwSignal::new(
-        context
-            .take_pending_subtab(TabId::Settings)
-            .unwrap_or_else(|| "general".to_string()),
-    );
+    let active = RwSignal::new("general".to_string());
+    let focus_provider = RwSignal::new(None::<&'static str>);
+    let open_subtab = move |target: String| {
+        if let Some(id) = target.strip_prefix("providers/") {
+            focus_provider.set(
+                crate::tabs::ai_chat::PROVIDERS
+                    .iter()
+                    .find(|(provider, _, _)| *provider == id)
+                    .map(|(id, _, _)| *id),
+            );
+            active.set("providers".into());
+        } else {
+            focus_provider.set(None);
+            active.set(target);
+        }
+    };
+    if let Some(target) = context.take_pending_subtab(TabId::Settings) {
+        open_subtab(target);
+    }
     Effect::new(move |_| {
         context.pending_subtab.track();
         if let Some(target) = context.take_pending_subtab(TabId::Settings) {
-            active.set(target);
+            open_subtab(target);
         }
     });
-    let preferences = RwSignal::new(FormDraft::new(json!({
-        "sidebarPinned":storage_get("aetherflow-sidebar-pinned").as_deref() == Some("true")
-    })));
-    let pref_busy = RwSignal::new(false);
+    let sidebar_pinned =
+        RwSignal::new(storage_get("aetherflow-sidebar-pinned").as_deref() == Some("true"));
+    let pin_listener = StoredValue::new_local(web_sys::window().map(|window| {
+        gloo_events::EventListener::new(&window, "af:preferences-changed", move |_| {
+            sidebar_pinned.set(storage_get("aetherflow-sidebar-pinned").as_deref() == Some("true"));
+        })
+    }));
+    on_cleanup(move || pin_listener.set_value(None));
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -276,24 +302,6 @@ pub fn SettingsTab() -> impl IntoView {
             busy_guard.release();
         });
     });
-    let save_preferences = Callback::new(move |()| {
-        let sent = draft_value(preferences);
-        storage_set(
-            "aetherflow-sidebar-pinned",
-            if sent["sidebarPinned"] == true {
-                "true"
-            } else {
-                "false"
-            },
-        );
-        if let Some(window) = web_sys::window() {
-            if let Ok(event) = web_sys::CustomEvent::new("af:preferences-changed") {
-                let _ = window.dispatch_event(&event);
-            }
-        }
-        preferences.update(|draft| draft.mark_saved(sent));
-        context.toast(tt(context, "UI preferences saved"), false);
-    });
     view! {
         <section class="af-page">
             <header class="af-page-intro af-page-intro-plain">
@@ -353,68 +361,18 @@ pub fn SettingsTab() -> impl IntoView {
             <TabPanel id_prefix="settings" id=Signal::derive(move || active.get())>
                 <div class="space-y-6">
                     <Show when=move || active.get() == "general">
+                        <Show when=move || can_read_settings.get()
+                            && (settings.data.with(Value::is_object) || context.settings.with(Value::is_object))>
                         <Section title=Signal::derive(move || tt(
                             context,
-                            "Settings.navigationLocalization",
+                            "Settings.serverSettings",
                         ))>
-                            <div class="grid sm:grid-cols-2 gap-x-5 gap-y-4">
-                                <label class="block min-w-0">
-                                    <span class="block text-xs text-slate-400 mb-1.5">
-                                        {move || tt(context, "Settings.displayTheme")}
-                                    </span>
-                                    <select
-                                        class="af-input w-full min-w-0"
-                                        prop:value=move || context.theme.get()
-                                        on:change=move |event| {
-                                            context.set_theme(&event_target_value(&event));
-                                        }
-                                    >
-                                        <option value="system">
-                                            {move || tt(context, "Settings.themeSystem")}
-                                        </option>
-                                        <option value="dark">
-                                            {move || tt(context, "Settings.themeDark")}
-                                        </option>
-                                        <option value="light">
-                                            {move || tt(context, "Settings.themeLight")}
-                                        </option>
-                                    </select>
-                                </label>
-                                <label class="block min-w-0">
-                                    <span class="block text-xs text-slate-400 mb-1.5">
-                                        {move || tt(context, "Settings.language")}
-                                    </span>
-                                    <select
-                                        class="af-input w-full min-w-0"
-                                        prop:value=move || context.locale.get()
-                                        on:change=move |event| {
-                                            let locale = event_target_value(&event);
-                                            context.set_locale(&locale);
-                                            edit(draft, "language", json!(locale));
-                                        }
-                                    >
-                                        {LOCALES
-                                            .iter()
-                                            .map(|id| {
-                                                view! {
-                                                    <option value=*id>
-                                                        {move || tt(
-                                                            context,
-                                                            match *id {
-                                                                "en" => "English",
-                                                                "de" => "Deutsch",
-                                                                "dk" => "Dansk",
-                                                                "es" => "Español",
-                                                                "fr" => "Français",
-                                                                _ => "中文",
-                                                            },
-                                                        )}
-                                                    </option>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </select>
-                                </label>
+                            <fieldset disabled=move || !context.is_admin() || !context.can_write_area(PeerArea::Settings)
+                                class="grid min-w-0 @min-[40rem]/dashboard:grid-cols-2 gap-x-5 gap-y-4">
+                                <DraftSelect
+                                    draft field="language" label=move || tt(context, "Settings.serverLanguage")
+                                    options=LANGUAGES.to_vec()
+                                />
                                 <DraftInput
                                     draft
                                     field="timezone"
@@ -437,11 +395,14 @@ pub fn SettingsTab() -> impl IntoView {
                                     label=move || tt(context, "Settings.baseDomain")
                                     placeholder="example.com"
                                 />
-                            </div>
+                            </fieldset>
                             <Show when=move || !context.is_admin()>
                                 <p class="text-sm text-slate-400 mt-4">
                                     {move || tt(context, "Settings.nonAdminSettings")}
                                 </p>
+                            </Show>
+                            <Show when=move || context.is_admin() && !context.can_write_area(PeerArea::Settings)>
+                                <p class="text-sm text-slate-400 mt-4">{move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}</p>
                             </Show>
                             <Show when=move || context.is_admin()>
                                 <DraftButtons
@@ -463,10 +424,11 @@ pub fn SettingsTab() -> impl IntoView {
                                 />
                             </Show>
                         </Section>
+                        </Show>
                         <Section>
                             <div class="af-section-head">
                                 <h2>
-                                    {move || tt(context, "Settings.interfacePreferences")}
+                                    {move || tt(context, "Settings.devicePreferences")}
                                 </h2>
                                 <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
                                     <span
@@ -517,11 +479,52 @@ pub fn SettingsTab() -> impl IntoView {
                                 </div>
                             </div>
 
+                            <p class="text-sm text-slate-400 mb-4">{move || tt(context, "Settings.deviceImmediate")}</p>
+                            <div class="grid @min-[40rem]/dashboard:grid-cols-2 gap-x-5 gap-y-4 pb-5">
+                                <label class="block min-w-0">
+                                    <span class="block text-xs text-slate-400 mb-1.5">
+                                        {move || tt(context, "Settings.displayTheme")}
+                                    </span>
+                                    <select
+                                        class="af-input w-full min-w-0"
+                                        prop:value=move || context.theme.get()
+                                        on:change=move |event| {
+                                            context.set_theme(&event_target_value(&event));
+                                        }
+                                    >
+                                        <option value="system">
+                                            {move || tt(context, "Settings.themeSystem")}
+                                        </option>
+                                        <option value="dark">
+                                            {move || tt(context, "Settings.themeDark")}
+                                        </option>
+                                        <option value="light">
+                                            {move || tt(context, "Settings.themeLight")}
+                                        </option>
+                                    </select>
+                                </label>
+                                <label class="block min-w-0">
+                                    <span class="block text-xs text-slate-400 mb-1.5">
+                                        {move || tt(context, "Settings.language")}
+                                    </span>
+                                    <select
+                                        class="af-input w-full min-w-0"
+                                        prop:value=move || context.locale.get()
+                                        on:change=move |event| {
+                                            context.set_locale(&event_target_value(&event));
+                                        }
+                                    >
+                                        {LANGUAGES.into_iter().map(|(id, name)| view! {
+                                        <option value=id>{name}</option>
+                                    }).collect_view()}
+                                    </select>
+                                </label>
+                            </div>
                             <div class="space-y-4 pb-5">
                                 <h3 class="af-caps">
                                     {move || tt(context, "Settings.displayEngineTitle")}
                                 </h3>
-                                <div class="grid sm:grid-cols-2 gap-x-5 gap-y-4 items-start">
+                                <div class="grid @min-[40rem]/dashboard:grid-cols-2 gap-x-5 gap-y-4 items-start">
                                     <div class="min-w-0">
                                         <label
                                             for="settings-high-refresh-mode"
@@ -620,11 +623,15 @@ pub fn SettingsTab() -> impl IntoView {
                             </div>
 
                             <div>
-                                <DraftCheck
-                                    draft=preferences
-                                    field="sidebarPinned"
-                                    label=move || tt(context, "Settings.pinSidebar")
-                                />
+                                <label class="flex items-center gap-3 text-sm py-2">
+                                    <input type="checkbox"
+                                        prop:checked=move || sidebar_pinned.get()
+                                        on:change=move |event| {
+                                            storage_set("aetherflow-sidebar-pinned", if event_target_checked(&event) { "true" } else { "false" });
+                                        }
+                                    />
+                                    <span>{move || tt(context, "Settings.pinSidebar")}</span>
+                                </label>
                                 <label class="flex items-center gap-3 text-sm py-2">
                                     <input
                                         type="checkbox"
@@ -671,22 +678,18 @@ pub fn SettingsTab() -> impl IntoView {
                                     <span>{move || tt(context, "Show transfer history")}</span>
                                 </label>
                             </div>
-                            // Saving the server settings is this screen's filled
-                            // button when it is offered; otherwise this one is.
-                            {move || {
-                                view! {
-                                    <DraftButtons
-                                        draft=preferences
-                                        busy=pref_busy
-                                        on_save=save_preferences
-                                        quiet=context.is_admin()
-                                    />
-                                }
-                            }}
                         </Section>
                     </Show>
-                    <Show when=move || active.get() == "providers" && context.is_admin()>
-                        <ProviderSettings draft busy on_save=save />
+                    <Show when=move || active.get() == "providers" && can_read_settings.get() && context.is_admin()>
+                        <ProviderSettings draft busy on_save=save focus_provider />
+                    </Show>
+                    <Show when=move || active.get() == "providers" && !context.is_admin()>
+                        <Section title=Signal::derive(move || tt(context, "Settings.flowAIProviders"))>
+                            <p class="text-sm text-slate-400">{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
+                            <button type="button" class="af-btn mt-3" data-tone="accent" on:click=move |_| context.select_tab(TabId::AiChat)>
+                                {move || tt(context, "FlowAI")}
+                            </button>
+                        </Section>
                     </Show>
                     <Show when=move || active.get() == "general" && context.is_admin()>
                         <GrantInvalidationBoundary areas=&[PeerArea::Updates]>
@@ -715,7 +718,7 @@ pub fn SettingsTab() -> impl IntoView {
                         !context.is_admin()
                             && matches!(
                                 active.get().as_str(),
-                                "providers" | "backups" | "oidc" | "metadata"
+                                "backups" | "oidc" | "metadata"
                             )
                     }>
                         <EmptyState title="Common.adminRequired" />

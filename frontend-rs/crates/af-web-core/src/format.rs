@@ -8,6 +8,33 @@ pub use crate::charts::format_bytes_localized as format_bytes;
 /// Shown where a value is absent, instead of an empty gap.
 pub const EMPTY_VALUE: &str = "—";
 
+/// Decimal storage capacities, as labelled on disks (1 TB = 1,000 GB).
+pub fn format_decimal_bytes(bytes: f64, locale: &str) -> String {
+    if !bytes.is_finite() || bytes < 0.0 {
+        return crate::i18n::translate(locale, "Unavailable");
+    }
+    let units = if locale == "fr" {
+        ["o", "ko", "Mo", "Go", "To", "Po"]
+    } else {
+        ["B", "kB", "MB", "GB", "TB", "PB"]
+    };
+    let mut value = bytes;
+    let mut tier = 0;
+    while value >= 1000.0 && tier < units.len() - 1 {
+        value /= 1000.0;
+        tier += 1;
+    }
+    let mut number = if tier == 0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    if matches!(locale, "de" | "dk" | "es" | "fr") {
+        number = number.replace('.', ",");
+    }
+    format!("{number} {}", units[tier])
+}
+
 /// True when `raw` has the shape of a machine timestamp such as
 /// `2026-11-28T18:26:21.316Z` or `2026-11-28 18:26:21`. Free text, bare numbers
 /// and dates without a time are left alone.
@@ -158,6 +185,21 @@ pub fn humanize_identifier(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_storage_units_scale_through_petabytes() {
+        for (bytes, expected) in [
+            (0.0, "0 B"),
+            (512_000_000.0, "512.0 MB"),
+            (999_900_000_000.0, "999.9 GB"),
+            (1_000_000_000_000.0, "1.0 TB"),
+            (999_900_000_000_000.0, "999.9 TB"),
+            (1_000_000_000_000_000.0, "1.0 PB"),
+        ] {
+            assert_eq!(format_decimal_bytes(bytes, "en"), expected);
+        }
+        assert_eq!(format_decimal_bytes(1.25e15, "fr"), "1,2 Po");
+    }
 
     #[test]
     fn only_machine_timestamps_are_recognised() {

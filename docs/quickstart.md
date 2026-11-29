@@ -97,9 +97,9 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
 ## 4. Install Your First Marketplace Application
 
-1. Open the **Marketplace** tab, use the **search bar (1)** or a **category tab (2)** to locate any of the **77 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
+1. Open the **Marketplace** tab, use the **search bar (1)** or the **Category filter (2)** to locate any of the **77 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
 
-   ![Step 1 — Use Marketplace search (1) or a category tab (2) to find an app, then click Install (3)](assets/guides/quickstart/03-marketplace-install.png)
+   ![Step 1 — Use Marketplace search (1) or the Category filter (2) to find an app, then click Install (3)](assets/guides/quickstart/03-marketplace-install.png)
 
 2. Follow live progress in the **Deployment status** drawer (logs persist at `/var/log/aetherflow/install-<app>.log`).
 3. Once installed, check the app's allocated loopback `<port>` in **Services**. Complete any first-run app setup over an SSH tunnel (`ssh -L <port>:127.0.0.1:<port> <user>@<host>`) or `http://<app>.aether.local` (after syncing local DNS via `af hosts`; see [Unified Rust Admin CLI](./rust-admin-cli.md)), then enable external HTTPS (`<app>.<baseDomain>`) per app in **Network → External Access** (`external_access_enabled=1`). Non-HTTP packages such as Tailscale, WireGuard, Fail2ban, and XRDP do not use an HTTP subdomain route.

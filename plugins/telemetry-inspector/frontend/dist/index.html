@@ -5,74 +5,95 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Telemetry Inspector (1.0.0)</title>
 <style>
+  :root {
+    color-scheme: light dark;
+    --canvas: light-dark(#fff, #111624);
+    --text: light-dark(#182132, #f1f5f9);
+    --secondary: light-dark(#475569, #a6b3c6);
+    --rule: light-dark(#cbd5e1, #334155);
+    --code: light-dark(#f1f5f9, #171e2e);
+    --accent: light-dark(#4338ca, #b8b7ff);
+    --bad: light-dark(#9f1239, #fda4af);
+  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 16px;
-    background: #050811;
-    color: #e2e8f0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+    background: var(--canvas);
+    color: var(--text);
+    font: 14px/1.5 system-ui, sans-serif;
   }
-  .card {
-    border: 1px solid rgba(99, 102, 241, 0.25);
-    background: rgba(15, 23, 42, 0.75);
-    border-radius: 12px;
-    padding: 16px;
+  main { display: grid; gap: 12px; padding: 4px 2px; overflow-wrap: anywhere; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--rule);
   }
-  .badge {
-    display: inline-block;
-    font-size: 11px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(16, 185, 129, 0.15);
-    color: #6ee7b7;
-    border: 1px solid rgba(16, 185, 129, 0.3);
-  }
-  button {
-    margin-top: 12px;
-    background: #4f46e5;
-    color: #fff;
-    border: none;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 12px;
+  h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  p { margin: 0; }
+  .version, .scopes { color: var(--secondary); font-size: 13px; }
+  code, pre, .version { font-family: ui-monospace, monospace; }
+  button, summary {
+    min-height: 44px;
+    padding: 6px 2px;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
     font-weight: 600;
     cursor: pointer;
+    text-align: start;
   }
+  button { justify-self: start; }
+  button:hover, summary:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   pre {
-    margin-top: 12px;
+    margin: 0;
     padding: 10px;
-    background: #020617;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 8px;
-    font-size: 11px;
-    overflow-x: auto;
+    background: var(--code);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
-  pre.error {
-    border-color: rgba(244, 63, 94, 0.45);
-    color: #fda4af;
-  }
+  .error { color: var(--bad); }
 </style>
 </head>
 <body>
-  <div class="card" data-plugin-id="telemetry-inspector" data-testid="telemetry-inspector-runtime-panel">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong>Telemetry Inspector</strong>
-      <span class="badge" data-testid="telemetry-inspector-bundle-badge">Managed Loopback Runtime v1.0.0</span>
-    </div>
-    <p style="font-size:12px;color:#94a3b8;margin:8px 0;">
-      Sandboxed companion UI communicating exclusively via host postMessage bridge and loopback reverse proxy.
+  <main data-plugin-id="telemetry-inspector" data-testid="telemetry-inspector-runtime-panel">
+    <header>
+      <h1>Telemetry Inspector</h1>
+      <span class="version" data-testid="telemetry-inspector-bundle-badge">Managed Loopback Runtime v1.0.0</span>
+    </header>
+    <p class="scopes"><span id="scope-heading">Granted scopes</span><br>
+      <code id="scope-values">—</code>
     </p>
-    <div style="font-size:11px;color:#64748b;">
-      Granted Scopes: <code>GET /api/v1/public/marketplace, GET /api/v1/auth/system/metrics</code>
-    </div>
-    <button id="probe-btn" data-testid="telemetry-inspector-probe-btn" type="button">
-      Probe Managed Runtime Status
-    </button>
-    <pre id="output" data-testid="telemetry-inspector-bridge-output">Waiting for host capability handshake...</pre>
-  </div>
+    <button id="probe-btn" data-testid="telemetry-inspector-probe-btn" type="button">Probe Managed Runtime Status</button>
+    <pre id="output" data-testid="telemetry-inspector-bridge-output" aria-live="polite">Waiting for host capability handshake...</pre>
+  </main>
   <script>
     const pluginId = 'telemetry-inspector';
     const outputNode = document.getElementById('output');
+    const panel = document.querySelector('main');
+    new ResizeObserver(() => {
+      window.parent.postMessage({
+        type: 'AF_PLUGIN_SIZE',
+        pluginId,
+        height: Math.ceil(panel.getBoundingClientRect().height)
+      }, '*');
+    }).observe(panel);
+    const labels = {
+      de: { scopes: 'Erteilte Berechtigungen', probe: 'Laufzeitstatus prüfen', error: 'Plugin-Proxyanfrage fehlgeschlagen' },
+      dk: { scopes: 'Tildelte tilladelser', probe: 'Kontrollér driftsstatus', error: 'Pluginets proxyforespørgsel mislykkedes' },
+      es: { scopes: 'Permisos concedidos', probe: 'Consultar el estado de ejecución', error: 'Falló la solicitud al proxy del complemento' },
+      fr: { scopes: 'Autorisations accordées', probe: 'Vérifier l’état du service', error: 'Échec de la requête au proxy du module' },
+      zh: { scopes: '已授予的权限', probe: '检查运行状态', error: '插件代理请求失败' }
+    };
+    let localized = {};
     let requestSeq = 0;
     const requestStatusThroughBridge = () => {
       window.parent.postMessage({
@@ -92,6 +113,20 @@
         return;
       }
       if (msg.type === 'AF_PLUGIN_INIT') {
+        if (msg.theme === 'dark' || msg.theme === 'light') {
+          document.documentElement.dataset.theme = msg.theme;
+        }
+        localized = labels[msg.locale] || {};
+        if (labels[msg.locale]) {
+          document.documentElement.lang = msg.locale === 'dk' ? 'da' : msg.locale;
+          document.getElementById('scope-heading').textContent = localized.scopes;
+          document.getElementById('probe-btn').textContent = localized.probe;
+        }
+        if (Array.isArray(msg.scopes)) {
+          document.getElementById('scope-values').textContent = msg.scopes
+            .map(scope => typeof scope === 'string' ? scope : [scope?.method, scope?.route].filter(Boolean).join(' '))
+            .filter(Boolean).join(', ') || '—';
+        }
         outputNode.classList.remove('error');
         outputNode.textContent = JSON.stringify({
           status: 'handshake_complete',
@@ -108,7 +143,7 @@
             status: typeof msg.status === 'number' ? msg.status : null,
             error: typeof msg.error === 'string' && msg.error.trim().length > 0
               ? msg.error
-              : 'Plugin proxy request failed'
+              : localized.error || 'Plugin proxy request failed'
           }, null, 2);
           return;
         }

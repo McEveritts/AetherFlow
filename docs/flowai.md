@@ -14,7 +14,7 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
    ![Step 1 — Configure an AI provider, API key or local endpoint, and test connectivity in Settings → FlowAI Providers](assets/guides/flowai/01-providers.png)
 
-2. **Ask FlowAI**: Open the **FlowAI** tab (`/?tab=ai`), type a diagnostic question in the prompt box or select a quick action, and send.
+2. **Ask FlowAI**: Open the **FlowAI** tab (`/?tab=ai`), type a question in the prompt box or expand **Diagnostic prompts** to choose a question, then select **Send**.
 
    ![Step 2 — Enter a query in the FlowAI prompt box or click a quick action](assets/guides/flowai/02-ask.png)
 

@@ -518,41 +518,41 @@ pub fn McBrowserTab() -> impl IntoView {
                             </p>
                         </Show>
                         <div class="flex flex-wrap items-center justify-between gap-3 mb-2">
-                            <p class="text-sm text-slate-300">
+                            <nav
+                                aria-label=move || tt(context, "File breadcrumbs")
+                                class="af-actions min-w-0 gap-0"
+                            >
+                                <button
+                                    type="button"
+                                    class="af-btn"
+                                    on:click=move |_| path.set(String::new())
+                                >
+                                    {move || tt(context, "/")}
+                                </button>
                                 {move || {
-                                    let data = usage.data.get();
-                                    if usage.loading.get() {
-                                        tt(context, "Loading quota…")
-                                    } else if usage.error.get().is_some() {
-                                        tt(context, "Quota unavailable")
-                                    } else {
-                                        let used = data["used_bytes"].as_u64().unwrap_or(0);
-                                        let quota = data["quota_bytes"].as_u64().unwrap_or(0);
-                                        tt_with(
-                                            context,
-                                            "{used} used / {total} · {status}",
-                                            &[
-                                                ("used", &bytes(used)),
-                                                (
-                                                    "total",
-                                                    &if quota == 0 {
-                                                        tt(context, "Unlimited")
-                                                    } else {
-                                                        bytes(quota)
-                                                    },
-                                                ),
-                                                (
-                                                    "status",
-                                                    &crate::tabs::l10n::fmt_label(&tt(context, &text(&data, "status"))),
-                                                ),
-                                            ],
-                                        )
-                                    }
+                                    let current = path.get();
+                                    let mut prefix = String::new();
+                                    current
+                                        .split('/')
+                                        .filter(|part| !part.is_empty())
+                                        .map(|part| {
+                                            prefix = join(&prefix, part);
+                                            let target = prefix.clone();
+                                            view! {
+                                                <span aria-hidden="true" class="text-slate-500">{move || tt(context, "/")}</span>
+                                                <button
+                                                    type="button"
+                                                    class="af-btn max-w-full break-all"
+                                                    on:click=move |_| path.set(target.clone())
+                                                >
+                                                    {part.to_owned()}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()
                                 }}
-                            </p>
-                            // This row never wraps, so its actions hang from the far edge on a
-                            // phone too.
-                            <div class="af-actions af-actions-end ms-auto -me-3">
+                            </nav>
+                            <div class="af-actions ms-auto">
                                 <button
                                     type="button"
                                     class="af-btn"
@@ -577,56 +577,6 @@ pub fn McBrowserTab() -> impl IntoView {
                                 </button>
                             </div>
                         </div>
-                        <progress
-                            class="w-full"
-                            aria-label=move || tt(context, "Storage quota used")
-                            max="100"
-                            value=move || {
-                                let data = usage.data.get();
-                                let quota = data["quota_bytes"].as_u64().unwrap_or(0);
-                                if quota == 0 {
-                                    0.0
-                                } else {
-                                    (data["used_bytes"].as_u64().unwrap_or(0) as f64 / quota as f64
-                                        * 100.0)
-                                        .min(100.0)
-                                }
-                            }
-                        />
-                        <nav
-                            aria-label=move || tt(context, "File breadcrumbs")
-                            class="af-actions gap-0 my-3"
-                        >
-                            <button
-                                type="button"
-                                class="af-btn"
-                                on:click=move |_| path.set(String::new())
-                            >
-                                {move || tt(context, "/")}
-                            </button>
-                            {move || {
-                                let current = path.get();
-                                let mut prefix = String::new();
-                                current
-                                    .split('/')
-                                    .filter(|part| !part.is_empty())
-                                    .map(|part| {
-                                        prefix = join(&prefix, part);
-                                        let target = prefix.clone();
-                                        view! {
-                                            <span aria-hidden="true" class="text-slate-500">{move || tt(context, "/")}</span>
-                                            <button
-                                                type="button"
-                                                class="af-btn"
-                                                on:click=move |_| path.set(target.clone())
-                                            >
-                                                {part.to_owned()}
-                                            </button>
-                                        }
-                                    })
-                                    .collect_view()
-                            }}
-                        </nav>
                         <WorkspaceToolbar state=ToolbarState {
                             path,
                             filter,
@@ -646,6 +596,7 @@ pub fn McBrowserTab() -> impl IntoView {
                             share_path,
                             file_input,
                             policy,
+                            usage,
                             sorted,
                             search: Callback::new(search),
                             upload_files: Callback::new(upload_files),
@@ -714,12 +665,14 @@ pub fn McBrowserTab() -> impl IntoView {
                                 }
                             }
                         >
-                            <p class="text-xs text-slate-500 mb-3">
-                                {move || tt(
-                                    context,
-                                    "Drop files here to upload to the current folder.",
-                                )}
-                            </p>
+                            <Show when=move || dragging.get()>
+                                <p class="text-xs text-slate-500 mb-3">
+                                    {move || tt(
+                                        context,
+                                        "Drop files here to upload to the current folder.",
+                                    )}
+                                </p>
+                            </Show>
                             <div class=move || {
                                 if grid.get() {
                                     "af-hairline-grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
@@ -788,34 +741,36 @@ pub fn McBrowserTab() -> impl IntoView {
                                                     }
                                                 })}
                                                 <div class="flex flex-wrap items-center gap-3 min-w-0 w-full">
-                                                <input
-                                                    type="checkbox"
-                                                    aria-label=move || {
-                                                        row.with_value(|row| tt_with(
-                                                            context,
-                                                            "Select {name}",
-                                                            &[("name", &text(row, "name"))],
-                                                        ))
-                                                    }
-                                                    prop:checked=move || {
-                                                        selected
-                                                            .with(|selection| {
-                                                                selection.contains(&row.with_value(|row| text(row, "path")))
-                                                            })
-                                                    }
-                                                    on:change=move |event| {
-                                                        let checked = event_target_checked(&event);
-                                                        let target = row.with_value(|row| text(row, "path"));
-                                                        selected
-                                                            .update(|selection| {
-                                                                if checked {
-                                                                    selection.insert(target);
-                                                                } else {
-                                                                    selection.remove(&target);
-                                                                }
-                                                            });
-                                                    }
-                                                />
+                                                <label class="af-file-select">
+                                                    <input
+                                                        type="checkbox"
+                                                        aria-label=move || {
+                                                            row.with_value(|row| tt_with(
+                                                                context,
+                                                                "Select {name}",
+                                                                &[("name", &text(row, "name"))],
+                                                            ))
+                                                        }
+                                                        prop:checked=move || {
+                                                            selected
+                                                                .with(|selection| {
+                                                                    selection.contains(&row.with_value(|row| text(row, "path")))
+                                                                })
+                                                        }
+                                                        on:change=move |event| {
+                                                            let checked = event_target_checked(&event);
+                                                            let target = row.with_value(|row| text(row, "path"));
+                                                            selected
+                                                                .update(|selection| {
+                                                                    if checked {
+                                                                        selection.insert(target);
+                                                                    } else {
+                                                                        selection.remove(&target);
+                                                                    }
+                                                                });
+                                                        }
+                                                    />
+                                                </label>
                                                 <div class="flex-1 min-w-0">
                                                     <button
                                                         type="button"

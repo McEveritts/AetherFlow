@@ -42,11 +42,25 @@ pub fn MediaflowTab() -> impl IntoView {
         }
     };
     let rows = Memo::new(move |_| services(&resource.data.get()));
+    let stages = Memo::new(move |_| {
+        rows.with(|rows| {
+            blueprints.data.with(|blueprints| {
+                STAGES.map(|(_, ids)| {
+                    rows.iter()
+                        .filter(|service| {
+                            ids.contains(&text(service, "id").to_ascii_lowercase().as_str())
+                                && installed(service)
+                        })
+                        .map(|service| StageService::new(service, blueprints))
+                        .collect::<Vec<_>>()
+                })
+            })
+        })
+    });
     let busy = RwSignal::new(false);
     let syncing = RwSignal::new(None::<String>);
     let sync_ticket = RwSignal::new(0u64);
     let stream_requested = RwSignal::new(false);
-    let queue_summary = RwSignal::new(None::<super::contracts::MediaFlowQueueSummary>);
     let sync_results = RwSignal::new(std::collections::BTreeMap::<String, Value>::new());
     let blueprint_sync_reqs = [(PeerArea::Marketplace, true), (PeerArea::Network, true)];
     let sync = Callback::new(move |id: String| {
@@ -156,13 +170,11 @@ pub fn MediaflowTab() -> impl IntoView {
         sync_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         syncing.set(None);
         sync_results.set(std::collections::BTreeMap::new());
-        queue_summary.set(None);
         stream_requested.set(false);
     });
     Effect::new(move |_| {
         context.area_revocation_epoch(PeerArea::Transcoding);
         if !can_read_transcoding.get() {
-            queue_summary.set(None);
             stream_requested.set(false);
         }
     });
@@ -186,7 +198,7 @@ pub fn MediaflowTab() -> impl IntoView {
     )));
     on_cleanup(move || refresh.set_value(None));
     view! {
-        <section class="af-page">
+        <section class="af-page af-mediaflow">
             <header class="af-page-intro">
                 <div>
                     <h2 class="af-page-title">
@@ -275,27 +287,70 @@ pub fn MediaflowTab() -> impl IntoView {
                         }
                     })
             }}
+            {move || stages.with(|stages| {
+                let issues = stages.iter().enumerate().flat_map(|(index, apps)| {
+                    apps.iter().filter_map(move |app| {
+                        let issue = app.issue.as_deref()?;
+                        let name = app.service["name"].as_str().or_else(|| app.service["id"].as_str()).unwrap_or_default();
+                        let label = format!("{} · {}", name, tt(context, issue));
+                        Some(view! {
+                            <li><a class="af-btn underline" href=format!("#mediaflow-stage-{index}") on:click=move |_| {
+                                if let Some(stage) = document().get_element_by_id(&format!("mediaflow-stage-{index}")) {
+                                    let _ = stage.set_attribute("open", "");
+                                }
+                            }>{label}</a></li>
+                        })
+                    })
+                }).collect::<Vec<_>>();
+                (!issues.is_empty()).then(|| view! {
+                    <ul class="af-notice af-notice-warn text-sm" aria-label=move || tt(context, "Needs attention")>
+                        {issues}
+                    </ul>
+                })
+            })}
+            <Show
+                when=move || context.is_admin()
+                fallback=move || {
+                    view! {
+                        <EmptyState title="Common.adminRequired" />
+                    }
+                }
+            >
+                <GrantInvalidationBoundary areas=&[PeerArea::Transcoding]>
+                    <MediaflowQueue busy stream_requested />
+                </GrantInvalidationBoundary>
+            </Show>
             <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
                 <SkeletonBox class="h-60" />
             </Show>
-            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-x-8 gap-y-6">
+            <Show when=move || can_read_services.get() && !resource.data.with(Value::is_null)>
+            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-x-8 gap-y-1">
                 {STAGES
                     .into_iter()
-                    .map(|(stage, ids)| {
+                    .enumerate()
+                    .map(|(index, (stage, ids))| {
+                        let affected = Memo::new(move |_| stages.with(|stages| stages[index].iter().any(|app| app.issue.is_some())));
                         view! {
-                            <Section title=stage>
+                            <details id=format!("mediaflow-stage-{index}") open=move || affected.get()>
+                                <summary class="af-disclosure af-stage-summary">
+                                    <strong>{move || tt(context, stage)}</strong>
+                                    <span class="text-xs text-slate-400">
+                                        {move || stages.with(|stages| {
+                                            let apps = &stages[index];
+                                            if apps.is_empty() {
+                                                tt(context, "None installed")
+                                            } else {
+                                                tt_with(context, "{active} active / {installed} installed", &[
+                                                    ("active", &apps.iter().filter(|app| app.running).count().to_string()),
+                                                    ("installed", &apps.len().to_string()),
+                                                ])
+                                            }
+                                        })}
+                                    </span>
+                                </summary>
                                 <div>
                                     {move || {
-                                        let apps = rows
-                                            .get()
-                                            .into_iter()
-                                            .filter(|service| {
-                                                ids
-                                                    .contains(
-                                                        &text(service, "id").to_ascii_lowercase().as_str(),
-                                                    ) && installed(service)
-                                            })
-                                            .collect::<Vec<_>>();
+                                        let apps = stages.with(|stages| stages[index].clone());
                                         if apps.is_empty() {
                                             return view! {
                                                 <div class="space-y-3">
@@ -320,30 +375,11 @@ pub fn MediaflowTab() -> impl IntoView {
                                                 .into_any();
                                         }
                                         apps.into_iter()
-                                            .map(|service| {
+                                            .map(|app| {
+                                                let StageService { service, has_blueprint, wired, has_key, running, .. } = app;
                                                 let id = text(&service, "id");
                                                 let sync_id = id.clone();
                                                 let lookup_id = id.clone();
-                                                let blueprint = blueprints
-                                                    .data
-                                                    .with(|v| {
-                                                        v["blueprints"]
-                                                            .as_array()
-                                                            .and_then(|all| {
-                                                                all.iter()
-                                                                    .find(|b| {
-                                                                        b["blueprint"]["app_name"] == id
-                                                                            || b["blueprint"]["appName"] == id || b["app_name"] == id
-                                                                            || b["appName"] == id
-                                                                    })
-                                                            })
-                                                            .cloned()
-                                                    })
-                                                    .unwrap_or(Value::Null);
-                                                let contract = super::contracts::decode::<super::contracts::MediaFlowServiceContract>(&service);
-                                                let wired = contract.wired.or(contract.auto_configured).or_else(|| blueprint["config_applied"].as_bool());
-                                                let has_key = contract.api_key.as_deref().is_some_and(|key| !key.is_empty());
-                                                let running = matches!(contract.status.as_str(), "running" | "active");
                                                 let is_remote = context.is_remote();
                                                 let launch_settings = if !is_remote
                                                     || context.can_read_area(PeerArea::Settings)
@@ -358,7 +394,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                                     is_remote,
                                                 );
                                                 let has_launch = launch_url.is_some();
-                                                let has_sync = !blueprint.is_null() && context.is_admin();
+                                                let has_sync = has_blueprint && context.is_admin();
                                                 let menu_name = text(&service, "name");
                                                 view! {
                                                     <article class="af-row space-y-2">
@@ -472,13 +508,14 @@ pub fn MediaflowTab() -> impl IntoView {
                                             .into_any()
                                     }}
                                 </div>
-                            </Section>
+                            </details>
                         }
                     })
                     .collect_view()}
             </div>
-            <Section title="Pipeline service & queue telemetry">
-                <div class="grid sm:grid-cols-3 gap-x-8 gap-y-4">
+            <details>
+                <summary class="af-disclosure">{move || tt(context, "Pipeline service counts")}</summary>
+                <div class="grid sm:grid-cols-2 gap-x-8 gap-y-4">
                     {[
                         ("Installed download clients", DOWNLOAD_CLIENT_IDS),
                         ("Installed automation apps", AUTOMATION_APP_IDS),
@@ -512,48 +549,8 @@ pub fn MediaflowTab() -> impl IntoView {
                             }
                         })
                         .collect_view()}
-                    <div class="min-w-0">
-                        <p class="af-caps">
-                            {move || tt(context, "Transcode queue")}
-                        </p>
-                        <p class="text-base font-semibold mt-1">
-                            {move || {
-                                if !context.is_admin() {
-                                    tt(context, "Common.adminRequired")
-                                } else if !can_read_transcoding.get() {
-                                    context
-                                        .area_block_reason(PeerArea::Transcoding, false)
-                                        .unwrap_or_default()
-                                } else if let Some(summary) = queue_summary.get() {
-                                    tt_with(
-                                        context,
-                                        "{queued} queued · {pending} pending approval · {processing} processing · {saved} saved",
-                                        &[
-                                            ("queued", &summary.queued.to_string()),
-                                            ("pending", &summary.pending.to_string()),
-                                            ("processing", &summary.processing.to_string()),
-                                            ("saved", &bytes(summary.saved_bytes)),
-                                        ],
-                                    )
-                                } else {
-                                    tt(context, "Loading")
-                                }
-                            }}
-                        </p>
-                    </div>
                 </div>
-            </Section>
-            <Show
-                when=move || context.is_admin()
-                fallback=move || {
-                    view! {
-                        <EmptyState title="Common.adminRequired" />
-                    }
-                }
-            >
-                <GrantInvalidationBoundary areas=&[PeerArea::Transcoding]>
-                    <MediaflowQueue busy stream_requested queue_summary />
-                </GrantInvalidationBoundary>
+            </details>
             </Show>
         </section>
     }
@@ -564,11 +561,7 @@ fn deploy_stream_url() -> String {
 }
 
 #[component]
-fn MediaflowQueue(
-    busy: RwSignal<bool>,
-    stream_requested: RwSignal<bool>,
-    queue_summary: RwSignal<Option<super::contracts::MediaFlowQueueSummary>>,
-) -> impl IntoView {
+fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> impl IntoView {
     let context = app();
     let can_read_transcoding = Signal::derive(move || context.can_read_area(PeerArea::Transcoding));
     let can_open_stream = Signal::derive(move || context.can_all_areas(&MEDIAFLOW_STREAM_REQS));
@@ -720,17 +713,19 @@ fn MediaflowQueue(
     )));
     on_cleanup(move || refresh.set_value(None));
     let rows = Memo::new(move |_| {
-        super::contracts::grid_rows::<super::contracts::MediaFlowQueueRecord>(&queue.data.get())
+        let mut rows = super::contracts::grid_rows::<super::contracts::MediaFlowQueueRecord>(
+            &queue.data.get(),
+        );
+        // Preserve newest-first order within each state, with decisions before history.
+        rows.sort_by_key(|row| match row["status"].as_str() {
+            Some("PENDING_APPROVAL") => 0,
+            Some("FAILED" | "NEEDS_RESCAN" | "STALLED") => 1,
+            Some("PROCESSING" | "APPROVED") => 2,
+            _ => 3,
+        });
+        rows
     });
-    Effect::new(move |_| {
-        if !can_read_transcoding.get() || queue.data.with(Value::is_null) {
-            queue_summary.set(None);
-        } else {
-            queue_summary.set(Some(super::contracts::MediaFlowQueueSummary::from_jobs(
-                &rows.get(),
-            )));
-        }
-    });
+    let show_all_jobs = RwSignal::new(false);
     let candidate = RwSignal::new(None::<(i64, String, Value)>);
     let confirm = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
@@ -870,72 +865,19 @@ fn MediaflowQueue(
                         }}
                     </p>
                 </Show>
-                <form
-                    class="flex flex-wrap items-end gap-3"
-                    on:submit=move |e| {
-                        e.prevent_default();
-                        scan.run(());
-                    }
-                >
-                    <label class="flex-1 min-w-0 text-xs text-slate-400">
-                        {move || tt(context, "Scan directory")}
-                        <input
-                            class="af-input w-full mt-1.5"
-                            prop:value=move || directory.get()
-                            on:input=move |e| directory.set(event_target_value(&e))
-                        />
-                    </label>
-                    <button
-                        type="submit"
-                        class="af-btn-primary"
-                        disabled=move || {
-                            busy.get() || !context.can_write_area(PeerArea::Transcoding)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(PeerArea::Transcoding, true)
-                                .unwrap_or_default()
-                        }
-                    >
-                        {move || tt(context, "Scan for candidates")}
-                    </button>
-                </form>
-                <p class="text-sm text-slate-400">
-                    {move || {
-                        let summary = super::contracts::MediaFlowQueueSummary::from_jobs(&rows.get());
-                        tt_with(context, "{queued} queued · {pending} pending approval · {processing} processing · {saved} saved", &[("queued", &(summary.queued).to_string()), ("pending", &(summary.pending).to_string()), ("processing", &(summary.processing).to_string()), ("saved", &(bytes(summary.saved_bytes)).to_string())])
-                    }}
-                </p>
-                <div class="flex flex-wrap gap-3 items-center">
-                    <p role="status" class="text-xs text-slate-400">
-                        {move || tt(context, if connected.get() {
-                                "Live transcode telemetry connected"
-                            } else if stream_requested.get() {
-                                "Live transcode telemetry connecting"
-                            } else {
-                                "Live transcode telemetry idle"
-                            })}
+                <Show when=move || can_read_transcoding.get() && !queue.data.with(Value::is_null) && queue.error.with(Option::is_none)>
+                    <p class="text-sm text-slate-400">
+                        {move || {
+                            let summary = super::contracts::MediaFlowQueueSummary::from_jobs(&rows.get());
+                            tt_with(context, "{count} jobs · {pending} pending approval · {processing} processing · {saved} saved", &[
+                                ("count", &summary.queued.to_string()),
+                                ("pending", &summary.pending.to_string()),
+                                ("processing", &summary.processing.to_string()),
+                                ("saved", &bytes(summary.saved_bytes)),
+                            ])
+                        }}
                     </p>
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || {
-                            connected.get() || stream_requested.get() || !can_open_stream.get()
-                        }
-                        title=move || {
-                            context
-                                .areas_block_reason(&MEDIAFLOW_STREAM_REQS)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if context.can_all_areas_untracked(&MEDIAFLOW_STREAM_REQS) {
-                                stream_requested.set(true);
-                            }
-                        }
-                    >
-                        {move || tt(context, "Connect Live Stream")}
-                    </button>
-                </div>
+                </Show>
                 {move || {
                     stream_error
                         .get()
@@ -974,8 +916,8 @@ fn MediaflowQueue(
                     <SkeletonBox class="h-48" />
                 </Show>
                 <Show when=move || {
-                    !queue.loading.get() && queue.error.with(Option::is_none)
-                        && rows.with(Vec::is_empty)
+                    can_read_transcoding.get() && !queue.data.with(Value::is_null) && !queue.loading.get()
+                        && queue.error.with(Option::is_none) && rows.with(Vec::is_empty)
                 }>
                     <EmptyState
                         title="No transcode candidates"
@@ -984,14 +926,17 @@ fn MediaflowQueue(
                 </Show>
                 <div>
                     {move || {
-                        rows.get()
-                            .into_iter()
-                            .map(|row| {
+                        let mut visible = rows.get();
+                        if !show_all_jobs.get() {
+                            visible.truncate(3);
+                        }
+                        visible.into_iter().map(|row| {
                                 let id = row["id"].as_i64();
                                 let status = text(&row, "status");
                                 let fp_short = short_source_fingerprint(&row);
                                 let approval = row.clone();
                                 let rejection = row.clone();
+                                let menu_name = text(&row, "filePath");
                                 let cancellation = row.clone();
                                 view! {
                                     <article class="af-row space-y-2">
@@ -1047,29 +992,33 @@ fn MediaflowQueue(
                                                         >
                                                             {move || tt(context, "Approve transcode")}
                                                         </button>
-                                                        <button
-                                                            class="af-btn"
-                                                            data-tone="danger"
-                                                            disabled=move || {
-                                                                busy.get()
-                                                                    || id.is_none()
-                                                                    || !context.can_write_area(PeerArea::Transcoding)
-                                                            }
-                                                            title=move || {
-                                                                context
-                                                                    .area_block_reason(PeerArea::Transcoding, true)
-                                                                    .unwrap_or_default()
-                                                            }
-                                                            on:click=move |_| {
-                                                                candidate
-                                                                    .set(
-                                                                        id.map(|id| (id, "decline".into(), rejection.clone())),
-                                                                    );
-                                                                confirm.set(true);
-                                                            }
-                                                        >
-                                                            {move || tt(context, "Decline")}
-                                                        </button>
+                                                        <ActionMenu label=Signal::derive(move || {
+                                                            tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                        })>
+                                                            <button
+                                                                class="af-btn"
+                                                                data-tone="danger"
+                                                                disabled=move || {
+                                                                    busy.get()
+                                                                        || id.is_none()
+                                                                        || !context.can_write_area(PeerArea::Transcoding)
+                                                                }
+                                                                title=move || {
+                                                                    context
+                                                                        .area_block_reason(PeerArea::Transcoding, true)
+                                                                        .unwrap_or_default()
+                                                                }
+                                                                on:click=move |_| {
+                                                                    candidate
+                                                                        .set(
+                                                                            id.map(|id| (id, "decline".into(), rejection.clone())),
+                                                                        );
+                                                                    confirm.set(true);
+                                                                }
+                                                            >
+                                                                {move || tt(context, "Decline")}
+                                                            </button>
+                                                        </ActionMenu>
                                                     </div>
                                                 }
                                             })}
@@ -1108,6 +1057,79 @@ fn MediaflowQueue(
                             .collect_view()
                     }}
                 </div>
+                <Show when=move || { rows.with(Vec::len) > 3 }>
+                    <button type="button" class="af-btn af-flush-start" aria-expanded=move || show_all_jobs.get().to_string()
+                        on:click=move |_| show_all_jobs.update(|all| *all = !*all)>
+                        {move || if show_all_jobs.get() {
+                            tt(context, "Show fewer jobs")
+                        } else {
+                            tt_with(context, "Show all jobs ({count})", &[("count", &rows.with(Vec::len).to_string())])
+                        }}
+                    </button>
+                </Show>
+                <details>
+                    <summary class="af-disclosure">{move || tt(context, "Scan and live telemetry")}</summary>
+                    <form
+                        class="flex flex-wrap items-end gap-3"
+                        on:submit=move |e| {
+                            e.prevent_default();
+                            scan.run(());
+                        }
+                    >
+                        <label class="flex-1 min-w-0 text-xs text-slate-400">
+                            {move || tt(context, "Scan directory")}
+                            <input
+                                class="af-input w-full mt-1.5"
+                                prop:value=move || directory.get()
+                                on:input=move |e| directory.set(event_target_value(&e))
+                            />
+                        </label>
+                        <button
+                            type="submit"
+                            class="af-btn-primary"
+                            disabled=move || {
+                                busy.get() || !context.can_write_area(PeerArea::Transcoding)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(PeerArea::Transcoding, true)
+                                    .unwrap_or_default()
+                            }
+                        >
+                            {move || tt(context, "Scan for candidates")}
+                        </button>
+                    </form>
+                    <div class="flex flex-wrap gap-3 items-center">
+                        <p role="status" class="text-xs text-slate-400">
+                            {move || tt(context, if connected.get() {
+                                    "Live transcode telemetry connected"
+                                } else if stream_requested.get() {
+                                    "Live transcode telemetry connecting"
+                                } else {
+                                    "Live transcode telemetry idle"
+                                })}
+                        </p>
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || {
+                                connected.get() || stream_requested.get() || !can_open_stream.get()
+                            }
+                            title=move || {
+                                context
+                                    .areas_block_reason(&MEDIAFLOW_STREAM_REQS)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                if context.can_all_areas_untracked(&MEDIAFLOW_STREAM_REQS) {
+                                    stream_requested.set(true);
+                                }
+                            }
+                        >
+                            {move || tt(context, "Connect Live Stream")}
+                        </button>
+                    </div>
+                </details>
                 {move || {
                     let selected = candidate.get();
                     let message = selected

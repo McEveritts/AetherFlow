@@ -503,6 +503,7 @@ pub fn ConfirmDialog(
     #[prop(into)] title: Signal<String>,
     #[prop(into)] message: Signal<String>,
     on_confirm: Callback<()>,
+    #[prop(into, default = "Common.confirm".into())] confirm_label: Signal<String>,
     #[prop(optional, into)] busy: Signal<bool>,
     #[prop(optional)] danger: bool,
 ) -> impl IntoView {
@@ -514,6 +515,7 @@ pub fn ConfirmDialog(
                 <button
                     type="button"
                     class="af-btn"
+                    data-af-autofocus="true"
                     disabled=move || busy.get()
                     on:click=move |_| open.set(false)
                 >
@@ -527,7 +529,7 @@ pub fn ConfirmDialog(
                     disabled=move || busy.get()
                     on:click=move |_| on_confirm.run(())
                 >
-                    {move || ui_t("Common.confirm")}
+                    {move || ui_t(&confirm_label.get())}
                 </button>
             </div>
         </Modal>

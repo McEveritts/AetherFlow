@@ -584,7 +584,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                     target["target_kind"] = json!("channel");
                                     let menu_name = text(&channel, "name");
                                     view! {
-                                        <div class="af-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                                        <div class="af-channel-row af-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                                             <div class="min-w-0">
                                                 <h3 class="font-semibold break-all">
                                                     {text(&channel, "name")}
@@ -735,22 +735,22 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         label="Notification alert rules"
                         columns=vec![
                             GridColumn::new("name", "Rule"),
-                            GridColumn::label("condition_type", "Trigger"),
+                            GridColumn::new("condition_type_label", "Trigger"),
                             GridColumn::new("condition_value", "Threshold / service"),
-                            GridColumn::label("level", "Severity").narrow(),
+                            GridColumn::new("level_label", "Severity").narrow(),
                             GridColumn::new("enabled", "Enabled").narrow(),
                         ]
                         rows=Signal::derive(move || super::contracts::grid_rows::<
                             super::contracts::NotificationRule,
                         >(&rules.data.get()["rules"]).into_iter().map(|mut row| {
-                            row["condition_type"] = json!(tt(context, match row["condition_type"].as_str().unwrap_or_default() {
+                            row["condition_type_label"] = json!(tt(context, match row["condition_type"].as_str().unwrap_or_default() {
                                 "service_down" => "Service failure",
                                 "disk_usage" => "Disk threshold",
                                 "cpu_usage" => "CPU threshold",
                                 "memory_usage" => "Memory threshold",
                                 other => other,
                             }));
-                            row["level"] = json!(tt(context, match row["level"].as_str().unwrap_or_default() {
+                            row["level_label"] = json!(tt(context, match row["level"].as_str().unwrap_or_default() {
                                 "info" => "Info",
                                 "warning" => "Warning",
                                 "critical" => "Critical",

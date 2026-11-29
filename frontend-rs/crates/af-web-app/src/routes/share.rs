@@ -198,6 +198,16 @@ enum PreviewContent {
     Text(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewState {
+    Idle,
+    Loading,
+    Shown,
+    Empty,
+    Retryable,
+    Unavailable,
+}
+
 enum PreviewError {
     Status(u16),
     Message(String),
@@ -279,7 +289,8 @@ fn ShareContent(token: String) -> impl IntoView {
         move || display_filename(selected_name.get(), || context.t("Share.file"));
     let preview_text = RwSignal::new(String::new());
     let media = RwSignal::new((String::new(), String::new()));
-    let preview_busy = RwSignal::new(false);
+    let preview_state = RwSignal::new(PreviewState::Idle);
+    let preview_result = NodeRef::<leptos::html::Div>::new();
     let preview_generation = RwSignal::new(0u64);
     let metadata_reads = owned_resource_reads();
     let listing_reads = owned_resource_reads();
@@ -298,7 +309,7 @@ fn ShareContent(token: String) -> impl IntoView {
         preview_text.set(String::new());
         media.set((String::new(), String::new()));
         preview_status.set(0);
-        preview_busy.set(false);
+        preview_state.set(PreviewState::Idle);
         error.set(String::new());
     };
     let invalidate_selection = move || {
@@ -447,7 +458,7 @@ fn ShareContent(token: String) -> impl IntoView {
             base.get_value(),
             js_sys::encode_uri_component(&path)
         );
-        preview_busy.set(true);
+        preview_state.set(PreviewState::Loading);
         spawn_local(async move {
             let work = async move {
                 let response = ApiClient
@@ -490,30 +501,76 @@ fn ShareContent(token: String) -> impl IntoView {
             if preview_generation.try_get_untracked() != Some(ticket) {
                 return;
             }
-            match result {
+            let state = match result {
                 Ok(PreviewContent::Media(_, blob))
                     if blob.size() > f64::from(MEDIA_PREVIEW_MAX_BYTES) =>
                 {
                     error.set("Share.tooLarge".into());
+                    PreviewState::Unavailable
                 }
                 Ok(PreviewContent::Media(mime, blob)) => {
                     match web_sys::Url::create_object_url_with_blob(&blob) {
                         Ok(url) => {
                             object_url.set_value(Some(url.clone()));
                             media.set((mime, url));
+                            PreviewState::Shown
                         }
-                        Err(_) => error.set("Share.previewUnavailable".into()),
+                        Err(_) => {
+                            error.set("Share.previewUnavailable".into());
+                            PreviewState::Retryable
+                        }
                     }
                 }
-                Ok(PreviewContent::Text(text)) => preview_text.set(text),
+                Ok(PreviewContent::Text(text)) if text.is_empty() => PreviewState::Empty,
+                Ok(PreviewContent::Text(text)) => {
+                    preview_text.set(text);
+                    PreviewState::Shown
+                }
                 Err(PreviewError::Status(status)) => {
                     preview_status.set(status);
                     error.set("Share.previewStatus".into());
+                    if matches!(status, 408 | 429 | 500..=599) {
+                        PreviewState::Retryable
+                    } else {
+                        PreviewState::Unavailable
+                    }
                 }
-                Err(PreviewError::Message(message)) => error.set(message),
-            }
-            preview_busy.set(false);
+                Err(PreviewError::Message(message)) => {
+                    let state = match message.as_str() {
+                        "Share.tooLarge"
+                        | "Share.textLimit"
+                        | "Share.unsupportedPreview"
+                        | "Share.expired" => PreviewState::Unavailable,
+                        _ => PreviewState::Retryable,
+                    };
+                    error.set(message);
+                    state
+                }
+            };
+            preview_state.set(state);
         });
+    };
+    let preview_and_focus = move |_| {
+        preview();
+        request_animation_frame(move || {
+            if let Some(result) = preview_result.try_get_untracked().flatten() {
+                let _ = result.focus();
+            }
+        });
+    };
+    let preview_failed = move || {
+        matches!(
+            preview_state.get(),
+            PreviewState::Retryable | PreviewState::Unavailable
+        )
+    };
+    let error_message = move || {
+        let message = error.get();
+        if message == "Share.previewStatus" {
+            context.t_with(&message, &[("status", &preview_status.get().to_string())])
+        } else {
+            context.t(&message)
+        }
     };
     view! {
         <main id="main-content" tabindex="-1" class="af-public-route min-h-screen px-5 py-10">
@@ -534,17 +591,8 @@ fn ShareContent(token: String) -> impl IntoView {
                 <Show when=move || busy.get()>
                     <p role="status" class="text-slate-400">{move || context.t("Share.loading")}</p>
                 </Show>
-                <Show when=move || !error.get().is_empty()>
-                    <p role="alert" class="af-notice af-notice-danger">{move || {
-                        let msg = error.get();
-                        if msg.is_empty() {
-                            String::new()
-                        } else if msg == "Share.previewStatus" {
-                            context.t_with(&msg, &[("status", &preview_status.get().to_string())])
-                        } else {
-                            context.t(&msg)
-                        }
-                    }}</p>
+                <Show when=move || !error.get().is_empty() && !preview_failed()>
+                    <p role="alert" class="af-notice af-notice-danger">{error_message}</p>
                 </Show>
                 <Show when=move || locked.get()>
                     <af_web_ui::Section title=Signal::derive(move || context.t("Share.passwordRequired"))>
@@ -584,8 +632,8 @@ fn ShareContent(token: String) -> impl IntoView {
                                     on:click=move |_| {
                                         invalidate_selection();
                                         directory.update(|value| {
-                                        let parent = value.path.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default();
-                                        value.navigate(parent);
+                                            let parent = value.path.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default();
+                                            value.navigate(parent);
                                         });
                                     }
                                 >
@@ -609,57 +657,64 @@ fn ShareContent(token: String) -> impl IntoView {
                                     let snapshot = listing.get();
                                     let snapshot_directory = snapshot.as_ref().map(|value| value.directory.clone()).unwrap_or_default();
                                     snapshot.into_iter().flat_map(|value| value.entries).map(|entry| {
-                                    let selected_entry_name = entry["name"].as_str().filter(|name| !name.is_empty()).map(str::to_string);
-                                    let name = selected_entry_name.clone().unwrap_or_else(|| context.t("Share.entry"));
-                                    let display = name;
-                                    let origin = snapshot_directory.clone();
-                                    let path = listing_entry_path(&origin.path, &entry);
-                                    let invalid_path = path.is_none();
-                                    let is_directory = entry["is_directory"] == true || entry["kind"] == "directory";
-                                    view! {
-                                        <li>
-                                            <button
-                                                class="w-full py-3 text-left flex justify-between gap-3"
-                                                disabled=move || invalid_path || !listing_ready() || (!is_directory && !transfers_allowed())
-                                                on:click=move |_| {
-                                                    if !listing_ready() || directory.get_untracked() != origin {
-                                                        return;
-                                                    }
-                                                    if let Some(path) = path.clone() {
-                                                        if is_directory {
-                                                            invalidate_selection();
-                                                            directory.update(|value| value.navigate(path));
-                                                        } else {
-                                                            if !transfers_allowed() { return; }
-                                                            file.set(path);
-                                                            selected_name.set(selected_entry_name.clone());
-                                                            preview();
+                                        let origin = snapshot_directory.clone();
+                                        let path = listing_entry_path(&origin.path, &entry);
+                                        let selected_entry_name = entry["name"].as_str().filter(|name| !name.is_empty())
+                                            .or_else(|| path.as_deref()?.rsplit('/').next()).map(str::to_owned);
+                                        let display = selected_entry_name.clone();
+                                        let invalid_path = path.is_none();
+                                        let is_directory = entry["is_directory"] == true || entry["kind"] == "directory";
+                                        let row_path = path.clone();
+                                        view! {
+                                            <li class="flex items-center justify-between gap-3">
+                                                <button
+                                                    type="button"
+                                                    class="flex-1 min-w-0 py-3 break-all text-left aria-[current=true]:font-semibold aria-[current=true]:text-[var(--af-accent-fg)]"
+                                                    aria-current=move || (!is_directory && row_path.as_ref().is_some_and(|path| file.with(|file| file == path))).then_some("true")
+                                                    disabled=move || invalid_path || !listing_ready() || (!is_directory && !transfers_allowed())
+                                                    on:click=move |_| {
+                                                        if !listing_ready() || directory.get_untracked() != origin {
+                                                            return;
+                                                        }
+                                                        if let Some(path) = path.clone() {
+                                                            if is_directory {
+                                                                invalidate_selection();
+                                                                directory.update(|value| value.navigate(path));
+                                                            } else {
+                                                                if !transfers_allowed() || file.with_untracked(|file| *file == path) { return; }
+                                                                file.set(path);
+                                                                selected_name.set(selected_entry_name.clone());
+                                                                preview();
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            >
-                                                <span>{if is_directory { "▱ " } else { "◇ " }}{display}</span>
+                                                >
+                                                    <span class="text-xs text-slate-400">{move || context.t(if is_directory { "Directory" } else { "File" })}</span>
+                                                    " "{move || display.clone().unwrap_or_else(|| context.t("Share.entry"))}
+                                                </button>
                                                 <span class="text-xs text-slate-400">
-                                                    {move || {
-                                                        entry["size"]
-                                                            .as_u64()
-                                                            .filter(|_| !is_directory)
-                                                            .map(|count| af_web_core::format::format_bytes(count as f64, &context.locale.get()))
-                                                            .unwrap_or_default()
-                                                    }}
+                                                        {move || {
+                                                            entry["size"]
+                                                                .as_u64()
+                                                                .filter(|_| !is_directory)
+                                                                .map(|count| af_web_core::format::format_bytes(count as f64, &context.locale.get()))
+                                                                .unwrap_or_default()
+                                                        }}
                                                 </span>
-                                            </button>
-                                        </li>
-                                    }
+                                            </li>
+                                        }
                                 }).collect_view()}}
                             </ul>
                         </af_web_ui::Section>
                     </Show>
                     <Show when=transfers_allowed>
                     <div class="af-actions">
-                        <button class="af-btn" disabled=move || preview_busy.get() || !preview_ready() on:click=move |_| preview()>
-                            {move || context.t("Share.preview")}
-                        </button>
+                        <Show when=move || preview_ready() && preview_state.get() == PreviewState::Idle
+                            && metadata.with(|data| data["is_directory"] != true)>
+                            <button type="button" class="af-btn" on:click=preview_and_focus>
+                                {move || context.t("Share.preview")}
+                            </button>
+                        </Show>
                         <Show when=preview_ready>
                             <a
                                 class="af-btn-primary"
@@ -671,37 +726,52 @@ fn ShareContent(token: String) -> impl IntoView {
                         </Show>
                     </div>
                     </Show>
-                    <Show when=move || preview_busy.get()>
-                        <p role="status">{move || context.t("Share.loadingPreview")}</p>
-                    </Show>
-                    <Show when=move || preview_text.with(|text| !text.is_empty())>
-                        <pre class="af-code p-5 obs-scroller max-h-[65vh] text-sm whitespace-pre-wrap break-words">
-                            {move || {
-                                preview_text.with(|text| match split_preview_text_segments(text) {
-                                    Some(segments) => segments
-                                        .into_iter()
-                                        .map(|segment| {
-                                            view! { <span class="af-share-text-chunk">{segment}</span> }
-                                        })
-                                        .collect_view()
-                                        .into_any(),
-                                    None => text.clone().into_any(),
-                                })
-                            }}
-                        </pre>
-                    </Show>
-                    {move || {
-                        let (mime, url) = media.get();
-                        if mime.starts_with("image/") {
-                            view! { <img src=url alt=display_selected_name class="max-w-full max-h-[65vh] object-contain"/> }.into_any()
-                        } else if mime.starts_with("video/") {
-                            view! { <video src=url controls=true class="max-w-full max-h-[65vh]"></video> }.into_any()
-                        } else if mime.starts_with("audio/") {
-                            view! { <audio src=url controls=true class="max-w-full"></audio> }.into_any()
-                        } else {
-                            ().into_any()
-                        }
-                    }}
+                    <div node_ref=preview_result tabindex="-1" role="region"
+                        aria-label=move || context.t("Share.preview")
+                        hidden=move || preview_state.get() == PreviewState::Idle>
+                        <Show when=preview_failed>
+                            <p role="alert" class="af-notice af-notice-danger">{error_message}</p>
+                            <Show when=move || preview_ready() && preview_state.get() == PreviewState::Retryable>
+                                <button type="button" class="af-btn" on:click=preview_and_focus>
+                                    {move || context.t("Share.retryPreview")}
+                                </button>
+                            </Show>
+                        </Show>
+                        <Show when=move || preview_state.get() == PreviewState::Loading>
+                            <p role="status">{move || context.t("Share.loadingPreview")}</p>
+                        </Show>
+                        <Show when=move || preview_state.get() == PreviewState::Empty>
+                            <p role="status">{move || context.t("Share.emptyFile")}</p>
+                        </Show>
+                        <Show when=move || preview_text.with(|text| !text.is_empty())>
+                            <pre class="af-code p-5 obs-scroller max-h-[65vh] text-sm whitespace-pre-wrap break-words">
+                                {move || {
+                                    preview_text.with(|text| match split_preview_text_segments(text) {
+                                        Some(segments) => segments
+                                            .into_iter()
+                                            .map(|segment| {
+                                                view! { <span class="af-share-text-chunk">{segment}</span> }
+                                            })
+                                            .collect_view()
+                                            .into_any(),
+                                        None => text.clone().into_any(),
+                                    })
+                                }}
+                            </pre>
+                        </Show>
+                        {move || {
+                            let (mime, url) = media.get();
+                            if mime.starts_with("image/") {
+                                view! { <img src=url alt=display_selected_name class="max-w-full max-h-[65vh] object-contain"/> }.into_any()
+                            } else if mime.starts_with("video/") {
+                                view! { <video src=url controls=true class="max-w-full max-h-[65vh]"></video> }.into_any()
+                            } else if mime.starts_with("audio/") {
+                                view! { <audio src=url controls=true class="max-w-full"></audio> }.into_any()
+                            } else {
+                                ().into_any()
+                            }
+                        }}
+                    </div>
                 </Show>
                 <a href="/login" class="text-sm text-indigo-300 inline-block">{move || context.t("Share.open")}</a>
             </div>

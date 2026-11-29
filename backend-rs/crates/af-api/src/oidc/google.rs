@@ -4,7 +4,7 @@ use crate::auth::{
 use crate::ws::{build_set_cookie, extract_cookie};
 use axum::extract::{ConnectInfo, Query};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Json, Redirect, Response};
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rand::RngCore;
@@ -58,16 +58,50 @@ fn google_login_error(headers: &HeaderMap, error: &str) -> Response {
     Redirect::temporary(&google_login_location(headers, "error", error)).into_response()
 }
 
-pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response {
-    let client_id = env::var("GOOGLE_CLIENT_ID").unwrap_or_default();
-    let redirect_uri = env::var("GOOGLE_REDIRECT_URI").unwrap_or_default();
-    if client_id.is_empty() || redirect_uri.is_empty() {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            "OAuth not configured",
-        );
+struct GoogleConfig {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+}
+
+impl GoogleConfig {
+    fn load() -> Option<Self> {
+        let config = Self {
+            client_id: env::var("GOOGLE_CLIENT_ID").ok()?,
+            client_secret: env::var("GOOGLE_CLIENT_SECRET").ok()?,
+            redirect_uri: env::var("GOOGLE_REDIRECT_URI").ok()?,
+        };
+        (!config.client_id.trim().is_empty()
+            && !config.client_secret.trim().is_empty()
+            && config.redirect_uri.trim() == config.redirect_uri
+            && super::authorize::is_safe_redirect_uri(&config.redirect_uri))
+        .then_some(config)
     }
+}
+
+pub(crate) fn google_login_available() -> bool {
+    GoogleConfig::load().is_some()
+}
+
+pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response {
+    let destination = q
+        .get("return_to")
+        .and_then(|value| safe_login_return_to(value));
+    let as_json = q.get("format").is_some_and(|value| value == "json");
+    let Some(config) = GoogleConfig::load() else {
+        if as_json {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GOOGLE_UNAVAILABLE",
+                "Google sign-in is unavailable",
+            );
+        }
+        let mut location = String::from("/login?error=google_unavailable");
+        if let Some(destination) = destination {
+            location.push_str(&format!("&return_to={}", urlencoding::encode(&destination)));
+        }
+        return Redirect::temporary(&location).into_response();
+    };
 
     let mut state_bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut state_bytes);
@@ -83,19 +117,22 @@ pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response 
     );
     let auth_url = format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&state={}&access_type=offline&prompt=consent",
-        urlencoding::encode(&client_id),
-        urlencoding::encode(&redirect_uri),
+        urlencoding::encode(&config.client_id),
+        urlencoding::encode(&config.redirect_uri),
         state
     );
 
-    let mut resp = Redirect::temporary(&auth_url).into_response();
+    let mut resp = if as_json {
+        Json(serde_json::json!({ "authorizationUrl": auth_url })).into_response()
+    } else {
+        Redirect::temporary(&auth_url).into_response()
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
     // Keep continuation out of the external provider URL; clear any stale value.
-    let destination = q
-        .get("return_to")
-        .and_then(|value| safe_login_return_to(value));
     let continuation = destination
         .as_deref()
         .map(urlencoding::encode)
@@ -159,18 +196,18 @@ async fn complete_google_callback(
         return google_login_error(&headers, "invalid_state");
     }
 
-    let client_id = env::var("GOOGLE_CLIENT_ID").unwrap_or_default();
-    let client_secret = env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default();
-    let redirect_uri = env::var("GOOGLE_REDIRECT_URI").unwrap_or_default();
+    let Some(config) = GoogleConfig::load() else {
+        return google_login_error(&headers, "google_unavailable");
+    };
 
     let client = &*GOOGLE_HTTP_CLIENT;
     let token_res = client
         .post("https://oauth2.googleapis.com/token")
         .form(&[
             ("code", code.as_str()),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
+            ("client_id", config.client_id.as_str()),
+            ("client_secret", config.client_secret.as_str()),
+            ("redirect_uri", config.redirect_uri.as_str()),
             ("grant_type", "authorization_code"),
         ])
         .send()
