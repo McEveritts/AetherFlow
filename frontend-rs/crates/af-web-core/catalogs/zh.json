@@ -3110,7 +3110,11 @@
     "tableLabel": "备份列表",
     "totalSize": "总大小",
     "verified": "已验证",
-    "window": "最空闲时段：{window}"
+    "window": "最空闲时段：{window}",
+    "errorChanged": "打开列表后此备份已发生变化，未删除任何内容。请检查新文件后重试。",
+    "importedAt": "导入时间：{time}",
+    "createdUnknown": "创建时间未知",
+    "noneMadeHere": "本服务器尚未创建备份"
   },
   "SettingsOidc": {
     "addApp": "添加应用",

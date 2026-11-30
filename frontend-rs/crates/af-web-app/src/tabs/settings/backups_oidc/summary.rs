@@ -108,12 +108,52 @@ pub(super) fn short_checksum(checksum: &str) -> String {
     }
 }
 
+/// The two lines of a row's "Created" cell. An upload's creation time is not
+/// known, so it shows when it was imported instead. `absolute` formats a
+/// timestamp in the browser's locale.
+pub(super) fn created_lines(
+    context: AppContext,
+    row: &Value,
+    now_ms: f64,
+    absolute: impl Fn(&str) -> String,
+) -> (String, String) {
+    match row["imported_at"].as_str() {
+        Some(imported) => (
+            tt_with(
+                context,
+                "SettingsBackups.importedAt",
+                &[("time", &absolute(imported))],
+            ),
+            tt(context, "SettingsBackups.createdUnknown"),
+        ),
+        None => {
+            let created = row["timestamp"].as_str().unwrap_or_default();
+            (elapsed_label(context, created, now_ms), absolute(created))
+        }
+    }
+}
+
+/// `DELETE` for a backup, bound to the checksum the administrator was shown so
+/// that a file replaced in the meantime is kept. Both parts arrive URL-encoded.
+pub(super) fn delete_path(encoded_filename: &str, encoded_checksum: &str) -> String {
+    let mut path = format!("/api/v1/admin/backup/{encoded_filename}");
+    if !encoded_checksum.is_empty() {
+        path.push_str("?checksum=");
+        path.push_str(encoded_checksum);
+    }
+    path
+}
+
 pub(super) fn last_backup_value(context: AppContext, overview: &Value, now_ms: f64) -> String {
     if !overview.is_object() {
         return EMPTY_VALUE.into();
     }
     match overview["latest"]["timestamp"].as_str() {
         Some(raw) => elapsed_label(context, raw, now_ms),
+        // Imported files are listed but are not backups of this server.
+        None if overview["totals"]["count"].as_u64() > Some(0) => {
+            tt(context, "SettingsBackups.noneMadeHere")
+        }
         None => tt(context, "SettingsBackups.never"),
     }
 }
@@ -243,6 +283,7 @@ pub(super) fn delete_error_key(code: Option<&str>) -> Option<&'static str> {
         Some("INTEGRITY_ERROR") => Some("SettingsBackups.errorIntegrity"),
         Some("BUSY") => Some("SettingsBackups.errorBusy"),
         Some("NOT_FOUND") => Some("SettingsBackups.errorNotFound"),
+        Some("BACKUP_CHANGED") => Some("SettingsBackups.errorChanged"),
         _ => None,
     }
 }

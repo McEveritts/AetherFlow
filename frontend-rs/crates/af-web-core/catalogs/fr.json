@@ -3110,7 +3110,11 @@
     "tableLabel": "Liste des sauvegardes",
     "totalSize": "Taille totale",
     "verified": "Vérifiée",
-    "window": "Heure la plus calme : {window}"
+    "window": "Heure la plus calme : {window}",
+    "errorChanged": "Cette sauvegarde a changé après l’ouverture de la liste. Rien n’a été supprimé. Vérifiez le nouveau fichier et réessayez.",
+    "importedAt": "Importée le {time}",
+    "createdUnknown": "Date de création inconnue",
+    "noneMadeHere": "Aucune créée sur ce serveur"
   },
   "SettingsOidc": {
     "addApp": "Ajouter une application",

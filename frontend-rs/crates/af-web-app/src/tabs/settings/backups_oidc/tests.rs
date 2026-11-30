@@ -201,6 +201,11 @@ fn summary_tiles_describe_the_overview_and_schedule() {
         );
         let empty = json!({"latest":null,"skipped":0});
         assert_eq!(last_backup_value(context, &empty, now), "No backups yet");
+        let imports_only = json!({"latest":null,"totals":{"count":2,"bytes":1}});
+        assert_eq!(
+            last_backup_value(context, &imports_only, now),
+            "None made on this server"
+        );
         assert_eq!(skipped_hint(context, &empty), "");
         assert_eq!(last_backup_value(context, &Value::Null, now), "—");
         assert_eq!(kept_value(context, &Value::Null), "—");
@@ -234,7 +239,13 @@ fn server_restore_steps_and_delete_refusals_have_translations() {
         assert_ne!(af_web_core::i18n::translate("de", key), key);
     }
     assert!(restore_step_key("future-step").is_none());
-    for code in ["LAST_BACKUP", "INTEGRITY_ERROR", "BUSY", "NOT_FOUND"] {
+    for code in [
+        "LAST_BACKUP",
+        "INTEGRITY_ERROR",
+        "BUSY",
+        "NOT_FOUND",
+        "BACKUP_CHANGED",
+    ] {
         let key = delete_error_key(Some(code)).unwrap();
         assert_ne!(af_web_core::i18n::translate("fr", key), key);
     }
@@ -250,4 +261,41 @@ fn radio_arrow_keys_wrap_within_the_group() {
     assert_eq!(next_radio_index("Home", 2, 3), Some(0));
     assert_eq!(next_radio_index("Tab", 0, 2), None);
     assert_eq!(next_radio_index("ArrowDown", 0, 0), None);
+}
+
+#[test]
+fn imported_rows_show_the_import_time_and_deletes_name_the_listed_checksum() {
+    Owner::new().with(|| {
+        let context = crate::state::AppContext::new();
+        context.locale.set("en".into());
+        let now = af_web_core::charts::parse_utc_timestamp_str_ms("2026-11-20T12:00:00Z").unwrap();
+        // The browser's time formatting is not available natively.
+        let absolute = |raw: &str| format!("<{raw}>");
+        let local = json!({"timestamp":"2026-11-20T09:00:00Z","imported_at":null});
+        assert_eq!(
+            created_lines(context, &local, now, absolute),
+            ("3 h ago".into(), "<2026-11-20T09:00:00Z>".into())
+        );
+
+        let imported = json!({
+            "timestamp":"2026-11-20T09:00:00Z","imported_at":"2026-11-20T09:00:00Z",
+            "created_at":null,"app_version":null,
+        });
+        assert_eq!(
+            created_lines(context, &imported, now, absolute),
+            (
+                "Imported <2026-11-20T09:00:00Z>".into(),
+                "Creation date unknown".into()
+            )
+        );
+
+        assert_eq!(
+            delete_path("nightly.sqlite", "ab12"),
+            "/api/v1/admin/backup/nightly.sqlite?checksum=ab12"
+        );
+        assert_eq!(
+            delete_path("nightly.sqlite", ""),
+            "/api/v1/admin/backup/nightly.sqlite"
+        );
+    });
 }

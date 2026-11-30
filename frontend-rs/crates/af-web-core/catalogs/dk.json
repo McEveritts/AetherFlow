@@ -3110,7 +3110,11 @@
     "tableLabel": "Liste over sikkerhedskopier",
     "totalSize": "Samlet størrelse",
     "verified": "Verificeret",
-    "window": "Roligste time: {window}"
+    "window": "Roligste time: {window}",
+    "errorChanged": "Denne sikkerhedskopi blev ændret, efter du åbnede listen. Intet blev slettet. Kontrollér den nye fil, og prøv igen.",
+    "importedAt": "Importeret {time}",
+    "createdUnknown": "Oprettelsesdato ukendt",
+    "noneMadeHere": "Ingen oprettet på denne server"
   },
   "SettingsOidc": {
     "addApp": "Tilføj app",

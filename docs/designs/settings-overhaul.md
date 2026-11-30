@@ -313,7 +313,8 @@ legacy.
     explanation and the optimal window.
 *   A `DataGrid` with these columns: Created (relative plus absolute), Size, App
     version, Checksum (short, copyable), and Verified badge. Each row has one action
-    (Download) and an `ActionMenu` (Copy checksum, Delete).
+    (Download) and an `ActionMenu` (Copy checksum, Delete). An imported row shows
+    "Imported <time>" with an unknown creation date and app version.
 *   A restore section with stage-upload and the real recovery steps, the retention
     policy, and the storage directory.
 

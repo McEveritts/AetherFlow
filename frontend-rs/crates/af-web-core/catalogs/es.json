@@ -3110,7 +3110,11 @@
     "tableLabel": "Lista de copias de seguridad",
     "totalSize": "Tamaño total",
     "verified": "Verificada",
-    "window": "Hora de menor actividad: {window}"
+    "window": "Hora de menor actividad: {window}",
+    "errorChanged": "Esta copia de seguridad cambió después de abrir la lista. No se eliminó nada. Revise el archivo nuevo e inténtelo de nuevo.",
+    "importedAt": "Importada el {time}",
+    "createdUnknown": "Fecha de creación desconocida",
+    "noneMadeHere": "Ninguna creada en este servidor"
   },
   "SettingsOidc": {
     "addApp": "Añadir aplicación",

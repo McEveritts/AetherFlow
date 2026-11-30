@@ -3110,7 +3110,11 @@
     "tableLabel": "Backup list",
     "totalSize": "Total size",
     "verified": "Verified",
-    "window": "Quietest hour: {window}"
+    "window": "Quietest hour: {window}",
+    "errorChanged": "This backup changed after you opened the list. Nothing was deleted. Check the new file and try again.",
+    "importedAt": "Imported {time}",
+    "createdUnknown": "Creation date unknown",
+    "noneMadeHere": "None made on this server"
   },
   "SettingsOidc": {
     "addApp": "Add app",

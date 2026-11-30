@@ -3110,7 +3110,11 @@
     "tableLabel": "Liste der Sicherungen",
     "totalSize": "Gesamtgröße",
     "verified": "Geprüft",
-    "window": "Ruhigste Stunde: {window}"
+    "window": "Ruhigste Stunde: {window}",
+    "errorChanged": "Diese Sicherung wurde geändert, nachdem Sie die Liste geöffnet haben. Es wurde nichts gelöscht. Prüfen Sie die neue Datei und versuchen Sie es erneut.",
+    "importedAt": "Importiert am {time}",
+    "createdUnknown": "Erstellungsdatum unbekannt",
+    "noneMadeHere": "Keine auf diesem Server erstellt"
   },
   "SettingsOidc": {
     "addApp": "App hinzufügen",
