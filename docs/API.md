@@ -74,6 +74,12 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 | `GET` | `/api/v1/admin/system/update/check` | Checks GitHub Releases for `stable` or `nightly` updates (retired `experimental` aliases to `nightly`; 5-minute cache and rate-limit backoff). Read-only authenticated alias: `GET /api/v1/auth/system/update/check`. |
 | `POST` | `/api/v1/admin/system/update/run` | Launches a per-job transient systemd unit (`aetherflow-self-update-<command>-<channel>-<8hex>.service`) to execute a `deploy` operation (rollbacks run via `af release rollback`). |
 | `GET` | `/api/v1/admin/system/update/status` | Returns restart-surviving self-update status, `operationId` (`job_unit`), and recovery state (`state`, `status`, `exit_code`, `error`). Read-only authenticated alias: `GET /api/v1/auth/system/update/status`. |
+| `GET` | `/api/v1/auth/settings` | Server settings for the caller's role, with their `revision`. Members receive no API keys or provider endpoints. |
+| `PUT` | `/api/v1/admin/settings` | Admin-only. Saves server settings and returns the new `revision`. See [Saving settings](#saving-settings). |
+
+#### Saving settings
+
+`PUT /api/v1/admin/settings` replaces the settings with the submitted object; an omitted FlowAI provider field keeps its stored value. `revision` is an integer that increases whenever a value served by this API changes, whichever path changed it (backup scheduling is not part of it). Send the `revision` from the read the request is based on: if the settings changed since, the save is rejected with `409 SETTINGS_CHANGED` and nothing is written. Read the settings again, reapply the change, and resend. A request without `revision` is not checked, so it overwrites newer values. A successful response carries the new number as `revision` and `data.revision`.
 
 ### 3. AetherMarketplace (`/api/v1/public/marketplace`, `/api/v1/admin/packages`)
 

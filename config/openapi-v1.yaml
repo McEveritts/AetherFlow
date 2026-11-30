@@ -3258,9 +3258,15 @@ paths:
       tags:
         - System
       summary: Update settings
+      description: >-
+        Send the `revision` returned by GET to reject the save with 409
+        SETTINGS_CHANGED if the settings changed in between. A request without
+        `revision` is not checked.
       responses:
         '200':
-          description: OK
+          description: >-
+            Saved. `revision` and `data.revision` hold the new settings revision;
+            API keys are omitted from `data`.
           content:
             application/json:
               schema:
@@ -3268,6 +3274,8 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
+          $ref: '#/components/responses/Error'
+        '409':
           $ref: '#/components/responses/Error'
       security:
         - cookieAuth: []
@@ -3278,7 +3286,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/GenericObject'
+              $ref: '#/components/schemas/Settings'
   /admin/settings/test-ai:
     post:
       tags:
@@ -5896,11 +5904,11 @@ paths:
       summary: Get settings
       responses:
         '200':
-          description: OK
+          description: Settings for the caller's role, including their `revision`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GenericObject'
+                $ref: '#/components/schemas/Settings'
         '401':
           $ref: '#/components/responses/Error'
       security:
@@ -7902,6 +7910,12 @@ components:
     Settings:
       type: object
       properties:
+        revision:
+          type: integer
+          format: int64
+          description: >-
+            Increases whenever a stored setting changes. Optional on PUT; a stale
+            value is rejected with 409 SETTINGS_CHANGED. Omitting it skips the check.
         aiModel:
           type: string
         systemPrompt:

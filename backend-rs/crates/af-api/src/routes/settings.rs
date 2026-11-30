@@ -49,6 +49,11 @@ pub struct SettingsPayload {
     pub gemini_acp_enabled: Option<bool>,
     #[serde(default)]
     pub gemini_acp_agent: Option<String>,
+    /// Increases whenever a stored setting changes. A PUT that carries it is
+    /// rejected if the settings changed after it was read; omitting it skips
+    /// the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 impl SettingsPayload {
@@ -165,6 +170,7 @@ impl std::fmt::Debug for SettingsPayload {
             .field("codex_cli_enabled", &self.codex_cli_enabled)
             .field("gemini_acp_enabled", &self.gemini_acp_enabled)
             .field("gemini_acp_agent", &self.gemini_acp_agent)
+            .field("revision", &self.revision)
             .finish()
     }
 }
@@ -299,7 +305,7 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
          COALESCE(anthropic_api_key, ''), COALESCE(anthropic_endpoint, ''), \
          COALESCE(local_provider, ''), COALESCE(local_model, ''), COALESCE(ai_provider, ''), \
          COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), \
-         COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini') FROM settings WHERE id = 1",
+         COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini'), revision FROM settings WHERE id = 1",
         [],
         |r| {
             let base_domain: String = r.get(7)?;
@@ -328,6 +334,7 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
                 codex_cli_enabled: Some(r.get(18)?),
                 gemini_acp_enabled: Some(r.get(19)?),
                 gemini_acp_agent: Some(r.get(20)?),
+                revision: Some(r.get(21)?),
             })
         },
     );
@@ -514,6 +521,21 @@ pub(super) async fn update_settings(
         );
     };
 
+    // Report a stale save before judging it against settings its author never saw.
+    // The write transaction repeats this check.
+    match revision_is_current(&conn, req.revision) {
+        Ok(true) => {}
+        Ok(false) => return settings_changed_response(),
+        Err(error) => {
+            tracing::warn!(%error, "Could not inspect the settings revision");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SETTINGS_SAVE_FAILED",
+                "Settings could not be saved",
+            );
+        }
+    }
+
     let (prev_anth_endpoint, prev_anth_key, prev_base_domain_raw, prev_channel): (String, String, String, String) = match conn
         .query_row(
             "SELECT COALESCE(anthropic_endpoint, ''), COALESCE(anthropic_api_key, ''), COALESCE(base_domain, ''), COALESCE(update_channel, 'stable') FROM settings WHERE id = 1",
@@ -625,9 +647,12 @@ pub(super) async fn update_settings(
         }
     }
     if !sync_needed {
-        let saved = (|| -> anyhow::Result<()> {
+        let saved = (|| -> anyhow::Result<Option<i64>> {
             let transaction =
                 conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !revision_is_current(&transaction, req.revision)? {
+                return Ok(None);
+            }
             persist_settings_in_tx(&transaction, &req, channel, &norm_domain)?;
             if norm_domain.is_empty() {
                 if let Some(ref pending) = pending_sync {
@@ -655,34 +680,30 @@ pub(super) async fn update_settings(
                     )?;
                 }
             }
+            let revision = read_settings_revision(&transaction)?;
             transaction.commit()?;
-            Ok(())
+            Ok(Some(revision))
         })();
-        if let Err(error) = saved {
-            tracing::warn!(%error, "Settings update was rolled back");
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "SETTINGS_SAVE_FAILED",
-                "Settings could not be saved",
-            );
-        }
+        let revision = match saved {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return settings_changed_response(),
+            Err(error) => {
+                tracing::warn!(%error, "Settings update was rolled back");
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "SETTINGS_SAVE_FAILED",
+                    "Settings could not be saved",
+                );
+            }
+        };
 
         drop(conn);
         af_db::invalidate_ingress_cache();
         af_db::get_base_domain();
         drop(settings_guard);
 
-        req.gemini_api_key.clear();
-        req.openai_api_key.clear();
-        req.anthropic_api_key.clear();
-        req.base_domain = norm_domain;
-        req.update_channel = channel.to_string();
-
-        return Json(serde_json::json!({
-            "message": "Settings saved successfully",
-            "data": req,
-        }))
-        .into_response();
+        req.revision = Some(revision);
+        return saved_settings_response(req, channel, norm_domain);
     }
 
     drop(conn);
@@ -699,24 +720,60 @@ pub(super) async fn update_settings(
         .await
     })
     .await;
-    match synchronized {
-        Ok(Ok(Ok(()))) => {}
+    req.revision = match synchronized {
+        Ok(Ok(Ok(revision))) => Some(revision),
         Ok(Ok(Err(failure))) => return base_domain_sync_failure_response(failure),
         Ok(Err(error)) => return blueprint_sync_failure_response(&error),
         Err(error) => return blueprint_sync_failure_response(&anyhow::Error::new(error)),
-    }
+    };
 
-    req.gemini_api_key.clear();
-    req.openai_api_key.clear();
-    req.anthropic_api_key.clear();
-    req.base_domain = norm_domain;
-    req.update_channel = channel.to_string();
+    saved_settings_response(req, channel, norm_domain)
+}
+
+/// The PUT response: what was saved, without the submitted API keys.
+fn saved_settings_response(
+    mut saved: SettingsPayload,
+    channel: &str,
+    norm_domain: String,
+) -> Response {
+    saved.gemini_api_key.clear();
+    saved.openai_api_key.clear();
+    saved.anthropic_api_key.clear();
+    saved.base_domain = norm_domain;
+    saved.update_channel = channel.to_string();
 
     Json(serde_json::json!({
         "message": "Settings saved successfully",
-        "data": req,
+        "revision": saved.revision,
+        "data": saved,
     }))
     .into_response()
+}
+
+fn read_settings_revision(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT revision FROM settings WHERE id = 1", [], |r| {
+        r.get(0)
+    })
+}
+
+/// Whether a save based on `expected` may still be applied. A request without a
+/// revision is not checked.
+fn revision_is_current(
+    conn: &rusqlite::Connection,
+    expected: Option<i64>,
+) -> rusqlite::Result<bool> {
+    match expected {
+        Some(expected) => Ok(read_settings_revision(conn)? == expected),
+        None => Ok(true),
+    }
+}
+
+fn settings_changed_response() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "SETTINGS_CHANGED",
+        "Settings changed after they were loaded; reload them and apply your changes again",
+    )
 }
 
 pub(super) fn persist_settings_in_tx(
@@ -843,6 +900,8 @@ pub(super) struct PlannedRetainedIngressUpdate {
 }
 
 pub(super) enum BaseDomainSyncFailure {
+    /// The caller's settings revision is stale; nothing was written.
+    SettingsChanged,
     Persistence(anyhow::Error),
     LifecycleBusy(anyhow::Error),
     Phase {
@@ -854,6 +913,7 @@ pub(super) enum BaseDomainSyncFailure {
 
 pub(super) fn base_domain_sync_failure_response(failure: BaseDomainSyncFailure) -> Response {
     match failure {
+        BaseDomainSyncFailure::SettingsChanged => settings_changed_response(),
         BaseDomainSyncFailure::Persistence(error) => {
             tracing::warn!(%error, "Settings update was rolled back");
             api_error(
@@ -1032,7 +1092,7 @@ pub(super) async fn synchronize_base_domain_update(
     req: SettingsPayload,
     channel: &'static str,
     norm_domain: String,
-) -> Result<(), BaseDomainSyncFailure> {
+) -> Result<i64, BaseDomainSyncFailure> {
     let plan_domain = norm_domain.clone();
     let (
         db_prev_base_domain,
@@ -1314,9 +1374,15 @@ pub(super) async fn synchronize_base_domain_update(
     {
         stage_sources.push(stage_target.clone());
     }
-    let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    let expected_revision = req.revision;
+    let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let mut conn = af_db::get_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // This is the synchronization's first write, so a stale save stops here.
+        // Later writes belong to this save and move the revision themselves.
+        if !revision_is_current(&tx, expected_revision)? {
+            return Ok(false);
+        }
         let updated = tx.execute(
             "UPDATE settings SET base_domain = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = 1",
             params![stage_target],
@@ -1327,13 +1393,15 @@ pub(super) async fn synchronize_base_domain_update(
         drop(conn);
         af_db::invalidate_ingress_cache();
         af_db::get_base_domain();
-        Ok(())
+        Ok(true)
     })
     .await
     .map_err(anyhow::Error::new)
     .and_then(|res| res);
-    if let Err(error) = staged {
-        return Err(BaseDomainSyncFailure::Persistence(error));
+    match staged {
+        Ok(true) => {}
+        Ok(false) => return Err(BaseDomainSyncFailure::SettingsChanged),
+        Err(error) => return Err(BaseDomainSyncFailure::Persistence(error)),
     }
 
     #[cfg(test)]
@@ -1412,7 +1480,7 @@ pub(super) async fn synchronize_base_domain_update(
     }
 
     let final_domain = norm_domain.clone();
-    let finalized = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    let finalized = tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
         let mut conn = af_db::get_conn()?;
         let transaction =
             conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1425,31 +1493,35 @@ pub(super) async fn synchronize_base_domain_update(
             )?;
         }
         af_db::clear_pending_base_domain_sync(&transaction)?;
+        let revision = read_settings_revision(&transaction)?;
         transaction.commit()?;
         drop(conn);
         af_db::invalidate_ingress_cache();
         af_db::get_base_domain();
-        Ok(())
+        Ok(revision)
     })
     .await
     .map_err(anyhow::Error::new)
     .and_then(|res| res);
-    if let Err(error) = finalized {
-        let restore_for_task = restore_domain.clone();
-        let restore_pending = prior_pending.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            restore_base_domain_after_sync_failure(
-                &restore_for_task,
-                restore_pending.as_ref(),
-                target_committed,
-            )
-        })
-        .await;
-        return Err(BaseDomainSyncFailure::Persistence(error));
-    }
+    let revision = match finalized {
+        Ok(revision) => revision,
+        Err(error) => {
+            let restore_for_task = restore_domain.clone();
+            let restore_pending = prior_pending.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                restore_base_domain_after_sync_failure(
+                    &restore_for_task,
+                    restore_pending.as_ref(),
+                    target_committed,
+                )
+            })
+            .await;
+            return Err(BaseDomainSyncFailure::Persistence(error));
+        }
+    };
 
     af_services::mutators::trigger_apache_cert_sync().await;
-    Ok(())
+    Ok(revision)
 }
 
 #[cfg(test)]
@@ -1597,6 +1669,89 @@ mod settings_payload_debug_tests {
         for id in ["claude-cli", "codex-cli", "gemini-acp"] {
             assert!(permitted.contains(id), "{permitted}");
         }
+    }
+
+    #[tokio::test]
+    async fn settings_saves_based_on_a_stale_revision_are_rejected_without_writing() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        crate::plugins::tests::ensure_shared_test_db();
+
+        let loaded = get("admin").await["revision"].as_i64().unwrap();
+
+        // Two administrators save different fields from the same read.
+        let (first, second) = tokio::join!(
+            put(serde_json::json!({ "revision": loaded, "language": "fr" })),
+            put(serde_json::json!({ "revision": loaded, "timezone": "Europe/Paris" })),
+        );
+        let ((won, saved), (lost, rejected)) = if first.0 == 200 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!((won, lost), (200, 409), "{saved} {rejected}");
+        assert_eq!(rejected["code"], "SETTINGS_CHANGED", "{rejected}");
+
+        let stored = get("admin").await;
+        let current = stored["revision"].as_i64().unwrap();
+        assert!(current > loaded, "{stored}");
+        assert_eq!(saved["revision"], current, "{saved}");
+        assert_eq!(saved["data"]["revision"], current, "{saved}");
+        for field in ["language", "timezone"] {
+            assert_eq!(stored[field], saved["data"][field], "{stored}");
+        }
+
+        // A stale save is reported as such even when it would also fail
+        // validation against the settings it never saw.
+        let (status, body) = put(serde_json::json!({
+            "revision": loaded, "aiProvider": "claude-cli", "aiModel": "opus",
+        }))
+        .await;
+        assert_eq!((status, &body["code"]), (409, &"SETTINGS_CHANGED".into()));
+
+        // The synchronization path checks inside its first write transaction.
+        // Its preflight reads installed packages, so keep it off the real host.
+        let root = std::env::temp_dir().join(format!("af-settings-rev-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("AETHERFLOW_FS_ROOT", &root);
+        let stale = super::SettingsPayload {
+            revision: Some(loaded),
+            ..SettingsPayload::default()
+        };
+        match super::synchronize_base_domain_update(stale, "stable", "stale.example.test".into())
+            .await
+        {
+            Err(super::BaseDomainSyncFailure::SettingsChanged) => {}
+            Err(super::BaseDomainSyncFailure::Phase {
+                failed_phase,
+                error,
+                ..
+            }) => panic!("{failed_phase}: {error:#}"),
+            Err(_) => panic!("expected a stale-revision rejection"),
+            Ok(revision) => panic!("stale synchronization applied as revision {revision}"),
+        }
+        {
+            let conn = af_db::get_conn().unwrap();
+            assert!(af_db::get_pending_base_domain_sync(&conn)
+                .unwrap()
+                .is_none());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        let unchanged = get("admin").await;
+        assert_eq!(unchanged["revision"], current, "{unchanged}");
+        assert_eq!(unchanged["baseDomain"], stored["baseDomain"], "{unchanged}");
+
+        // The current revision saves; a client that sends none is not checked.
+        let (status, body) = put(serde_json::json!({
+            "revision": current, "language": "de",
+        }))
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["revision"].as_i64().unwrap() > current, "{body}");
+        let (status, body) = put(serde_json::json!({ "language": "es" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(get("admin").await["language"], "es");
     }
 
     #[tokio::test]

@@ -377,6 +377,21 @@ AetherFlow account.
     Group the survivors as Theme & language, Display, Motion & feedback, and
     Layout.
 
+## Concurrent saves
+
+Every Settings subtab edits one shared draft, and a save reads the settings, applies
+only the fields changed on this device, and writes the whole object back. To stop two
+administrators undoing each other between that read and write:
+
+*   `settings.revision` increases whenever a value served by the settings API changes.
+    A database trigger maintains it, so every writer is covered.
+*   `GET /api/v1/auth/settings` and the PUT response return `revision`. A PUT that
+    carries a stale one is rejected with `409 SETTINGS_CHANGED` inside the write
+    transaction. Clients that omit it keep last-write-wins behaviour.
+*   The web client sends the revision of its fresh read. On a conflict it reads again,
+    reapplies its changed fields, and retries once; a second conflict shows a toast and
+    keeps the draft.
+
 ## Verification
 
 *   Backend: `cargo clippy --workspace --all-targets --locked -- -D warnings` and

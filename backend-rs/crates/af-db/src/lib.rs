@@ -154,6 +154,43 @@ const LEGACY_AI_MODEL_REWRITES: &[(&str, &str)] = &[
     ("claude-haiku-5-5", "'claude-4-6-haiku'"),
 ];
 
+/// Bumps `settings.revision` whenever a value served by the settings API changes,
+/// whichever code path wrote it. Backup scheduling columns are not part of that API.
+const SETTINGS_REVISION_TRIGGER: &str = "
+    CREATE TRIGGER IF NOT EXISTS settings_revision_bump
+    AFTER UPDATE OF
+         ai_model, system_prompt, language, timezone, update_channel, default_dashboard,
+         setup_completed, base_domain, gemini_api_key, openai_api_key,
+         anthropic_api_key, lm_studio_endpoint, ollama_endpoint, anthropic_endpoint,
+         local_provider, local_model, ai_provider, claude_cli_enabled,
+         codex_cli_enabled, gemini_acp_enabled, gemini_acp_agent
+    ON settings
+    WHEN OLD.ai_model IS NOT NEW.ai_model OR
+         OLD.system_prompt IS NOT NEW.system_prompt OR
+         OLD.language IS NOT NEW.language OR
+         OLD.timezone IS NOT NEW.timezone OR
+         OLD.update_channel IS NOT NEW.update_channel OR
+         OLD.default_dashboard IS NOT NEW.default_dashboard OR
+         OLD.setup_completed IS NOT NEW.setup_completed OR
+         OLD.base_domain IS NOT NEW.base_domain OR
+         OLD.gemini_api_key IS NOT NEW.gemini_api_key OR
+         OLD.openai_api_key IS NOT NEW.openai_api_key OR
+         OLD.anthropic_api_key IS NOT NEW.anthropic_api_key OR
+         OLD.lm_studio_endpoint IS NOT NEW.lm_studio_endpoint OR
+         OLD.ollama_endpoint IS NOT NEW.ollama_endpoint OR
+         OLD.anthropic_endpoint IS NOT NEW.anthropic_endpoint OR
+         OLD.local_provider IS NOT NEW.local_provider OR
+         OLD.local_model IS NOT NEW.local_model OR
+         OLD.ai_provider IS NOT NEW.ai_provider OR
+         OLD.claude_cli_enabled IS NOT NEW.claude_cli_enabled OR
+         OLD.codex_cli_enabled IS NOT NEW.codex_cli_enabled OR
+         OLD.gemini_acp_enabled IS NOT NEW.gemini_acp_enabled OR
+         OLD.gemini_acp_agent IS NOT NEW.gemini_acp_agent
+    BEGIN
+        UPDATE settings SET revision = OLD.revision + 1 WHERE id = NEW.id;
+    END;
+";
+
 pub fn init_db() -> anyhow::Result<()> {
     let db_path = try_resolve_db_path()?;
     if db_path != ":memory:" && !db_path.starts_with("file:") {
@@ -872,6 +909,16 @@ pub fn init_db() -> anyhow::Result<()> {
     ] {
         ensure_column(&conn, "settings", column, ddl)?;
     }
+
+    migrate(
+        &conn,
+        30,
+        "Add settings revision for optimistic concurrency",
+        &["ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;"],
+    )?;
+    // Reconcile the column and its trigger independently of the version number.
+    ensure_column(&conn, "settings", "revision", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute_batch(SETTINGS_REVISION_TRIGGER)?;
 
     ensure_security_schema_invariants(&conn)?;
     ensure_notification_schema_invariants(&conn)?;
