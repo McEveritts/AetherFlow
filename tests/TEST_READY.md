@@ -1,9 +1,9 @@
-# AetherFlow v4.0.0 — Static Contract Verification Report
+# AetherFlow v4.0.3 — Static Contract Verification Report
 
 **Test Mode**: `CONTRACT` (static source & interface inspection via `tests/run_e2e.py --mode contract`)  
-**Verified Snapshot**: `2026-11-23` (post-EGM Track D hardening)  
+**Contract Baseline**: `v4.0.3` static contract harness (`2026-11-23` snapshot + ongoing contract verification)  
 **Contract Suite Size**: **387 Static Contract Checks** (0 placeholder `assert_true(True)` stubs)  
-**Scope Notice**: This snapshot covers the offline static contract harness only—not live full-stack runtime execution, browser E2E, or privileged KVM guest certification. Every check across Tiers 1–4 enforces real AST, symbol, syntax, or live HTTP assertions (verified by `T1_F37_04`, see [TEST_INFRA.md](./TEST_INFRA.md)); live verification is tracked separately by the Rust workspace, Playwright, streaming, release-smoke, and VM drill suites below.
+**Scope Notice**: This report covers the offline static contract harness only—not live full-stack runtime execution, browser E2E, or privileged KVM guest certification. Every check across Tiers 1–4 enforces real AST, symbol, syntax, or live HTTP assertions (verified by `T1_F37_04`; see [TEST_INFRA.md](./TEST_INFRA.md) and [Testing AetherFlow](../docs/testing.md)); live verification and pending VM certification are tracked separately below.
 
 ## 1. Test Execution Commands
 
@@ -41,15 +41,15 @@ AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 | F07 | Privileged Runner Extensions | Backend Core | PASSED |
 | F08 | Privileged Caller Migration | Backend Core | PASSED |
 | F09 | SQLite Migration 17 | Backend Core | PASSED |
-| F10 | Cluster Manager Startup Cleanliness | Backend Core | PASSED |
+| F10 | Peer Runtime Startup & Lifecycle | Peer Runtime | PASSED |
 | F11 | Retire Legacy Next.js Frontend | Backend Core | PASSED |
 | F12 | Backend Unit & Integration Tests | Backend Core | PASSED |
-| F13 | Obsidian V2 CSS Foundation | Obsidian UI | PASSED |
-| F14 | Obsidian V2 Glass & Chromatic Tokens | Obsidian UI | PASSED |
-| F15 | Tri-Mode Navigation Architecture | Obsidian UI | PASSED |
-| F16 | Scroller Containment Invariant | Obsidian UI | PASSED |
-| F17 | Atmosphere Tuning Controls | Obsidian UI | PASSED |
-| F18 | UI Primitives Redesign | Obsidian UI | PASSED |
+| F13 | One-Surface Canvas Foundation | One-Surface UI | PASSED |
+| F14 | Semantic One-Surface & Control Tokens | One-Surface UI | PASSED |
+| F15 | Responsive Navigation Shell | One-Surface UI | PASSED |
+| F16 | Scroller Containment Invariant | One-Surface UI | PASSED |
+| F17 | Display & Input Controls | One-Surface UI | PASSED |
+| F18 | One-Surface UI Primitives | One-Surface UI | PASSED |
 | F19 | Mount Bandwidth & Predictions Cards | Dashboard Panels | PASSED |
 | F20 | Mount Metadata & DirectoryPicker | Dashboard Panels | PASSED |
 | F21 | Mount ExternalAccess & DeploymentStatus | Dashboard Panels | PASSED |
@@ -58,7 +58,7 @@ AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 | F24 | Network & VPN Operator Panel | Dashboard Panels | PASSED |
 | F25 | Notifications & Alerting Panel | Dashboard Panels | PASSED |
 | F26 | Storage Quotas Panel | Dashboard Panels | PASSED |
-| F27 | Cluster Nodes Panel | Dashboard Panels | PASSED |
+| F27 | Cluster Peer Links Panel | Dashboard Panels | PASSED |
 | F28 | Modernize Debian APT Template | Packaging & Pipeline | PASSED |
 | F29 | Debian 13 Core OS Detection | Packaging & Pipeline | PASSED |
 | F30 | Modernize Package Dependencies | Packaging & Pipeline | PASSED |
@@ -73,7 +73,8 @@ AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 ## 4. Runtime, Browser & Host Verification Suites
 
 - **Backend, CLI & Plugin SDK (`backend-rs/`, `plugins/sdk-template-rust/backend/`)**: Verified via `cargo test --workspace --locked`, `cargo clippy -- -D warnings`, `cargo audit`/`cargo deny`, and `tests/test_zero_go_cutover.py`.
-- **WASM Frontend & Browser E2E (`frontend-rs/`, `e2e/`)**: Verified via `cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked`, `scripts/build_wasm_frontend.sh --stage`, and Playwright (`scripts/run_embedded_e2e.sh --playwright`, which defaults `E2E_PLAYWRIGHT_SPECS` to `[.]live[.]spec[.]ts$` and runs `embedded.live.spec.ts` unless overridden to include `login.spec.ts`, `navigation.spec.ts`, `marketplace.install.spec.ts`, and `visual.spec.ts`).
-- **Streaming History Gate**: Verified via `bash scripts/validate-streaming.sh --scoped` and `--integrated` ([docs/streaming-validation.md](../docs/streaming-validation.md)).
+- **WASM Frontend & Browser E2E (`frontend-rs/`, `e2e/`)**: Configured via `cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked`, `scripts/build_wasm_frontend.sh --stage`, and **41** Playwright specs (`32` deterministic + `1` visual + `8` `*.live.spec.ts` specs; `scripts/run_embedded_e2e.sh --playwright` defaults `E2E_PLAYWRIGHT_SPECS` to `[.]live[.]spec[.]ts$` and runs all 8 `*.live.spec.ts` specs unless overridden with `tests/e2e` or explicit spec paths).
+- **Streaming History Gate**: Automated unit/script checks run via `bash scripts/validate-streaming.sh --scoped` and `--integrated` (note live Plex/Jellyfin/Emby streaming integration runs remain pending in [docs/streaming-validation.md](../docs/streaming-validation.md)).
 - **Packaging, Shell Hygiene & Release Lifecycle (`setup/`, `packages/`, `deploy/`)**: Verified via `tests/run_parallel_tests.py`, `tests/check_shell_hygiene.py`, and `bash scripts/smoke_v4_release_lifecycle.sh`.
-- **Privileged, Lifecycle, Native-Package & 4-OS KVM Drills**: Verified inside disposable QEMU/KVM guests via `scripts/v4_vm_matrix.py`, `scripts/v4_lifecycle_guest_drills.py`, `scripts/v4_privileged_guest_drills.py`, and `scripts/v4_native_package_guest_drills.py`.
+- **Privileged, Lifecycle, Native-Package & 4-OS KVM Drills**: Historical November 3, 2026 Debian 13 guest runs passed for lifecycle (`29/29` native rollback + `12/12` shell fallback) and pre-coordination bounded 3-package native-package (`47/47`) drills, plus clean-OS boot checks across all 4 KVM images.
+  - Full 4-OS `certify-matrix` certification, a fresh privileged guest run, and an aligned `scripts/v4_native_package_guest_drills.py` re-run on `v4.0.3` (including clean-guest SQLite DB initialization and Phase 5 `__RUNNER_LIFECYCLE__`/reservation alignment) remain pending per [v4-clean-host-testing.md](../docs/v4-clean-host-testing.md), [v4-privileged-testing.md](../docs/v4-privileged-testing.md), [v4-lifecycle-testing.md](../docs/v4-lifecycle-testing.md), and [v4-native-package-testing.md](../docs/v4-native-package-testing.md).

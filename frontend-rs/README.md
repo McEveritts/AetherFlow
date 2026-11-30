@@ -1,19 +1,19 @@
 # AetherFlow WASM Frontend
 
-The production dashboard uses Rust and Leptos. Trunk builds the application and its dedicated WASM workers; Tailwind produces the stylesheet. The Playwright browser test harness lives in `e2e/`. CI and release builds use `frontend-rs/` (`cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked` and `bash scripts/build_wasm_frontend.sh --stage`) for the dashboard. The separate marketing site remains in `apps/website/`.
+The production dashboard uses Rust and Leptos. Trunk builds the application and its dedicated WASM workers; Tailwind produces the stylesheet. The Playwright browser test harness lives in `e2e/` ([E2E README](../e2e/tests/e2e/README.md)), and styling/architecture contracts live in [Design System](../docs/design-system.md) and [System Architecture](../docs/architecture.md). CI and release builds use `frontend-rs/` (`cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked` and `bash scripts/build_wasm_frontend.sh --stage`) for the dashboard. The separate marketing site remains in `apps/website/`.
 
 ## Workspace Crates
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `af-web-app` | Application shell, authentication, public routes, and sixteen dashboard tabs. |
+| `af-web-app` | Application shell, authentication, public routes, and 16 dashboard tabs. |
 | `af-web-core` | API and WebSocket policies, locale catalogs, drafts, and shared algorithms. |
 | `af-web-ui` | Accessible controls, tables, editor, charts, and topology views. |
 | `af-web-worker` | Background search, sorting, hashing, and upload work. |
 
 ## Build and Verification
 
-Run commands from the repository root:
+Prerequisites (Linux `x86_64`/`arm64`): pinned Rust toolchain + `wasm32-unknown-unknown` target + `trunk`, `wasm-bindgen`, `wasm-opt`, and standalone `tailwindcss` (installed via `scripts/install_wasm_build_tools.sh --ensure` into `/usr/local/lib/aetherflow-wasm-tools/bin` or `~/.cache/aetherflow-wasm-tools/bin`; prepend that `bin/` directory to `PATH` when invoking `trunk` directly) and `python3` (for asset finalization; also run root `npm ci` + Playwright install before `--playwright`). Run from the repository root:
 
 ```bash
 bash scripts/install_wasm_build_tools.sh --ensure
@@ -24,7 +24,9 @@ cargo clippy --manifest-path frontend-rs/Cargo.toml --workspace --target wasm32-
 bash scripts/build_wasm_frontend.sh --stage
 ```
 
-`scripts/install_wasm_build_tools.sh` verifies pinned tool downloads and installs the `wasm32-unknown-unknown` target. During `scripts/build_wasm_frontend.sh`, `scripts/finalize_wasm_assets.py` externalizes bootstrap JavaScript, validates integrity references, strips development metadata, and publishes lazy locale catalogs, while `cargo run --manifest-path frontend-rs/Cargo.toml --release --locked -p af-web-core --example compress-assets` generates the Brotli (`.br`) sidecars for `.wasm`, `.js`, `.css`, `.json`, and `.svg` assets. Generated assets live in `frontend-rs/dist/`; `--stage` publishes the runtime bundle to `web/dist/`.
+`scripts/install_wasm_build_tools.sh` verifies pinned tool downloads (`trunk`, `wasm-bindgen`, `wasm-opt`, and `tailwindcss` on Linux `x86_64`/`arm64`) and installs the `wasm32-unknown-unknown` target. Trunk's `post_build` hook (`frontend-rs/Trunk.toml`) runs `scripts/finalize_wasm_assets.py` automatically on `trunk build` (`--locales-only` is a mode flag on `scripts/build_wasm_frontend.sh` and `scripts/finalize_wasm_assets.py`, not on `trunk build`) to externalize bootstrap JS, verify integrity references, strip development metadata, and publish lazy locale catalogs.
+
+Separately, `scripts/build_wasm_frontend.sh` invokes `cargo run --manifest-path frontend-rs/Cargo.toml --release --locked -p af-web-core --example compress-assets` after Trunk finishes to generate Brotli (`.br`) sidecars in `frontend-rs/dist/` for `.wasm`, `.js`, `.css`, `.json`, and `.svg` assets (raw `trunk build` skips `.br` sidecars); `--stage` then publishes the complete `frontend-rs/dist/` bundle (including `.br` sidecars) to `web/dist/`.
 
 ## Release Artifact Layout
 
@@ -54,7 +56,7 @@ release/
 
 ## Embedded Local E2E Harness
 
-For a local API executable, set `STATIC_DIR="$PWD/frontend-rs/dist"` with your standard API environment. To test a packaged release layout in isolated temporary state:
+For a local API executable, set `STATIC_DIR="$PWD/frontend-rs/dist"` alongside required API environment variables (`JWT_SECRET`, `AES_MASTER_KEY`, `ALLOWED_HOSTS`; see [Configuration Reference](../docs/configuration.md)). To test a packaged release layout in isolated temporary state:
 
 ```bash
 bash scripts/run_embedded_e2e.sh \
@@ -63,7 +65,9 @@ bash scripts/run_embedded_e2e.sh \
   --port 18080 --playwright
 ```
 
-`scripts/run_embedded_e2e.sh` retains its historical filename and unconditionally keeps the privileged runner disabled (`--with-runner` exits with code `2`). By default, `--playwright` sets `E2E_PLAYWRIGHT_SPECS` to `[.]live[.]spec[.]ts$`, running the **8** live specs (`embedded.live.spec.ts` and `wasm.*.live.spec.ts`) against a disposable SQLite database; pass a non-empty override (for example `E2E_PLAYWRIGHT_SPECS="tests/e2e"` or `E2E_PLAYWRIGHT_SPECS="[.]spec[.]ts$"`, since Bash `${VAR:-default}` treats `""` as unset) to run all **39** specs including the **31** fixture-backed, accessibility, Cluster, peer-switching, and visual suites (`wasm.cluster.spec.ts`, `wasm.peer-switching.spec.ts`, `wasm.a11y.spec.ts`, `visual.spec.ts`, etc.). See [`docs/testing.md`](../docs/testing.md) for the full verification boundary.
+`scripts/run_embedded_e2e.sh` retains its historical filename and unconditionally keeps the privileged runner disabled (`--with-runner` exits with code `2`). Prerequisite: run `npm ci` at the repo root and install all three Playwright engines (`(cd e2e && npx playwright install --with-deps chromium firefox webkit)`, matching `e2e/playwright.config.ts`; or pass `--project=chromium` when invoking `playwright test` directly for Chromium only).
+
+By default, `--playwright` sets `E2E_PLAYWRIGHT_SPECS` to `[.]live[.]spec[.]ts$`, running the **8** live specs (`embedded.live.spec.ts` and `wasm.*.live.spec.ts`) against a disposable SQLite database. Pass a non-empty override (for example `E2E_PLAYWRIGHT_SPECS="tests/e2e"` or `E2E_PLAYWRIGHT_SPECS="[.]spec[.]ts$"`, since Bash `${VAR:-default}` treats `""` as unset) to run all **41** specs (**8** live + **33** non-live: 32 fixture-backed/contract suites such as `wasm.one-surface.spec.ts`, `wasm.cluster.spec.ts`, `wasm.peer-switching.spec.ts`, `wasm.a11y.spec.ts`, plus `visual.spec.ts`). See [`docs/testing.md`](../docs/testing.md) and [`e2e/tests/e2e/README.md`](../e2e/tests/e2e/README.md).
 
 ## Reproducibility
 

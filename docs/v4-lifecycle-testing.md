@@ -2,17 +2,11 @@
 
 ## Overview & Safety Boundaries
 
-`scripts/v4_lifecycle_guest_drills.py` is a stdlib-only Python verification harness that exercises the shipped `aetherflow-api` (`aetherflow-api runner` running as an isolated `aetherflow-runner.service` systemd unit), `af` (`af-cli` / `af-release`), `systemctl`, and `systemd-run` binaries inside a **disposable QEMU/systemd Linux guest VM**.
+`scripts/v4_lifecycle_guest_drills.py` is a stdlib-only Python verification harness that exercises the shipped `aetherflow-api` (`aetherflow-api runner` running as an isolated `aetherflow-runner.service` systemd unit), `af` (`af-cli` / `af-release`), `systemctl`, and `systemd-run` binaries inside a **disposable QEMU/systemd Linux guest VM**. See [Testing AetherFlow](./testing.md) for the broader test matrix and [Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md) for QEMU/KVM VM provisioning.
 
-It imports six fail-closed disposable-guest guardrails (`verify_guest_execution_guardrails`) from `scripts/lib/vm_guest_common.py`, adds a seventh local systemd marker check (`verify_lifecycle_systemd_marker`), and loads suite evaluators from `scripts/lib/vm_lifecycle_evaluators.py` before creating any directory, unit file, or process (with production-unit overwrite refusal enforced during Phase 1):
+`scripts/v4_lifecycle_guest_drills.py` enforces the six disposable-guest guardrails (`verify_guest_execution_guardrails` in `scripts/lib/vm_guest_common.py`; see [Privileged Guest Drills](./v4-privileged-testing.md#overview--safety-boundaries) for the guardrail list), adds a seventh local systemd marker check (`verify_lifecycle_systemd_marker`), and loads suite evaluators from `scripts/lib/vm_lifecycle_evaluators.py` (refusing to overwrite live `/opt/AetherFlow` systemd units during Phase 1):
 
-1. **OS & Effective Identity**: Requires `sys.platform.startswith("linux")` and `os.geteuid() == 0`.
-2. **Explicit CLI Confirmation**: Requires `--confirm-disposable-guest`.
-3. **Environment Marker**: Requires `AETHERFLOW_DISPOSABLE_GUEST=1`.
-4. **Ephemeral `/run` Guest Marker File**: Requires `/run/aetherflow-disposable-guest` (or `--guest-marker-file` under `/run/`) containing `AETHERFLOW_DISPOSABLE_GUEST_V4`.
-5. **QEMU/KVM Virtualization Probe**: Verifies `systemd-detect-virt --vm`, `/sys/class/dmi/id/*`, or `/sys/hypervisor/type` matches `qemu`, `kvm`, `bochs`, or `standard pc`. Bare-metal hosts fail closed with exit code `2`.
-6. **Isolated Work Root & Binary Path Guard**: Requires `--work-root` under `/var/tmp/aetherflow-v4-guest-drills*` (rejected against `FORBIDDEN_HOST_PATHS`, including `/opt/AetherFlow`, `/var/lib/aetherflow`, `/etc/aetherflow`, and `/run/aetherflow/runner.sock`), rejects `--api-bin` / `--af-bin` inside `/opt/AetherFlow` or `/opt/aetherflow` (`validate_binary_not_in_live_host_tree`), and in Phase 1 (`run_phase_1_binary_and_systemd_provenance`) refuses to overwrite any existing `/etc/systemd/system/aetherflow-*.service` referencing `/opt/AetherFlow`.
-7. **Systemd Lifecycle Permission (`verify_lifecycle_systemd_marker`)**: Requires a root-owned regular non-symlink `/etc/aetherflow-disposable-guest` containing `AETHERFLOW_DISPOSABLE_GUEST_V4`. The disposable runner sets `AETHERFLOW_ALLOW_ISOLATED_SYSTEMD_LIFECYCLE=1` and forwards it to both native and shell transient updaters; the flag alone does not bypass the `/etc/aetherflow-disposable-guest` marker check.
+- **Systemd Lifecycle Permission (`verify_lifecycle_systemd_marker`)**: Requires a root-owned regular non-symlink `/etc/aetherflow-disposable-guest` containing `AETHERFLOW_DISPOSABLE_GUEST_V4`. The disposable runner sets `AETHERFLOW_ALLOW_ISOLATED_SYSTEMD_LIFECYCLE=1` and forwards it to both native and shell transient updaters; the flag alone does not bypass the `/etc/aetherflow-disposable-guest` marker check.
 
 ---
 
@@ -87,7 +81,8 @@ From the repository root:
 # Lifecycle guest drill unit tests (33 tests)
 python3 -m unittest discover -s tests -p "test_v4_lifecycle_guest_drills.py" -v
 
-# All guest-harness unit suites together (33 lifecycle + 12 privileged + 19 native-package = 64 tests)
+# All guest-harness unit suites together (33 lifecycle + 12 privileged + 19 native-package = 64 tests;
+# see v4-privileged-testing.md and v4-native-package-testing.md)
 python3 -m unittest \
   tests/test_v4_lifecycle_guest_drills.py \
   tests/test_v4_privileged_guest_drills.py \
@@ -98,11 +93,15 @@ python3 -m unittest \
 
 ## Disposable QEMU/systemd Guest Execution Runbook
 
-Stage the matching `aetherflow-api` and `af` binaries, `source-manifest.json`, `scripts/v4_lifecycle_guest_drills.py`, and its shared library modules (`scripts/lib/vm_guest_common.py`, `scripts/lib/vm_lifecycle_evaluators.py`) under `/var/tmp/aetherflow-v4-stage` inside a fresh disposable QEMU/systemd guest. Never delete pre-existing production units to bypass guardrails—use a clean guest image.
+`scripts/v4_vm_matrix.py` executes automated batch matrix workflows only (`boot-matrix`, `certify-matrix`, `build-baseline-artifact`); for interactive single-VM drills, boot a clean disposable Debian/Ubuntu QEMU/KVM guest manually with KVM, SSH, and `/run/aetherflow-disposable-guest`. Stage the candidate Linux binaries (`aetherflow-api`, `af`) under `/var/tmp/aetherflow-v4-stage/bin/`, and stage `scripts/v4_lifecycle_guest_drills.py` plus its shared library modules (`scripts/lib/vm_guest_common.py`, `scripts/lib/vm_lifecycle_evaluators.py`) under `/var/tmp/aetherflow-v4-stage/scripts/` inside the guest (never delete production units to bypass guardrails).
+
+- **Optional `--source-manifest` provenance**: If supplying `source-manifest.json` from the frozen checkout, run `python3 scripts/verify_wasm_reproducibility.py --output /tmp/af-repro` on Linux first (requiring pinned Rust `1.99.1`/`wasm32-unknown-unknown`/`trunk`/`wasm-opt` for two full offline WASM builds), copy `/tmp/af-repro/source-manifest.json` to `/var/tmp/aetherflow-v4-stage/source-manifest.json`, and pass `--source-manifest /var/tmp/aetherflow-v4-stage/source-manifest.json`; otherwise omit `--source-manifest` from Step 3.
 
 ```bash
-# 1. Verify required script libraries are staged alongside the harness
-ls -la /var/tmp/aetherflow-v4-stage/scripts/v4_lifecycle_guest_drills.py \
+# 1. Verify required binaries and script libraries are staged under bin/ and scripts/lib/
+ls -la /var/tmp/aetherflow-v4-stage/bin/aetherflow-api \
+  /var/tmp/aetherflow-v4-stage/bin/af \
+  /var/tmp/aetherflow-v4-stage/scripts/v4_lifecycle_guest_drills.py \
   /var/tmp/aetherflow-v4-stage/scripts/lib/vm_guest_common.py \
   /var/tmp/aetherflow-v4-stage/scripts/lib/vm_lifecycle_evaluators.py
 
@@ -113,13 +112,13 @@ sudo chown root:root /etc/aetherflow-disposable-guest
 sudo chmod 0600 /etc/aetherflow-disposable-guest
 
 # 3. Execute the lifecycle & transient-systemd self-update guest drill suite as root
+#    (append `--source-manifest /var/tmp/aetherflow-v4-stage/source-manifest.json` only if generated and staged above)
 sudo env AETHERFLOW_DISPOSABLE_GUEST=1 \
   python3 /var/tmp/aetherflow-v4-stage/scripts/v4_lifecycle_guest_drills.py \
   --confirm-disposable-guest \
   --work-root /var/tmp/aetherflow-v4-guest-drills-lifecycle \
   --api-bin /var/tmp/aetherflow-v4-stage/bin/aetherflow-api \
   --af-bin /var/tmp/aetherflow-v4-stage/bin/af \
-  --source-manifest /var/tmp/aetherflow-v4-stage/source-manifest.json \
   --json-out /var/tmp/aetherflow-v4-stage/lifecycle-guest-drills-report.json
 ```
 

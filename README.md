@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/banner.svg?v=4.0.3" alt="AetherFlow — Sovereign bare-metal control plane" width="100%">
+<img src="./docs/assets/banner.svg?v=4.0.3" alt="AetherFlow — Self-hosted bare-metal control plane" width="100%">
 
 <br>
 
@@ -10,7 +10,7 @@
 [![Security Gate](https://img.shields.io/github/actions/workflow/status/McEveritts/AetherFlow/security.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=Security)](https://github.com/McEveritts/AetherFlow/actions/workflows/security.yml)
 <br>
 [![Rust](https://img.shields.io/badge/Control_Plane-Rust_·_Axum_+_Tokio-DEA584?style=flat-square&logo=rust&logoColor=white)](./backend-rs)
-[![WebAssembly](https://img.shields.io/badge/Dashboard-Leptos_·_WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)](./frontend-rs)
+[![WebAssembly](https://img.shields.io/badge/Dashboard-Leptos_·_WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)](./frontend-rs/README.md)
 [![Catalog](https://img.shields.io/badge/Marketplace-77_native_apps-9333ea?style=flat-square)](./docs/marketplace.md)
 [![OS](https://img.shields.io/badge/Debian_12%2F13_·_Ubuntu_22.04%2F24.04-A81D33?style=flat-square&logo=debian&logoColor=white)](./setup)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square)](./LICENSE.md)
@@ -21,26 +21,26 @@
 
 ---
 
-**AetherFlow** turns a bare-metal Linux server into a self-hosted media and infrastructure appliance, with no containers. A memory-safe **Rust control plane** and a **Leptos WebAssembly dashboard** built on the **Unified Flat Surface & Control System** install, update, and supervise **77 native applications** directly through `systemd`. The same dashboard handles real-time hardware telemetry, a scoped file manager, streaming analytics, WireGuard and Tailscale networking, human-approved AI operations, and **peer clustering** across independent servers.
+**AetherFlow** turns a bare-metal Linux server into a self-hosted media and infrastructure appliance, with no containers. A **Rust control plane** and a **Leptos WebAssembly dashboard** built on the **One-Surface Design System** install, update, and supervise **77 native applications** directly through `systemd` (via locked Bash installers by default, or 9 opt-in Rust recipes). The same dashboard handles real-time hardware telemetry, a scoped file manager, streaming analytics, WireGuard and Tailscale networking, human-approved AI operations, and **peer clustering** across independent servers.
 
 <div align="center">
   <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/overview.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/overview.png?v=4.0.3" alt="AetherFlow Overview dashboard showing live CPU, GPU, memory, network, and storage telemetry" width="100%"></picture>
-  <sub><i>Overview: live hardware telemetry, service health, and storage in the Unified Flat Surface &amp; Control System. Screenshots follow your GitHub theme (dark or light); 1440p, fixture data.</i></sub>
+  <sub><i>Overview: live hardware telemetry, service health, and storage in the One-Surface Design System. Screenshots follow your GitHub theme (dark or light); 1440p, fixture data.</i></sub>
 </div>
 
 ---
 
 ## ✨ What's new in v4.0.3
 
-v4.0.3 promotes the one-surface dashboard redesign, refreshed FlowAI cloud models and chat layout, Marketplace update-check and installer fixes, and six CodeQL security fixes to `master`. Stable and nightly are back on equal parity ([`v4.0.2...v4.0.3`](https://github.com/McEveritts/AetherFlow/compare/v4.0.2...v4.0.3)) with no breaking API or CLI changes since `v4.0.2`.
+v4.0.3 promotes the one-surface dashboard redesign, refreshed FlowAI cloud models and chat layout, Marketplace update-check and installer fixes, and six CodeQL security fixes to `master`. Stable and nightly are back at parity ([`v4.0.2...v4.0.3`](https://github.com/McEveritts/AetherFlow/compare/v4.0.2...v4.0.3)) with no breaking API or CLI changes since `v4.0.2`.
 
 | | Since v4.0.2 |
 | :--- | :--- |
 | 🎨 **One-surface dashboard** | Every tab sits directly on the page with plain rows, underlined tabs, colored status dots, one primary action per row with the rest in a **⋯** menu, localized readable values, sentence-case labels across all 6 locales, and CSP-safe table column sizing ([Design System](./docs/design-system.md)). |
-| 📱 **Phone & workflow polish** | On phones, McBrowser puts files above navigation, Streaming shows live sessions first, and MediaFlow puts pending approvals and stalls at the top. The McBrowser editor keeps controls in view and protects drafts on conflicts; File Share and Service/Marketplace confirmations name the target before acting; Settings saves device preferences immediately and adds explicit Save/Discard for server edits. |
+| 📱 **Phone & workflow polish** | On phones, McBrowser puts files above navigation, Streaming shows live sessions first, and MediaFlow prioritizes pending approvals and stalls.<br>The McBrowser editor protects drafts on conflicts; File Share delete and Services stop confirmations name the target path or service.<br>Catalog confirmations cover **Repair**, uninstall, and purge (**Install** runs immediately; **Marketplace → Installed plugins → Stop** toggles directly). Settings saves device preferences immediately and adds **Save** and **Discard** for server edits. |
 | 🤖 **FlowAI models & layout** | Adds Claude Fable 5.2, Gemini 3.8 Flash, and ChatGPT Instant to the model picker with shared Chat/Settings presets, groups desktop provider controls and history in a side column, puts the phone composer first once a provider is selected, and scopes member provider visibility. |
-| 📦 **Marketplace & installers** | Sonarr, Radarr, Lidarr, and Prowlarr update checks follow configured branches via local APIs; the runner verifies versions in private app directories (FlareSolverr, Invidious, LibreSpeed, Requestrr, Vaultwarden); jobs wait briefly for transient maintenance locks; and Piped, Duplicati, Nextcloud, and Organizr installers are hardened. |
-| 🛡️ **Auth & CodeQL fixes** | Shows Google sign-in only when configured on the server and resolves six CodeQL code-scanning alerts across `af-db`, `af-librespeed`, `af-runner` (4,096-domain cap and HTTPS-only downloads), and `finalize_wasm_assets.py`. |
+| 📦 **Marketplace & installers** | Sonarr, Radarr, Lidarr, and Prowlarr update checks follow configured branches via local APIs; the runner verifies versions in private app directories (FlareSolverr, Invidious, LibreSpeed, Requestrr, Vaultwarden); jobs wait briefly for transient maintenance locks; Piped stages its Cargo-built proxy from a single-link file; Duplicati verifies vendor `.deb` feeds when GitHub is unavailable; and Nextcloud/Organizr set `ProxyFCGIBackendType FPM` and unset `PATH_TRANSLATED`. |
+| 🛡️ **Auth & CodeQL fixes** | Shows Google sign-in only when configured on the server and resolves six CodeQL code-scanning alerts across `af-db`, `af-librespeed`, `af-runner` (4,096-domain cap and HTTPS-only downloads), and `scripts/finalize_wasm_assets.py`. |
 
 Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.2 release notes](./docs/releases/v4.0.2.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
 
@@ -51,11 +51,11 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 | | Shipped in v4.0.2 (`v4.0.1...v4.0.2`) |
 | :--- | :--- |
 | 🛡️ **Security hardening** | Secrets are scrubbed from logs more thoroughly and wiped from memory. Root-run commands have timeouts and output limits, and root no longer follows a service's symlinks into its files. `JWT_SECRET` must be at least 32 bytes, and release configs and plugins must be owned by root ([checklist](./docs/releases/v4.0.2.md#before-you-upgrade)). |
-| 🎞️ **Transcoding** | Workers advertise only the encoders their GPU really supports and are picked by load and latency. New dispatch policies and a local job cap. Vulkan HDR tone-mapping is on by default. |
+| 🎞️ **Transcoding** | Workers filter advertised encoders with `vainfo` when installed (non-NVIDIA DRM nodes; NVENC and missing-`vainfo` nodes fall back to `ffmpeg -encoders`) and are picked by load and latency. New dispatch policies and a local job cap. Vulkan HDR tone-mapping is on by default. |
 | 🗺️ **Topology map** | Overview → Service health shows gateways, services and their dependencies as a map you can search, zoom and pan. |
 | 🌐 **Marketplace** | Removing an app removes its Apache sites, sites waiting on TLS switch to HTTPS once a certificate is issued, and stale "update available" notices are gone. |
-| 🧱 **Shared media** | One sandbox file per app, and group-writable files for media, download and *arr apps so shared libraries and hardlinks work. |
-| 🛠️ **Debian 13** | Autobrr, Gitea, Jellyseerr, KasmVNC, Kavita, Nextcloud and Scrutiny install cleanly again. |
+| 🧱 **Shared media** | One sandbox file per app, and group-writable files for media, download, and `*Arr` apps so shared libraries and hardlinks work. |
+| 🛠️ **Debian 13** | Resolved Debian 13 installer regressions for Autobrr, Gitea, Jellyseerr, KasmVNC, Kavita, Nextcloud, and Scrutiny. |
 
 </details>
 
@@ -65,7 +65,7 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 
 | | Shipped in v4.0.1 (`v4.0.0...v4.0.1`) |
 | :--- | :--- |
-| 🎨 **Unified Flat Design System** | Retires translucent glassmorphism (`backdrop-filter`, chromatic rims, aurora gradients, grain noise, card hover lift) across all 16 tabs and standalone routes in favor of a deterministic 3-tier flat hierarchy (`--af-*` 1:1 dark/light tokens, atomic control transitions, WCAG 2.1 AA contrast parity, 6 locales) enforced by a permanent Rust CI drift gate ([Design System](./docs/design-system.md)). |
+| 🎨 **Unified Flat Design System** | Retired translucent glassmorphism (`backdrop-filter`, chromatic rims, aurora gradients, grain noise, card hover lift) across all 16 tabs and standalone routes in favor of deterministic flat surfaces (`--af-*` 1:1 dark/light tokens, atomic control transitions, WCAG 2.1 AA contrast checks, 6 locales) enforced by a Rust CI drift gate ([Design System](./docs/design-system.md), updated to One-Surface in `v4.0.3`). |
 | 🪟 **Opaque overlays & popup launches** | Keeps Command Palette, Notifications drawer, McBrowser previews, header popovers, and toasts solid and stationary on hover, restores WebKit/Safari `Escape` dismissal, and eliminates cross-realm `dyn_into` casts in Services/Marketplace app launch popups. |
 | 🌐 **Ingress & post-install TLS sync** | Rewrites unmodified `ServerName _` placeholders in `default-ssl.conf` to the configured base domain so `aetherflow-ext-*.conf` vhosts cannot hijack the control plane, and automatically synchronizes app vhosts and TLS certificates after Marketplace package installs. |
 | 🛠️ **Debian 13 fresh-install hardening** | Aligns `vsftpd` with Debian 13/Ubuntu `3.0.5` TLS directives and UFW setup, restores interactive/unattended `OUTTO` setup logging, validates RFC-1123 hostnames and safe IPv4 discovery, drops Debian `dstat`/`pcp` bloat, guards optional Apache modules, and adds 1,014 lines of installer regression tests. |
@@ -75,7 +75,7 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 </details>
 
 <details>
-<summary><b>Previously in v4.0.0 — Pure-Rust Zero-Go cutover, Leptos WASM & Peer Clustering (373 commits since v3.2.7)</b></summary>
+<summary><b>Previously in v4.0.0 — Pure-Rust Zero-Go cutover, Leptos WASM & Peer Clustering (371 commits since v3.2.7)</b></summary>
 <br>
 
 <img src="./docs/assets/v4-by-the-numbers.svg?v=4.0.1" alt="AetherFlow v4.0.0 by the numbers" width="100%">
@@ -84,7 +84,7 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 | :--- | :--- |
 | 🦀 **All-Rust control plane** | Replaced the Go backend and Redis with a **12-crate** Rust workspace (`backend-rs`: `aetherflow-api`, privileged runner, `af` CLI, native Rust LibreSpeed, and `af-transcode`). **Zero Go, zero Redis, zero Node.js** in the control plane. |
 | 🕸️ **WebAssembly dashboard** | Replaced the Next.js UI with a **4-crate Leptos/WASM** application (`frontend-rs`) with dedicated Web Workers and 16 dashboard tabs served as external `web/dist` assets. |
-| ⬡ **Peer Clustering** | Pair independent Debian 13 AetherFlow servers over `afpeer0` WireGuard with 8 scoped grant areas, remote dashboard management, NFSv4.2 media folder sharing, and Jellyfin 12.4 transcode offload. |
+| ⬡ **Peer Clustering** | Pair independent Debian 12/13 or Ubuntu 22.04/24.04 AetherFlow servers over `afpeer0` WireGuard with 8 scoped grant areas and remote dashboard management, plus NFSv4.2 media folder sharing and Jellyfin 12.4 transcode offload on **Debian 13 (`trixie`)**. |
 | 📂 **Native McBrowser** | Capability-scoped (`openat2`) per-user file manager with resumable 64 GiB TUS uploads, conflict-aware UTF-8 editing, 9 archive formats, previews, and password-protected public shares. |
 | 🔐 **Supply-chain & sandboxing** | Sigstore/SLSA v1 provenance verification, zero-sudo `/run/aetherflow/runner.sock`, hardened `systemd` sandboxes, OIDC/PKCE + device flow, and DNS-pinned SSRF guards. |
 | ♻️ **Atomic self-update** | Isolated transient `systemd` update units with WAL-safe snapshots, readiness checks, durable receipts, and automatic rollback on `stable` and `nightly`. |
@@ -92,7 +92,9 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 </details>
 
 > [!IMPORTANT]
-> **Upgrading a v3.2.x node?** Database Migration 26 removes the legacy master/worker cluster (`CLUSTER_*` settings and `/api/v1/admin/cluster/*` routes). Take a WAL-safe backup first with `sudo af backup create`, then re-pair servers from the **Cluster** tab after the upgrade. Upgrading from `v4.0.2` to `v4.0.3` has no breaking API or CLI changes; if upgrading directly from `v4.0.0` or `v4.0.1`, review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade) (`JWT_SECRET` length, root-owned release configs and plugin trees, transcode peer UIDs, and `TRUSTED_PROXIES`). See [Upgrading & Rollbacks](./docs/upgrading.md).
+> **Upgrading a v3.2.x node?** Database Migration 26 permanently removes legacy clustering (`CLUSTER_*` settings and `/api/v1/admin/cluster/*` routes). Create a WAL-safe backup first (`sudo af backup create`), then re-pair servers from the **Cluster** tab after the upgrade.
+>
+> **Upgrading within v4.x:** `v4.0.2` → `v4.0.3` introduces no breaking API or CLI changes. If upgrading directly from `v4.0.0` or `v4.0.1`, review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade) (`JWT_SECRET`, release/plugin ownership, transcode peer UIDs, `TRUSTED_PROXIES`). See [Upgrading & Rollbacks](./docs/upgrading.md).
 
 ---
 
@@ -122,8 +124,8 @@ Six-digit verified pairing over the `afpeer0` WireGuard tunnel, zero access by d
 </td>
 <td valign="top">
 
-<img src="./docs/assets/feature-icons/mcbrowser.svg" width="28" align="left">&nbsp;**McBrowser & File Share**<br>
-Per-user `0700` roots confined with `openat2`, storage quotas, resumable TUS uploads up to 64 GiB, a 45-mode code editor with Markdown/MathML preview, 9 archive formats, and password-protected shares.
+<img src="./docs/assets/feature-icons/mcbrowser.svg" width="28" align="left">&nbsp;**McBrowser &amp; File Share**<br>
+McBrowser gives each user a `0700` root confined with `openat2`, storage quotas, resumable TUS uploads up to 64 GiB, a 45-mode code editor with Markdown/MathML preview, 9 archive formats, and password-protected public links; the separate **File Share** tab manages admin-staged uploaded files, folders, and expiring share transfers under `/var/lib/aetherflow/uploads`.
 
 </td>
 </tr>
@@ -131,7 +133,7 @@ Per-user `0700` roots confined with `openat2`, storage quotas, resumable TUS upl
 <td valign="top">
 
 <img src="./docs/assets/feature-icons/streaming.svg" width="28" align="left">&nbsp;**Streaming intelligence**<br>
-Live Jellyfin, Plex, and Emby sessions, canonical playback history with server-identity verification, Plex/Tautulli import, distribution charts, and CSV/JSON portability.
+Live Jellyfin, Plex, and Emby (staged adapter) sessions, canonical playback history with server-identity verification, Plex/Tautulli import, distribution charts, and CSV/JSON portability.
 
 </td>
 <td valign="top">
@@ -151,7 +153,7 @@ WireGuard peers with one-time QR handoff, Tailscale routes and exit nodes, Apach
 <td valign="top">
 
 <img src="./docs/assets/feature-icons/security.svg" width="28" align="left">&nbsp;**Defense in depth**<br>
-Root operations go only through the allowlisted `/run/aetherflow/runner.sock` IPC. Route-scoped CSP, CSRF, DNS-rebinding-pinned outbound requests, an admin audit log, and Sigstore-verified releases.
+Privileged API operations go only through the allowlisted `/run/aetherflow/runner.sock` IPC. Route-scoped CSP, CSRF, DNS-rebinding-pinned outbound requests, an admin audit log, and Sigstore-verified releases.
 
 </td>
 </tr>
@@ -176,7 +178,7 @@ Manifest-discovered plugins run in isolated `DynamicUser=yes` transient units wi
 | **Marketplace** | **Cluster** |
 | :---: | :---: |
 | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/marketplace.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/marketplace.png?v=4.0.3" alt="AetherMarketplace catalog of 77 native applications"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/cluster.png?v=4.0.3" alt="Cluster tab showing paired peers, link health, and grants"></picture> |
-| 77 native apps in 9 categories with live install progress and certified updates. | Paired servers, link health, protocol compatibility, RTT, grants, and transcode workers. |
+| 77 native apps in 7 UI categories (9 internal catalog tags) with live install progress and certified updates. | Paired servers, link health, protocol compatibility, RTT, grants, and transcode workers. |
 | **Streaming** | **McBrowser** |
 | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/streaming.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/streaming.png?v=4.0.3" alt="Streaming analytics with live sessions and playback history"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/mcbrowser.png?v=4.0.3" alt="McBrowser scoped file manager"></picture> |
 | Live sessions, playback history, filters, and distribution charts. | Scoped per-user files, previews, uploads, editing, and shares. |
@@ -205,8 +207,8 @@ Manifest-discovered plugins run in isolated `DynamicUser=yes` transient units wi
 | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/notifications.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/notifications.png?v=4.0.3" alt="Notifications tab"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/quotas.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/quotas.png?v=4.0.3" alt="Quotas tab"></picture> |
 | Inbox, rules, and delivery channels. | Per-user storage quotas backed by Linux `setquota`. |
 | **Sign-In** | **Command Palette (`Ctrl+K`)** |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/login.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/login.png?v=4.0.3" alt="Flat Sign-In route"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/command-palette.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/command-palette.png?v=4.0.3" alt="Opaque Tier 3 Command Palette modal"></picture> |
-| Flat authentication shell with unboxed luminous emblem and crisp contrast. | Opaque Tier 3 keyboard command launcher steady on hover. |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/login.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/login.png?v=4.0.3" alt="Flat Sign-In route"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/command-palette.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/command-palette.png?v=4.0.3" alt="Floating Command Palette modal"></picture> |
+| Flat authentication shell with unboxed brand mark and crisp contrast. | Floating modal keyboard command launcher steady on hover. |
 | **McBrowser Code Editor** | **Distributed Transcoding** |
 | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser-editor.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/mcbrowser-editor.png?v=4.0.3" alt="McBrowser native Rust syntax-highlighted editor"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster-transcode.png?v=4.0.3"><img src="./docs/assets/screenshots/dark/cluster-transcode.png?v=4.0.3" alt="Cluster distributed Jellyfin transcoding workers and recent jobs"></picture> |
 | Native Rust/Leptos 45-mode syntax-highlighted editor with cross-polarity contrast. | Paired Jellyfin 12.4 GPU transcode workers, hardware encoders, and job history. |
@@ -217,24 +219,24 @@ Manifest-discovered plugins run in isolated `DynamicUser=yes` transient units wi
 
 ## ⬡ Peer Clustering
 
-Peer clustering links **independent** AetherFlow servers. There is no master node: each server stays sovereign and grants its peers exactly the access it chooses.
+Peer clustering links **independent** AetherFlow servers. There is no master node: each server stays independent and grants its peers exactly the access it chooses.
 
-<img src="./docs/assets/peer-clustering.svg?v=4.0.1" alt="Peer clustering topology: servers paired over the afpeer0 WireGuard mesh with grants, NFS storage federation, and Jellyfin transcode offload" width="100%">
+<img src="./docs/assets/peer-clustering.svg?v=4.0.3" alt="Peer clustering topology: servers paired over the afpeer0 WireGuard mesh with grants, NFS storage federation, and Jellyfin transcode offload" width="100%">
 
 - **Verified pairing.** A single-use pairing string plus matching six-digit codes on both dashboards establishes a dedicated `afpeer0` WireGuard tunnel. Pairing requests are DNS-pinned and SSRF-guarded.
 - **Zero access by default.** Grant `None`, `Read-only`, or `Read and write` per area (`services`, `marketplace`, `settings`, `files`, `users`, `network`, `updates`, `transcoding`). Revoking a grant cancels active peer streams within a second.
 - **Remote management.** Switch the whole dashboard to a linked peer and operate it within the granted scopes.
 - **Storage federation.** Share media folders between peers over NFSv4.2, restricted to the tunnel, with health gating and media-app safeguards.
 - **Distributed transcoding.** The `af-transcode` shim sends Jellyfin `ffmpeg` jobs to `af-transcode-worker.service` on a paired GPU host.
-- **Diagnostics.** `af cluster diagnose <link>` inspects handshake, grants, exports, mounts, the transcode worker, and the audit trail.
+- **Diagnostics.** `sudo af cluster diagnose <link>` (where `<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**) inspects handshake, grants, exports, mounts, the transcode worker, and the audit trail.
 
-Requirements: Debian 13 on both servers, direct reachability between WireGuard endpoints, and Jellyfin 12.4 for transcode offload. Peer clustering does not provide HA or failover. → **[Peer clustering guide](./docs/peer-clustering.md)** · **[Design spec](./docs/designs/peer-clustering.md)**
+Requirements: Debian 12/13 or Ubuntu 22.04/24.04 for pairing and remote dashboard switching (NFSv4.2 media sharing and distributed Jellyfin 12.4 transcoding require **Debian 13 `trixie`**), direct reachability between WireGuard endpoints, and Jellyfin 12.4 for transcode offload. Peer clustering does not provide HA or failover. → **[Peer clustering guide](./docs/peer-clustering.md)** · **[Design spec](./docs/designs/peer-clustering.md)**
 
 ---
 
 ## 🏗️ Architecture
 
-<img src="./docs/assets/architecture.svg?v=4.0.1" alt="AetherFlow architecture: Leptos WASM SPA, Apache2 ingress, unprivileged aetherflow-api, runner socket, privileged aetherflow-runner, systemd and native apps, peer mesh" width="100%">
+<img src="./docs/assets/architecture.svg?v=4.0.3" alt="AetherFlow architecture: Leptos WASM SPA, Apache2 ingress, unprivileged aetherflow-api, runner socket, privileged aetherflow-runner, systemd and native apps, peer mesh" width="100%">
 
 The unprivileged API never touches root directly. Every privileged action, including package installs, `systemctl` transitions, WireGuard and Tailscale changes, quotas, plugin units, and self-updates, goes through a strict allowlist on `/run/aetherflow/runner.sock` and is executed by `aetherflow-runner.service`.
 
@@ -276,23 +278,23 @@ The unprivileged API never touches root directly. Every privileged action, inclu
 
 ## 📦 77-App Native Catalog
 
-Every app installs natively, with no Docker, and is supervised by `systemd`. Marketplace groups them into 9 categories; the full lifecycle contract is in [AetherMarketplace](./docs/marketplace.md).
+Every app installs natively, with no Docker, and is supervised by `systemd`. Marketplace groups them into 7 UI categories (mapped from 9 internal catalog tags); the full lifecycle contract is in [AetherMarketplace](./docs/marketplace.md).
 
 | Domain | Applications |
 | :--- | :--- |
-| **Media, IPTV & YouTube (23)** | Plex, Jellyfin, Emby, Dispatcharr, Threadfin, Navidrome, Jellyseerr (Seerr), Overseerr, Maintainerr, Requestrr, Audiobookshelf, Kavita, Calibre-Web, FileBot, Unmanic, Unpackerr, Autoscan, Recyclarr, Tautulli, Ombi, FlareSolverr, Piped *(exp.)*, Invidious *(exp.)* |
-| **Arr automation (8)** | Sonarr, Radarr, Lidarr, Readarr *(retired upstream)*, Listenarr, Prowlarr, Bazarr, Jackett |
+| **Media & IPTV (22)** | Plex, Jellyfin, Emby, Dispatcharr, Threadfin, Navidrome, Jellyseerr (Seerr), Overseerr, Requestrr, Audiobookshelf, Kavita, Calibre-Web, FileBot, Unmanic, Autoscan, Tautulli, Ombi, FlareSolverr, Jackett, Listenarr, Piped *(exp.)*, Invidious *(exp.)* |
+| **Arr Stack (9)** | Sonarr, Radarr, Lidarr, Readarr *(retired upstream)*, Prowlarr, Bazarr, Recyclarr, Maintainerr, Unpackerr |
 | **Download clients (12)** | qBittorrent, Qui, Autobrr, Flood, SeedCross, pyLoad, rTorrent, ruTorrent, SABnzbd, NZBGet, Deluge, Transmission |
 | **Cloud & storage (8)** | Nextcloud, Syncthing, File Browser, Duplicati, Rclone, MergerFS, Cloudplow, Paperless-ngx |
-| **Network, DNS & VPN (8)** | WireGuard, Tailscale, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
+| **Network & VPN (8)** | WireGuard, Tailscale, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
 | **Monitoring & security (7)** | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny, Vaultwarden, Fail2ban |
-| **Productivity, remote desktop & DevOps (11)** | Palate, n8n, Home Assistant, Gitea, Organizr, Notifiarr, McVNC, KasmVNC, XRDP, noVNC, X2Go |
+| **Productivity & desktop (11)** | Palate, n8n, Home Assistant, Gitea, Organizr, Notifiarr, McVNC, KasmVNC, XRDP, noVNC, X2Go |
 
 ---
 
 ## 🚀 Quick Install
 
-On a clean **Debian 12/13** or **Ubuntu 22.04/24.04 LTS** server:
+On a clean **Debian 12/13** or **Ubuntu 22.04/24.04 LTS** server with root/`sudo` access, `python3` and `openssl` runtime dependencies, ports `80/tcp` and `443/tcp` open (plus `51821/udp` for Peer Clustering), and DNS records for `<domain>` and `*.<domain>` (see all prerequisites and walkthrough steps in the [Quickstart Guide](./docs/quickstart.md)):
 
 ```bash
 sudo apt-get update && sudo apt-get -y upgrade
@@ -305,7 +307,8 @@ sudo bash AetherFlow-Setup
 Setup prints the onboarding URL (also recorded in `/root/information.info`) and writes the bootstrap token to `/var/lib/aetherflow/.setup-bootstrap-token`. Open the URL to create the first administrator, then install apps from **Marketplace**.
 
 <details>
-<summary><b>Unattended provisioning & repair</b></summary>
+<summary><b>Unattended provisioning &amp; repair</b></summary>
+<br>
 
 ```bash
 # Unattended bootstrap: --username creates the Linux owner account. The onboarding URL and
@@ -316,16 +319,18 @@ sudo bash /opt/AetherFlow/setup/AetherFlow-Setup \
   --username admin \
   --domain node.example.com
 
-# Repair specific step(s) on an existing install while preserving configuration and database
-# (--list-steps shows step IDs, e.g. build_modern for the control plane)
-sudo bash /opt/AetherFlow/setup/AetherFlow-Setup --repair build_modern
+# Repair specific step(s) on a live host while preserving configuration and database
+# (AETHERFLOW_REBOOT=no prevents _finished from running systemctl reboot; --list-steps lists step IDs)
+sudo env AETHERFLOW_REBOOT=no bash /opt/AetherFlow/setup/AetherFlow-Setup --unattended --repair build_modern boot
 ```
 
-Use `setup/AetherFlow-Setup` for first-time host provisioning (APT, Apache2, TLS, initial admin). Use `af provision` for repeatable Rust-native foundation steps and day-2 administration. See the [`af` CLI reference](./docs/rust-admin-cli.md).
+Use `setup/AetherFlow-Setup` for first-time host provisioning (APT, Apache2, TLS, initial admin). On existing hosts, pass `AETHERFLOW_REBOOT=no` and `--unattended`: `--repair` still runs Setup's finalization routine (`_finished`), overwriting `/root/information.info`, restarting `ssh`/`apache2`/`fail2ban`/`cron`/`php*-fpm`, and triggering `systemctl reboot` if `reboot_after_install=yes` was stored in `/install/.aetherflow.conf`. Bare `af provision` prints usage; `af provision run` runs 6 of 14 Rust steps (omitting `build_modern`; see [`af provision`](./docs/rust-admin-cli.md#9-resumable-bare-metal-provisioning-foundation-af-provision)).
+
+Explicit `af provision run build_modern` tightens an existing `/etc/aetherflow/aetherflow.env` to mode `0600` without modifying its keys (only generating a fresh file with `BIND_ADDR=0.0.0.0` by default and `COOKIE_SECURE=false` when `aetherflow.env` itself does not exist). Default `af provision run` leaves `/var/lib/aetherflow` at `0750` until `af provision run perms` or `aetherflow-api.service` runs.
 
 </details>
 
-**Already running AetherFlow?** Switch channels and update in place from **Settings → System updates**, or follow [Upgrading & Rollbacks](./docs/upgrading.md) and [Self-Update Lifecycle](./docs/self-update.md). The updater swaps the API binaries and the matching `web/dist` dashboard together and rolls back automatically if readiness checks fail.
+**Already running AetherFlow?** Switch channels and update in place from **Settings → General & localization → System updates**, or follow [Upgrading & Rollbacks](./docs/upgrading.md) and [Self-Update Lifecycle](./docs/self-update.md). The updater swaps the API binaries and the matching `web/dist` dashboard together and rolls back automatically if readiness checks fail.
 
 ---
 
@@ -347,6 +352,8 @@ The full index lives in **[docs/README.md](./docs/README.md)**. Start here:
 
 ## 🛠️ Development
 
+Prerequisites: Rust toolchain (including `wasm32-unknown-unknown`, `trunk`, and `wasm-opt` for the WASM dashboard), Python 3, `openssl`, and Node.js/`npm` for Playwright E2E — see [Testing & Verification](./docs/testing.md) for exact versions and CI environment variables. Run from the repository root:
+
 ```bash
 # Rust control plane: unit and contract tests across all 12 crates
 JWT_SECRET="$(openssl rand -hex 32)" \
@@ -366,11 +373,11 @@ AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 # Shell hygiene across installer, setup, and lifecycle scripts
 python3 tests/check_shell_hygiene.py
 
-# Package the API, CLI, speedtest-backend, web/dist, and SHA256SUMS
+# Package the API, CLI, speedtest-backend, af-transcode, web/dist, and SHA256SUMS
 bash scripts/build_gold.sh
 ```
 
-Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tests/e2e/README.md](./e2e/tests/e2e/README.md). To regenerate the README screenshots, see [scripts/docs/README.md](./scripts/docs/README.md).
+Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tests/e2e/README.md](./e2e/tests/e2e/README.md), and full workspace/VM test procedures live in [Testing & Verification](./docs/testing.md). To regenerate the README screenshots, see [scripts/docs/README.md](./scripts/docs/README.md).
 
 ### Release channels
 
@@ -380,6 +387,9 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 | **`nightly`** | `nightly` | Continuous prereleases (`v4.0.3-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.
+
+> [!NOTE]
+> In `v4.0.3`, **Check for updates** on `nightly` strips `-nightly.<run>.<attempt>` during version comparisons, so any different release tag sharing `v4.0.3` (including older nightlies) can appear available — confirm `<run>.<attempt>` is newer before applying an update.
 
 ---
 

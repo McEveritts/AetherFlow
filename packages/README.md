@@ -7,14 +7,14 @@ Marketplace Bash lifecycle scripts under `packages/package/{install,remove}/` so
 - `packages/lib/logging_archives.sh` — flock-coordinated `$LOGFILE` logging, `af_github_curl`, safe tar/zip validation/extraction, and `safe_rm_rf`.
 - `packages/lib/versions_apt.sh` — APT transaction helpers, `node_build`, and `.af-version` receipt management.
 - `packages/lib/state_downloads.sh` — hardened downloads, fail-closed SHA-256/SHA-512 verification, `begin_state_transaction`, `retain_successful_app_backups`, and `purge_app_backups`.
-- `packages/lib/config_database.sh` — `stage_app_archive` / `finish_app_archive_update`, private `0600` config writers, path validation, and MySQL/PostgreSQL/SQLite migration backup/restore helpers.
+- `packages/lib/config_database.sh` — `stage_app_archive` / `finish_app_archive_update`, config writers (`write_config_file` defaults to `0640` unless an explicit octal mode such as `0600`, `0644`, or `0755` is passed; `set_config_value` masks `st_mode & 0o660` unless secret/key matching forces `0600`), path validation, and MySQL/PostgreSQL/SQLite migration backup/restore helpers.
 - `packages/lib/apache_dns_locks.sh` — per-app Apache `503` maintenance vhosts, port-53 conflict checks, `/etc/resolv.conf` backup/write/restore, local DNS lookup verification, base-domain resolution (excluding `*.local`), `backup_file_once`, `fetch_and_run`, `write_lock`, and `remove_lock` (`.aether.local` hosts/DNS provider sync lives in `backend-rs/crates/af-runner/src/hosts_dns.rs`).
 - `packages/lib/redaction_receipts.sh` — credential redaction, `report_progress` markers, `ensure_node`, `af_prepare_job_scratch`, and structured failure receipts (`af_write_failure_receipt`).
 - `packages/lib/systemd_credentials.sh` — readiness probing (`wait_for_service_ready`), credential seeding/rotation, and systemd unit/account teardown.
 
 Additional shared components:
 
-- `packages/lib/cli_shim.sh` & `packages/system/*` — host compatibility shims forwarding to the compiled `af` CLI (`af`, `af-backup`, `af-sentinel.py`, `af-tune`, `clean_log`, `showspace`) plus retained host scripts (`af-certbot-sync`, `af-systemd-sandbox`, `setdisk`, `updateAetherFlow`).
+- `packages/lib/cli_shim.sh` & `packages/system/*` — host compatibility shims forwarding to the compiled `af` CLI (`af`, `af-backup`, `af-sentinel.py`, `af-tune`, `clean_log`, `showspace`) plus retained host scripts (`af-certbot-sync`, `af-systemd-sandbox`, `setdisk`, `updateAetherFlow`; see [Rust Host Management](../docs/rust-host-management.md)).
 - `packages/youtube-common.sh` — shared lifecycle and purge helpers for Piped and Invidious.
 - [`docs/installpackage-template.sh`](../docs/installpackage-template.sh) — starter template for new installers (customize unit naming, `write_config_file`, loopback binding, and `af_github_curl` per [Marketplace Developer Guide](../docs/marketplace-developer-guide.md)).
 
@@ -30,7 +30,7 @@ Additional shared components:
   - **Release Policy & Architecture**: Uses a Listenarr-scoped `prerelease` update channel because upstream currently publishes public GitHub prereleases only (zero stable releases) and Linux x64 (`amd64`) ZIP archives only (zero Linux ARM64 assets). Unsupported architectures or unavailable targets fail early before state mutation.
   - **Verification & Version Inspection**: Install, update discovery, and exact-target dispatch bind each selected release tag to its official `Listenarrs/Listenarr` `linux-x64.zip` URL and SHA-256 digest, inspecting installed versions via `/opt/Listenarr/.af-version` without executing `Listenarr.Api`.
   - **Config Storage**: Persists runtime configuration and SQLite data in `/var/lib/listenarr/config`, bind-mounted onto `/opt/Listenarr/config` via systemd `BindPaths=/var/lib/listenarr/config:/opt/Listenarr/config` (with safe legacy migration and rollback for pre-existing `/opt/Listenarr/config` directories).
-- **NodeSource & Netdata**: NodeSource defaults to the scripts for Node 20, 22, and 24 at `nodesource/distributions` commit `42da07fa46a3e9649f47416743a5563f9f19028f`, each with its own SHA-256 pin (`AF_NODESOURCE_BOOTSTRAP_SHA256` selects `https://deb.nodesource.com/setup_<major>.x` and enforces the supplied digest). The Netdata kickstart fallback requires `NETDATA_KICKSTART_SHA256` explicitly.
+- **NodeSource & Netdata**: NodeSource defaults to the scripts for Node 20, 22, and 24 at `nodesource/distributions` commit `42da07fa46a3e9649f47416743a5563f9f19028f`, each with its own SHA-256 pin (`AF_NODESOURCE_BOOTSTRAP_SHA256` selects `https://deb.nodesource.com/setup_<major>.x` and enforces the supplied digest; missing/mismatched digests fail closed before modifying system state). The Netdata kickstart fallback requires `NETDATA_KICKSTART_SHA256` explicitly.
 
 ---
 
@@ -46,9 +46,9 @@ Additional shared components:
 
 ## Application State & Retention
 
-- **Retained Default vs. Explicit Purge**: Ordinary uninstall retains application configuration and operator data. Explicit `DELETE_DATA=true` removes the application's canonical state, including `/var/lib/<catalog-name>`, without removing unrelated operator files.
+- **Retained Default vs. Explicit Purge**: Ordinary uninstall retains application configuration and operator data. Explicit `DELETE_DATA=true` removes the application's canonical state, including `/var/lib/<catalog-name>`, without removing unrelated operator files *(Bash removers never run `apt-get autoremove`; `v4.0.3` caveat: five opt-in declarative Rust recipes — `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs` — follow `apt-get purge` with a separate `apt-get autoremove` invocation on `delete_data: true` purge (`--purge` / `?purge=true`; runner-env `DELETE_DATA` is ignored) when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`)*.
 - **Transaction Backups**: Explicit purge also calls `purge_app_backups` via `remove_lock`, deleting `/var/backups/aetherflow-<catalog-name>` and `/var/backups/aetherflow-<catalog-name>.*` (including known legacy aliases). Ordinary uninstall retains these backups; similarly prefixed backups belonging to another application are untouched.
-- **Service Accounts & Desktop Configs**: System users and groups are retained with application data. Account deletion is gated by `DELETE_DATA=true` in both removers and `purge_system_user` (`--force` is the only account-only override). Remote desktop updates preserve operator startup scripts, and Audiobookshelf keeps its vendor defaults and systemd port aligned.
+- **Service Accounts & Desktop Configs**: System users and groups are retained with application data. Account deletion is gated by `DELETE_DATA=true` in both removers and `purge_system_user` (`purge_system_user ... --force` is the only account-only override). Remote desktop updates preserve operator startup scripts, and Audiobookshelf updates retain vendor defaults while keeping its systemd unit and environment port synchronized.
 
 ---
 
@@ -56,7 +56,7 @@ Additional shared components:
 
 - **PostgreSQL Applications**: Managed PostgreSQL installers save a logical dump of the application database before migration. Failed activation restores only that database before restarting the prior runtime without stopping the shared PostgreSQL cluster. Keep database writers quiesced during migration/recovery; failed restoration leaves the app stopped and retains the private recovery directory. For retained Nextcloud and Gitea PostgreSQL databases, recovery runs in one transaction as the configured database owner (no global `CREATEDB` required) and fails closed on unsupported ownership, privileges, or extensions.
 - **SQLite, Archive & Database-Backed Apps**:
-  - SQLite-backed archive and custom rollback-capable installers stop the service, snapshot state including `-wal`/`-shm` sidecars, and restore it on failed activation. Temporary custom transaction backups (such as Palate's) are removed after success; Maintainerr and Jellyseerr call `retain_successful_app_backups` to retain the current and one preceding explicitly marked successful backup while never pruning unmarked/failed recovery copies.
+  - SQLite-backed archive and custom rollback-capable installers stop the service, snapshot state including `-wal`/`-shm` sidecars, and restore it on failed activation (`v4.0.3` note: `installpackage-uptimekuma` copies `/opt/uptime-kuma/data/.` before `stage_app_archive` stops `uptime-kuma.service`). Temporary custom transaction backups (such as Palate's) are removed after success; Maintainerr and Jellyseerr call `retain_successful_app_backups` to retain the current and one preceding explicitly marked successful backup while never pruning unmarked/failed recovery copies.
   - Paperless snapshots its complete application data directory.
   - Nextcloud and Gitea derive retained database configuration (MySQL/MariaDB, PostgreSQL, or SQLite + sidecars) before migration, abort on unknown backends or failed backups, and never substitute hardcoded database names. Nextcloud also retains operator extensions missing from a new bundled `apps` tree across updates and retained-data uninstalls.
   - Navidrome parses its retained TOML `DataFolder` (including relative paths under `/var/lib/navidrome`) using `tomllib` (Python 3.11+) or `python3-toml`, rejecting invalid TOML, ambiguous case-insensitive keys, or symlink/hardlink aliases before snapshotting SQLite + sidecars.

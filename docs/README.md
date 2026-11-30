@@ -1,6 +1,6 @@
 # AetherFlow Documentation
 
-Documentation index for **AetherFlow v4.0.3** — a 12-crate Rust bare-metal control plane (`backend-rs`) paired with a 4-crate Leptos Rust/WASM dashboard (`frontend-rs`, shipped as external `web/dist` assets) managing native Linux services under `systemd` and `Apache2`.
+Documentation index for **AetherFlow v4.0.3** — a 12-crate Rust bare-metal control plane (`backend-rs`) paired with a 4-crate Leptos Rust/WASM dashboard (`frontend-rs`, shipped as external `web/dist` assets) managing native Linux services under `systemd` and `Apache2`. See also the [Repository README](../README.md) and [CHANGELOG](../CHANGELOG.md).
 
 ![AetherFlow System Architecture](./assets/architecture.svg)
 
@@ -36,7 +36,7 @@ Documentation index for **AetherFlow v4.0.3** — a 12-crate Rust bare-metal con
 | Document | Description |
 | :--- | :--- |
 | [System Architecture](./architecture.md) | Full 12-crate `backend-rs` and 4-crate `frontend-rs` architecture, FHS state boundaries, and pull-based release pipeline. |
-| [Design System](./design-system.md) | Unified 3-tier flat surface & control architecture, 1:1 dark/light `--af-*` semantic tokens, WCAG AA contrast guarantees, and CI drift gate. |
+| [Design System](./design-system.md) | One-surface flat design system, 1:1 dark/light `--af-*` semantic tokens, WCAG 2.1 AA contrast checks, and CI drift gate. |
 | [Peer Clustering](./peer-clustering.md) | Operator guide for `afpeer0` WireGuard pairing, 8-area delegated grants, remote dashboard switching, NFSv4.2 media sharing, Jellyfin transcode offload, and `af cluster diagnose` ([diagram](./assets/peer-clustering.svg)). |
 | [API Reference](./API.md) | Versioned `/api/v1/*` REST, SSE, WebSocket, and peer proxy endpoints backed by `config/openapi-v1.yaml`. |
 | [Native McBrowser](./mcbrowser.md) | Capability-scoped per-user file manager (`af-files` + `af-api::mcbrowser`), 64 GiB TUS uploads, UTF-8 editor, 9-format archives, and public shares. |
@@ -91,6 +91,10 @@ Documentation index for **AetherFlow v4.0.3** — a 12-crate Rust bare-metal con
 | [Lifecycle & Self-Update Guest Drills](./v4-lifecycle-testing.md) | Disposable-VM verification of transient-unit self-update cgroup survival and SQLite corruption rollback (`scripts/v4_lifecycle_guest_drills.py`). |
 | [Privileged Guest Drills](./v4-privileged-testing.md) | Disposable-VM verification of `runner.sock` `SO_PEERCRED`, live WAL backups, quiesced restores, and `af-host` provenance contracts. |
 | [Native Package Guest Drills](./v4-native-package-testing.md) | Clean-guest lifecycle verification for opt-in declarative Rust recipes and preinstalled family checks (`scripts/v4_native_package_guest_drills.py`). |
+| [End-to-End Browser Test Suite](../e2e/tests/e2e/README.md) | Playwright WASM UI specification inventory (41 specs), CI sharding layout, and screenshot baselines. |
+| [Test Infrastructure Matrix](../tests/TEST_INFRA.md) | Automated regression catalog across Rust (`cargo test`), Python suites, Playwright specs, and 37 platform feature contracts (`F01`–`F37`, including One-Surface design contracts `F13`–`F18`). |
+| [Test Readiness & Certification Gate](../tests/TEST_READY.md) | Verification ledger across backend, frontend, API, contract tests, and pending KVM hardware matrices. |
+| [Documentation Screenshot Tooling](../scripts/docs/README.md) | Deterministic Chromium dark/light full-page and step-by-step guide image capture pipeline (`scripts/docs/`). |
 
 ---
 
@@ -102,8 +106,8 @@ Historical and architectural design specifications preserved alongside the livin
 | :--- | :--- |
 | [Flat Design System Specification](./designs/flat-design-system.md) | Architecture and migration record for retiring Obsidian V2 chromatic glass in favor of `.af-*` flat surfaces, semantic tokens, and CI drift enforcement. |
 | [Peer Clustering Design Specification](./designs/peer-clustering.md) | Architecture, non-goals, alternatives considered, SQL migrations (25–27), wire/IPC contracts, and transcode dispatcher design ([diagram](./assets/peer-clustering.svg)). |
-| [Peer Clustering Implementation Drift Log](./designs/peer-clustering-drift.md) | Phase-by-phase file boundary log, line-citation drift tracking, and post-implementation verification notes for P0–P9 and Bundles A–D. |
-| [v4 Post-EGM Hardening Program](./designs/v4-post-egm-hardening-program.md) | Tracks A–D security hardening specification covering gateway auth, `af-files` mount guards, plugin/metrics isolation, and FlowAI guardrails. |
+| [Peer Clustering Implementation Drift Log](./designs/peer-clustering-drift.md) | Phase-by-phase file boundary log, line-citation drift tracking, and post-implementation verification notes for implementation phases `P0–P9` and `Bundles A–D`. |
+| [v4 Post-EGM Hardening Program](./designs/v4-post-egm-hardening-program.md) | Tracks A–D security hardening specification from Elephant-Goldfish Model (EGM) review covering gateway auth, `af-files` mount guards, plugin/metrics isolation, and FlowAI guardrails. |
 
 ---
 

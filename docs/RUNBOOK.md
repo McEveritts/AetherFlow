@@ -1,6 +1,6 @@
 # AetherFlow Operational Runbook
 
-> **Version**: v4.0.0 · **Control Plane**: 12-Crate Rust Workspace (`backend-rs`) + 4-Crate Leptos WASM Frontend (`frontend-rs`)  
+> **Version**: v4.0.3 · **Control Plane**: 12-Crate Rust Workspace (`backend-rs`) + 4-Crate Leptos WASM Frontend (`frontend-rs`)  
 > **Audience**: System administrators and operators managing AetherFlow bare-metal deployments.
 
 ---
@@ -26,7 +26,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│                         AetherFlow v4.0.0                            │
+│                         AetherFlow v4.0.3                            │
 │                                                                      │
 │   [Operator Browser] ──HTTPS/WSS──> [Apache2 TLS & Subdomain Vhosts] │
 │                                              │                       │
@@ -59,7 +59,7 @@
 | `aetherflow-runner.service` | `/run/aetherflow/runner.sock` | Privileged root Unix socket daemon (`aetherflow-api runner`, `0660 root:aetherflow`) |
 | `aetherflow-self-update-<command>-<channel>-<8hex>.service` | Per-launch transient systemd unit | Isolated self-updater surviving `aetherflow-runner` and `aetherflow-api` restarts |
 | `af-transcode-worker.service` (optional) | `/run/aetherflow-transcode-worker/worker.sock` | Hardened Peer Clustering Jellyfin transcode worker (`bin/af-transcode`, `User=jellyfin`, `PrivateNetwork=yes`, `/etc/aetherflow/transcode.env`) |
-| `af` (`/opt/AetherFlow/current/bin/af`) | CLI binary (`af-cli`) | Unified administrative CLI for packages, services, quotas, backups, releases, and read-only `af cluster diagnose` |
+| `af` (`/opt/AetherFlow/current/bin/af`) | CLI binary (`af-cli`) | Unified administrative CLI for packages, services, quotas, backups, releases, and read-only `af cluster diagnose <link>` (`<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**) |
 | SQLite (`af-db`) | `/var/lib/aetherflow/aetherflow.sqlite` | Bundled WAL database (`max_size(1)` writer + `max_size(8)` reader pools) |
 | McBrowser (`af-files` + `af-api::mcbrowser`) | `/var/lib/aetherflow/mcbrowser` | Capability-scoped per-user storage (`0700`) |
 
@@ -71,19 +71,19 @@
 
 - **Target OS**: Debian 12/13 (Bookworm/Trixie) or Ubuntu 22.04/24.04 LTS (`systemd`; Peer Clustering NFS/transcode requires Debian 13).
 - **Control Plane Runtime**: The control plane and dashboard require no Node.js, Go, or Redis daemons (compiled into `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode` with bundled SQLite). Individual Marketplace applications (such as Palate, Maintainerr, Seerr, Flood, n8n, The Lounge, Piped, and Uptime Kuma) install and use Node.js as required.
-- **Mandatory Host Runtime Dependencies**: Production hosts require `python3` and `openssl` for `af-release` Sigstore/SLSA provenance verification (`deploy/verify-provenance.py`), deferred core service restarts, `deploy/log-retention.py`, and `deploy/release-manager.sh`.
+- **Mandatory Host Runtime Dependencies**: Production hosts require `python3` and `openssl` for `af-release` Sigstore/SLSA provenance verification (`deploy/verify-provenance.py`, the standalone bundle attestation verifier), deferred core service restarts, `deploy/log-retention.py` (the `/var/log/aetherflow` log-rotation helper), and `deploy/release-manager.sh`.
 
 ### Environment File (`/etc/aetherflow/aetherflow.env`)
 
-Both `aetherflow-api.service` and `aetherflow-runner.service` load `/etc/aetherflow/aetherflow.env` via `EnvironmentFile=` (PID 1 reads it as `root` before dropping privileges; runner-specific overrides can also be set via `sudo systemctl edit aetherflow-runner`):
+Both `aetherflow-api.service` and `aetherflow-runner.service` load `/etc/aetherflow/aetherflow.env` via `EnvironmentFile=` (PID 1 reads it as `root` before dropping privileges; runner-specific overrides can also be set via `sudo systemctl edit aetherflow-runner` — see [Configuration Reference](./configuration.md) for all variables):
 
 | Variable | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `JWT_SECRET` | **Yes** | — | `>= 32`-byte secret for HS256 JWT signing |
-| `AES_MASTER_KEY` | **Yes** | — | 32-byte raw, 64-char hex, or Base64 key for AES-256-GCM encryption at rest |
-| `ALLOWED_HOSTS` | **Yes** | — | Comma-separated permitted `Host` headers (`localhost,127.0.0.1,<your-domain-or-ip>`); only canonical loopback IPs (`127.0.0.0/8`, `::1`) are implicitly trusted — list your host LAN/public IP explicitly for IP-only access (`400 INVALID_HOST` otherwise) |
+| `AES_MASTER_KEY` | **Yes (prod)** | — | 32-byte raw, 64-char hex, or Base64 key for AES-256-GCM encryption at rest |
+| `ALLOWED_HOSTS` | **Yes (non-loopback)** | Auto-populated (Setup / `af provision`) | Comma-separated permitted `Host` headers (`localhost,127.0.0.1,<your-domain-or-ip>`); only canonical loopback IPs (`127.0.0.0/8`, `::1`), `localhost`, `baseDomain`, enabled app domains, and authenticated `*.aether.local` are implicitly trusted (`400 INVALID_HOST` otherwise) |
 | `BIND_ADDR` | Recommended | `0.0.0.0` (bare/`af provision`) / `127.0.0.1` (Setup) | **Must be `127.0.0.1` behind Apache2** so plaintext port `8080` is never exposed publicly |
-| `PORT` | No | `8080` | HTTP/WS listen port (if changed, update Apache2's reverse-proxy target away from `127.0.0.1:8080` and set `HEALTH_ENDPOINT` in `/etc/aetherflow/aetherflow.env` + restart `aetherflow-runner`; both UI/runner-socket updates and `--local` deploys/rollbacks load `HEALTH_ENDPOINT` from `aetherflow.env` unless overridden via process env or `--config`; see [Health & Readiness Checks](#health--readiness-checks)) |
+| `PORT` | No | `8080` | HTTP/WS listen port (if changed, update Apache2's reverse-proxy target away from `127.0.0.1:8080` and reload `apache2`, set `HEALTH_ENDPOINT` in `/etc/aetherflow/aetherflow.env`, and restart `aetherflow-runner` and `aetherflow-api`; both runner updates and `--local` commands load `HEALTH_ENDPOINT` unless overridden via env or `--config`; see [Health & Readiness Checks](#health--readiness-checks)) |
 | `COOKIE_SECURE` | Recommended | `true` (`false` in `af provision` and IP/`*.local` Setup) | Enforce `Secure` attribute on `aetherflow_session` cookies in HTTPS deployments (fresh `af provision` and IP-only/`localhost`/`*.local` `AetherFlow-Setup` runs write `false` unless `COOKIE_SECURE`/`AF_TLS_ENABLED=1`/`SSL_ENABLED=1` is set) |
 | `ALLOWED_CORS_ORIGIN` | No | Localhost origins (`http://localhost:3000/8080/$PORT`, `http://127.0.0.1:3000/8080/$PORT`) | Comma-separated explicit frontend origin URLs for CORS and WebSocket `Origin` checks |
 | `AF_DB_PATH` / `DB_PATH` / `AETHERFLOW_DB_PATH` | No | `/var/lib/aetherflow/aetherflow.sqlite` | SQLite WAL database path (conflicting overrides fail closed) |
@@ -93,8 +93,8 @@ Both `aetherflow-api.service` and `aetherflow-runner.service` load `/etc/aetherf
 
 ### Host Path Picker & Multi-GPU Drop-ins
 
-- **Host Path Picker**: Administrator-only `GET /api/v1/auth/fs` defaults to `/mnt,/media,/srv,/data,/home` and `env::current_dir()` (when outside `/opt/AetherFlow` and `/var/lib/aetherflow`); `/tmp` (`env::temp_dir()`) is excluded by default. Set `AF_ALLOWED_FS_ROOTS` in `/etc/aetherflow/aetherflow.env` to override.
-- **Multi-GPU NVENC Drop-ins**: `aetherflow-api.service` allows `/dev/nvidia0` by default under `DevicePolicy=closed`. Multi-GPU hosts can add `DeviceAllow=/dev/nvidia1 rw` lines in `/etc/systemd/system/aetherflow-api.service.d/local.conf`, then reload and restart systemd.
+- **Host Path Picker**: Administrator-only `GET /api/v1/auth/fs` defaults to `/mnt,/media,/srv,/data,/home` and appends `env::current_dir()` whenever its canonical path lies outside `/opt/AetherFlow` and `/var/lib/aetherflow` (note `/` and `/tmp` are admitted if `cwd` resolves there; keep `WorkingDirectory=/opt/AetherFlow/current` or set `AF_ALLOWED_FS_ROOTS` explicitly).
+- **Multi-GPU NVENC Drop-ins**: `aetherflow-api.service` allows `/dev/nvidia0` by default under `DevicePolicy=closed`. Multi-GPU hosts can add `DeviceAllow=/dev/nvidia1 rw` lines in `/etc/systemd/system/aetherflow-api.service.d/local.conf`, then run `sudo systemctl daemon-reload && sudo systemctl restart aetherflow-api`.
 
 ### Managing the Control Plane Units
 
@@ -113,8 +113,6 @@ sudo journalctl -u aetherflow-api -u aetherflow-runner -f
 
 ## Health & Readiness Checks
 
-### Readiness Probe (`/health/ready`)
-
 ```bash
 curl -s http://127.0.0.1:8080/health/ready | jq
 ```
@@ -128,15 +126,16 @@ Expected response:
   "redis": "disabled",
   "status": "ready",
   "uptime": "1420.5s",
-  "version": "v4.0.0"
+  "version": "v4.0.3"
 }
 ```
 
 - `runner` reports `"ok"`, `"unreachable"`, or `"disabled"`. When `PRIVILEGED_RUNNER_ENABLED` is set to a trimmed, case-insensitive `1`, `true`, `yes`, or `on` (default in the packaged `aetherflow-api.service`), readiness probes SQLite and the configured privileged runner socket (`/v1/health`) concurrently under bounded two-second budgets. When `PRIVILEGED_RUNNER_ENABLED` is unset or false, `runner` reports `"disabled"` and SQLite alone determines readiness.
 - If any required check fails, both `GET /health/ready` and `GET /api/v1/auth/ready` (which sets `Cache-Control: no-store` on both `200` and `503`) return HTTP `503` with `"status": "not_ready"`. A healthy database still reports `"database": "ok"` when `"runner": "unreachable"`. Process liveness (`GET /health/live`) remains independent and returns HTTP `200`.
 - `version` is captured from the physical running executable on startup (not the mutable `/opt/AetherFlow/current` symlink).
-- `redis` reports `"disabled"` in v4.0.0 because JWT revocation and active session tracking are persisted directly in SQLite (`af-db`).
-- **Release Gate & `HEALTH_ENDPOINT` Overrides**: `deploy/release-manager.conf`, `af-release`, and the standalone `deploy/release-manager.sh` fallback all default `HEALTH_ENDPOINT` to `http://127.0.0.1:8080/health/ready`. On hosts with a custom `PORT`, update Apache2's reverse-proxy target away from `127.0.0.1:8080` and set `HEALTH_ENDPOINT` (or `AETHERFLOW_RELEASE_CONF`) in `/etc/aetherflow/aetherflow.env` (and restart `aetherflow-runner`). Both `af-release` and `deploy/release-manager.sh` load `HEALTH_ENDPOINT` (and GitHub tokens) with unified precedence `process env > explicit --config > /etc/aetherflow/aetherflow.env > default-fallback --config > compiled default` (unless `AETHERFLOW_SKIP_ENV_FILES=1`), while runner-socket `af release deploy` continues to reject shell-exported `AETHERFLOW_RELEASE_CONF` unless `--local` is passed. Any override used for deployment must report full application readiness to supply an equivalent gate. During rollback, older supported v4 readiness payloads containing `{"status":"ready"}` or `{"status":"ok"}` remain accepted.
+- `redis` reports `"disabled"` in v4.0.3 because JWT revocation and active session tracking are persisted directly in SQLite (`af-db`).
+- **Release Gate & `HEALTH_ENDPOINT` Overrides**: `deploy/release-manager.conf`, `af-release`, and standalone `deploy/release-manager.sh` all default `HEALTH_ENDPOINT` to `http://127.0.0.1:8080/health/ready`. On hosts with a custom `PORT`, update Apache2's reverse-proxy target away from `127.0.0.1:8080`, set `HEALTH_ENDPOINT` (or `AETHERFLOW_RELEASE_CONF`) in `/etc/aetherflow/aetherflow.env`, and restart `aetherflow-runner`.
+  - Both `af-release` and `deploy/release-manager.sh` load `HEALTH_ENDPOINT` and GitHub tokens using `process env > explicit --config > /etc/aetherflow/aetherflow.env > default-fallback --config > compiled default` (unless `AETHERFLOW_SKIP_ENV_FILES=1`), while runner-socket `af release deploy` rejects shell-exported `AETHERFLOW_RELEASE_CONF` unless `--local` is passed. Custom overrides must report full readiness; rollback still accepts `{"status":"ready"}` or `{"status":"ok"}`.
 
 ---
 
@@ -155,7 +154,7 @@ sudo af package remove jellyfin
 sudo af service status jellyfin
 sudo af service restart jellyfin
 
-# Direct Linux POSIX disk quotas (UI Storage Quotas also syncs SQLite user_quotas) & systemd sandboxing
+# Direct Linux POSIX disk quotas (UI Storage quotas also syncs SQLite user_quotas) & systemd unit sandboxing (`af sandbox apply` writes a hardened systemd drop-in for the app)
 sudo af quota set alice 500G
 sudo af sandbox apply qbittorrent
 
@@ -181,8 +180,6 @@ See [Unified Rust Admin CLI (`af`)](./rust-admin-cli.md) for the complete comman
 ---
 
 ## Authentication & Sessions
-
-### JWT & Session Revocation
 
 | Property | Value |
 | :--- | :--- |
@@ -218,21 +215,21 @@ AetherFlow includes a built-in OpenID Connect provider for downstream applicatio
 
 ## Backup & Staged Restore (`af-host`)
 
-1. **Create or download backups from the dashboard**: Open **Settings → Backups & Restore** to trigger an online WAL-safe SQLite snapshot or start a password/TOTP re-authenticated backup download.
+1. **Create or download backups from the dashboard**: Open **Settings → Backups & restore** to trigger an online WAL-safe SQLite snapshot or start a password/TOTP re-authenticated backup download.
 
-   ![Step 1 — Create or download a WAL-safe backup in Settings → Backups & Restore](assets/guides/backups/01-backups.png)
+   ![Step 1 — Create or download a WAL-safe backup in Settings → Backups & restore](assets/guides/backups/01-backups.png)
 
 Dashboard and scheduled backups capture the AetherFlow SQLite database. `af-host` snapshots capture committed WAL data (default `VACUUM INTO`), verify **both** `PRAGMA quick_check` and `PRAGMA integrity_check`, and write archives to `/var/lib/aetherflow/backups/` (or `AETHERFLOW_BACKUP_DIR`) alongside a `.manifest.json` and `.sha256` sidecar. CLI backup commands take a bare `<backup-filename>` inside that backup directory (not an arbitrary absolute path).
 
 `af backup create` (default `--archive`, or pass `--sqlite-only` for a standalone SQLite snapshot) archives:
 
-- `/var/lib/aetherflow/aetherflow.sqlite`, `/var/lib/aetherflow/.master.creds` (if present — package installer provisioning credentials; no longer accepted by Subdomain Gateway Basic Auth), and `/var/lib/aetherflow/oidc_rsa.pem` (if present).
+- `/var/lib/aetherflow/aetherflow.sqlite`, `/var/lib/aetherflow/.master.creds` (if present — legacy package-installer provisioning credentials file; never accepted by Subdomain Gateway Basic Auth), and `/var/lib/aetherflow/oidc_rsa.pem` (if present).
 - `/etc/aetherflow` and legacy `/etc/AetherFlow` configuration trees.
 - `/home/aetherflow/.rtorrent.rc` only if present (operators with legacy seedbox user accounts must back up `/home/<user>/.rtorrent.rc` separately).
-- Back up `/var/lib/aetherflow/mcbrowser`, `/var/lib/aetherflow/uploads` (FileShare), Marketplace application data/databases, and Apache configuration separately, keeping McBrowser synchronized with SQLite quota records. Periodically prune verified old `<app-dir>.af-backup.*` upgrade backup trees created by Marketplace installers to avoid unbounded disk growth.
+- Back up `/var/lib/aetherflow/mcbrowser`, `/var/lib/aetherflow/uploads` (File Share), Marketplace application data/databases, and Apache configuration separately, keeping McBrowser synchronized with SQLite quota records. Periodically prune verified old `<app-dir>.af-backup.*` upgrade backup trees created by Marketplace installers to avoid unbounded disk growth.
 
 > [!CAUTION]
-> Do **not** bind-mount shared host directories under `/var/lib/aetherflow/mcbrowser/user-*`. Although `af-files` enforces `RESOLVE_NO_XDEV` / `st_dev` mount-boundary guards during recursive account cleanup (skipping mountpoints and recording preserved paths in `admin_audit_log`), shared host media belongs under explicit `ReadWritePaths` / `AF_ALLOWED_FS_ROOTS`, never inside per-user McBrowser roots.
+> Do **not** bind-mount shared host directories under `/var/lib/aetherflow/mcbrowser/user-*`. Expose shared host media via `ReadWritePaths` / `AF_ALLOWED_FS_ROOTS` instead (see [Native McBrowser](./mcbrowser.md#account-deletion-and-storage-cleanup) for `RESOLVE_NO_XDEV` cleanup behavior).
 
 ```bash
 # 1. Create (full host archive or standalone SQLite snapshot), list, and verify backups in /var/lib/aetherflow/backups/
@@ -245,16 +242,17 @@ sudo af backup verify <backup-filename>
 sudo af backup restore-preflight <backup-filename> --target-root /var/backups/af-restore-stage
 
 # 3. Zero-downtime extraction and verification into an isolated staging directory
-#    (isolated staging targets outside `/` and live `AF_DB_PATH` use NoopQuiescenceController
-#    and do NOT stop or restart live `aetherflow-api.service`):
+#    (--confirm-destructive-restore is still required by every `af backup restore` invocation;
+#    non-live targets leave `aetherflow-api.service` running via NoopQuiescenceController):
 sudo af backup restore <backup-filename> --target-root /var/backups/af-restore-stage --confirm-destructive-restore
 
-# 4. Live restore directly onto / (supported for --sqlite-only / dashboard .sqlite backups AND
-#    full `af backup create` .tar.gz archives including .master.creds and oidc_rsa.pem, which are
-#    clamped to 0600 and chowned to aetherflow:aetherflow when executing as root.
-#    Both restore-preflight and restore accept --allow-overwrite and --allow-staging-overwrite.)
+# 4. Live restore directly onto / (pass --trusted-sqlite-uid/--trusted-sqlite-gid when restoring onto a clean host or across mismatched UIDs,
+#    because `af` only sets `trusted_sqlite_uid/gid` from explicit flags or `AETHERFLOW_TRUSTED_SQLITE_{UID,GID}` / `AETHERFLOW_SQLITE_{UID,GID}`,
+#    falling back otherwise to manifest -> tar header -> existing file -> invoking EUID/EGID [`root:root` when run via `sudo`]):
 sudo af backup restore-preflight <backup-filename> --target-root / --allow-overwrite
-sudo af backup restore <backup-filename> --target-root / --allow-overwrite --confirm-destructive-restore
+sudo af backup restore <backup-filename> --target-root / --allow-overwrite --confirm-destructive-restore \
+  --trusted-sqlite-uid "$(id -u aetherflow)" --trusted-sqlite-gid "$(id -g aetherflow)"
+ls -l /var/lib/aetherflow/{aetherflow.sqlite,.master.creds,oidc_rsa.pem} 2>/dev/null
 
 # 5. Restart aetherflow-runner when restoring a .tar.gz containing /etc/aetherflow/aetherflow.env
 #    (af-host quiesces/restarts aetherflow-api.service only and clamps restored .env/.creds/.pem
@@ -268,16 +266,16 @@ sudo af backup recover-interrupted --target-root /
 ```
 
 > [!IMPORTANT]
-> - **Canonical `/` Restore Allowlist & Secret Modes**: When `--target-root /` is passed, `af-host` enforces `resolve_trusted_canonical_host_destination_with_sqlite_override` (`af-host/src/restore/policy.rs`), allowlisting `/var/lib/aetherflow/aetherflow.sqlite`, `/var/lib/aetherflow/.master.creds`, `/var/lib/aetherflow/oidc_rsa.pem`, `/etc/aetherflow/*`, `/etc/AetherFlow/*`, and supported legacy paths. Secret entries (`.env`, `.key`, `.pem`, `.creds`, `*secret*`, `*token*`) are clamped to `0600`, and `/var/lib/aetherflow/{aetherflow.sqlite,.master.creds,oidc_rsa.pem}` receive `aetherflow:aetherflow` ownership when executing as `root`.
-> - **Service Quiescence Scoping**: Both `af backup restore` and `af backup recover-interrupted` quiesce live `aetherflow-api.service` only when targeting `/`, system-scoped paths, or a target containing the live `AF_DB_PATH`. Restoring into an isolated staging directory (e.g., `/var/backups/af-restore-stage`) does not interrupt running services. Always restart `aetherflow-runner` after restoring `/etc/aetherflow/aetherflow.env`.
-> - Live `af backup restore` without `--confirm-destructive-restore` (or `--confirm`) fails closed (`ExitCode = 6`).
+> - **Canonical `/` Restore Allowlist & Secret Modes**: When `--target-root /` is passed, `af-host` enforces `resolve_trusted_canonical_host_destination_with_sqlite_override` (`af-host/src/restore/policy.rs`, the fail-closed canonical `/` destination allowlist policy), allowlisting `/var/lib/aetherflow/aetherflow.sqlite`, `/var/lib/aetherflow/.master.creds`, `/var/lib/aetherflow/oidc_rsa.pem`, `/etc/aetherflow/*`, `/etc/AetherFlow/*`, and supported legacy paths. Secret entries (`.env`, `.key`, `.pem`, `.creds`, `*secret*`, `*token*`) are clamped to `0600`.
+> - **Ownership Fallback Precedence**: Both `execute_staged_restore` and root `af backup restore --target-root /` apply explicit `trusted_sqlite_uid/gid` (only set when passing `--trusted-sqlite-{uid,gid}` or `AETHERFLOW_TRUSTED_SQLITE_{UID,GID}` / `AETHERFLOW_SQLITE_{UID,GID}` — `af-cli` does not auto-resolve `aetherflow`'s UID/GID) -> manifest -> tar header -> existing file owner -> invoking EUID/EGID (`root:root`). Pass `--trusted-sqlite-uid "$(id -u aetherflow)" --trusted-sqlite-gid "$(id -g aetherflow)"` when restoring onto a clean `/` or cross-host UIDs and verify ownership afterward (`chown aetherflow:aetherflow` if needed).
+> - **Service Quiescence Scoping & Confirmation**: `af backup restore` and `af backup recover-interrupted` stop/restart `aetherflow-api.service` only when targeting `/`, system-scoped paths, or the live `AF_DB_PATH` (staging dirs leave live services running). Every `af backup restore` invocation (live or staged) requires `--confirm-destructive-restore` (or `--confirm`), failing closed with `ExitCode = 6` when omitted. Always restart `aetherflow-runner` after restoring `/etc/aetherflow/aetherflow.env`.
 > - `af backup restore --dry-run` only checks that `<backup-filename>` and `<backup-filename>.manifest.json` exist as regular files; **always use `af backup restore-preflight`** for full SHA-256, manifest, tar-entry, and collision verification before restoring onto `/`. See [Rust Host Management (`af-host`)](./rust-host-management.md).
 
 ---
 
 ## Self-Update & Release Operations (`af-release`)
 
-UI- and runner-triggered updates run inside per-launch transient `aetherflow-self-update-<command>-<channel>-<8hex>.service` units (`systemd-run --collect`) with private `0600` job configs and durable `0600` JSON receipts under `/var/lib/aetherflow/.self-update-jobs/<unit>.json`, so restarting `aetherflow-runner` and `aetherflow-api` during the cutover never kills the updater. `runner.sock` IPC `/v1/self-update` defaults to the native Rust `af-release` engine (`NativeRustRelease`); operators can set `AETHERFLOW_FORCE_BASH_RELEASE=1` (or `AETHERFLOW_RELEASE_ENGINE=bash`) in `/etc/aetherflow/aetherflow.env` (or a `systemctl edit aetherflow-runner` drop-in) as an escape hatch to `deploy/release-manager.sh`.
+UI- and runner-triggered updates run inside per-launch transient `aetherflow-self-update-<command>-<channel>-<8hex>.service` units (`systemd-run --collect`) with private `0600` job configs and durable `0600` JSON receipts under `/run/aetherflow/.self-update-jobs/<unit>.json` (`tmpfs`, surviving service restarts and cleared on host reboot), so restarting `aetherflow-runner` and `aetherflow-api` during the cutover never kills the updater. `runner.sock` IPC `/v1/self-update` defaults to the native Rust `af-release` engine (`NativeRustRelease`); operators can set `AETHERFLOW_FORCE_BASH_RELEASE=1` (or `AETHERFLOW_RELEASE_ENGINE=bash`) in `/etc/aetherflow/aetherflow.env` (or a `systemctl edit aetherflow-runner` drop-in) as an escape hatch to `deploy/release-manager.sh`. See also [Upgrading Guide](./upgrading.md).
 
 Omitting `--local` dispatches through `aetherflow-runner.service`'s isolated transient systemd unit; passing `--local` executes `af-release` directly in the invoking root shell (recommended for standalone recovery when the runner or API is unhealthy):
 
@@ -305,7 +303,7 @@ See [Self-Update Lifecycle](./self-update.md) and [Rust Release Engine (`af-rele
 ## Database Maintenance
 
 - **Bundled SQLite WAL**: `af-db` pairs a serialized writer pool (`DB_POOL`, `max_size(1)`, `busy_timeout = 5000`, `PRAGMA synchronous = NORMAL`) with a dedicated read-only WAL pool (`DB_READ_POOL`, `max_size(8)`, `query_only = ON`, `busy_timeout = 750ms`).
-- **Automatic Pruning & Recovery (15-minute loop)**: Background maintenance prunes expired `oidc_auth_codes`, `oidc_device_codes`, `oidc_refresh_tokens`, `active_sessions`, `revoked_tokens`, `mfa_challenges`, old `metrics_history`, 7-day `transcode_jobs`, 90-day `login_history`, 90-day `streaming_bandwidth_samples`, and 90-day terminal `notification_delivery_log` rows, and runs `maintain_backup_upload_staging` (chunked backup upload cleanup), `recover_fileshare_pending_publishes` (FileShare `/var/lib/aetherflow/uploads` recovery), and `account_cleanup::recover` (durable account storage cleanup).
+- **Automatic Pruning & Recovery (15-minute loop)**: Background maintenance prunes expired `oidc_auth_codes`, `oidc_device_codes`, `oidc_refresh_tokens`, `active_sessions`, `revoked_tokens`, `mfa_challenges`, old `metrics_history`, 7-day `transcode_jobs`, 90-day `login_history`, 90-day `streaming_bandwidth_samples`, and 90-day terminal `notification_delivery_log` rows, and runs `maintain_backup_upload_staging` (chunked backup upload cleanup), `recover_fileshare_pending_publishes` (File Share `/var/lib/aetherflow/uploads` recovery), and `account_cleanup::recover` (durable account storage cleanup).
 - **Manual WAL Checkpoint**: Requires the optional `sqlite3` CLI package (`apt-get install sqlite3`). Run as the `aetherflow` user (never as `root`, which can create `root:root`-owned `-wal`/`-shm` sidecars and block `aetherflow-api.service`):
 
 ```bash
@@ -325,4 +323,4 @@ sudo -u aetherflow sqlite3 /var/lib/aetherflow/aetherflow.sqlite "PRAGMA wal_che
 
 ## Troubleshooting
 
-See [Troubleshooting & FAQ](./troubleshooting.md) for diagnostics covering `aetherflow-api.service`, `aetherflow-runner.service`, Apache2 Subdomain Gateway routing, `ReadWritePaths` systemd sandboxing, and APT lock contention, [Peer Clustering](./peer-clustering.md#troubleshooting) for `afpeer0` / NFS / distributed transcoding diagnostics (`sudo af cluster diagnose <link>`), and [Marketplace Lifecycle Log Retention](./marketplace-log-retention.md) for `/var/log/aetherflow` log rotation.
+See [Troubleshooting & FAQ](./troubleshooting.md) for diagnostics covering `aetherflow-api.service`, `aetherflow-runner.service`, Apache2 Subdomain Gateway routing, `ReadWritePaths` systemd sandboxing, and APT lock contention, [Peer Clustering](./peer-clustering.md#troubleshooting) for `afpeer0` / NFS / distributed transcoding diagnostics (`sudo af cluster diagnose <link>`, where `<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**), and [Marketplace Lifecycle Log Retention](./marketplace-log-retention.md) for `/var/log/aetherflow` log rotation.

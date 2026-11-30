@@ -1,6 +1,8 @@
 # Configuration Reference
 
-AetherFlow v4.0.0 uses a protected FHS environment file (`/etc/aetherflow/aetherflow.env`) for runtime secrets and host-specific configuration, keeping mutable state separated from immutable release directories (`/opt/AetherFlow/releases/<timestamp>`). Both `aetherflow-api.service` and `aetherflow-runner.service` load `/etc/aetherflow/aetherflow.env` via `systemd` `EnvironmentFile=`, which PID 1 reads as `root` before dropping privileges to `User=aetherflow`. `AetherFlow-Setup` creates the file with mode `0640` (`root:aetherflow`); `af provision` enforces mode `0600` on created or existing files; `af-release` legacy `.env` migration writes `0600` preserving source `uid:gid` or falling back to `aetherflow:aetherflow`. Keep the file `0600` (`root:root` or `aetherflow:aetherflow`) or `0640` (`root:aetherflow`).
+AetherFlow v4.0.3 stores runtime secrets and host configuration in `/etc/aetherflow/aetherflow.env`, keeping mutable state separated from immutable release slots (`/opt/AetherFlow/releases/<epoch>`). Both `aetherflow-api.service` and `aetherflow-runner.service` load this file via systemd `EnvironmentFile=`, which PID 1 reads as `root` before dropping privileges to `User=aetherflow`.
+
+`AetherFlow-Setup` and `af-release` enforce `0750` (`root:aetherflow`) on `/etc/aetherflow` and write `0640` (`root:aetherflow`), while `af provision` tightens files to `0600` (`root:root`). Keep `/etc/aetherflow/aetherflow.env` at `0640` (`root:aetherflow`) or `0600` (`root:root`). See [Security Guide](./security.md), [Operations Runbook](./RUNBOOK.md), and [Deployment Checklist](./deployment_checklist.md) for companion hardening and deploy verification steps.
 
 ## Environment File (`/etc/aetherflow/aetherflow.env`)
 
@@ -16,19 +18,20 @@ sudo systemctl restart aetherflow-runner aetherflow-api
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `JWT_SECRET` | Cryptographically random secret (`>= 32` bytes) used to sign HS256 session tokens. | `(Required)` |
-| `AES_MASTER_KEY` | 32-byte key (32 raw bytes, 64 hex characters, or Base64 decoding to 32 bytes) for AES-256-GCM database secret encryption (`enc:v1:`). | `(Required in production)` |
+| `JWT_SECRET` | **Required.** Cryptographically random secret (`>= 32` bytes) used to sign HS256 session tokens. | `(Required)` |
+| `AES_MASTER_KEY` | **Required in production.** 32-byte key (32 raw bytes, 64 hex chars, or Base64 decoding to 32 bytes) for AES-256-GCM DB secret encryption (`enc:v1:`). | `(Required in production)` |
 | `AETHERFLOW_ENV` | Runtime environment (`production` or `release` enforces fail-closed `AES_MASTER_KEY` initialization and ignores `CSRF_DISABLED=true` and `AF_DISABLE_RATELIMIT=1\|true`). | `production` (packaged unit) |
 | `AETHERFLOW_ENV_FILE` | Explicit path to the environment file inspected for `AES_MASTER_KEY` and release resolution. | `/etc/aetherflow/aetherflow.env` |
 | `DATA_DIR` | Primary mutable state directory used by `aetherflow-api.service` and `aetherflow-runner.service`. | `/var/lib/aetherflow` |
-| `PORT` | TCP listen port for the `aetherflow-api` Rust HTTP/WebSocket server. If you change `PORT`, update Apache2's reverse-proxy upstream target away from `127.0.0.1:8080` and set `HEALTH_ENDPOINT` (e.g., `http://127.0.0.1:<port>/health/ready`) in `/etc/aetherflow/aetherflow.env` (and restart `aetherflow-runner`); both UI/runner-socket updates and standalone `af release ... --local` / `deploy/release-manager.sh` runs read `HEALTH_ENDPOINT` from `/etc/aetherflow/aetherflow.env` unless overridden via process env or `--config`. | `8080` |
-| `BIND_ADDR` | Bind address for `aetherflow-api` (`AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` behind Apache2; bare execution and fresh `af provision` generation default to `0.0.0.0` unless isolated E2E mode is active — keep `127.0.0.1` behind Apache2). | `127.0.0.1` (Setup) / `0.0.0.0` (bare / `af provision`) |
+| `PORT` | TCP listen port for `aetherflow-api`. If changed, update Apache2's reverse-proxy target from `127.0.0.1:8080` and reload `apache2`, set `HEALTH_ENDPOINT` (`http://127.0.0.1:<port>/health/ready`) in `/etc/aetherflow/aetherflow.env`, and restart `aetherflow-runner` and `aetherflow-api` (both UI/runner updates and `--local` deploys/rollbacks read `HEALTH_ENDPOINT` from `aetherflow.env` unless overridden via process env or `--config`). | `8080` |
+| `BIND_ADDR` | Bind address for `aetherflow-api` (`AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` behind Apache2; bare execution and fresh `af provision` default to `0.0.0.0` unless isolated E2E mode is active — keep `127.0.0.1` behind Apache2). | `127.0.0.1` (Setup) / `0.0.0.0` (bare / `af provision`) |
 | `STATIC_DIR` | Optional explicit path to the built Rust WASM dashboard bundle (overrides `<exe-dir>/web/dist`). | `<exe-dir>/web/dist` |
-| `AF_DB_PATH` / `DB_PATH` / `AETHERFLOW_DB_PATH` | Absolute path to the SQLite WAL database. Conflicting non-empty overrides fail closed; installed units default to `/var/lib/aetherflow/aetherflow.sqlite` (bare execution without `DATA_DIR` falls back to `<exe-dir>/data/aetherflow.sqlite`). | `/var/lib/aetherflow/aetherflow.sqlite` |
+| `AF_DB_PATH` / `DB_PATH` / `AETHERFLOW_DB_PATH` | Optional SQLite WAL DB path override (installed units default to `/var/lib/aetherflow/aetherflow.sqlite`; `aetherflow.env` resolves `AF_DB_PATH` > `DB_PATH` > `AETHERFLOW_DB_PATH`; process env/`--config`/isolated `--root` fail closed on conflicts; bare execution without `DATA_DIR` uses `<exe-dir>/data/aetherflow.sqlite`). | `/var/lib/aetherflow/aetherflow.sqlite` |
 | `AETHERFLOW_RUNNER_SOCK` | Unix domain socket path for the privileged `aetherflow-runner.service` daemon. | `/run/aetherflow/runner.sock` |
 | `PRIVILEGED_RUNNER_ENABLED` | Enables privileged runner readiness probing (`/v1/health`) alongside SQLite on `/health/ready` and `/api/v1/auth/ready` (`1`, `true`, `yes`, `on`, case-insensitive). | `false` (`true` in packaged unit) |
-| `AETHERFLOW_BASE_DOMAIN` | Optional default `baseDomain` for automatic `<app>.<baseDomain>` subdomain ingress provisioning. | `(Configured in UI)` |
+| `AETHERFLOW_BASE_DOMAIN` | Optional bootstrap/default `baseDomain` for automatic `<app>.<baseDomain>` subdomain ingress provisioning; a non-empty `baseDomain` saved in SQLite Settings takes runtime precedence after onboarding. | `(Configured in UI)` |
 | `AETHERFLOW_SETUP_TOKEN` | Explicit one-time bootstrap token authorizing remote or Apache-proxied first-admin creation (`POST /api/v1/public/auth/setup`) when the `users` table is empty (otherwise auto-generated at `/var/lib/aetherflow/.setup-bootstrap-token`, mode `0600`). | `(Auto-generated file)` |
+| `AETHERFLOW_SKIP_ENV_FILES` | When set to `1`, skips loading `/etc/aetherflow/aetherflow.env` (and fallback env files in tests/isolated tooling). | `0` |
 
 ---
 
@@ -38,8 +41,11 @@ sudo systemctl restart aetherflow-runner aetherflow-api
 | :--- | :--- | :--- |
 | `AF_MCBROWSER_ROOT` | Dedicated absolute directory owned by `aetherflow` (`0700`) for per-user McBrowser storage (`user-<id>`). | `/var/lib/aetherflow/mcbrowser` |
 | `AF_MCBROWSER_MAX_UPLOAD_BYTES` | Maximum file size for resumable chunked uploads in Native McBrowser. | `68719476736` (`64 GiB`) |
-| `AF_ALLOWED_FS_ROOTS` | Comma-separated roots accessible to administrator-only host path pickers (`GET /api/v1/auth/fs`). When unset, `af-api` allows `/mnt,/media,/srv,/data,/home` and `env::current_dir()` (when outside `/opt/AetherFlow` and `/var/lib/aetherflow`); `/tmp` (`env::temp_dir()`) is excluded by default. | `/mnt,/media,/srv,/data,/home` + non-service CWD |
-| `AETHERFLOW_UPLOAD_DIR` | Directory used by the built-in authenticated FileShare store (`/api/v1/auth/fileshare/*`, separate from McBrowser public share links). | `/var/lib/aetherflow/uploads` |
+| `AF_ALLOWED_FS_ROOTS` | Comma-separated roots accessible to administrator-only host path pickers (`GET /api/v1/auth/fs`). When unset, `af-api` allows `/mnt,/media,/srv,/data,/home` plus `env::current_dir()` whenever canonical `cwd` lies outside `/opt/AetherFlow` and `/var/lib/aetherflow` (note `/` and `/tmp` are admitted if `cwd` resolves there). | `/mnt,/media,/srv,/data,/home` + CWD (outside control-plane/data roots) |
+| `AETHERFLOW_UPLOAD_DIR` | Directory used by the built-in authenticated **File Share** store (`/api/v1/auth/fileshare/*`, separate from [Native McBrowser](./mcbrowser.md) public share links). | `/var/lib/aetherflow/uploads` |
+
+> [!WARNING]
+> Setting `AETHERFLOW_BACKUP_DIR` (the backup destination directory configured below in [Release Engine & Package Executor](#release-engine--package-executor)), `AETHERFLOW_UPLOAD_DIR`, `AF_DB_PATH`, or `AF_MCBROWSER_ROOT` outside `/var/lib/aetherflow`, `/srv`, `/mnt`, `/media`, `/data`, or `/opt/AetherFlow/backend/data` fails under `aetherflow-api.service`'s `ProtectSystem=strict` unless added to `ReadWritePaths` in `/etc/systemd/system/aetherflow-api.service.d/local.conf`.
 
 ---
 
@@ -63,12 +69,15 @@ Optional external OAuth2 login and built-in OIDC provider settings for downstrea
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `ALLOWED_HOSTS` | Comma-separated list of permitted `Host` header values (hostnames, IP literals, or `host:port`; middleware strips ports/trailing dots and automatically permits canonical loopback IPs `127.0.0.0/8` / `::1`, `localhost`, `baseDomain`, `<app>.aether.local`, and enabled per-app public domains; non-loopback IPv4/IPv6 literals must be listed explicitly). | `(Auto-populated by Setup / af provision)` |
+| `ALLOWED_HOSTS` | **Required for non-loopback domains or IP literals.** Comma-separated permitted `Host` values (`hostnames`, IP literals, or `host:port`); implicitly trusts canonical loopback (`127.0.0.0/8`, `::1`), `localhost`, `baseDomain`, `<app>.aether.local`, and enabled app domains. | `(Auto-populated by Setup / \`af provision\`)` |
 | `PUBLIC_URL` | Optional public HTTPS base URL (for example `https://node.example.com`) used for peer pairing strings, OIDC issuer/redirect URLs, and automatic acceptance by `host_validation_middleware` / `ALLOWED_HOSTS`. | `(Auto-detected / Optional)` |
 | `ALLOWED_CORS_ORIGIN` | Comma-separated list of explicit frontend origin URLs for CORS and WebSocket `Origin` checks. | Localhost origins (`http://localhost:3000/8080/$PORT`, `http://127.0.0.1:3000/8080/$PORT`) |
 | `TRUSTED_PROXIES` | Comma-separated list of trusted reverse-proxy IPs or CIDRs whose forwarded client IP and protocol headers (`X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`) are honored for rate limiting (including `/api/v1/peer-pairing/request`) and subdomain proxying. Takes precedence over `TRUST_PROXY_HEADERS` when non-empty. | Loopback (`127.0.0.1`, `::1`) |
-| `TRUST_PROXY_HEADERS` | Controls whether forwarded headers from loopback proxies are trusted when `TRUSTED_PROXIES` is unset (set `false` or `0` to ignore loopback forwarded headers; set `true` behind a reverse proxy for OIDC origin detection). | Loopback trusted (`false` for OIDC unless set) |
-| `COOKIE_SECURE` | Enforces `Secure` flag on `aetherflow_session` cookies. Set `false` only for local plain-HTTP testing. Note: both fresh `af provision` and fresh IP-only, `localhost`, or `*.local` `AetherFlow-Setup` runs write `COOKIE_SECURE=false` (unless `COOKIE_SECURE`, `AF_TLS_ENABLED=1`, or `SSL_ENABLED=1` is set in the setup environment), and `--repair` preserves that `false` value until changed — restore `true` behind HTTPS. | `true` (`false` in fresh `af provision` and IP/`*.local` Setup) |
+| `TRUST_PROXY_HEADERS` | Controls whether forwarded headers from loopback proxies are trusted when `TRUSTED_PROXIES` is unset (set `false` or `0` to ignore loopback forwarded headers; affects `OIDC_ISSUER` / `PUBLIC_URL` scheme and host detection behind a reverse proxy). | Loopback trusted (`false` only when peer IP is unavailable) |
+| `AETHERFLOW_TLS_UPSTREAM_APPS` | Comma-separated app names (or `app:port` entries) whose loopback upstream speaks HTTPS instead of plain HTTP (`kasmvnc` / `af-kasmvnc` always use upstream TLS). | `(Unset — plain HTTP upstream)` |
+| `AETHERFLOW_LIBRESPEED_SETTINGS_PATH` | Explicit override path to LibreSpeed `settings.toml` inspected for upstream TLS proxy requests. | `/etc/aetherflow/librespeed/{upstream-tls,settings}.toml` or `/opt/librespeed/settings.toml` |
+| `AF_APACHE_LISTEN_ALL` | Opt-in (`1`) enabling legacy `rutorrent.htpasswd` / Apache listen-all templates on legacy setups. | `0` |
+| `COOKIE_SECURE` | Emits `Secure` unconditionally on `aetherflow_session` cookies whenever set to anything other than `false` (regardless of HTTP vs HTTPS scheme, so `COOKIE_SECURE=true` blocks login cookies on plain HTTP `*.aether.local` — set `false` only for trusted plain-HTTP LAN testing). Fresh `af provision` and IP/`localhost`/`*.local` Setup runs write `false` (`--repair` preserves `false`); restore `true` behind HTTPS. | `true` (`false` in fresh `af provision` and IP/`*.local` Setup) |
 | `CSRF_DISABLED` | Disables double-submit CSRF validation when `true` in non-production environments. **Ignored** whenever `AETHERFLOW_ENV` is `production` or `release`. | `false` |
 | `AF_DISABLE_RATELIMIT` | Disables auth/OIDC/AI rate limiting when `1` or `true` in non-production/test environments. **Ignored** whenever `AETHERFLOW_ENV` is `production` or `release`. | `false` |
 | `AF_ALLOW_UNAUTH_LOCAL_LAN` | Opt-in (`1` or case-insensitive `true`) allowing unauthenticated access to gateway-protected `*.aether.local` apps from RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`, `fe80::/10`), and IPv6 ULA (`fc00::/7`) LAN clients only — unconditionally excludes Tailscale/CGNAT (`100.64.0.0/10`) and loopback (`127.0.0.0/8`, `::1`). Note that `172.16.0.0/12` includes local Docker bridge subnets. | `false` |
@@ -108,18 +117,21 @@ sudo systemctl restart aetherflow-api
 
 ## FlowAI Multi-Provider Engine
 
-Settings here act as fallback defaults; API keys configured in **Settings → FlowAI Providers** are encrypted at rest in SQLite (`AES-256-GCM`) and take precedence:
+Settings here act as fallback defaults; API keys configured in **Settings → FlowAI providers** are encrypted at rest in SQLite (`AES-256-GCM`) and take precedence:
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | Google AI Studio API key (default model: `gemini-4-argon`). | `(Optional)` |
+| `GEMINI_API_KEY` | Google AI Studio API key (default model: `gemini-4-argon`; allowlist includes `gemini-3.8-flash`). | `(Optional)` |
 | `ANTHROPIC_API_KEY` | Anthropic API key for allowlisted Claude models (including `claude-sonnet-5-5` and `claude-fable-5-2`). | `(Optional)` |
 | `OPENAI_API_KEY` | OpenAI API key for allowlisted OpenAI models (including `gpt-6.2-sol`, `gpt-6.2-astra`, and `chat-latest`). | `(Optional)` |
 | `OLLAMA_ENDPOINT` | Local Ollama endpoint URL. | `http://localhost:11434` |
 | `LM_STUDIO_ENDPOINT` | Local LM Studio endpoint URL. | `http://localhost:1234` |
-| `AF_AI_ALLOW_USER_CLOUD_PROVIDERS` | Allow non-admin users to dispatch paid cloud AI providers (`openai`, `gemini`, cloud `anthropic`) via `/api/v1/auth/ai/chat` (`1` or case-insensitive `true`). By default only administrators may dispatch paid cloud providers (`403 AI_PROVIDER_ADMIN_ONLY`); local runtimes remain available to all authenticated users. | `false` |
+| `AF_AI_ALLOW_USER_CLOUD_PROVIDERS` | Allow non-admin users to dispatch paid cloud AI providers (`openai`, `gemini`, cloud `anthropic`) via `/api/v1/auth/ai/chat` (`1` or case-insensitive `true`). By default only administrators may dispatch paid cloud providers (`403 AI_PROVIDER_ADMIN_ONLY`; local runtimes remain available to all authenticated users). | `false` |
+| `AETHERFLOW_BLOCK_CGNAT` | Set to `1` to block RFC 6598 CGNAT (`100.64.0.0/10`) hosts in FlowAI and streaming server URL validation. | `false` (CGNAT permitted for Tailscale) |
 
-Settings API payloads (`GET /api/v1/auth/settings` and `GET`/`PUT /api/v1/admin/settings` — mutations are admin-only) serialize local AI preferences in camelCase (`localProvider`: `lm-studio`, `ollama`, or `anthropic-local`; `localModel`, e.g., `qwen2.5:14b`; `aiModel` for the active model), backed by snake_case columns (`local_provider`, `local_model`, `ai_model`) in SQLite `settings`. `anthropic-local` defaults to `http://127.0.0.1:8081`, never attaches stored cloud API keys, and all AI endpoints targeting `aetherflow-api`'s own listener (`PORT` / `BIND_ADDR` / loopback / unspecified) are rejected with `400 AI_SELF_TARGET_REJECTED`. A remembered local runtime does not override a selected cloud model. Provider and runtime aliases (`lm-studio`, `ollama`, `anthropic-local`, `localai`, `local-test`, `local`, `gemini`, `openai`, `anthropic`) are rejected as inference model identifiers; legacy `<runtime>:<model>` settings remain readable. See [FlowAI Assistant](./flowai.md).
+Settings API payloads (`GET /api/v1/auth/settings` and admin-only `GET`/`PUT /api/v1/admin/settings`) serialize local AI preferences in camelCase (`localProvider`: `lm-studio`, `ollama`, or `anthropic-local`; `localModel`, e.g., `qwen2.5:14b`; `aiModel`), backed by snake_case SQLite `settings` columns (`local_provider`, `local_model`, `ai_model`).
+
+`anthropic-local` defaults to `http://127.0.0.1:8081` and strips stored cloud API keys; endpoints targeting `aetherflow-api`'s listener (`PORT`, `BIND_ADDR`, loopback, unspecified) fail with `400 AI_SELF_TARGET_REJECTED`. Provider/runtime aliases (`lm-studio`, `ollama`, `anthropic-local`, `localai`, `local-test`, `local`, `gemini`, `openai`, `anthropic`) are rejected as model IDs (legacy `<runtime>:<model>` remains readable; remembered local runtimes never override a selected cloud model). See [FlowAI Assistant](./flowai.md).
 
 ---
 
@@ -127,7 +139,8 @@ Settings API payloads (`GET /api/v1/auth/settings` and `GET`/`PUT /api/v1/admin/
 
 AetherFlow coordinates SQLite storage accounting with host Linux disk quotas:
 
-- **Control-Plane Storage Quotas (UI & API)**: Managed per SQLite user ID via **Storage quotas** (`GET /api/v1/admin/quotas`, `PUT /api/v1/admin/quotas/{id}`, and `POST /api/v1/admin/quotas/{id}/refresh`). Updating a quota via the API persists the limit in SQLite `user_quotas` **and** dispatches `af-runner` (AetherFlow's `setdisk` quota wrapper invoking Linux `setquota`), while **Scan disk** / `POST .../refresh` invokes `af-runner` to scan both `/home/<username>` and `<AF_MCBROWSER_ROOT>/user-<id>`. A non-empty quota status other than `active` suspends storage access; quota inspection and refresh preserve that status. Both **Native McBrowser** (`/var/lib/aetherflow/mcbrowser/user-<id>`) and **FileShare** (built-in authenticated file storage under `/var/lib/aetherflow/uploads` / `AETHERFLOW_UPLOAD_DIR` via `/api/v1/auth/fileshare/*` and `/api/v1/admin/fileshare/*`, separate from McBrowser public share links) enforce suspension independently of available capacity, including empty uploads and replacements. Role changes and account deletion cannot remove the last active, non-plugin administrator.
+- **Control-Plane Quotas & Scan (`af-runner` / `setdisk`)**: Managed per SQLite user ID via **Storage quotas** (`GET/PUT /api/v1/admin/quotas*`, persisting SQLite `user_quotas` and invoking `setdisk`/`setquota` via `af-runner`). **Scan disk** (`POST /api/v1/admin/quotas/{id}/refresh`) scans `/home/<username>` and `<AF_MCBROWSER_ROOT>/user-<id>` while preserving any non-`active` status.
+- **Suspension Enforcement**: Any non-empty quota status other than `active` blocks uploads and file writes (including zero-byte uploads and replacements) across **Native McBrowser** (`/var/lib/aetherflow/mcbrowser/user-<id>`) and **File Share** (`/var/lib/aetherflow/uploads` / `AETHERFLOW_UPLOAD_DIR`, `/api/v1/{auth,admin}/fileshare/*`) regardless of free disk space.
 - **Direct CLI POSIX Disk Quotas (`af quota` / `setdisk`)**: Running `sudo af quota set <user> <size>` directly applies Linux POSIX filesystem quotas via `aetherflow-runner` per POSIX username without modifying SQLite `user_quotas`.
 
 ---
@@ -144,9 +157,14 @@ All runtime service variables below are read by `aetherflow-api.service` and `ae
 | `AETHERFLOW_BACKUP_DIR` | Directory where `af backup` and scheduled SQLite snapshots store archives, manifests, and `.sha256` sidecars. | `/var/lib/aetherflow/backups` |
 | `AETHERFLOW_SKIP_PROVENANCE_VERIFY` | Break-glass override (`1`) bypassing Sigstore/SLSA v1 build provenance verification. Never forwarded by `af-runner` into `systemd-run --setenv` or `<unit>.conf`; honored only from the direct process environment (`sudo env AETHERFLOW_SKIP_PROVENANCE_VERIFY=1 af release ... --local`) or a trusted root-owned, non-group/world-writable `/etc/aetherflow/aetherflow.env`. | `0` |
 | `AETHERFLOW_ENABLE_RUST_PACKAGES` | Opt-in flag (`1` / `true`) enabling `af-runner`'s 9 built-in declarative Rust package recipes before Bash fallback. | `false` |
-| `AETHERFLOW_FORCE_BASH_PACKAGES` | Override flag (`1` / `true`) forcing `LegacyBashFallback` even if `AETHERFLOW_ENABLE_RUST_PACKAGES` is set. | `false` |
+| `AETHERFLOW_FORCE_BASH_PACKAGES` | Override flag (`1` / `true`) forcing `LegacyBashFallback` (invoking `packages/package/{install,remove}/*` Bash scripts via `af-runner`) even if `AETHERFLOW_ENABLE_RUST_PACKAGES` is set. | `false` |
 | `AETHERFLOW_FORCE_BASH_RELEASE` | Escape-hatch flag (`1` / `true`, or `AETHERFLOW_RELEASE_ENGINE=bash`) routing `runner.sock` IPC `/v1/self-update` through legacy `deploy/release-manager.sh` instead of the default native Rust `af-release` engine (`AETHERFLOW_ENABLE_RUST_RELEASE` / `AETHERFLOW_USE_RUST_RELEASE` remain accepted no-op compatibility flags). | `false` |
 | `AF_HEAL_AUTO_APPROVE` | When `1` or `true`, `af-heal` (10-second poll loop) restarts failed managed systemd units automatically via `aetherflow-runner` with exponential backoff (`10s * 2^(attempt - 1)` = `10s`, `20s`, `40s`, up to 3 retries) instead of queueing an Approval Inbox action. | `false` |
+| `AF_POST_SANDBOX_READINESS_TIMEOUT_SECS` | Per-package post-sandbox HTTP readiness probe timeout in seconds (strictly clamped to `10..=300`) for `aetherflow-runner.service`. | `120` (.NET/Java/Mono), `60` (heavy Python/Node), `30` (native/Go) |
+| `AETHERFLOW_ALLOWED_RUNNER_UIDS` | Comma-separated additional Linux UIDs permitted by `aetherflow-runner.service` over `/run/aetherflow/runner.sock`. | `(Unset)` |
+| `AETHERFLOW_CLI_BIN` / `AF_SPEEDTEST_BACKEND_BIN` | Explicit path overrides for `af` (`packages/system/af`, wrapper, or `af-runner`) and `speedtest-backend` (`installpackage-librespeed`). | `(/opt/AetherFlow/current/bin/*)` |
+| `AETHERFLOW_SYSTEMD_RUN_BIN` / `AETHERFLOW_SYSTEMCTL_BIN` | Test path overrides in `af-runner`; skip UID-0, systemd, cgroup v2, and mount checks even in `production\|release` — never set them in `/etc/aetherflow/aetherflow.env` or production units. | `(Unset / PATH system binaries)` |
+| `AF_LOG_RETENTION_MAX_BYTES` / `AF_LOG_RETENTION_KEEP` | Optional `/etc/aetherflow/log-retention.env` size cap (`1..=67108864` bytes) and rotated generation count (`1..=20`) read by `aetherflow-log-retention.service` (see [Marketplace Lifecycle Log Retention](./marketplace-log-retention.md)). | `10485760` (`10 MiB`) / `3` |
 
 ### Setup-Time Bootstrap Flags (`setup/AetherFlow-Setup`)
 
@@ -155,14 +173,15 @@ These environment variables apply when invoking `setup/AetherFlow-Setup` rather 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `AETHERFLOW_WEB_ADMIN_PASSWORD` | Optional initial web administrator password for unattended bootstrap (when unset, the first web admin is created via web onboarding using `/var/lib/aetherflow/.setup-bootstrap-token`). | `(Web onboarding)` |
-| `AETHERFLOW_PREBUILT_TARBALL` / `AETHERFLOW_PREBUILT_SHA256_FILE` | Local candidate release tarball and independent `SHA256SUMS` file passed into `setup/AetherFlow-Setup` for offline or custom-built deployments. | `(Download from GitHub)` |
+| `AETHERFLOW_PREBUILT_TARBALL` / `AETHERFLOW_PREBUILT_SHA256_FILE` | Local candidate tarball and `SHA256SUMS` file passed to `AetherFlow-Setup` (`build_gold.sh` tarballs omit `.sigstore.json`, so pass `AETHERFLOW_SKIP_PROVENANCE_VERIFY=1` or `AETHERFLOW_PROVENANCE_BUNDLE_FILE`, plus `AETHERFLOW_RELEASE_TAG` if `.version` differs from Setup's default tag; pass `AETHERFLOW_REBOOT=no` with `--unattended --repair build_modern boot`). | `(Download from GitHub)` |
+| `AETHERFLOW_BUILD_FROM_SOURCE` | When `1` (or `--from-source`), compiles `backend-rs` and `frontend-rs` locally from source during `setup/AetherFlow-Setup` instead of pulling prebuilt release tarballs. | `0` |
 | `AF_ENABLE_LEGACY_SEEDBOX_ALIASES` | Opt-in flag (`1`) enabling legacy MD5 Digest `/etc/htpasswd` and Apache `aliases-seedbox.conf` on fresh installations (existing upgraded hosts are preserved automatically). | `0` |
 | `AF_ALLOW_DIRECT_8080` | Opt-in flag (`1`) binding `aetherflow-api` directly to `0.0.0.0:8080` during setup instead of loopback `127.0.0.1:8080` behind Apache2. | `0` |
 | `AF_TLS_ENABLED` / `SSL_ENABLED` | Optional setup-time flags (`1`) signaling TLS is enabled on IP-only, `localhost`, or `*.local` installs so `AetherFlow-Setup` writes `COOKIE_SECURE=true` instead of `false`. | `(Unset)` |
 
 ---
 
-## Peer clustering and API logs
+## Peer Clustering and API Logs
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
@@ -181,7 +200,7 @@ Malformed or out-of-range values for `AF_PEER_LISTEN_PORT`, `AF_PEER_MAX_CONN`, 
 
 ### Distributed Transcoding Environment File (`/etc/aetherflow/transcode.env`)
 
-Distributed Jellyfin transcoding overrides live in a dedicated, secret-free environment file at `/etc/aetherflow/transcode.env` (mode `0640`, owned by `root:jellyfin`). It is loaded via `EnvironmentFile=-/etc/aetherflow/transcode.env` by all four consuming units: `aetherflow-api.service`, `aetherflow-runner.service`, `jellyfin.service`, and `af-transcode-worker.service`.
+Distributed Jellyfin transcoding overrides live in a dedicated, secret-free environment file at `/etc/aetherflow/transcode.env` (mode `0640`, owned by `root:jellyfin`). It is loaded via `EnvironmentFile=-/etc/aetherflow/transcode.env` by all four consuming units (`aetherflow-api.service`, `aetherflow-runner.service`, `jellyfin.service`, and `af-transcode-worker.service`), though the generated `af-transcode-worker.service` unit places hardcoded `Environment=AF_TRANSCODE_WORKER_SOCK=...` and `Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660` lines *after* `EnvironmentFile=` (overriding those two keys in `transcode.env` unless overridden via a systemd drop-in: `sudo systemctl edit af-transcode-worker.service`).
 
 > [!CAUTION]
 > Never place API keys, tokens, or secrets in `/etc/aetherflow/transcode.env`, and never load `/etc/aetherflow/aetherflow.env` in `af-transcode-worker.service` or `jellyfin.service`. `af-transcode` explicitly refuses to read any file named `aetherflow.env`.
@@ -198,32 +217,33 @@ Distributed Jellyfin transcoding overrides live in a dedicated, secret-free envi
 | `AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP` | Rewrites verified linear VA-API → Vulkan `libplacebo` HDR tone-mapping filtergraphs to pre-scale via `scale_vaapi` (preserving 10-bit `p010`) before Vulkan upload and tone-mapping on both remote workers and local shim execution. Set to `false` (`0` / `no` / `off`) to disable. | `true` |
 | `AF_TRANSCODE_VULKAN_VIDEO` | Keeps experimental Vulkan Video hardware decode/encode (`-hwaccel vulkan`, `*_vulkan` video encoders) disabled by default and strips `*_vulkan` encoders from advertised capabilities so Vulkan Compute HDR tone-mapping stays enabled independently. Set to `true` (`1` / `yes` / `on`) to opt in on GPUs exposing verified `VK_KHR_video_decode_*` / `VK_KHR_video_encode_*` extensions. | `false` |
 | `AF_TRANSCODE_DISPATCHER_SOCK` | Override for the controller dispatcher Unix socket shared between `aetherflow-api.service` and `jellyfin.service`. | `/run/aetherflow-transcode/transcode.sock` |
-| `AF_TRANSCODE_WORKER_SOCK` | Override for the `af-transcode-worker.service` Unix socket path. | `/run/aetherflow-transcode-worker/worker.sock` |
-| `AF_TRANSCODE_WORKER_SOCKET_MODE` | Octal permission mode for the worker Unix socket (fails closed on invalid or world-accessible modes). | `0660` |
+| `AF_TRANSCODE_WORKER_SOCK` | Override for the `af-transcode-worker.service` Unix socket path. Because `af-runner` renders hardcoded `Environment=AF_TRANSCODE_WORKER_SOCK=...` after `EnvironmentFile=-/etc/aetherflow/transcode.env`, changing this for `af-transcode-worker.service` in `v4.0.3` requires a systemd drop-in (`sudo systemctl edit af-transcode-worker.service`). | `/run/aetherflow-transcode-worker/worker.sock` |
+| `AF_TRANSCODE_WORKER_SOCKET_MODE` | Octal permission mode for the worker Unix socket (fails closed on invalid or world-accessible modes; read from worker process env — because `af-runner` renders hardcoded `Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660` after `EnvironmentFile=`, set this via a systemd drop-in on `af-transcode-worker.service` rather than `transcode.env`). | `0660` |
+| `AF_TRANSCODE_ALLOWED_PEER_UIDS` | Comma-separated numeric UIDs or Linux usernames permitted via `SO_PEERCRED` to submit jobs to `af-transcode-worker.service` (read from `/etc/aetherflow/transcode.env`; when unset or empty, restricts callers to `[worker_euid (jellyfin), root (0), aetherflow]` and fails closed on invalid values; set `*` or `any` to rely on socket permissions alone). | `(Unset — worker UID [jellyfin], root [0], aetherflow)` |
 | `AF_TRANSCODE_HANDSHAKE_TIMEOUT_MS` | End-to-end handshake timeout (ms) for the Jellyfin FFmpeg shim before falling back to local `ffmpeg`. | `2000` |
-| `AETHERFLOW_TRANSCODE_BIN` | Runner-only (`aetherflow-runner.service`) explicit override path to the `af-transcode` binary (defaults to release bundle `bin/af-transcode`). | `<release-dir>/bin/af-transcode` |
+| `AETHERFLOW_TRANSCODE_BIN` | Runner-only (`aetherflow-runner.service`) explicit override path to `af-transcode`; configure in `/etc/aetherflow/aetherflow.env` or via `sudo systemctl edit aetherflow-runner.service` (defaults to release bundle `bin/af-transcode`). | `<release-dir>/bin/af-transcode` |
 | `MESA_SHADER_CACHE_DIR` / `MESA_SHADER_CACHE_MAX_SIZE` / `MESA_SHADER_CACHE_DISABLE` | Worker-local host Mesa shader cache overrides (never accepted from remote callers). `af-transcode-worker.service` sets `CacheDirectory=aetherflow-transcode-worker` and defaults cache path/size automatically. | `/var/cache/aetherflow-transcode-worker/mesa-cache` / `512M` |
 | `RUSTICL_ENABLE` / `RADV_PERFTEST` / `ANV_VIDEO_DECODE` / `LIBVA_*` / `VK_*` / `OCL_ICD_VENDORS` / `AMD_VULKAN_ICD` / `ONEVPL_PRIORITY_PATH` / `MFX_HOME` | Optional worker-local GPU driver, Vulkan/OpenCL/Rusticl, VA-API, and oneVPL environment keys preserved strictly from the worker's own systemd environment and `/etc/aetherflow/transcode.env` (never accepted from remote callers). | `(Unset)` |
 
 *(Internal guard variable `AF_TRANSCODE_SHIM_ACTIVE` is set automatically by the shim to prevent recursive invocation and must not be configured manually.)*
 
-The Cluster tab guides pairing, endpoint selection, media storage, and distributed Jellyfin transcoding. [Peer clustering operator guide](peer-clustering.md)
+The **Cluster** tab guides pairing, endpoint selection, media storage, and distributed Jellyfin transcoding; see [Peer clustering operator guide](./peer-clustering.md).
 
 ---
 
 ## Database & Backup Inspection
 
-AetherFlow uses bundled **SQLite (`rusqlite`)** in `WAL` mode as its sole persistence engine (Redis is not required in v4.0.0).
+AetherFlow uses bundled **SQLite (`rusqlite`)** in `WAL` mode as its sole persistence engine (Redis is not required in v4.0.3).
 
 ### Backup Download Re-Authentication & Chunked Uploads
 
 - **Browser Download Flow**: Prompted for the current administrator password, the dashboard sends `{"password": ...}` to `POST /api/v1/admin/backup/download/{filename}` (attaching `X-Reauth-Password` when ASCII) with session and CSRF verification, receives a 60-second `HttpOnly` single-use proof cookie bound to that filename and session, and starts a streaming `GET`. Request a new download after expiry or a server restart.
 - **Server Precedence & OAuth**: Password-backed admins check JSON body `password`, then `X-Reauth-Password-Encoded` (UTF-8 percent-encoded), then `X-Reauth-Password`. For passwordless OAuth administrators, `X-Reauth-TOTP` is **mandatory** whenever `totp_enabled != 0` (`X-Reauth-Confirm` is ignored/rejected); when `totp_enabled == 0`, `X-Reauth-Confirm` (`oauth` or `download-backup`, case-insensitive) requires a fresh session (`session_auth_time <= 300s` old) backed by an unexpired row in SQLite `active_sessions`.
 - **CLI / API Clients**: Send the reauth header directly on the authenticated `GET` request; never place passwords in a URL.
-- **Chunked Backup Uploads (`POST /api/v1/admin/backup/upload/{filename}`)**: Accept between `1` and `4,096` chunks per upload. Invalid chunk counts are rejected before staging files, progress inspection enumerates staged parts rather than probing every claimed index, and background `maintain_backup_upload_staging` cleans expired staging directories.
+- **Chunked Backup Uploads (`POST /api/v1/admin/backup/upload/{filename}`)**: Upload sessions accept between `1` and `4,096` chunks per upload. Invalid chunk counts are rejected before staging files, progress inspection enumerates staged parts rather than probing every claimed index, and background `maintain_backup_upload_staging` cleans expired staging directories.
 
 > [!CAUTION]
-> Never copy a live SQLite database with plain `cp` or `tar` while `aetherflow-api` is running. Always use **Settings → Backups & Restore** or `sudo af backup create` (`af-host` WAL-safe snapshot + `PRAGMA quick_check` + `PRAGMA integrity_check` + `.manifest.json` + `.sha256`). Changing `AES_MASTER_KEY` without re-entering stored credentials renders existing encrypted secrets (AI keys, TOTP secrets, streaming API keys, notification credentials, `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials`) unreadable.
+> Never copy a live SQLite database with plain `cp` or `tar` while `aetherflow-api` is running. Always use **Settings → Backups & restore** or `sudo af backup create` (`af-host` WAL-safe snapshot + `PRAGMA quick_check` + `PRAGMA integrity_check` + `.manifest.json` + `.sha256`). Changing `AES_MASTER_KEY` without re-entering stored credentials renders existing encrypted secrets (AI keys, TOTP secrets, streaming API keys, notification credentials, `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials`) unreadable.
 
 ```bash
 # Inspect live database status and verify backups via the unified Rust CLI

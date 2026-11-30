@@ -2,14 +2,15 @@
 
 ## 1. Scope & Purpose
 
-This document records the methodology, safety guardrails, engine environment contract, and disposable-guest validation results for AetherFlow v4 native package lifecycle verification (`scripts/v4_native_package_guest_drills.py`).
+This document records the methodology, safety guardrails, engine environment contract, and disposable-guest validation results for AetherFlow v4 native package lifecycle verification (`scripts/v4_native_package_guest_drills.py`). See [Testing AetherFlow](./testing.md) and [Declarative Native Packages](./v4-native-packages.md) for package contracts and workspace tests.
 
 - **Declarative Rust Package Engine**: `backend-rs/crates/af-runner/src/package_executor/declarative_recipes/` (`catalog.rs`) defines **9** opt-in native declarative recipes (`fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, `rclone`), enabled via `AETHERFLOW_ENABLE_RUST_PACKAGES=1`. The default five-phase clean-guest drill suite exercises end-to-end install, update, data-preserving remove, purge, cancellation, serialization, and rollback across the core three-package lifecycle matrix (`fail2ban`, `quassel`, `threadfin`).
-- **Preinstalled Family Verification (`--verify-family`)**: The harness also supports **23** opt-in preinstalled native family checks (`media_servers`, `media_automation`, `media_requests`, `torrents`, `usenet`, `cloud_storage`, `overlay_networking`, `dns_filtering`, `security`, `monitoring`, `availability`, `home_automation`, `filesystems`, `extraction`, `scheduled_sync`, `books`, `messaging`, `documents`, `workflows`, `developer_tools`, `remote_desktops`, `iptv`, `database_backed_streaming`). Repeat `--verify-family <family>` to validate preinstalled representatives after Phase 1 (`binary_and_environment_provenance`) and before Phases 2–5 (authenticated probes accept `AF_GUEST_READINESS_AUTHORIZATION_<PACKAGE>`).
+- **Preinstalled Family Verification (`--verify-family`)**: Supports **23** opt-in family checks (`media_servers`, `media_automation`, `media_requests`, `torrents`, `usenet`, `cloud_storage`, `overlay_networking`, `dns_filtering`, `security`, `monitoring`, `availability`, `home_automation`, `filesystems`, `extraction`, `scheduled_sync`, `books`, `messaging`, `documents`, `workflows`, `developer_tools`, `remote_desktops`, `iptv`, `database_backed_streaming`) executed after Phase 1 (`binary_and_environment_provenance`) and before Phases 2–5.
+  - Pass `AF_GUEST_READINESS_AUTHORIZATION_<PACKAGE>` (uppercased ID with `-` -> `_`, e.g. `AF_GUEST_READINESS_AUTHORIZATION_PAPERLESS_NGX="Bearer <token>"`) inside `sudo env ...` (so `sudo`'s default `env_reset` does not strip it) for authenticated HTTP probes; `NATIVE_FAMILY_DRILLS` (`scripts/v4_native_package_guest_drills.py:112-136`) still checks pre-hardening defaults (`0.0.0.0` listeners for `adguardhome`/`paperless-ngx`/`novnc`, `jail.local` for `fail2ban`, and `/web/` for `threadfin`), so hardened installs fail those probes until updated.
 
-### Latest Passing Guest Retest (November 3, 2026 — 47/47 Assertions)
+### Historical Pre-Coordination Guest Retest (November 3, 2026 — 47/47 Assertions)
 
-All **47/47 assertions** passed across the five mandatory phases in a disposable Debian 13 amd64 QEMU/systemd guest run on November 3, 2026 (`native-report.json` SHA-256 `eaef7f149fb7f44d4d65253eed69f1dfd6160390d601e925d69b998299e194c6`):
+A disposable Debian 13 amd64 QEMU/systemd guest run passed **47/47 assertions** on November 3, 2026 (`native-report.json` SHA-256 `eaef7f149fb7f44d4d65253eed69f1dfd6160390d601e925d69b998299e194c6`), **before** current `v4.0.3` lifecycle coordinator admission (`coordinator.rs`) and `package_request_deletes_data` contracts landed:
 
 | Real Guest Phase | Assertions |
 | :--- | :---: |
@@ -22,26 +23,20 @@ All **47/47 assertions** passed across the five mandatory phases in a disposable
 All five defects discovered in the earlier baseline run have been resolved in `backend-rs/crates/af-runner/src/package_executor/declarative_recipes/catalog.rs` and `backend-rs/crates/af-runner/src/sandbox_ops.rs` (including `/run/fail2ban` path normalization, data-preserving APT removal for `quassel`, preseeded Quassel defaults/certificate + sandboxing before APT activation, `Threadfin_linux_amd64_glibc_2.31_compat`, writable `HOME=/var/lib/threadfin`, valid fresh settings schema with loopback bind default, and explicit Threadfin restart on port update `34405 -> 34406`).
 
 > [!NOTE]
-> This bounded Debian 13 guest pass verifies native lifecycle execution for `fail2ban`, `quassel`, and `threadfin` on Debian 13; full four-OS matrix certification (`debian-12`, `debian-13`, `ubuntu-22.04`, `ubuntu-24.04`) is governed separately by [`docs/v4-clean-host-testing.md`](./v4-clean-host-testing.md).
+> This historical November 3 Debian 13 pass precedes `v4.0.3` coordinator rules: `scripts/v4_native_package_guest_drills.py` still passes runner env `DELETE_DATA=true` instead of `"delete_data": True`, omits `expected_target_version` on `update`, and requests `app_port` changes on `update`.
+> Additionally, `RunnerDaemonProcess.start` strips `AETHERFLOW_DB_PATH` before launching `aetherflow-api runner` (`run_direct` fails closed when SQLite is absent), and Phase 5 expects `"already has an operation in flight"` / `__RUNNER_EXIT_ERROR__:` rather than `check_package_reservation` / `__RUNNER_LIFECYCLE__` (`status: "failed"`). Align drills and re-run ([4-OS matrix](./v4-clean-host-testing.md)).
 
 ### Separation of Evidence Classes
 
 1. **Mocked/Isolated Rust Executor Unit Tests (`cargo test -p af-runner`)**: Exercise recipe validation, template interpolation, symlink/traversal rejection, ELF header parsing, SHA-256 verification, in-flight cancellation, `.af-package-executor.flock` contention, and rollback journaling against `AETHERFLOW_FS_ROOT` using `MockCommandRunner`. They do not spawn real `apt-get`, `dpkg-query`, `useradd`, `openssl`, `systemctl`, or daemon binaries.
 2. **Harness Fail-Closed Unit Tests (`tests/test_v4_native_package_guest_drills.py`, 19 tests)**: Verify disposable-guest guardrails, `[PROGRESS:<pct>]` wire parsing, ELF/lockfile checks, `--verify-family` selection/evaluation, and fail-closed suite reporting.
-3. **Live Disposable QEMU/KVM Guest Execution (`scripts/v4_native_package_guest_drills.py`)**: Executes inside a single-use Debian 13 cloud-image guest booted via `IsolatedVmSession` (`scripts/lib/vm_remote_engine.py`) with `2 vCPUs`, `3584 MiB` RAM, loopback-only SLIRP networking, zero host mounts, pinned ephemeral Ed25519 SSH keys, and owned QEMU PID cleanup, exercising real `aetherflow-api runner` and `af` binaries with `AETHERFLOW_ENABLE_RUST_PACKAGES=1`, `AETHERFLOW_FORCE_BASH_PACKAGES=0`, and `AETHERFLOW_PACKAGE_DRY_RUN=0`.
+3. **Live Disposable QEMU/KVM Guest Execution (`scripts/v4_native_package_guest_drills.py`)**: Executes directly inside a clean disposable Debian 13 QEMU/KVM guest VM (with `2 vCPUs`, `3584 MiB` RAM, loopback/user-mode SLIRP networking, zero host filesystem mounts, and isolated `--work-root`), running real `aetherflow-api runner` and `af` binaries with `AETHERFLOW_ENABLE_RUST_PACKAGES=1`, `AETHERFLOW_FORCE_BASH_PACKAGES=0`, and `AETHERFLOW_PACKAGE_DRY_RUN=0`.
 
 ---
 
 ## 2. Disposable-Guest Safety Guardrails
 
-`scripts/v4_native_package_guest_drills.py` imports the six fail-closed disposable-guest guardrails (`verify_guest_execution_guardrails`) from `scripts/lib/vm_guest_common.py` and refuses to run unless all six hold simultaneously:
-
-1. **OS & Effective Identity**: `sys.platform.startswith("linux")` and `os.geteuid() == 0`.
-2. **Explicit CLI Confirmation**: `--confirm-disposable-guest` is passed.
-3. **Environment Gate**: `AETHERFLOW_DISPOSABLE_GUEST=1` is set.
-4. **Ephemeral `/run` Marker**: `/run/aetherflow-disposable-guest` is a regular file containing `AETHERFLOW_DISPOSABLE_GUEST_V4`.
-5. **Hardware/Hypervisor Virtualization**: `systemd-detect-virt`, `/sys/class/dmi/id/{product_name,sys_vendor,board_vendor}`, or `/sys/hypervisor/type` confirms a `qemu`/`kvm`/`bochs` guest (bare-metal hosts fail closed with exit code `2`).
-6. **Isolated Paths**: `--work-root` resides under `/var/tmp/aetherflow-v4-guest-drills*`, and `--api-bin` / `--af-bin` reside outside `/opt/AetherFlow` and `/opt/aetherflow`.
+`scripts/v4_native_package_guest_drills.py` enforces the six fail-closed disposable-guest guardrails via `verify_guest_execution_guardrails` in `scripts/lib/vm_guest_common.py` (see [Privileged Guest Drills](./v4-privileged-testing.md#overview--safety-boundaries) for the guardrail list and [Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md#strict-host--guest-safety-boundaries) for KVM VM isolation).
 
 ---
 
@@ -56,8 +51,8 @@ Derived from `backend-rs/crates/af-runner/src/package_executor.rs`, `declarative
 | `AETHERFLOW_FORCE_BASH_PACKAGES` | `0` | Disables the legacy Bash fallback override |
 | `AETHERFLOW_PACKAGE_DRY_RUN` | `0` | Forces `TokioCommandRunner` to spawn real OS child processes |
 | `AETHERFLOW_FS_ROOT` | *(unset)* | Targets real guest `/` so `apt-get`, `chown`, and `systemctl` operate on guest state |
-| `DELETE_DATA` | `false` (default) / `true` (purge) | Controls whether `remove` preserves or purges package data directories |
-| `AETHERFLOW_ARTIFACT_CACHE_DIR` | `<work_root>/threadfin_upstream_cache` (Phase 4) / `<work_root>/corrupt_artifact_cache` (Phase 5) | Serves cached upstream Threadfin binaries in Phase 4 (`daemon_keep`/`daemon_purge`) and injects a mismatched digest in Phase 5 to verify fail-closed SHA-256 rollback |
+| `PackageRunnerRequest.delete_data` *(request field / `af package remove --purge`)* | `false` (default) / `true` (purge) | Controls whether `action: "remove"` preserves or purges package data (`af-runner`'s own `DELETE_DATA` env var is deliberately ignored; `"delete_data": true` triggers purge) |
+| `AETHERFLOW_ARTIFACT_CACHE_DIR` | `<work_root>/threadfin_upstream_cache` (Phase 4) / `<work_root>/corrupt_artifact_cache` (Phase 5) | Serves verified Threadfin binaries in Phase 4 (the guest requires outbound HTTPS access for APT package installs and Phase 4's `curl` download from GitHub into this cache) and injects a mismatched digest in Phase 5 for fail-closed SHA-256 rollback |
 
 ---
 
@@ -65,17 +60,20 @@ Derived from `backend-rs/crates/af-runner/src/package_executor.rs`, `declarative
 
 ### Harness Unit Tests (Any Host / CI)
 
+From the repository root (`AETHERFLOW_SKIP_ENV_FILES=1` skips installed host env files):
+
 ```bash
-python3 -m unittest discover -s tests -p "test_v4_native_package_guest_drills.py" -v
+AETHERFLOW_SKIP_ENV_FILES=1 python3 -m unittest discover -s tests -p "test_v4_native_package_guest_drills.py" -v
 ```
 
 ### Staging & Running Inside a Disposable Guest
 
-Stage `scripts/v4_native_package_guest_drills.py` together with `scripts/lib/vm_guest_common.py` (required at import time) and the candidate `aetherflow-api` / `af` binaries under `/var/tmp/aetherflow-v4-stage`:
+`scripts/v4_vm_matrix.py` executes automated batch matrix workflows only; boot a clean disposable Debian 13 QEMU/KVM guest manually ([Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md)), extract or stage `aetherflow-api` and `af` under `/var/tmp/aetherflow-v4-stage/bin/`, and preserve the relative script layout with `/var/tmp/aetherflow-v4-stage/scripts/v4_native_package_guest_drills.py` and `/var/tmp/aetherflow-v4-stage/scripts/lib/vm_guest_common.py` (on `v4.0.3`, ensure an isolated SQLite DB is initialized and wired because `RunnerDaemonProcess.start` strips `AETHERFLOW_DB_PATH`):
 
 ```bash
 printf 'AETHERFLOW_DISPOSABLE_GUEST_V4\n' | sudo tee /run/aetherflow-disposable-guest >/dev/null
 
+# Optionally include AF_GUEST_READINESS_AUTHORIZATION_<PACKAGE>="Bearer <token>" inside sudo env when running --verify-family
 sudo env AETHERFLOW_DISPOSABLE_GUEST=1 \
   python3 /var/tmp/aetherflow-v4-stage/scripts/v4_native_package_guest_drills.py \
   --confirm-disposable-guest \

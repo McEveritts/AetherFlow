@@ -4,12 +4,12 @@
 
 The [package executor](../backend-rs/crates/af-runner/src/package_executor.rs) supports 9 [built-in Rust recipes](../backend-rs/crates/af-runner/src/package_executor/declarative_recipes.rs) for `fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, and `rclone`. Set `AETHERFLOW_ENABLE_RUST_PACKAGES=1` in `/etc/aetherflow/aetherflow.env` (or an `aetherflow-runner.service` drop-in) and restart `aetherflow-runner.service` to opt in. Bash is the default for all 77 packages, and `AETHERFLOW_FORCE_BASH_PACKAGES=1` takes precedence over the opt-in.
 
-All declarative operations execute typed, validated `DeclarativeStep` variants via direct `execve` without shell pipelines (including shell-free fail-closed `DeclarativeStep::UnmountPaths { paths, only_if_delete_data }` for `mergerfs` and `rclone`), paired with:
+All declarative operations execute typed, validated `DeclarativeStep` variants (`af-runner` `PackageRunnerRequest`, `req`) via direct `execve` without shell pipelines (including shell-free fail-closed `DeclarativeStep::UnmountPaths { paths, only_if_delete_data }` for `mergerfs` and `rclone`), paired with:
 
-- **Cross-Process & In-Process Serialization**: Coordinated via `crate::PACKAGE_MUTEX`, the shared maintenance lock, and persistent inode-stable `/install/.af-package-executor.flock` `flock(LOCK_EX | LOCK_NB)`.
+- **Cross-Process & In-Process Serialization**: Coordinated via `af-runner`'s `PACKAGE_MUTEX`, the shared maintenance lock, and persistent inode-stable `/install/.af-package-executor.flock` `flock(LOCK_EX | LOCK_NB)`.
 - **Cooperative Cancellation**: Process-group (`killpg`) cancellation and pre/post-boundary checks across every mutating step, queued lock wait, and streaming download chunk.
 - **Transactional Rollback Journal**: `RollbackJournal` snapshots existing configuration files, mutable state directories, systemd units, and binaries before mutation and restores or removes newly created files if a step fails or is cancelled.
-- **Systemd Sandboxing**: For non-privileged units, `apply_sandbox_in_root_with_journal` (`package_executor/helpers.rs`) writes canonical `10-aetherflow-sandbox.conf` under `/etc/systemd/system/<unit>.d/` (removing any legacy unnumbered `aetherflow-sandbox.conf` so numeric operator drop-ins `20-*.conf`..`99-*.conf` take precedence; setting `ProtectSystem=strict`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `UMask=0002` for shared media/downloader/`*arr` services or `UMask=0077` for isolated apps, and scoped `ReadWritePaths`) before `AptInstall` and before service activation (refreshing after `WriteSystemdUnit`). Units configured with `sandbox_profile: "privileged"` or `"none"` in `config/package_automation.json` (which exempts `xrdp.service` and `xrdp-sesman.service`), or matched by `is_exempt_sandbox_unit` (`sandbox_ops.rs`: exact `"fail2ban.service"` and `"netdata.service"`, prefixes `x2goserver*`, `mergerfs*`, and `rclone-vfs*`, `.timer`/`.socket` units, and host-infrastructure units), skip sandboxing and have any pre-existing sandbox drop-ins removed.
+- **Systemd Sandboxing**: Before `AptInstall` and service activation (and refreshed after `WriteSystemdUnit`), non-privileged units receive `/etc/systemd/system/<unit>.d/10-aetherflow-sandbox.conf` (`UMask=0002` for shared media/downloader/`*arr` units; `UMask=0077` for isolated apps; see canonical details in [Rust Package Executor](./rust-package-executor.md#34-pre-start-systemd-sandboxing--transactional-rollback-rollbackjournal)). Units with `sandbox_profile: "privileged"`/`"none"` (including `xrdp.service`, `xrdp-sesman.service`) or `is_exempt_sandbox_unit` (`fail2ban`, `netdata`, `x2goserver*`, `mergerfs*`, `rclone-vfs*`, `.timer`/`.socket`, host-infra) strip AetherFlow sandbox drop-ins while keeping operator overrides (`20-*.conf`..`99-*.conf`).
 
 ---
 
@@ -31,8 +31,6 @@ All declarative operations execute typed, validated `DeclarativeStep` variants v
 
 ## Quassel Native Recipe (`quassel`)
 
-### Parity & Security Checks
-
 1. **APT Dependencies**: `openssl` (staged first) and `quassel-core`.
 2. **System User & Directories**: Ensures system user `quasselcore` and directories `/var/lib/quassel` and `/var/log/quassel` (`0750`, owned by `quasselcore:quasselcore`).
 3. **Certificate Preservation (`GenerateSelfSignedTlsCert`)**:
@@ -40,11 +38,11 @@ All declarative operations execute typed, validated `DeclarativeStep` variants v
    - Existing certificate bytes are preserved; mode `0600` and service ownership are enforced. The rollback journal records an existing certificate as restorable, never as a newly created file, and retains its pre-operation mode and ownership.
    - If absent, generates a 4096-bit RSA self-signed certificate (`-x509 -nodes -days 3650 -newkey rsa:4096 -subj /CN=quassel.aether.local`) via direct argv `openssl` invocation before installing `quassel-core`, preventing Debian's post-install script from generating a stock certificate.
 4. **Port, Config & Systemd Unit**:
-   - Uses `req.app_port` when in `1024..=65535` (or `AF_QUASSEL_PORT`), defaulting to `4242`.
+   - Uses `req.app_port` when in `1024..=65535`, falling back to runner-env `AF_QUASSEL_PORT` and then `4242`.
    - Writes `/etc/default/quasselcore` before installing `quassel-core`, writes `/etc/systemd/system/quasselcore.service` via `DeclarativeStep::WriteSystemdUnit` (overriding the distribution unit), stages sandbox drop-ins, and reloads systemd before activation.
-5. **Data Preservation vs. Purge on Remove**:
-   - When `DELETE_DATA=false` (default): removes `quassel-core` and `quassel-data` via `AptRemove` without purging, runs `PurgeSystemdUnit` on `/etc/systemd/system/quasselcore.service`, removes `/install/.quassel.lock`, and writes `/install/.quassel.retained` while preserving `/var/lib/quassel` (SQLite backlog database and `quasselCert.pem`), `/var/log/quassel`, and the `quasselcore` user.
-   - When `DELETE_DATA=true`: purges the APT packages, deletes `/var/lib/quassel`, `/var/log/quassel`, `/etc/default/quasselcore`, and `/var/log/quasselcore.log`, and purges the `quasselcore` system user.
+5. **Data Preservation vs. Purge on Remove** (`PackageRunnerRequest.delete_data`, exposed as `DELETE_DATA` in Bash scripts):
+   - When `delete_data` is `false` (default): removes `quassel-core` and `quassel-data` via `AptRemove` without purging, runs `PurgeSystemdUnit` on `/etc/systemd/system/quasselcore.service`, removes `/install/.quassel.lock`, and writes `/install/.quassel.retained` while preserving `/var/lib/quassel` (SQLite backlog database and `quasselCert.pem`), `/var/log/quassel`, and the `quasselcore` user.
+   - When `delete_data` is `true` (via `sudo af package remove quassel --purge` or `?purge=true`; runner-env `DELETE_DATA` is ignored by native recipes): purges the APT packages, deletes `/var/lib/quassel`, `/var/log/quassel`, `/etc/default/quasselcore`, and `/var/log/quasselcore.log`, and purges the `quasselcore` system user.
 
 ---
 
@@ -72,13 +70,15 @@ Official Threadfin release `1.2.37` (`https://github.com/Threadfin/Threadfin/rel
    - Seeds only a missing or empty `bindIpAddress` in `settings.json` to the effective bind address (`AF_BIND_ADDRESS`, defaulting to `127.0.0.1`), because Threadfin 1.2.37 overwrites its CLI bind flag during host-IP discovery. Existing nonempty bindings are preserved; malformed settings fail closed.
    - A newly seeded settings object includes schema version `0.5.0`, required by Threadfin's migration checks. Existing nonempty settings must provide a version string.
    - Reloads systemd, enables and explicitly restarts `threadfin.service`, and verifies HTTP readiness via `WaitForHttpReady { path: "/status" }`.
-   - Preserves `/var/lib/threadfin` on remove unless `DELETE_DATA=true`.
+   - Preserves `/var/lib/threadfin` on remove unless `PackageRunnerRequest.delete_data` is `true` (via `--purge` or `?purge=true`; Bash fallback uses `DELETE_DATA=true`).
+
+---
 
 ## Removal Failure Semantics & Verification
 
 APT maintainer scripts are not reversible file transactions. On a failed or cancelled removal, the declarative lifecycle runner **retains** the installed completion marker (`/install/.<pkg>.lock`) and logs `[WARN] Removal incomplete; installed marker retained. Retry removal to reconcile package state.`, rather than falsely claiming removal completed or that an already-removed package was restored. Operators can retry removal or reinstall to reconcile state.
 
-Fail2ban and Quassel default to APT `remove`, not `purge`, and require `DELETE_DATA=true` for configuration/data deletion.
+All **9** declarative Rust recipes (the 7 APT-backed recipes `fail2ban`, `quassel`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs` plus `threadfin` and `rclone`) honor `PackageRunnerRequest.delete_data` (`--purge` / `?purge=true`) and ignore runner-env `DELETE_DATA`. Five APT recipes (`znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`) run `apt-get autoremove` after `apt-get purge`; declarative `xrdp` omits `startwm.sh` restore and deletes `/var/log/xrdp*.log` only when `delete_data` is `true`.
 
 Source-level verification (bounded unit tests and Clippy):
 
@@ -87,4 +87,4 @@ cargo test --manifest-path backend-rs/Cargo.toml -p af-runner --locked
 cargo clippy --manifest-path backend-rs/Cargo.toml -p af-runner --all-targets --locked -- -D warnings
 ```
 
-Live Debian guest results are tracked separately in [v4-native-package-testing.md](./v4-native-package-testing.md).
+Live Debian guest results are tracked separately in [v4-native-package-testing.md](./v4-native-package-testing.md). See also [Marketplace Lifecycle Repair](./marketplace-repair.md), [Rust Package Executor](./rust-package-executor.md), and [AetherMarketplace](./marketplace.md).

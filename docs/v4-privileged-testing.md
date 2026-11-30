@@ -2,16 +2,9 @@
 
 ## Overview & Safety Boundaries
 
-`scripts/v4_privileged_guest_drills.py` is a stdlib-only Python verification harness that exercises the shipped `aetherflow-api` (`aetherflow-api runner` over Unix domain sockets) and `af` (`af-cli`) binaries inside a **disposable QEMU/systemd Linux guest VM**.
+`scripts/v4_privileged_guest_drills.py` is a stdlib-only Python verification harness that exercises the shipped `aetherflow-api` (`aetherflow-api runner` over Unix domain sockets) and `af` (`af-cli`; see [Unified Rust Admin CLI](./rust-admin-cli.md)) binaries inside a **disposable QEMU/systemd Linux guest VM**. See [Testing AetherFlow](./testing.md), [Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md), and [Lifecycle & Self-Update Guest Drills](./v4-lifecycle-testing.md) for prerequisite VM provisioning and companion suites.
 
-It imports six fail-closed disposable-guest guardrails (`verify_guest_execution_guardrails`) from `scripts/lib/vm_guest_common.py` before creating any directory or spawning any process:
-
-1. **OS & Effective Identity**: Requires `sys.platform.startswith("linux")` and `os.geteuid() == 0`.
-2. **Explicit CLI Confirmation**: Requires `--confirm-disposable-guest`.
-3. **Environment Marker**: Requires `AETHERFLOW_DISPOSABLE_GUEST=1`.
-4. **Ephemeral `/run` Guest Marker File**: Requires `/run/aetherflow-disposable-guest` (or `--guest-marker-file` under `/run/`) containing `AETHERFLOW_DISPOSABLE_GUEST_V4`.
-5. **QEMU/KVM Virtualization Probe**: Verifies `systemd-detect-virt --vm`, `/sys/class/dmi/id/*`, or `/sys/hypervisor/type` matches `qemu`, `kvm`, `bochs`, or `standard pc`. Bare-metal hosts fail closed with exit code `2`.
-6. **Isolated Work Root & Binary Path Guard**: Requires `--work-root` under `/var/tmp/aetherflow-v4-guest-drills*` (rejected against `FORBIDDEN_HOST_PATHS`, including `/opt/AetherFlow`, `/var/lib/aetherflow`, `/etc/aetherflow`, and `/run/aetherflow/runner.sock`) and rejects `--api-bin` / `--af-bin` inside `/opt/AetherFlow` or `/opt/aetherflow` (`validate_binary_not_in_live_host_tree`).
+`scripts/v4_privileged_guest_drills.py` enforces the six fail-closed disposable-guest guardrails from `verify_guest_execution_guardrails` in `scripts/lib/vm_guest_common.py` (Linux + `UID 0`, `--confirm-disposable-guest`, `AETHERFLOW_DISPOSABLE_GUEST=1`, `/run/aetherflow-disposable-guest`, QEMU/KVM virtualization check, and isolated `--work-root` + non-`/opt` binaries) before creating any directory or spawning any process (see [Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md#strict-host--guest-safety-boundaries) for KVM VM provisioning isolation).
 
 ---
 
@@ -63,7 +56,7 @@ python3 -m unittest discover -s tests -p "test_v4_privileged_guest_drills.py" -v
 
 ## Disposable QEMU/systemd Guest Execution Runbook
 
-Stage the candidate `aetherflow-api` and `af` binaries, `scripts/v4_privileged_guest_drills.py`, and its shared library dependency `scripts/lib/vm_guest_common.py` under `/var/tmp/aetherflow-v4-stage`:
+`scripts/v4_vm_matrix.py` executes automated batch matrix workflows only; for interactive execution, boot a clean disposable QEMU/systemd Linux guest manually ([Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md)), extract or stage the candidate `aetherflow-api` and `af` binaries under `/var/tmp/aetherflow-v4-stage/bin/`, and preserve the relative script layout (`/var/tmp/aetherflow-v4-stage/scripts/v4_privileged_guest_drills.py` and `/var/tmp/aetherflow-v4-stage/scripts/lib/vm_guest_common.py`):
 
 ```bash
 # 1. Verify required script library is staged
@@ -93,6 +86,8 @@ sudo env AETHERFLOW_DISPOSABLE_GUEST=1 \
 
 ## Trusted Recovery Context, Provenance, and Maintenance Lock Contracts (`af-host`)
 
+*(See [Rust Host Management](./rust-host-management.md) for the broader `af-host` module reference.)*
+
 ### 1. Trusted `RecoveryContext` and Protected Provenance Directory
 
 - **No Unauthenticated Journal Trust**: Calling `recover_interrupted_restore` without an explicit `RecoveryContext` fails closed with `HostBackupError::InvalidConfig`. Privileged callers (`af-runner` and `af-cli`) call `recover_interrupted_restore_with_context(backup_dir, &RecoveryContext, quiescence)` with server-owned `expected_target_root` (`/` or validated isolated root), `trusted_sqlite_db_path`, `trusted_sqlite_uid`, `trusted_sqlite_gid`, and optional `provenance_dir`.
@@ -108,9 +103,9 @@ sudo env AETHERFLOW_DISPOSABLE_GUEST=1 \
 
 - **Descriptor/Inode/Digest Binding Across Staging & Rollback**:
   - In-memory staged and rollback structs (`StagedRestoreEntry`, `RollbackRecord`) bind expected `(st_dev, st_ino, size_bytes, sha256)`; persisted `RollbackFailureJournalEntry` records store SHA-256 digests (`rollback_copy_sha256`, `wal_copy_sha256`, `shm_copy_sha256`), and crash recovery (`validate_recovery_copy_path`) validates those digests while dynamically computing `(st_dev, st_ino)` and `size_bytes` from disk.
-  - Before installing or rolling back, `atomic_install_file_at_destination_with_verification` opens absolute sources via `open_existing_regular_file_nofollow` (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW`; relative sources via `OpenOptions`), checks `fstat` `(st_dev, st_ino)`/`euid` identity, and streams + re-verifies SHA-256 into a descriptor-locked private installation directory via `atomic_install_verified_reader_at_destination`.
+  - Before installing or rolling back, `atomic_install_file_at_destination_with_verification` opens absolute sources via `open_existing_regular_file_nofollow` (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW`; relative sources via `OpenOptions`), checks `fstat` `(st_dev, st_ino)`/`euid` identity, and streams and re-verifies SHA-256 into a descriptor-locked private installation directory via `atomic_install_verified_reader_at_destination`.
 - **Irreversible Durable Authority Commit & Rollback Precedence**:
-  - Once all staged files are installed and verified, `persist_committed_journal_snapshot` (`backend-rs/crates/af-host/src/restore/journal.rs`) publishes `JOURNAL_STATE_COMMITTED` (`"committed"`) to the protected provenance directory **first**. Once provenance is durably committed, commit is irreversible even if the subsequent local recovery-directory write fails.
+  - Once all staged files are installed and verified, `persist_committed_journal_snapshot` (`backend-rs/crates/af-host/src/restore/journal.rs`) publishes `JOURNAL_STATE_COMMITTED` (`"committed"`) to the protected provenance directory **first**. Once provenance is durably committed, the commit is irreversible even if the subsequent local recovery-directory write fails.
   - `execute_staged_restore` transitions through `JOURNAL_STATE_QUIESCING`, `JOURNAL_STATE_ABORTED_CLEAN`, `JOURNAL_STATE_IN_PROGRESS`, `JOURNAL_STATE_COMMITTED`, `JOURNAL_STATE_ROLLED_BACK`, and `JOURNAL_STATE_ROLLBACK_FAILED` (with `recover_interrupted_restore_with_context` completing to `JOURNAL_STATE_RECOVERED`). When provenance indicates incomplete rollback (`file_rollback_incomplete = true` or non-committed state), recovery refuses a stale local `"committed"` journal and forces rollback completion.
 - **Recovery Stop Failure Quiescence Boundary**:
   - Initial pre-mutation stop failures (`stop_services_with_compensation`) compensate by restarting services stopped during that preflight step.
@@ -136,17 +131,17 @@ sudo env AETHERFLOW_DISPOSABLE_GUEST=1 \
 
 ---
 
-## Disposable Real-Systemd Guest Validation: Managed Plugin Isolation
+## Disposable Real-Systemd Guest Validation: Managed Plugin Isolation (Manual Procedure)
 
-Non-root crate tests cover runner manifest/path validation, `systemd-run` property assembly, token redaction/atomic staging, fail-closed `503 PLUGIN_ISOLATION_UNAVAILABLE`, and IPC using fixture shims. To validate live kernel and `systemd` enforcement in a disposable guest:
+Non-root crate tests (`backend-rs/crates/af-runner/src/plugins/tests.rs`) cover runner manifest/path validation, `systemd-run` property assembly, token redaction/atomic staging, fail-closed `503 PLUGIN_ISOLATION_UNAVAILABLE`, and IPC using fixture shims (see [Plugins Runtime & SDK](../plugins/README.md) for the full isolation contract). Unlike the 6 phases above, `scripts/v4_privileged_guest_drills.py` does not automate plugin isolation probes yet; execute the manual validation steps below inside a disposable QEMU/systemd guest to verify live kernel and `systemd` enforcement:
 
-1. **Stage isolated roots & runner** under `/var/tmp/aetherflow-v4-guest-drills*`:
-   - Run `aetherflow-api runner` as `root` with `AETHERFLOW_RUNNER_SOCK`, `AETHERFLOW_PLUGINS_DIR`, `DATA_DIR`, and `AETHERFLOW_PLUGIN_TOKENS_ROOT=/run/aetherflow-runner-plugin-tokens`.
-   - Run `aetherflow-api` as `aetherflow` with `PRIVILEGED_RUNNER_ENABLED=true`, matching socket/plugins paths, and a `0600 aetherflow:aetherflow` sentinel file inside `DATA_DIR`.
-2. **Start a managed plugin fixture** (e.g., `telemetry-inspector` or a probe fixture) via `POST /api/v1/admin/plugins/:id/control` `{"action":"start"}`.
+1. **Stage isolated roots, runner, & API** inside a `0755` work root (e.g., `/var/tmp/aetherflow-v4-guest-drills*`):
+   - Ensure the `aetherflow` user/group exists, stage `0755` `web/dist` and root-owned `o+rx` (`0755`) plugins under `AETHERFLOW_PLUGINS_DIR`, and run `aetherflow-api runner` as `root` with a dedicated socket subdir (`<work_root>/run/runner.sock`, so `InaccessiblePaths=` masks only `dirname "$AETHERFLOW_RUNNER_SOCK"`). Run `chown root:aetherflow` on **both** `dirname "$AETHERFLOW_RUNNER_SOCK"` (`0750`) and socket (`0660`), with `AETHERFLOW_PLUGIN_TOKENS_ROOT=/run/aetherflow-runner-plugin-tokens` (`0444` tokens).
+   - Launch **both** `aetherflow-api runner` (`root`) and `aetherflow-api` (`aetherflow`) from the **exact same canonical non-symlink `aetherflow-api` binary** (or a `0755 root:root` path outside `/var/tmp` so `trusted_runner_peer_exe` passes). Set `JWT_SECRET` (plus `AES_MASTER_KEY` in `production`/`release`), `AETHERFLOW_SKIP_ENV_FILES=1`, `PRIVILEGED_RUNNER_ENABLED=true`, matching `AETHERFLOW_RUNNER_SOCK`/`AETHERFLOW_PLUGINS_DIR`/`DATA_DIR`, `chown -R aetherflow:aetherflow "$DATA_DIR"`, and an arbitrary `0600 aetherflow:aetherflow` probe file (e.g., `$DATA_DIR/isolation-sentinel.txt`).
+2. **Authenticate & start a managed plugin fixture** (e.g., `telemetry-inspector` or a probe fixture): bootstrap/sign in as an admin via `/api/v1/public/auth/setup` or `/api/v1/public/auth/login` to obtain an `Authorization: Bearer <jwt>` header (or `aetherflow_session` cookie + `X-CSRF-Token`), then call `POST /api/v1/admin/plugins/:id/control` with `{"action":"start"}`.
 3. **Assert kernel & systemd isolation invariants**:
    - `systemctl show -p ActiveState -p MainPID -p UID -p GID aetherflow-plugin-<id>.service` reports `ActiveState=active`, `UID != 0`, `UID != id -u aetherflow`, and `GID != id -g aetherflow`.
-   - Loopback `/healthz`, `/api/v1/auth/plugins/:id/proxy/...`, and scoped `GET /api/v1/auth/system/metrics` succeed using `AETHERFLOW_PLUGIN_TOKEN_FILE=/run/aetherflow-plugin-token/runtime.token`, while `/proc/<MainPID>/cmdline` and `/proc/<MainPID>/environ` never contain the raw JWT.
-   - Reads/writes to `DATA_DIR`, `/var/lib/aetherflow`, `/etc/aetherflow`, `/run/aetherflow/runner.sock`, and writes to `/run/aetherflow-plugin-app` fail with `EACCES`/`ENOENT`/`EROFS`, while reads from `/run/aetherflow-plugin-app` and writes to `$PLUGIN_STATE_DIR` (`/var/lib/aetherflow-plugin-<id>`) succeed.
+   - Using Step 2's admin/user JWT/session cookie, `GET /api/v1/auth/plugins/:id/proxy/...` succeeds (plugin `plg-*` tokens are rejected with `403 PLUGIN_PROXY_FORBIDDEN`), loopback plugin `/healthz` is unauthenticated, and the plugin backend uses `AETHERFLOW_PLUGIN_TOKEN_FILE=/run/aetherflow-plugin-token/runtime.token` only for scoped host API calls (`GET /api/v1/auth/system/metrics`), while `/proc/<MainPID>/cmdline` and `/proc/<MainPID>/environ` never contain the raw JWT.
+   - Reads/writes to `DATA_DIR`, `/var/lib/aetherflow`, `/etc/aetherflow`, `"$AETHERFLOW_RUNNER_SOCK"` (`/run/aetherflow`), and writes to `/run/aetherflow-plugin-app` fail with `EACCES`/`ENOENT`/`EROFS`, while reads from `/run/aetherflow-plugin-app` and writes to `$PLUGIN_STATE_DIR` (`/var/lib/aetherflow-plugin-<id>`) succeed.
    - `{"action":"revoke_tokens"}` rotates `/run/aetherflow-plugin-token/runtime.token` and invalidates prior tokens; `{"action":"stop"}` runs `on_stop` inside the unit, tears down the cgroup (`KillMode=control-group`), removes `/run/aetherflow-runner-plugin-tokens/<id>`, and revokes tokens.
    - Stopping `aetherflow-api runner` and invoking `start` fails closed with HTTP `503` (`PLUGIN_ISOLATION_UNAVAILABLE`) without spawning any process as `aetherflow`.

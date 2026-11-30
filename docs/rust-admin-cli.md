@@ -15,11 +15,11 @@
    - Host backup creation, inventory listing, SHA-256 sidecar verification, chunk splitting/assembly, preflight planning, and confirmed staged restore reuse `af_host`.
 3. **Conservative Release & Restore Safety**:
    - Runtime production release/rollback execution defaults to the runner-mediated native Rust `af-release` transient systemd unit (`/v1/self-update` running `af [--root <root>] release deploy|rollback --channel <channel> --local --config <job_conf> --job-status-file <status_json> --job-unit <unit>`), with `AETHERFLOW_FORCE_BASH_RELEASE=1` (or `AETHERFLOW_RELEASE_ENGINE=bash`) available as an explicit escape hatch to `deploy/release-manager.sh`.
-   - Unconfirmed live restore (`af backup restore` without `--confirm-destructive-restore` or `--dry-run`) fails closed via `af_host::execute_destructive_restore` (`HostBackupError::DestructiveRestoreUnsupported`, exit code `6`). Passing `--dry-run` only checks that `<filename>` and `<filename>.manifest.json` exist as regular files; use `af backup restore-preflight` to compute a verified non-destructive `RestorePlan`. Executing a live restore requires explicit `--target-root <dir> --confirm-destructive-restore` (or `--confirm`), plus `--allow-overwrite` when targeting an existing live root `/`.
+   - Unconfirmed live restore (`af backup restore` without `--confirm-destructive-restore` or `--dry-run`) fails closed with `ExitCode = 6`. See [Section 6 (`af backup`)](#6-host-backup--coordinated-staged-restore-af-backup) for full preflight, live restore, and overwrite flag rules.
 4. **Resumable Provisioning Foundation (`STATE_VERSION=2`)**:
    - Implements persisted step completion (`/install/.aetherflow.state`), atomic key-value configuration (`/install/.aetherflow.conf`), crash-safe PID lockfile protection (`/run/aetherflow-setup.lock`), distro preflight checks, SHA-256 sidecar config overlays (`<target>.aetherflow-sha256` + `<target>.user-backup.<ts>`), and `--repair` / `--resume` / `--fresh` / `--dry-run`.
    - Enforces full ancestor symlink rejection (`ensure_no_symlink_ancestors`), exclusive unique sibling temporary files (`OpenOptions::create_new(true)` + `Uuid::new_v4()` + `sync_all()` before `fs::rename`), private `0600` permissions from inode creation time on state/secret/log files, and atomic hard-link/exclusive lockfile acquisition with stale-PID crash recovery.
-   - **Retains `setup/AetherFlow-Setup`**: `af provision` does **not** replace the full interactive shell installer (`whiptail` prompts, distro `apt-get` repository bootstrap, Apache vhost generation, or interactive TLS setup). The `bbr` network-tuning step executes natively in Rust via `af_host::apply_network_tuning`.
+   - `af provision` covers 14 foundation steps (with `bbr` network tuning delegating to `af_host::apply_network_tuning`), while `setup/AetherFlow-Setup` retains interactive `whiptail` prompts, APT repo setup, and Apache/TLS flows (see [Remaining Intentional Boundaries](#remaining-intentional-boundaries)).
    - **Never accepts arbitrary privileged commands or raw shell step strings.**
 
 ---
@@ -42,7 +42,7 @@
 | Exit Code | Slug | Meaning |
 | :--- | :--- | :--- |
 | `0` | `ok` | Command succeeded |
-| `2` | `usage_or_validation_error` | Invalid CLI syntax, unknown flag, disallowed local override during runner dispatch, or rejected identifier/traversal/symlink input |
+| `2` | `usage_or_validation_error` | Invalid CLI syntax, unknown flag (except `af backup restore`, which skips unrecognized flags in `v4.0.3`), disallowed local override during runner dispatch, or rejected identifier/traversal/symlink input |
 | `3` | `runner_ipc_failure` | Privileged runner socket unreachable, timed out, or returned an execution error |
 | `4` | `preflight_or_integrity_failure` | Release/backup/provisioning preflight, lockfile contention, or SHA-256 integrity failure |
 | `5` | `privilege_required` | Insufficient local privileges (`UID != 0`) when mutating system paths directly |
@@ -55,7 +55,7 @@
 
 ### 1. Legacy `packages/system/af` Shorthands & `af package`
 
-Preserves supported non-interactive subcommands of `packages/system/af`. The legacy `autodl` lock-name mapping is retained as a helper, but package operations still require a current runner-catalog entry; absent packages are rejected rather than bypassing the allowlist. `af pkg` is accepted as an alias for `af package`, `af uninstall` for `af remove`, and `af package inspect` for `af package info` (short flags `-p` for `--port`, `-t` for `--target-version`, `-c` for `--channel`):
+Preserves supported non-interactive subcommands of `packages/system/af`. The legacy `autodl` (retired `autodl-irssi` package alias) lock-name mapping helper is retained, but package operations still require a current runner-catalog entry; absent packages are rejected rather than bypassing the allowlist. `af pkg` is accepted as an alias for `af package`, `af uninstall` for `af remove`, and `af package inspect` for `af package info` (short flags `-p` for `--port`, `-t` for `--target-version`, `-c` for `--channel`):
 
 ```bash
 # Legacy top-level shorthands:
@@ -78,9 +78,12 @@ af package cancel <pkg>
 ```
 
 - **IPC Routes**: `POST /v1/package` (`PackageRunnerRequest`) and `POST /v1/package/cancel` (`SandboxRunnerRequest`). *(Note: `RunnerClientTransport::probe_package_version` targets `/v1/package/probe-version` on the client trait, though no `af package` CLI subcommand invokes it directly.)*
-- **Verified Stream Protocol (`PackageStreamAccumulator`)**: Reads HTTP response frames incrementally via `http_body_util::BodyExt::frame` without buffering the full body in memory. Uses a bounded partial-line carry buffer (`MAX_PACKAGE_STREAM_LINE_CARRY_BYTES = 16 KiB`) and bounded log-line ring (`MAX_RETAINED_PACKAGE_LOG_LINES = 512`), parses incoming `[PROGRESS:<pct>] <message>` wire lines and formats live human output (`[pct%] <package_id>: <message>`, or indented log lines) to `stdout` when `!global.json` while keeping `--json` output strictly valid JSON, and calls `finish_verified()`, requiring matching durable `JOB_MARKER` and `RECEIPT_MARKER` frames (`LifecycleReceipt` with `status == "completed"`) and failing closed on `__RUNNER_EXIT_ERROR__:<reason>` or missing/failed receipts.
-- **Purge Ownership Safety & Version Discovery**: `af package remove --purge` invokes `af_runner::inspect_package_purge_state` and fails closed on `AmbiguousMarkerless` retained-data states. `af update <pkg>` resolves target versions from `--target-version` / `AF_TARGET_VERSION`, SQLite `app_updates.latest_version`, or live upstream discovery (`github`, `github_release`, `git_tags`, `pypi`, `git`, `apt`, `pinned`) and honors `RCLONE_API_PORT` for `rclone`.
-- **Rust Package Executor Gate**: In `af-runner`, native Rust package execution is **disabled by default** unless `AETHERFLOW_ENABLE_RUST_PACKAGES=1` is set in the runner environment; `af-cli` never sets or enables that gate automatically.
+- **Verified Stream Protocol (`PackageStreamAccumulator`)**: Reads HTTP response frames incrementally via `http_body_util::BodyExt::frame` without buffering the full body in RAM using a 16 KiB carry buffer (`MAX_PACKAGE_STREAM_LINE_CARRY_BYTES`) and 512-line log ring (`MAX_RETAINED_PACKAGE_LOG_LINES`).
+  - The accumulator prints `[PROGRESS:<pct>]` lines to `stdout` when `!global.json`, keeps `--json` output valid JSON, verifies matching `JOB_MARKER` (`__RUNNER_JOB__:<json>`) and `RECEIPT_MARKER` (`__RUNNER_LIFECYCLE__:<json>`, `status == "completed"`) frames in `finish_verified()`, and fails closed on `__RUNNER_EXIT_ERROR__:` or missing receipts.
+- **Purge Ownership Safety & Version Discovery**: `af package remove --purge` invokes `af_runner::inspect_package_purge_state` and fails closed on `AmbiguousMarkerless` (a retained data directory lacking a verified ownership marker or user home ownership).
+  - `af update <pkg>` resolves targets via `--target-version`, `AF_TARGET_VERSION` (forwarded as `expected_target_version`), SQLite `app_updates.latest_version`, or upstream probes (`github`, `github_release`, `git_tags`, `pypi`, `git`, `apt`, `pinned`), and forwards `RCLONE_API_PORT` for `rclone` (default `5572`).
+  - Arbitrary other caller shell variables (`AF_APACHE_LISTEN_ALL`, `AF_TAILSCALE_AUTHKEY`, etc.) are **not** forwarded over `/run/aetherflow/runner.sock` and must live in `aetherflow-runner.service`'s environment.
+- **Rust Package Executor Gate**: In `af-runner`, native Rust package execution is **disabled by default** unless `AETHERFLOW_ENABLE_RUST_PACKAGES=1` is set in the runner environment; `af-cli` never sets or enables that gate automatically. On `af update` / `af upgrade`, omitting `--channel` unconditionally defaults to `stable` without reading `RELEASE_CHANNEL` (unlike `af release deploy`, which honors `RELEASE_CHANNEL`).
 
 ### 2. Systemd Service Control (`af service`)
 
@@ -102,13 +105,13 @@ af quota check-size <size>    # alias: af quota parse <size>
 ```
 
 - **IPC Route**: `POST /v1/quota` (`QuotaRunnerRequest`).
-- **Validation**: Reuses `af_runner::SAFE_USERNAME`, `af_runner::SAFE_QUOTA_SIZE`, and `af_runner::parse_quota_size_to_1k_blocks` (`Option<(u64, u64)>`).
+- **Validation & Size Units**: Reuses `af_runner::SAFE_USERNAME`, `af_runner::SAFE_QUOTA_SIZE`, and `af_runner::parse_quota_size_to_1k_blocks` (`Option<(u64, u64)>`). Bare numeric `<size>` values are interpreted as bytes (rounded up to 1 KiB blocks), optional suffixes `K`/`M`/`G`/`T`/`P`/`E` (with optional `B`, e.g., `50G` or `50GB`) use binary powers of `1024`, and `0` clears/removes the limit (`0` 1 KiB blocks via `setquota`).
 
 ### 4. Systemd Drop-In Sandboxing (`af sandbox`)
 
 ```bash
 af sandbox apply <package>
-af sandbox render <package> [--user <username>]   # aliases: preview, -u
+af sandbox render <package> [--user <username>]   # subcommand alias: preview; short flag: -u for --user
 ```
 
 - **IPC Route**: `POST /v1/sandbox` (`SandboxRunnerRequest`) for `apply`; in-process `af_runner::render_systemd_sandbox_dropin` for `render`.
@@ -119,14 +122,14 @@ Top-level alias: `af self-update` (short flag `-c` for `--channel`).
 
 ```bash
 af release status [--config <path>]
-af release deploy [--channel <stable|nightly>] [--via-runner | --local | --direct-engine] [--offline] [--from-source] [--keep-releases <n>] [--config <path>] [--job-status-file <path>] [--job-unit <unit>]
+af release deploy [--channel <stable|nightly>] [--via-runner | --local | --direct-engine] [--offline --dry-run] [--from-source] [--keep-releases <n>] [--config <path>] [--job-status-file <path>] [--job-unit <unit>]
 af release rollback [--channel <stable|nightly>] [--via-runner | --local | --direct-engine] [--config <path>] [--job-status-file <path>] [--job-unit <unit>]
 af release cleanup [--keep-releases <n>] [--config <path>]
 af release migrate-systemd [--config <path>]
 ```
 
-- By default (`ReleaseDispatchMode::RunnerSocket`, or explicitly `--via-runner`), `deploy` and `rollback` dispatch `SelfUpdateRequest` to `/v1/self-update` on `af-runner`, which launches a transient systemd unit (`aetherflow-self-update-<command>-<channel>-<8hex>.service`) executing `af release <command> --local` by default (or `deploy/release-manager.sh` when `AETHERFLOW_FORCE_BASH_RELEASE=1` or `AETHERFLOW_RELEASE_ENGINE=bash` is set). Passing local overrides (`--root`, `--config`, `--keep-releases`, `--job-status-file`, `--job-unit`, `AETHERFLOW_RELEASE_ROOT`, or `AETHERFLOW_RELEASE_CONF`) in runner-socket mode without `--local` is rejected with `CliError::Validation` (exit code `2`).
-- Passing `--local`, `--direct-engine`, `--offline`, or `--from-source` switches to direct in-process `af_release::ReleaseEngine` execution, loading configuration via `ReleaseConfig::load_for_root_from_process_env` (also honoring `AETHERFLOW_SELF_UPDATE_STATUS_FILE` and `AETHERFLOW_SELF_UPDATE_JOB_UNIT`).
+- By default (`ReleaseDispatchMode::RunnerSocket`, or explicitly `--via-runner`), `deploy` and `rollback` dispatch `SelfUpdateRequest` to `/v1/self-update` on `af-runner`, which launches a transient systemd unit (`aetherflow-self-update-<command>-<channel>-<8hex>.service`) executing `af release <command> --local` by default (or `deploy/release-manager.sh` when `AETHERFLOW_FORCE_BASH_RELEASE=1` or `AETHERFLOW_RELEASE_ENGINE=bash` is set); omitting `--channel` defaults to config `RELEASE_CHANNEL` (or `stable`). Passing local overrides (`--root`, `--config`, `--keep-releases`, `--job-status-file`, `--job-unit`, `AETHERFLOW_RELEASE_ROOT`, or `AETHERFLOW_RELEASE_CONF`) in runner-socket mode without `--local` is rejected with `CliError::Validation` (exit code `2`).
+- Passing `--local` or `--direct-engine` switches to direct in-process `af_release::ReleaseEngine` execution, loading configuration via `ReleaseConfig::load_for_root_from_process_env` (and honoring `AETHERFLOW_SELF_UPDATE_STATUS_FILE` / `AETHERFLOW_SELF_UPDATE_JOB_UNIT`). Passing `--offline` requires `--dry-run` (fails closed otherwise), and `--from-source` is intentionally rejected by `af_release::ReleaseEngine` with `ExitCode::ConfigurationOrUsageError` (`4`, remapped to `CliExitCode` `2`; run `deploy/release-manager.sh --from-source` directly for source builds — see [Rust Release Engine](./rust-release-engine.md#intentional-boundary---from-source-fallback-mode)).
 
 ### 6. Host Backup & Coordinated Staged Restore (`af backup`)
 
@@ -140,14 +143,19 @@ af backup restore-preflight <filename> --target-root <staging_dir> [--backup-dir
 af backup restore <filename> --target-root <staging_dir> --confirm-destructive-restore [--backup-dir <dir>] [--allow-overwrite | --allow-staging-overwrite] [--trusted-sqlite-uid <uid>] [--trusted-sqlite-gid <gid>] [--operator-privileged]
 af backup recover-interrupted [--target-root <dir>] [--backup-dir <dir>] [--trusted-sqlite-uid <uid>] [--trusted-sqlite-gid <gid>] [--operator-privileged]
 af backup delete <filename> [--backup-dir <dir>] [--operator-privileged]
-af backup prune [--backup-dir <dir>] [--max-retained <n>] [--retention-days <days>] [--operator-privileged]
+af backup prune [--backup-dir <dir>] [--max-retained <n>] [--retention-days <days>] [--operator-privileged]   # defaults: max-retained=10, retention-days=7
 af backup chunk <filename> [(--size | --chunk-size) <size>] [--backup-dir <dir>] [--operator-privileged]   # default chunk size: 50 MiB
 af backup assemble (--output | -o) <filename> --sha256 <hex> <chunk1> [chunk2...] [--backup-dir <dir>] [--operator-privileged]
 af backup ownership
 ```
 
+- **Defaults & Parser Behavior**: `af backup create` defaults to `--archive` (`--db-only` aliases `--sqlite-only`) and unchunked output (`--chunk-size` omitted); `--backup-dir` resolves via `AETHERFLOW_BACKUP_DIR`, `<active_db_dir>/backups` (`AF_DB_PATH`/`DATA_DIR`), or `/var/lib/aetherflow/backups` (`AF_BACKUP_DIR` is ignored).
+  - Subcommands taking `<filename>` require a bare basename matching `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,191}$` (no `/`, `..`, or path separators). `--trusted-sqlite-gid` on `create` is parsed and ignored; `v4.0.3` `af backup restore` skips unknown flags instead of exiting `2` and defaults omitted `<filename>` to `"unspecified"`.
+- **System Backup Privilege Flag (`--operator-privileged`)**: Authorizes local non-root backup operations targeting system directories (`/var/lib/aetherflow`, `/etc`, `/opt`) without `--root` or `--dry-run` (non-root callers without `--operator-privileged`, `--root`, or `--dry-run` fail with `CliError::PrivilegeRequired`).
 - **Non-Destructive Restore Preflight (`restore-preflight`)**: Validates `.sha256` sidecars, `.manifest.json` schema/semver compatibility (against the dynamically resolved runtime host version unless `--host-version` is passed), tar entry headers (rejecting `..`, rooted paths, and symlinks/hardlinks), and destination collisions under `--target-root` (alias `--staging-dir`; pass `--allow-overwrite` or `--allow-staging-overwrite` when preflighting against existing targets) without writing to disk or stopping services, returning a `RestorePlan`. By contrast, `af backup restore --dry-run` only confirms `<filename>` and `<filename>.manifest.json` exist as regular files without running preflight or manifest validation.
-- **Confirmed Staged Restore (`restore --target-root <dir> --confirm-destructive-restore`)**: Invokes `af_host::execute_staged_restore` (aliases `--staging-dir`, `--confirm`; pass `--allow-overwrite` when restoring onto an existing live root `/`). Service quiescence (`CommandQuiescenceController`) runs only when restoring or recovering live `/`, system-scoped paths, or a target containing the live `AF_DB_PATH`; isolated staging targets use `NoopQuiescenceController`. Canonical `/` restores allowlist `/var/lib/aetherflow/.master.creds` and `/var/lib/aetherflow/oidc_rsa.pem` with `0600` mode clamping and `aetherflow:aetherflow` root ownership (see [Rust Host Management](./rust-host-management.md)). Calling live `af backup restore` without `--confirm-destructive-restore` (and without `--dry-run`) fails closed with `HostBackupError::DestructiveRestoreUnsupported` (exit code `6`).
+- **Confirmed Staged Restore (`restore --target-root <dir> --confirm-destructive-restore`)**: Invokes `af_host::execute_staged_restore` (aliases `--staging-dir`, `--confirm`; pass `--allow-overwrite` over an existing live root `/`). Calling live `af backup restore` without `--confirm-destructive-restore` or `--dry-run` fails closed with `HostBackupError::DestructiveRestoreUnsupported` (exit code `6`).
+  - **Quiescence & Provenance**: `CommandQuiescenceController` stops/restarts services only when restoring or recovering live `/`, system-scoped paths, or the live `AF_DB_PATH`; isolated staging uses `NoopQuiescenceController`. A `.restore-provenance` crash-recovery journal protects the install, and live `/` restores allowlist `/var/lib/aetherflow/.master.creds` and `/var/lib/aetherflow/oidc_rsa.pem` (`0600` clamped; see [Rust Host Management](./rust-host-management.md)).
+  - **Ownership Resolution**: For `SqliteSnapshot` entries and root-restored `.master.creds`/`oidc_rsa.pem`, ownership prefers explicit `--trusted-sqlite-uid`/`--trusted-sqlite-gid` (or `AETHERFLOW_TRUSTED_SQLITE_*` / `AETHERFLOW_SQLITE_*` — never auto-resolved from `aetherflow:aetherflow` by `af-cli`) before backup manifest -> tar header -> existing destination owner -> invoking process EUID/EGID (`root:root` when run as root). Regular files follow manifest -> tar header -> existing destination owner -> invoking EUID/EGID; pass `--trusted-sqlite-uid $(id -u aetherflow) --trusted-sqlite-gid $(id -g aetherflow)` when restoring onto a clean `/` or across hosts with differing UIDs, and verify target ownership post-restore.
 
 ### 7. Host Maintenance Utilities (`af maintenance` & Top-Level Aliases)
 
@@ -169,7 +177,7 @@ af showspace [--root <path>] [--user <user>]
 af maintenance ownership
 ```
 
-- Delegates directly to `af_host::maintenance` (`apply_network_tuning`, `sentinel_scan_auth_log`, `clean_system_logs`, and `inspect_home_disk_space`).
+- `tune`, `sentinel`, `clean-logs`, and `showspace` delegate directly to `af_host::maintenance`: `tune` (`apply_network_tuning`, applying BBR/`fq` and `64 MiB` socket sysctls), `sentinel` (`sentinel_scan_auth_log`, scanning `/var/log/auth.log` for SSH brute-force offenders), `clean-logs` (`clean_system_logs`, truncating oversized `.log` files under `/var/log` and the legacy pre-v4 installer lock directory `/srv/aetherflow/lock`), and `showspace` (`inspect_home_disk_space`, reporting per-user `/home` usage). `ownership` calls `af_host::maintenance_helper_ownership_registry()`, printing the 9-entry legacy `packages/system/*` crate-ownership table (shared with `af backup ownership`).
 
 ### 8. Runner Health & Local DNS Reconciliation (`af health` & `af hosts`)
 
@@ -184,7 +192,7 @@ af hosts reconcile [ip] [domain1...]
 ```
 
 - `af health` probes `/v1/health` over `/run/aetherflow/runner.sock`.
-- `af hosts` dispatches `/v1/hosts` requests to manage `/etc/hosts`, `dnsmasq` (`/etc/dnsmasq.d`), Pi-hole, and AdGuard Home local DNS mappings (`reconcile` defaults to `127.0.0.1` when no IP is supplied).
+- `af hosts` dispatches `/v1/hosts` requests to manage `/etc/hosts`, `dnsmasq` (`/etc/dnsmasq.d`), Pi-hole, and AdGuard Home local DNS mappings: `update` adds or refreshes only the named `<domain...>` entries, whereas `reconcile` replaces all AetherFlow-managed entries with the supplied authoritative domain set (default IP `127.0.0.1`; omitting domains clears managed entries).
 
 ### 9. Resumable Bare-Metal Provisioning Foundation (`af provision`)
 
@@ -200,7 +208,9 @@ af provision overlay-config <source> <target> [--force]
 af provision reset --confirm
 ```
 
-- **14 Rust-Native Foundation Steps**: `checkroot`, `logcheck`, `checkkernel`, `makedirs`, `boot`, `harden_perms`, `bashrc`, `hostname`, `locale`, `skel`, `apachesudo`, `build_modern`, `bbr`, and `perms` execute natively in Rust with `# STATE_VERSION=2` persistence, ancestor symlink rejection, and atomic writes. Running `af provision run` without explicit step names executes only the **6** default foundation steps (`checkroot`, `logcheck`, `checkkernel`, `makedirs`, `boot`, `harden_perms`); the remaining 8 Rust-native steps run only when explicitly named.
+- **14 Rust-Native Foundation Steps**: Running `af provision run` without explicit step names executes only the **6** default foundation steps (`checkroot`, `logcheck`, `checkkernel`, `makedirs`, `boot`, `harden_perms`); the other **8** Rust-native steps run only when explicitly named (`bashrc`, `hostname`, `locale`, `skel`, `apachesudo`, `build_modern`, `perms`, `bbr`).
+  - `--resume` is the default state behavior (steps already recorded in `/install/.aetherflow.state` `# STATE_VERSION=2` are skipped); `--fresh` reinitializes state before execution.
+  - Explicit step actions: `bashrc` (`/root/.bashrc` `0640` + `/usr/local/bin` `PATH`), `hostname` (sets system hostname and records `HOSTNAME_CONFIGURED='true'` in `/install/.aetherflow.conf`), `locale` (`/etc/default/locale` UTF-8), `skel` (`/etc/skel` directories), `apachesudo` (purges legacy sudoers), `build_modern` (seeds `/etc/aetherflow/aetherflow.env`), `perms` (`/etc/aetherflow/aetherflow.env` `0600` + `/var/lib/aetherflow` `0700`), `bbr` (sysctl tuning).
 - **Safe Config Overlay**: `af provision overlay-config` tracks stock SHA-256 digests in `<target>.aetherflow-sha256` and backs up operator-modified files to `<target>.user-backup.<timestamp>` (`0600`) before applying updates.
 
 > [!WARNING]
@@ -233,10 +243,12 @@ Inspects read-only Peer Clustering state for a peer link matched by exact `id`, 
 1. **Interactive `whiptail` TUI (`af` with no arguments)**:
    Calling `af` without arguments returns `CliExitCode::UnsupportedOperation` (`6`). Interactive dialog menus remain in `packages/system/af` and `setup/AetherFlow-Setup`.
 2. **Interactive Shell Bootstrap (`setup/AetherFlow-Setup`)**:
-   Rust implements 14 of the 34 canonical steps in `af_cli::provision::CANONICAL_ALL_STEPS` (`checkroot`, `logcheck`, `checkkernel`, `makedirs`, `boot`, `harden_perms`, `bashrc`, `hostname`, `locale`, `skel`, `apachesudo`, `build_modern`, `bbr`, `perms`). Bash implements the 20 retained steps, including `repos`, `updates`, `depends`, `apacheconf`, `fix_cert`, `installftpd`, and `ffmpeg`, in `setup/modules/`.
+   Rust implements 14 of the 34 canonical steps in `af_cli::provision::CANONICAL_ALL_STEPS`; Bash retains the 20 interactive/repository/Apache/TLS/FFmpeg steps (including `repos`, `updates`, `depends`, `apacheconf`, `fix_cert`, `installftpd`, and `ffmpeg`) in `setup/modules/`.
 3. **Unconfirmed Live Root Restore**:
-   Live `af backup restore` requires explicit `--target-root <dir> --confirm-destructive-restore` (`execute_staged_restore`) and refuses unconfirmed non-dry-run invocations (`DestructiveRestoreUnsupported`, exit code `6`).
+   Live `af backup restore` refuses unconfirmed non-dry-run invocations (`DestructiveRestoreUnsupported`, exit code `6`); see [Section 6](#6-host-backup--coordinated-staged-restore-af-backup).
+
+---
 
 ## Isolated Linux Validation
 
-`cargo test --manifest-path backend-rs/Cargo.toml -p af-cli --locked` validates CLI parsing, runner IPC requests, incremental progress streaming, backup/staged-restore commands, maintenance commands (`tune`, `sentinel`, `clean-logs`, `showspace`), hosts reconciliation, read-only `af cluster diagnose` reporting, and all 14 Rust-native provisioning steps in isolated roots.
+`cargo test --manifest-path backend-rs/Cargo.toml -p af-cli --locked` validates CLI parsing, runner IPC requests, incremental progress streaming, backup/staged-restore commands, maintenance commands (`tune`, `sentinel`, `clean-logs`, `showspace`), hosts reconciliation, read-only `af cluster diagnose` reporting, and all 14 Rust-native provisioning steps in isolated roots. See also [Testing AetherFlow](./testing.md) and [Privileged Guest Drills](./v4-privileged-testing.md).

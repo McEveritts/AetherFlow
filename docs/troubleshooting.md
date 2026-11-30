@@ -1,6 +1,6 @@
 # Troubleshooting & FAQ
 
-This guide covers diagnosing and resolving common operational issues in **AetherFlow v4.0.0**.
+This guide covers diagnosing and resolving common operational issues in **AetherFlow v4.0.3**. See also [Operational Runbook](./RUNBOOK.md), [Configuration Reference](./configuration.md), [Security Guide](./security.md), [Self-Update Lifecycle](./self-update.md), and [Native McBrowser](./mcbrowser.md).
 
 ---
 
@@ -19,7 +19,7 @@ sudo systemctl status af-transcode-worker.service
 ```
 
 > [!TIP]
-> Pass `-f` to `journalctl` to stream logs in real time while reproducing an issue.
+> Pass `-f` to `journalctl` to stream logs in real time while reproducing an issue. In `v4.0.3`, the startup line `AetherFlow Rust backend starting` logs a hardcoded `version="4.0.0"`; check `sudo af release status` and `/health/ready` (`"version"`) to confirm the active release.
 
 ### 2. Application, Package & Deployment Logs
 
@@ -50,15 +50,16 @@ curl -s http://127.0.0.1:8080/health/ready | jq
 
 **Symptom**: The web UI loads, but telemetry widgets pause or display offline indicators.
 
-**Cause**: `aetherflow-api.service` is stopped, Apache2 WebSocket proxy modules (`proxy_wstunnel`) are disabled, `BIND_ADDR` does not match the Apache reverse proxy target, or the `Host` header is rejected by `ALLOWED_HOSTS`.
+**Cause**: `aetherflow-api.service` is stopped, Apache2 WebSocket proxy modules (`proxy_wstunnel`) are disabled, `BIND_ADDR` does not match the Apache reverse proxy target, the `Host` header is rejected by `ALLOWED_HOSTS`, or the browser WebSocket `Origin` is omitted from `ALLOWED_CORS_ORIGIN`.
 
 **Resolution**:
 
-1. Verify `aetherflow-api` is listening (bare `aetherflow-api` defaults to `0.0.0.0:8080`; `AetherFlow-Setup` configures `BIND_ADDR=127.0.0.1` and `PORT=8080` behind Apache2):
+1. Verify `aetherflow-api` is listening (bare `aetherflow-api` defaults to `0.0.0.0:8080`; `AetherFlow-Setup` configures `BIND_ADDR=127.0.0.1` and `PORT=8080` behind Apache2) and confirm Apache2 WebSocket proxying (`proxy_wstunnel`) is enabled:
    ```bash
    sudo ss -tulpn | grep 8080
+   sudo apache2ctl -M | grep proxy_wstunnel || sudo a2enmod proxy_wstunnel && sudo systemctl reload apache2
    ```
-2. Check `/etc/aetherflow/aetherflow.env` and verify `ALLOWED_HOSTS` includes the domain or non-loopback LAN/public IP you are visiting (`host_validation_middleware` rejects unlisted non-loopback IP literals with `400 INVALID_HOST`), then restart:
+2. Check `/etc/aetherflow/aetherflow.env` and verify `ALLOWED_HOSTS` includes the domain or non-loopback LAN/public IP you are visiting (`host_validation_middleware` rejects unlisted hostnames and non-loopback IP literals with `400 INVALID_HOST`), and add custom frontend origins to `ALLOWED_CORS_ORIGIN` if proxying behind a non-default origin, then restart:
    ```bash
    sudo systemctl restart aetherflow-api
    ```
@@ -81,7 +82,7 @@ ls -l /run/aetherflow/runner.sock
 
 **Symptom**: Starting a system update reports that a previous post-swap deployment was interrupted and requires rollback.
 
-**Cause**: The native `af-release` guard intentionally refuses to overwrite `.previous_release` if an earlier update stopped after swapping `/opt/AetherFlow/current`.
+**Cause**: The native `af-release` guard intentionally refuses to overwrite `.previous_release` (`/opt/AetherFlow/releases/.previous_release`, the `0644` regular file storing the prior release slot path; `af-release` fails closed if it is a symlink) if an earlier update stopped after swapping `/opt/AetherFlow/current`. See [Self-Update Lifecycle](./self-update.md).
 
 **Resolution**:
 
@@ -107,13 +108,13 @@ openssl rand -hex 32
 Set `AES_MASTER_KEY=<64-hex-value>` (or a 32-byte `openssl rand -base64 32` value) in `/etc/aetherflow/aetherflow.env` and restart `aetherflow-api`.
 
 > [!CAUTION]
-> Rotating `AES_MASTER_KEY` invalidates **all** `enc:v1:` secrets, including AI provider keys (**Settings → FlowAI Providers**), enrolled 2FA secrets (`users.totp_secret` — which can lock out TOTP-enrolled accounts until reset), streaming server API keys (`streaming_servers.api_key`), notification channel configurations (`notification_channels.config`), `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials`. Back up the previous key before rotating and re-enter affected credentials afterward.
+> Rotating `AES_MASTER_KEY` invalidates **all** `enc:v1:` secrets, including AI provider keys (**Settings → FlowAI providers**), enrolled 2FA secrets (`users.totp_secret` — which can lock out TOTP-enrolled accounts until reset), streaming server API keys (`streaming_servers.api_key`), notification channel configurations (`notification_channels.config`), `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials`. Back up the previous key before rotating and re-enter affected credentials afterward.
 
 ### 5. `readonly database` or McBrowser Storage Permission Errors
 
-**Symptom**: Authenticated writes or McBrowser uploads fail with permission or read-only filesystem errors.
+**Symptom**: Authenticated writes or McBrowser uploads fail with permission or read-only filesystem errors ([Native McBrowser](./mcbrowser.md) · [Configuration Reference](./configuration.md)).
 
-**Cause**: `aetherflow-api.service` runs under `ProtectSystem=strict`. The unit pre-configures `ReadWritePaths` for `/var/lib/aetherflow`, `/var/log/aetherflow`, `/run/aetherflow`, and optional mounts `-/srv`, `-/mnt`, `-/media`, `-/data`, and `-/opt/AetherFlow/backend/data`. Any custom `AF_DB_PATH` or `AF_MCBROWSER_ROOT` outside those paths must be owned by `aetherflow:aetherflow` and added to `ReadWritePaths`.
+**Cause**: `aetherflow-api.service` runs under `ProtectSystem=strict`. The unit pre-configures `ReadWritePaths` for `/var/lib/aetherflow`, `/var/log/aetherflow`, `/run/aetherflow`, and optional mounts `-/srv`, `-/mnt`, `-/media`, `-/data`, and `-/opt/AetherFlow/backend/data`. Any custom `AF_DB_PATH`, `AF_MCBROWSER_ROOT`, `AETHERFLOW_BACKUP_DIR`, or `AETHERFLOW_UPLOAD_DIR` outside those paths must be owned by `aetherflow:aetherflow` and added to `ReadWritePaths`.
 
 **Resolution**:
 
@@ -136,15 +137,21 @@ Set `AES_MASTER_KEY=<64-hex-value>` (or a 32-byte `openssl rand -base64 32` valu
 
 **Resolution**:
 
-AetherFlow serializes concurrent Marketplace operations behind `/install/.af-package-executor.flock` across both executors, and both the 9 opt-in declarative Rust recipes (`AETHERFLOW_ENABLE_RUST_PACKAGES=1`) and the default Bash `apt-get()` / `rollback_apt_packages()` wrappers (`packages/lib/versions_apt.sh`) inject `-o DPkg::Lock::Timeout=<N>` (default `120` seconds) to wait for transient external `apt`/`dpkg` locks. If an external unattended upgrade exceeds the timeout or an orphaned `apt` process is stuck, inspect it with `ps aux | grep apt` and run `sudo dpkg --configure -a` once it finishes.
+AetherFlow serializes Marketplace operations behind `/install/.af-package-executor.flock` across both executors. Runner-dispatched packages (the 9 declarative Rust recipes under `AETHERFLOW_ENABLE_RUST_PACKAGES=1` and `af-runner`-invoked Bash scripts) inject fixed `-o DPkg::Lock::Timeout=120`; standalone `packages/lib/versions_apt.sh` runs validate `DPKG_LOCK_TIMEOUT` (default `120` seconds). If external upgrades exceed that wait or hang, inspect with `ps aux | grep apt` and run `sudo dpkg --configure -a` afterward.
 
-### 7. Peer Clustering, `afpeer0` WireGuard & Distributed Transcoding Issues
+### 7. Auth, Startup & `*.aether.local` Failures (`JWT_SECRET`, `SETUP_TOKEN_REQUIRED`, `401`)
+
+- **`JWT_SECRET` startup failure**: Generate a compliant `>= 32`-byte trimmed secret without ASCII control characters (`openssl rand -hex 32`) in `/etc/aetherflow/aetherflow.env` (see [Configuration Reference](./configuration.md) and [Security Guide](./security.md)), then restart `aetherflow-api`.
+- **`403 SETUP_TOKEN_REQUIRED` during initial admin setup**: Proxied or non-loopback calls to `POST /api/v1/public/auth/setup` require the `0600` bootstrap token in `/var/lib/aetherflow/.setup-bootstrap-token` (or `AETHERFLOW_SETUP_TOKEN`) supplied via `setup_token` or `X-AetherFlow-Setup-Token`.
+- **`401` on `*.aether.local` apps**: Gateway-protected internal subdomains require admin authentication on plain HTTP (`http://<app>.aether.local`) by default. Non-TOTP admins can use browser Basic Auth; TOTP admins must sign in at `http://aetherflow.aether.local` and launch the app from **Services** (`aetherflow_local_app` omits `Secure` on HTTP, whereas `COOKIE_SECURE=true` sets `Secure` on prerequisite `aetherflow_session` login — use an SSH tunnel or `COOKIE_SECURE=false` on trusted LANs). Single-owner RFC 1918/ULA LANs can set `AF_ALLOW_UNAUTH_LOCAL_LAN=1`.
+
+### 8. Peer Clustering, `afpeer0` WireGuard & Distributed Transcoding Issues
 
 **Symptom**: Pairing fails with `INVALID_REQUEST` / `ENDPOINT_UNREACHABLE` / `KEY_MISMATCH`, peer NFS mounts stall, or Jellyfin transcode jobs fall back locally instead of running on a paired worker.
 
 **Resolution**:
 
-1. Inspect the full redacted link, WireGuard handshake, grant, mount, transcode worker, and audit snapshot with the read-only CLI diagnostic command:
+1. Inspect the full redacted link, WireGuard handshake, grant, mount, transcode worker, and audit snapshot with the read-only CLI diagnostic command (where `<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**):
    ```bash
    sudo af cluster diagnose <link>
    sudo wg show afpeer0
@@ -152,7 +159,7 @@ AetherFlow serializes concurrent Marketplace operations behind `/install/.af-pac
    ```
 2. **Private LAN/VLAN Pairing (`INVALID_REQUEST`)**: Pairing blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) HTTPS origins by default. Set `AF_PEER_ALLOW_PRIVATE_PAIRING_URLS=true` in `/etc/aetherflow/aetherflow.env` on the initiating server and restart `aetherflow-api.service`.
 3. **Request Correlation**: Every peer error banner in **Cluster** includes `request_id` (`X-Request-ID`); grep that ID across both `sudo journalctl -u aetherflow-api` and `sudo journalctl -u aetherflow-runner`.
-4. **Upgraded Jellyfin Controller Sandbox**: If Jellyfin was installed before v4.0.0 Peer Clustering, refresh its sandbox drop-in once (`sudo af sandbox apply jellyfin && sudo systemctl restart jellyfin.service`) so `-/run/aetherflow-transcode` is mounted.
+4. **Upgraded Jellyfin Controller Sandbox**: If Jellyfin was installed before v4.0.x Peer Clustering, refresh its systemd sandbox drop-in once (`sudo af sandbox apply jellyfin && sudo systemctl restart jellyfin.service`) so `/run/aetherflow-transcode` is added to `ReadWritePaths`.
 
 For the full error-code reference and recovery runbooks (including `afpeer0` identity reset, orphaned peer cleanup, and post-backup-restore reconciliation), see [Peer Clustering — Troubleshooting](./peer-clustering.md#troubleshooting).
 
@@ -160,11 +167,11 @@ For the full error-code reference and recovery runbooks (including `afpeer0` ide
 
 ## Frequently Asked Questions
 
-**Q: Why is there no `aetherflow-frontend.service` or `redis-server` required in v4.0.0?**  
-**A:** AetherFlow v4.0.0 serves the compiled **Leptos Rust WebAssembly (`frontend-rs`)** UI directly from external `web/dist` (`STATIC_DIR`) via `aetherflow-api`, and persists JWT revocation and session state directly in bundled SQLite WAL (`af-db`). Separate Node.js and Redis daemons are no longer needed for the core control plane.
+**Q: Why is there no `aetherflow-frontend.service` or `redis-server` required in v4.0.3?**  
+**A:** AetherFlow v4.0.3 serves the compiled **Leptos Rust WebAssembly (`frontend-rs`)** UI directly from external `web/dist` (`STATIC_DIR`) via `aetherflow-api`, and persists JWT revocation and session state directly in bundled SQLite WAL (`af-db`). Separate Node.js and Redis daemons are no longer needed for the core control plane.
 
 **Q: How do I recover if I lose my 2FA authenticator device?**  
-**A:** Sign in using one of the one-time recovery codes generated during 2FA enrollment, or reset TOTP on the host with root access to `/var/lib/aetherflow/aetherflow.sqlite` (stopping `aetherflow-api.service` or running `sqlite3` as `sudo -u aetherflow` so WAL/SHM files stay owned by `aetherflow`).
+**A:** Sign in using one of the one-time recovery codes generated during 2FA enrollment, or reset TOTP on the host with root access to `/var/lib/aetherflow/aetherflow.sqlite` (stop `aetherflow-api.service` or run `sqlite3` via `sudo -u aetherflow` so WAL/SHM files stay owned by `aetherflow`, then run `UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE username = '<username>';` and restart `aetherflow-api`).
 
 **Q: Does uninstalling a Marketplace app delete my media or databases?**  
 **A:** No. By default, Marketplace removal stops and removes the `systemd` unit and application binaries while preserving configuration and databases. Data is purged only when you explicitly request purge: check **"Permanently purge application data"** and type the package ID in the Marketplace UI, pass `?purge=true` on the uninstall HTTP endpoint (ambient `DELETE_DATA` environment variables are ignored by the HTTP API), or run `sudo af package remove <package> --purge`.

@@ -2,7 +2,7 @@
 
 The AetherFlow API (`aetherflow-api`) is a **Rust (`Axum` + `Tokio`)** control plane (`backend-rs/crates/af-api`). It serves the external **Leptos Rust WebAssembly (`frontend-rs`)** static frontend from `web/dist` (`STATIC_DIR` or `<exe-dir>/web/dist`), REST endpoints for state inspection and mutation, Server-Sent Events (SSE), and full-duplex WebSocket streams for real-time telemetry.
 
-The authoritative OpenAPI 3.1 contract is maintained in [config/openapi-v1.yaml](../config/openapi-v1.yaml) and served at runtime from `GET /api/v1/public/openapi.yaml` and the zero-CDN Swagger UI at `GET /api/v1/public/swagger/`.
+Core paths and typed schemas (`config/openapi-v1.yaml`) are maintained in the bundled OpenAPI 3.1 contract (`GET /api/v1/public/openapi.yaml` and zero-CDN Swagger UI at `GET /api/v1/public/swagger/`), though `PeerTranscodeConfig` / `UpdatePeerTranscodeConfig` (`§8`) omit `dispatch_policy`, `local_max_jobs`, and `local_active_jobs`, and several §9 response envelopes resolve to `GenericObject` in `v4.0.3`. See also [Configuration Reference](./configuration.md).
 
 > [!NOTE]
 > This HTTP/WebSocket API powers the AetherFlow WASM dashboard and can be consumed programmatically by authenticated users (`/api/v1/auth/*`) and administrators (`/api/v1/admin/*`) with valid session cookies or Bearer JWTs. By contrast, the local `af` CLI communicates with `aetherflow-runner.service` over `/run/aetherflow/runner.sock`, executes `af-release`, `af-host`, and `af-cli::provision` directly, and opens SQLite read-only for `af cluster diagnose`.
@@ -37,7 +37,7 @@ Handles initial admin bootstrap, CSRF token issuance, login, TOTP 2FA verificati
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/public/csrf-token` | Issues the `csrf_token` cookie and JSON `{ "csrf_token": "..." }` for double-submit CSRF validation. |
 | `GET` | `/api/v1/public/auth/setup/check` | Reports whether initial administrator setup is required. |
-| `POST` | `/api/v1/public/auth/setup` | Creates the first administrator account (remote/proxied requests require the one-time bootstrap token). |
+| `POST` | `/api/v1/public/auth/setup` | Creates the first administrator account (remote/proxied requests require the one-time token from `AETHERFLOW_SETUP_TOKEN` or `/var/lib/aetherflow/.setup-bootstrap-token`, passed via JSON `setup_token` or `X-AetherFlow-Setup-Token`). |
 | `POST` | `/api/v1/public/auth/login` | Authenticates credentials and sets the `HttpOnly` `aetherflow_session` cookie (or returns `{ "requires_mfa": true, "mfa_token": "..." }` for TOTP-enrolled accounts). Does not issue a CSRF token. |
 | `POST` | `/api/v1/public/auth/mfa/verify` | Validates a 6-digit TOTP code or recovery code during login. |
 | `GET` | `/api/v1/public/auth/verify` | Forward-auth perimeter SSO check subrequest returning `X-Aetherflow-User` and `Remote-User` response headers (the reverse proxy must strip untrusted client identity headers before forwarding; distinct from the Rust Subdomain Gateway, which strips spoofable headers and injects `X-Aetherflow-User` only). Enforces active, unrevoked administrator sessions against `revoked_tokens` and `active_sessions`. |
@@ -58,7 +58,8 @@ Handles initial admin bootstrap, CSRF token issuance, login, TOTP 2FA verificati
 > - **Payload & Status**: `GET /health/ready` returns `{ status, version, uptime, database, redis, runner }`, whereas `GET /api/v1/auth/ready` returns `{ service: "aetherflow-api", status, database, runner }` (`runner` is `"ok"`, `"unreachable"`, or `"disabled"`). Failing any required check returns HTTP `503` (`"status": "not_ready"`) while keeping `"database": "ok"` if only the runner is unreachable.
 > - **Runner Probing**: When `PRIVILEGED_RUNNER_ENABLED` is a trimmed, case-insensitive `1`, `true`, `yes`, or `on`, SQLite and `/v1/health` on the runner socket are probed concurrently with 2-second budgets; otherwise `"runner"` reports `"disabled"` and SQLite alone determines readiness.
 > - **Headers & Release Gate**: `GET /api/v1/auth/ready` sets `Cache-Control: no-store` on both `200` and `503`, and neither route leaks diagnostic addresses or runner error bodies. Release managers default `HEALTH_ENDPOINT` to `http://127.0.0.1:8080/health/ready`; explicit overrides must report full application readiness.
-> - **Subdomain Gateway Authentication**: All 10 gateway-protected applications (including `rutorrent`) require an active administrator session (`aetherflow_session`, `__Host-aetherflow_app` on HTTPS, or `aetherflow_local_app` on HTTP `*.aether.local`) or rate-limited live-DB Basic authentication (`role == "admin"`, `totp_enabled == 0`, no `.master.creds` fallback) on both external `<app>.<baseDomain>` and internal `<app>.aether.local` routes (unless `AF_ALLOW_UNAUTH_LOCAL_LAN=1` is set for RFC 1918/ULA/link-local LAN clients; see [Security & Hardening](./security.md)). Legacy custom Apache vhosts and applications with native logins retain their respective policies.
+> - **Subdomain Gateway Authentication**: All 10 gateway-protected applications (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**; including `rutorrent`) require an active admin session (`aetherflow_session`, `__Host-aetherflow_app` on HTTPS, or `aetherflow_local_app` on HTTP `*.aether.local`) or rate-limited live-DB Basic authentication (`role == "admin"`, `totp_enabled == 0`, never falling back to `/var/lib/aetherflow/.master.creds`) on `<app>.<baseDomain>` and `<app>.aether.local`.
+> - **LAN Access Opt-In**: Unauthenticated `*.aether.local` routing applies only when `AF_ALLOW_UNAUTH_LOCAL_LAN=1` is set for RFC 1918/ULA/link-local LAN clients (see [Security & Hardening](./security.md)). Legacy custom Apache vhosts and apps with native logins retain their respective policies.
 
 ### 2. System, Services & Self-Update (`/api/v1/auth`, `/api/v1/admin`)
 
@@ -69,17 +70,18 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 | `GET` | `/api/v1/auth/system/metrics` | Returns live CPU, RAM, swap, disk I/O, network, and NVML/DRM GPU metrics (`GET /api/v1/auth/system/hardware` returns hardware inventory). |
 | `GET` | `/api/v1/auth/services` | Lists managed `systemd` services, ports, subdomains, and runtime states. |
 | `POST` | `/api/v1/admin/services/{name}/control` | Dispatches allowlisted `systemctl` actions (`start`, `stop`, `restart` only; `enable`/`disable` are rejected with HTTP `400` and restricted to the `af service` CLI) over `/run/aetherflow/runner.sock`. |
+| `GET` | `/api/v1/admin/services/restart/status` | Polls deferred core service restart status (`?job_unit=...`) and reconciles `pending_actions` receipts for local admins or `services: write` peer grants (see §7 and §8 below; read-only `services: read` peer grants do not mutate receipts). |
 | `GET` | `/api/v1/admin/system/update/check` | Checks GitHub Releases for `stable` or `nightly` updates (retired `experimental` aliases to `nightly`; 5-minute cache and rate-limit backoff). Read-only authenticated alias: `GET /api/v1/auth/system/update/check`. |
 | `POST` | `/api/v1/admin/system/update/run` | Launches a per-job transient systemd unit (`aetherflow-self-update-<command>-<channel>-<8hex>.service`) to execute a `deploy` operation (rollbacks run via `af release rollback`). |
 | `GET` | `/api/v1/admin/system/update/status` | Returns restart-surviving self-update status, `operationId` (`job_unit`), and recovery state (`state`, `status`, `exit_code`, `error`). Read-only authenticated alias: `GET /api/v1/auth/system/update/status`. |
 
 ### 3. AetherMarketplace (`/api/v1/public/marketplace`, `/api/v1/admin/packages`)
 
-Controls the lifecycle of the **77 bare-metal applications**.
+Controls the lifecycle of the **77 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/public/marketplace` | Lists all 77 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target. Use `?require_auth=1` to require live inventory. |
+| `GET` | `/api/v1/public/marketplace` | Lists all 77 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
 | `GET` | `/api/v1/auth/packages/{id}/progress` | Returns progress or the terminal lifecycle receipt. Pass `?job_id=<id>` to follow a specific operation across later jobs on the same package. |
 | `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`). |
 | `POST` | `/api/v1/admin/packages/{id}/update` | Performs an in-place package update with service stop/restart and staged backup/rollback support where implemented by the installer or recipe. Over the peer proxy, `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages). |
@@ -102,7 +104,7 @@ Capability-scoped tenant file manager backed by `af-files` primitives and `af-ap
 
 ### 5. Canonical Streaming Analytics (`/api/v1/auth/streaming`, `/api/v1/admin/streaming`)
 
-Live Plex/Jellyfin/Emby session telemetry and snapshot-consistent playback history. See [Streaming History Contract](./streaming-history-contract.md).
+Live Plex, Jellyfin, and Emby (staged; UI session controls are Jellyfin-only and Emby item-summary sync returns HTTP `501`) telemetry and snapshot-consistent playback history. See [Streaming History Contract](./streaming-history-contract.md).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
@@ -145,15 +147,15 @@ Interfaces with the multi-provider FlowAI engine (`af-api::intelligence`). See [
 
 ### 8. Peer Clustering
 
-The Cluster tab administers local peer links, grants, media storage, and distributed Jellyfin transcoding (`/api/v1/admin/peers/transcode` for local dispatcher/worker control, paired with authenticated tunnel endpoints `POST /peer/v1/transcode/mounts` and WebSocket `GET /peer/v1/transcode/jobs` on `:9443`). Admin routes require an administrator session, and writes also require a CSRF token. These routes are versioned under `/api/v1`.
+The Cluster tab administers local peer links, grants, media storage, and distributed Jellyfin transcoding (`/api/v1/admin/peers/transcode` for local dispatcher/worker control, paired with authenticated tunnel endpoints `POST /peer/v1/transcode/mounts` and WebSocket `GET /peer/v1/transcode/jobs` on `:9443`). Admin routes require an administrator session, and cookie-authenticated writes also require an `X-CSRF-Token` header (`Authorization: Bearer` requests are exempt). These routes are versioned under `/api/v1`.
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/admin/peers` | Lists links, health, pending pairings, open windows, and detected local endpoints. An unlinked server can report `identity: null` and `peers: []`. |
-| `POST` | `/api/v1/admin/peers/pairing-window` | Opens a ten-minute, single-use window and returns its secret `pairing_string`. Optionally supply `https_url`, `endpoint`, or `wg_port`. |
+| `POST` | `/api/v1/admin/peers/pairing-window` | Opens a ten-minute, single-use window and returns its secret `pairing_string`. Treat pairing strings as credentials and use them only for the intended pairing. Optionally supply `https_url`, `endpoint`, or `wg_port`. |
 | `DELETE` | `/api/v1/admin/peers/pairing-window` | Closes the open pairing windows. Returns the number closed. |
 | `DELETE` | `/api/v1/admin/peers/pairing-window/{id}` | Closes the selected pairing window. |
-| `POST` | `/api/v1/admin/peers/pair` | Starts a pairing with `pairing_string` and optional local endpoint and display names. Returns the pending link, attempt ID, comparison code, and expiry. |
+| `POST` | `/api/v1/admin/peers/pair` | Starts a pairing with a secret `pairing_string` and optional local endpoint and display names. Returns the pending link, attempt ID, comparison code, and expiry. |
 | `POST` | `/api/v1/admin/peers/pairing/{attempt}/confirm` | Confirms the receiving server's pending attempt after the operators compare codes. Accepts an optional local peer name. |
 | `DELETE` | `/api/v1/admin/peers/pairing/{attempt}` | Cancels a pending attempt and schedules cleanup of its resources. |
 | `PUT` | `/api/v1/admin/peers/{id}/endpoint` | Changes the peer's WireGuard endpoint using `endpoint` and optional `wg_port`. |
@@ -162,46 +164,48 @@ The Cluster tab administers local peer links, grants, media storage, and distrib
 | `DELETE` | `/api/v1/admin/peers/{id}/grant` | Revokes the access this server granted to the peer. Returns both directions. |
 | `POST` | `/api/v1/admin/peers/{id}/grant-offer` | Prompts the peer administrator to review their local grant. Returns `{"sent":true}` when the prompt is delivered. |
 | `GET` | `/api/v1/admin/peers/{id}/exports` | Lists local folders exported to this peer in `exports`. |
-| `POST` | `/api/v1/admin/peers/{id}/exports` | Exports the supplied `path` to this peer. Optional `writable` defaults to false. Returns `201` and the created `export`. |
+| `POST` | `/api/v1/admin/peers/{id}/exports` | Exports the supplied `path` to this peer. Optional `writable` defaults to `false`. Returns `201` and the created `export`. |
 | `DELETE` | `/api/v1/admin/peers/{id}/exports` | Removes the local export named by `export_id` in the JSON body. Returns `204`. |
 | `GET` | `/api/v1/admin/peers/{id}/mounts` | Lists local `mounts` and the peer's `available_exports`. A failed catalog lookup can include `exports_error`. |
-| `POST` | `/api/v1/admin/peers/{id}/mounts` | Mounts the peer's `export_id` on this server. Optional `writable` defaults to false and requires a writable export. Returns `201` and the created `mount`. |
+| `POST` | `/api/v1/admin/peers/{id}/mounts` | Mounts the peer's `export_id` on this server. Optional `writable` defaults to `false` and requires a writable export. Returns `201` and the created `mount`. |
 | `DELETE` | `/api/v1/admin/peers/{id}/mounts` | Removes the local mount named by `mount_id` in the JSON body. Returns `204`. |
 | `GET` | `/api/v1/admin/peers/transcode` | Returns distributed Jellyfin transcoding status, local and worker `jellyfin-ffmpeg` capabilities, mismatch alignment targets, worker eligibility (`worker_max_jobs` and `effective_max_jobs`), and recent job history. |
-| `PUT` | `/api/v1/admin/peers/transcode` | Enables or disables the local Jellyfin transcode dispatcher/shim (`enabled: false` automatically tears down controller transcode exports and issues best-effort remote worker mount teardown), toggles `af-transcode-worker.service` (`worker_service_enabled: false` automatically tears down local worker `transcode_bind` and `transcode` NFS mounts before removing the unit), updates worker `enabled`/`weight`/`max_jobs` settings, or runs the path-parity test (`run_parity_test_link_id`, encoding a 1-second software `libx264` clip with a 5-second timeout). |
+| `PUT` | `/api/v1/admin/peers/transcode` | Updates top-level `dispatch_policy` (`remote_first`/`local_first`/`balanced`) and `local_max_jobs` (`1..=64`), enables or disables the local Jellyfin dispatcher/shim (`enabled: false` tears down exports and sends remote teardown) or `af-transcode-worker.service` (`worker_service_enabled: false` removes local transcode mounts and unit), updates per-worker `workers: [{ link_id, enabled, weight, max_jobs }]`, or runs the path-parity test (`run_parity_test_link_id`, 1 s software `libx264` clip, 5 s timeout). |
 | `DELETE` | `/api/v1/admin/peers/{id}` | Revokes a link and attempts to notify the other server. The response reports whether it delivered the notice. |
 | `POST` | `/api/v1/peer-pairing/request` | Receives a server-to-server HTTPS bootstrap using the one-use code. Requests are limited to 4 KiB and five per minute per trusted source IP. |
 | `GET, HEAD, POST, PUT, PATCH, DELETE` | `/api/v1/peers/{id}/{rest}` | Forwards a management request to the selected peer's versioned API over its WireGuard link. The remote grant authorizes the route. |
 
 Grant responses contain nullable `inbound` and `outbound` fields. Inbound is the access this server gives the peer. Outbound is the access the peer gives this server. The PUT body supplies an `access` object with `none`, `read`, or `write` for each of `services`, `marketplace`, `settings`, `files`, `users`, `network`, `updates`, and `transcoding`. Omitted areas default to `none`. A grant requires read or write access in at least one area. Use DELETE to revoke an existing grant.
 
-Public unauthenticated `GET /health` advertises `peer_protocol: 1` and supported `capabilities` (`links`, `grants`, `storage`, `transcode`), and always returns `"transcode": null` so host GPU and `jellyfin-ffmpeg` inventory are never disclosed to unauthenticated callers. Link-authenticated tunnel `GET /health` on `:9443` returns cached non-blocking `"transcode"` capability metadata (including `"worker_max_jobs"`, or `null` when `jellyfin-ffmpeg` is unavailable) plus `"inbound_grant_generation"` (`integer | null`, used by peers to reconcile offline `grant-revoke` state). The separate `afpeer0` listener authenticates link operations, grant delivery, grant offers, transcode mount sync (`POST /peer/v1/transcode/mounts`), and the `/peer/v1/transcode/jobs` WebSocket relay (both transcode tunnel endpoints require an active grant with `transcoding: write`). Management requests additionally need an active grant and sufficient access for their route and method. Revoking a grant preserves link health while immediately terminating active management and transcoding WebSocket streams.
+Public unauthenticated `GET /health` advertises `peer_protocol: 1` and supported `capabilities` (`links`, `grants`, `storage`, `transcode`), always returning `"transcode": null` so host GPU and `jellyfin-ffmpeg` inventory stay private. Link-authenticated tunnel `GET /health` on `:9443` returns cached non-blocking `"transcode"` metadata (including `"worker_max_jobs"`, or `null` when unavailable) plus `"inbound_grant_generation"` (`integer | null`, used to reconcile offline `grant-revoke` state).
 
-Distributed transcoding uses local administrator routes (`/api/v1/admin/peers/transcode`) to install the shim and manage the dispatcher socket (`/run/aetherflow-transcode/transcode.sock`), toggle the worker unit (`af-transcode-worker.service` on `/run/aetherflow-transcode-worker/worker.sock`), configure per-worker weights (`1..=100`) and job caps (`1..=64`), and trigger path-parity checks (a 1-second software `libx264` clip with a 5-second timeout). Each `TranscodeWorkerView` exposes optional `worker_max_jobs` (advertised by the worker over tunnel `GET /health` from `AF_TRANSCODE_WORKER_MAX_JOBS`) alongside `effective_max_jobs` (`min(max_jobs, worker_max_jobs)` when advertised, otherwise `max_jobs`). Setting `enabled: false` stops the local dispatcher, removes the Jellyfin drop-in, removes controller transcode exports, sends best-effort remote mount teardown to enabled workers, and resets worker parity state; setting `worker_service_enabled: false` tears down local worker `transcode_bind` and `transcode` NFS mounts before removing `af-transcode-worker.service`. Aligning mismatched `jellyfin-ffmpeg` packages on a peer invokes `POST /api/v1/admin/packages/{id}/update` through the peer proxy, where `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages).
+The `afpeer0` listener authenticates link lifecycle calls, grants/offers, transcode mount sync (`POST /peer/v1/transcode/mounts`), and the `/peer/v1/transcode/jobs` WebSocket relay (transcode endpoints require `transcoding: write`, and management requests require a matching area grant; revoking a grant terminates active WebSockets cleanly while keeping link health alive).
+
+Distributed transcoding exposes local administrator configuration at `/api/v1/admin/peers/transcode` alongside the `af-transcode-worker.service` (`/run/aetherflow-transcode-worker/worker.sock`) and controller dispatcher (`/run/aetherflow-transcode/transcode.sock`) sockets. Top-level `TranscodeConfigResponse` / `UpdateTranscodeConfigReq` carry controller-wide `dispatch_policy` (`remote_first` / `local_first` / `balanced`), `local_max_jobs` (`1..=64`), and `local_active_jobs` (note `config/openapi-v1.yaml` `PeerTranscodeConfig` / `UpdatePeerTranscodeConfig` currently omit those three fields in `v4.0.3`), while each per-worker `TranscodeWorkerView` reports worker-configured `worker_max_jobs` (`AF_TRANSCODE_WORKER_MAX_JOBS`), controller-clamped `effective_max_jobs` (`min(max_jobs, worker_max_jobs)`), weights (`1..=100`), and job caps (`1..=64`). Aligning mismatched `jellyfin-ffmpeg` packages invokes `POST /api/v1/admin/packages/{id}/update` through the peer proxy (`updates: write` suffices for `jellyfin` / `jellyfin-ffmpeg*`; `marketplace: write` for other apps).
 
 Storage control uses the local administrator routes. Peers that advertise the `storage` capability use the separate authenticated `GET /peer/v1/exports` tunnel route to discover exports assigned to their link. The mount endpoint resolves the selected export through that catalog.
 
-Upload discovery and resume can reconcile staging files and require Files write access. Changes that affect multiple areas require access in each of those areas. Peers with Services read access see stored receipt states in the Approval Inbox list. Receipt details and restart status can check current state without persisting it.
+The versioned peer proxy requires a local administrator session, enforces local CSRF validation on cookie writes, streams HTTP request/response bodies, and scopes redirects and backup download cookies to the selected peer.
 
-The versioned peer proxy requires a local administrator session. Changes require local CSRF validation. Its `rest` parameter is the remote API path after `/api/v1/`, for example `admin/settings`. The remote route defines the request and response schema. HTTP request and response bodies stream through the proxy. The remote grant also governs WebSocket telemetry and log access, and revocation closes affected streams. Redirects and supported backup download ticket cookies are scoped to the selected peer.
+Its `rest` parameter is the remote API path after `/api/v1/` (e.g., `admin/settings`). Remote authorization maps per endpoint and HTTP method: upload discovery/resume (`GET .../mcbrowser/uploads`, `HEAD .../uploads/{id}`) reconciles staging files under `files: write`; multi-area calls require every affected area grant; `services: read` exposes stored Approval Inbox receipt states (polling `GET /api/v1/admin/services/restart/status` under read-only `services: read` skips receipt mutation, whereas local admin and `services: write` callers reconcile `pending_actions`). Revoking a grant closes streams within 1 s.
 
-Peer errors include `code`, `server`, `step`, `message`, `action`, and an optional `request_id` string (propagated from or generated for `X-Request-ID`, surfaced in Cluster UI error banners and `aetherflow-runner` logs). Treat pairing strings as credentials and use them only for the intended pairing. [Peer clustering operator guide](peer-clustering.md)
+Peer errors include `code`, `server`, `step`, `message`, `action`, and an optional `request_id` string (propagated from or generated for `X-Request-ID`, surfaced in Cluster UI error banners and `aetherflow-runner` logs). See [Peer clustering operator guide](./peer-clustering.md).
 
 ### 9. Additional Control-Plane Namespaces
 
-Full request/response schemas for these namespaces are defined in [config/openapi-v1.yaml](../config/openapi-v1.yaml):
+Contract paths and core typed models (`4.0.x`) for these namespaces are defined in [config/openapi-v1.yaml](../config/openapi-v1.yaml) (note that several response schemas currently resolve to `GenericObject` envelopes):
 
 | Domain | Representative Endpoints |
 | :--- | :--- |
 | **Backups** | `GET /api/v1/admin/backup/list`, `POST /api/v1/admin/backup/run`, `POST`/`GET /api/v1/admin/backup/download/{filename}`, `POST /api/v1/admin/backup/upload/{filename}` |
-| **Plugins** | `GET /api/v1/auth/plugins`, `GET /api/v1/auth/plugins/{id}/ui`, `GET /api/v1/auth/plugins/{id}/proxy`, `GET /api/v1/admin/plugins`, `POST /api/v1/admin/plugins/{id}/control`, `POST /api/v1/admin/plugins/{id}/token` |
+| **Plugins** ([Plugin SDK](../plugins/README.md); plugins declaring `*:write`, `*:control`, or `*:admin` require an admin session on `/ui` and `/proxy`) | `GET /api/v1/auth/plugins`, `GET /api/v1/auth/plugins/{id}/ui`, `GET /api/v1/auth/plugins/{id}/proxy` (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`), `GET /api/v1/auth/plugins/{id}/proxy/{rest}` (Axum wildcard `*rest`; sandboxed iframe bridge forwards `GET\|POST\|PUT\|DELETE` only), `GET /api/v1/admin/plugins`, `POST /api/v1/admin/plugins/{id}/control`, `POST /api/v1/admin/plugins/{id}/token` |
 | **Users & Quotas** | `GET /api/v1/admin/quotas`, `PUT /api/v1/admin/quotas/{id}`, `POST /api/v1/admin/quotas/{id}/refresh` |
 | **Notifications** | `GET /api/v1/auth/notifications`, `PUT /api/v1/auth/notifications/{id}/read`, `POST /api/v1/auth/notifications/dismiss-all`, `GET`/`POST /api/v1/admin/notifications/channels`, `GET`/`POST /api/v1/admin/notifications/rules` |
 | **OIDC Provider** | `GET /api/v1/public/oidc/authorize`, `POST /api/v1/public/oidc/token`, `GET /api/v1/public/oidc/userinfo`, `GET /api/v1/public/oidc/jwks`, `POST /api/v1/public/oidc/revoke`, `POST /api/v1/public/oidc/introspect`, `POST /api/v1/public/oidc/device/authorize`, `POST /api/v1/auth/oidc/consent`, `POST /api/v1/auth/oidc/device/verify`, `POST /api/v1/auth/oidc/device/consent`, `GET`/`POST /api/v1/admin/oidc/clients` |
 | **System Logs & Bookmarks** | `GET /api/v1/admin/logs`, `GET /api/v1/admin/logs/sources`, `GET`/`POST /api/v1/admin/logs/bookmarks`, `GET /api/v1/auth/ws/logs` |
-| **MediaFlow** | `GET /api/v1/admin/mediaflow/queue`, `POST /api/v1/admin/mediaflow/scan`, `POST /api/v1/admin/mediaflow/approve/{id}`, `POST /api/v1/admin/mediaflow/decline/{id}` |
-| **Ingress & Blueprints** | `GET /api/v1/admin/ingress/configs`, `PUT /api/v1/admin/ingress/apps/{appName}`, `POST /api/v1/admin/blueprints/{appName}/sync` |
-| **FileShare** | `POST /api/v1/admin/fileshare/upload`, `GET /api/v1/admin/fileshare/download/{filename}`, `DELETE /api/v1/admin/fileshare/{filename}` |
+| **MediaFlow** *(automated media scan and transcode approval queue)* | `GET /api/v1/admin/mediaflow/queue`, `POST /api/v1/admin/mediaflow/scan`, `POST /api/v1/admin/mediaflow/approve/{id}`, `POST /api/v1/admin/mediaflow/decline/{id}` |
+| **Ingress & Blueprints** *(subdomain vhosts and multi-app config templates)* | `GET /api/v1/admin/ingress/configs`, `PUT /api/v1/admin/ingress/apps/{appName}`, `POST /api/v1/admin/blueprints/{appName}/sync` |
+| **File Share** *(admin-staged transfers under `/var/lib/aetherflow/uploads`)* | `POST /api/v1/admin/fileshare/upload`, `GET /api/v1/admin/fileshare/download/{filename}`, `DELETE /api/v1/admin/fileshare/{filename}` |
 
 ---
 
@@ -210,7 +214,7 @@ Full request/response schemas for these namespaces are defined in [config/openap
 AetherFlow pushes initial hardware state, live service status, log streams, and package installation progress over full-duplex WebSocket connections.
 
 - **Ticket Handshake**: `GET /api/v1/auth/ws/ticket` (issues a single-use, 30-second TTL ticket).
-- **Telemetry WebSocket**: `wss://<host>/api/v1/auth/ws?ticket=<ticket>` — mounted behind `auth_middleware` and `Origin` validation, so callers (including non-browser programmatic clients) must present both an active `aetherflow_session` cookie or `Authorization: Bearer` header and a valid `?ticket=<ticket>`.
-- **Log Stream WebSocket (Admin Only)**: `wss://<host>/api/v1/auth/ws/logs` — does not use `?ticket=`; requires an active administrator `aetherflow_session` cookie or `Authorization: Bearer` header (non-admins receive HTTP `403 FORBIDDEN`) plus `Origin` validation.
+- **Telemetry WebSocket**: `wss://<host>/api/v1/auth/ws?ticket=<ticket>` — mounted behind `auth_middleware`, requiring an active `aetherflow_session` cookie or `Authorization: Bearer` header and a valid single-use 30-second `?ticket=<ticket>` from `GET /api/v1/auth/ws/ticket`. When present, `Origin` must match the host or `ALLOWED_CORS_ORIGIN` (`403 FORBIDDEN` otherwise); in `v4.0.3`, `handle_websocket` hardcodes `cookie_authenticated = false`, so upgrades omitting `Origin` (including cookie requests without `Origin`, unlike `/api/v1/auth/ws/logs`) succeed.
+- **Log Stream WebSocket (Admin Only)**: `wss://<host>/api/v1/auth/ws/logs` — accepts an optional `?ticket=<ticket>` (requested by the WASM dashboard via `/api/v1/auth/ws/ticket` and validated when non-empty) and requires an administrator `aetherflow_session` cookie or `Authorization: Bearer` header (`403 FORBIDDEN` for non-admins); cookie sessions require a matching/`ALLOWED_CORS_ORIGIN` `Origin`, while non-browser `Bearer` clients may omit `Origin`.
 
 Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapshot containing cached CPU, memory, storage, GPU, network, and service states so dashboard charts and status badges populate without waiting for the next polling interval.

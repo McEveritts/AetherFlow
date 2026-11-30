@@ -8,7 +8,7 @@ AetherFlow verification spans the **Rust control plane (`backend-rs`, 12 crates)
 
 Ensure your development environment provides:
 
-- **Rust `1.99.1`**: Selected automatically via `rust-toolchain.toml`, with `cargo`, `rustc`, `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target. On Linux, `backend-rs/.cargo/config.toml` configures `-fuse-ld=mold` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (install `mold` for direct `cargo test` inside `backend-rs/`, override with `RUSTFLAGS=""`, or rely on `build_gold.sh`'s automatic `bfd` fallback), alongside `pkg-config` and `libssl-dev`.
+- **Rust `1.99.1`**: Selected automatically via `rust-toolchain.toml`, with `cargo`, `rustc`, `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target. On Linux, `backend-rs/.cargo/config.toml` configures `-fuse-ld=mold` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (install `mold` for direct `cargo test` / `cargo build` inside `backend-rs/`, override with `RUSTFLAGS=""`, or rely on `build_gold.sh`'s automatic `bfd` fallback), alongside `pkg-config` and `libssl-dev`.
 - **Node.js `24.22.2` (`.nvmrc`; minimum `>= 22.19.0`) & `npm`**: Required for the Playwright E2E harness (`e2e/`). The dashboard itself compiles via Rust and Trunk.
 - **Python 3.10+**: Required for release-manager, installer, shell hygiene, and VM guest drill test suites.
 
@@ -21,9 +21,11 @@ The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-run
 ```bash
 cd backend-rs
 
-# Lint the entire workspace (CI also runs a targeted --no-deps pass on core library/CLI crates)
+# Lint the entire workspace (`ci.yml` and `release.yml` run `--workspace --all-targets`)
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --no-deps -p af-models -p af-host -p af-release -p af-cli -p af-librespeed -p af-transcode --all-targets --locked -- -D warnings
+
+# Security workflow (`.github/workflows/security.yml`) also runs a targeted `--no-deps` pass (5 restore/release core crates: `af-models`, `af-host`, `af-release`, `af-cli`, `af-librespeed`; omitting the other 7 crates)
+cargo clippy --no-deps -p af-models -p af-host -p af-release -p af-cli -p af-librespeed --all-targets --locked -- -D warnings
 
 # Run all backend workspace tests serially with cargo test
 # (or run `cargo nextest run --workspace --locked` if cargo-nextest is installed;
@@ -52,7 +54,7 @@ cargo test -p af-api -- --test-threads=1
 # Privileged Unix socket runner and 9 opt-in declarative package recipes
 cargo test -p af-runner
 
-# Capability-scoped McBrowser filesystem confinement
+# Capability-scoped McBrowser (built-in web file manager, docs/mcbrowser.md) filesystem confinement
 cargo test -p af-files
 
 # Atomic release engine, WAL-safe snapshots, and rollback recovery
@@ -129,7 +131,7 @@ bash scripts/smoke_v4_release_lifecycle.sh
 
 ## 4. Production Release Bundle (`scripts/build_gold.sh`)
 
-`scripts/build_gold.sh` builds the WASM frontend, runs locked Rust tests for `backend-rs` and `frontend-rs`, and packages `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, `bin/af-transcode`, external `web/dist/`, `config/`, `deploy/`, `packages/`, `plugins/telemetry-inspector/`, `.version`, and `SHA256SUMS` into `dist/gold/<version>/` (overridable via `OUTPUT_DIR`):
+`scripts/build_gold.sh` builds the WASM frontend, runs locked Rust tests for `backend-rs` and `frontend-rs`, and writes unpacked target directories (`dist/gold/<version>/linux-<arch>/` containing `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, `bin/af-transcode`, external `web/dist/`, `config/`, `deploy/`, `packages/`, `plugins/telemetry-inspector/`, `.version`) plus release tarballs and `SHA256SUMS` under `dist/gold/<version>/` (overridable via `OUTPUT_DIR`). Note that `.github/workflows/ci.yml` builds only `--bin aetherflow-api --bin af --bin speedtest-backend` (omitting `--bin af-transcode`).
 
 ```bash
 bash scripts/build_gold.sh
@@ -139,13 +141,15 @@ bash scripts/build_gold.sh
 
 ## 5. Browser Verification Against Runtime Assets (`e2e/`)
 
-Install workspace npm dependencies at the repository root and install the Chromium, Firefox, and WebKit browser engines inside `e2e/` (matching `.github/workflows/ci.yml`), then launch the isolated Rust API + Playwright runner:
+Install workspace npm dependencies at the repository root and install the Chromium, Firefox, and WebKit browser engines inside `e2e/` (matching `.github/workflows/ci.yml`), and then launch the isolated Rust API and Playwright runner:
 
 ```bash
 npm ci
 (cd e2e && npx playwright install --with-deps chromium firefox webkit)
 
-# Build the debug API binary if you have not already packaged dist/gold/<version>/
+# Build and stage web/dist plus the debug API binary if not already built or packaged
+bash scripts/install_wasm_build_tools.sh --ensure
+bash scripts/build_wasm_frontend.sh --stage
 cargo build --manifest-path backend-rs/Cargo.toml --locked --bin aetherflow-api
 
 # Run the default live Playwright specs (*.live.spec.ts) against a built binary and staged web/dist
@@ -156,7 +160,7 @@ bash scripts/run_embedded_e2e.sh \
   --port 18080 --playwright
 
 # Pass a non-empty E2E_PLAYWRIGHT_SPECS override (paths relative to e2e/; note "" falls back to [.]live[.]spec[.]ts$)
-# to run fixture-backed/visual/cluster/a11y specs (or E2E_PLAYWRIGHT_SPECS="tests/e2e" for all 39 specs)
+# to run fixture-backed/visual/cluster/a11y specs (or E2E_PLAYWRIGHT_SPECS="tests/e2e" for all 41 specs)
 E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts tests/e2e/wasm.a11y.spec.ts tests/e2e/visual.spec.ts" \
 bash scripts/run_embedded_e2e.sh \
   --binary backend-rs/target/debug/aetherflow-api \
@@ -168,16 +172,18 @@ bash scripts/run_embedded_e2e.sh \
 
 ### Playwright Spec Breakdown
 
-`e2e/tests/e2e/` contains **39** Playwright spec files (sharded across Chromium, Firefox, and WebKit in `.github/workflows/ci.yml`):
+`e2e/tests/e2e/` contains **41** Playwright spec files (canonical file-by-file breakdown in [Playwright E2E Suite](../e2e/tests/e2e/README.md); in `.github/workflows/ci.yml`, `embedded-e2e` runs unsharded per `[chromium, firefox, webkit]` browser project, `embedded-contracts` shards `chromium` `1/1`, `firefox` `1/2`–`2/2`, and `webkit` `1/4`–`4/4` while excluding `visual.spec.ts`, and zero CI jobs execute `visual.spec.ts`):
 
-- **Live E2E (`8` `*.live.spec.ts` specs)**: `embedded.live.spec.ts`, `wasm.body.live.spec.ts`, `wasm.cache.live.spec.ts`, `wasm.custom-resources-body.live.spec.ts`, `wasm.persistence.live.spec.ts`, `wasm.share-body.live.spec.ts`, `wasm.upload.live.spec.ts`, and `wasm.worker.live.spec.ts`. Exercise real authentication, SQLite persistence, McBrowser operations, standalone WASM worker SHA-256 hashing (`Sha256ChunkTransfer` on `'abc'`), cross-tab account-switch upload cancellation on an injected `403 CSRF_INVALID` (`retryCount === 0`), and live service-worker cache boundary tests (verifying authenticated responses stay out of `CacheStorage`).
-- **Deterministic API-fixture, accessibility, Cluster & visual specs (`31` specs)**: Including `login.spec.ts`, `navigation.spec.ts`, `marketplace.install.spec.ts`, `wasm.cluster.spec.ts`, `wasm.peer-switching.spec.ts`, `wasm.a11y.spec.ts`, `wasm.operator-parity.spec.ts`, and `visual.spec.ts` — running the real compiled WASM UI against mocked API responses (blocking service workers so route interception stays deterministic).
-- **Spec selection (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh` defaults `E2E_PLAYWRIGHT_SPECS` via `${E2E_PLAYWRIGHT_SPECS:-[.]live[.]spec[.]ts$}`, so `--playwright` runs the **8** `*.live.spec.ts` specs when unset or empty (`""`). Pass a non-empty list of spec paths relative to `e2e/` (or `E2E_PLAYWRIGHT_SPECS="tests/e2e"` / `"[.]spec[.]ts$"` for all 39 specs) to include fixture-contract, accessibility, and visual suites.
+- **Live & Mixed-Stream E2E (`8` `*.live.spec.ts` specs)**: These specs exercise real authentication, SQLite persistence, McBrowser operations, standalone WASM worker SHA-256 hashing (`Sha256ChunkTransfer`), cross-tab `403 CSRF_INVALID` upload cancellation (`retryCount === 0`), and service-worker cache boundaries (`embedded.live.spec.ts`, `wasm.{body,cache,custom-resources-body,persistence,share-body,upload,worker}.live.spec.ts`).
+  - `wasm.body.live.spec.ts`, `wasm.custom-resources-body.live.spec.ts`, and `wasm.share-body.live.spec.ts` pair mocked JSON metadata (`mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
+- **Deterministic API-Fixture, Accessibility & Cluster Specs (`32` specs)**: Run the real compiled WASM dashboard against mocked API responses with service workers blocked (listed in [Playwright E2E Suite](../e2e/tests/e2e/README.md)).
+- **Visual Regression Suite (`1` spec)**: `visual.spec.ts`, excluded from `.github/workflows/ci.yml` and run manually on Chromium (`npm run test:e2e:visual` inside `e2e/`, or via `E2E_PLAYWRIGHT_SPECS`).
+- **Spec selection (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh` defaults `E2E_PLAYWRIGHT_SPECS` via `${E2E_PLAYWRIGHT_SPECS:-[.]live[.]spec[.]ts$}`, so `--playwright` runs the **8** `*.live.spec.ts` specs when unset or empty (`""`). Pass a non-empty list of spec paths relative to `e2e/` (or `E2E_PLAYWRIGHT_SPECS="tests/e2e"` / `"[.]spec[.]ts$"` for all 41 specs) to include fixture-contract, accessibility, and visual suites.
 
 `e2e/playwright.config.ts` requires `PLAYWRIGHT_BASE_URL` pointing to a running Rust API serving `web/dist` (supplied automatically by `run_embedded_e2e.sh`). Chromium, Firefox, and WebKit all run functional specs; `visual.spec.ts` runs on Chromium only.
 
 > [!NOTE]
-> Report native Rust unit tests, static Python contract checks (`tests/run_e2e.py --mode contract`), fixture-mocked Playwright specs, live `embedded.live.spec.ts` runs, and privileged QEMU/KVM VM drills separately—never merge static inspection counts into live browser or host pass totals.
+> Report native Rust unit tests, static Python contract checks (`tests/run_e2e.py --mode contract`), fixture-mocked Playwright specs, live `*.live.spec.ts` runs, and privileged QEMU/KVM VM drills separately—never merge static inspection counts into live browser or host pass totals.
 
 ---
 
@@ -187,6 +193,7 @@ Shared VM/guest helper modules live under `scripts/lib/` (`vm_guest_common.py`, 
 
 - **[Static Contract Infrastructure (`tests/TEST_INFRA.md`)](../tests/TEST_INFRA.md)** & **[Static Contract Report (`tests/TEST_READY.md`)](../tests/TEST_READY.md)**: 4-tier offline contract inspection harness (`tests/run_e2e.py --mode contract`) and baseline summary.
 - **[Playwright E2E Suite (`e2e/tests/e2e/README.md`)](../e2e/tests/e2e/README.md)**: Live and fixture-mocked browser verification specs.
+- **[Documentation Screenshot Tooling (`scripts/docs/README.md`)](../scripts/docs/README.md)**: Synthetic 1440p dashboard screenshots and annotated workflow guides.
 - **[Streaming Validation Gate](./streaming-validation.md)**: Scoped and integrated streaming verification via `scripts/validate-streaming.sh`.
 - **[Clean-Host KVM Matrix Testing](./v4-clean-host-testing.md)**: Four-OS QEMU/KVM clean-host bootstrap, upgrade, and rollback drills (`scripts/v4_vm_matrix.py`).
 - **[Lifecycle & Self-Update Guest Drills](./v4-lifecycle-testing.md)**: Disposable guest drills for transient-unit self-updates and rollback recovery (`scripts/v4_lifecycle_guest_drills.py`).

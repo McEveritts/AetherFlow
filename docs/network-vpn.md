@@ -1,10 +1,10 @@
 # Network: WireGuard and Tailscale
 
-The **Network** tab manages the host's native WireGuard server, Tailscale node, external subdomain ingress settings, and host network hardware inventory. Install `wireguard` or `tailscale` from Marketplace first. AetherFlow keeps the web API (`af-api`) unprivileged; privileged VPN and ingress operations execute through `aetherflow-runner.service` over `/run/aetherflow/runner.sock`. Installers preserve existing node identities and start services without restarting an already active tunnel.
+The **Network** tab manages the host's native **client-access** WireGuard server (`wg0`), Tailscale node, external subdomain ingress settings, and host network hardware inventory (by contrast, server-to-server clustering uses a separate WireGuard tunnel `afpeer0` managed under **Cluster** — see [Peer Clustering](./peer-clustering.md)). Install `wireguard` or `tailscale` from Marketplace first. AetherFlow keeps the web API (`af-api`) unprivileged; privileged VPN and ingress operations execute through `aetherflow-runner.service` over `/run/aetherflow/runner.sock`. Installers preserve existing node identities and start services without restarting an already active tunnel.
 
-## WireGuard Clients
+## WireGuard Clients (`wg0`)
 
-The managed interface is `wg0`, backed by `/etc/wireguard/wg0.conf`. Interface status reflects the kernel `UP` flag, and a peer is considered active when its latest handshake is within 180 seconds. The API and UI report cumulative `transfer_rx` and `transfer_tx` byte counters only (per-interval transfer rates are not computed).
+The managed client-access interface is `wg0`, backed by `/etc/wireguard/wg0.conf` (distinct from the server-to-server `afpeer0` Peer Clustering interface). Interface status reflects the kernel `UP` flag, and a peer is considered active when its latest handshake is within 180 seconds. The API and UI report cumulative `transfer_rx` and `transfer_tx` byte counters only (per-interval transfer rates are not computed).
 
 This panel manages incoming WireGuard client peers. Importing a commercial VPN provider configuration, routing individual applications through an outbound tunnel, and operating a kill switch are separate features outside this panel's scope.
 
@@ -27,7 +27,7 @@ This panel manages incoming WireGuard client peers. Importing a commercial VPN p
 
 ### Installer Defaults
 
-The WireGuard installer defaults to UDP port `51820` (overridable via `AF_APP_PORT`), configures subnet `10.66.66.0/24`, and creates a bootstrap client at `10.66.66.2` whose root-only client/key files remain on the host for compatibility. New dashboard-enrolled clients allocate unused addresses with the one-time handoff flow. Re-running the installer preserves existing keys and administrator settings.
+The WireGuard installer defaults to UDP port `51820` (overridable via `sudo af package install wireguard --port <port>` or direct root `sudo env AF_APP_PORT=<port> /opt/AetherFlow/current/packages/package/install/installpackage-wireguard`, since `af-runner` ignores caller shell `AF_APP_PORT`), configures subnet `10.66.66.0/24`, and creates a bootstrap client at `10.66.66.2` whose root-only client/key files remain on the host for compatibility. New dashboard-enrolled clients allocate unused addresses with the one-time handoff flow. Re-running the installer preserves existing keys and administrator settings.
 
 ## Tailscale
 
@@ -43,14 +43,14 @@ Install `tailscale` from Marketplace (`AF_TAILSCALE_AUTHKEY` / `TAILSCALE_AUTHKE
 
 In addition to VPN controls, the **Network** tab mounts:
 
-- **External Access Settings (`<ExternalAccessSettings />`)**: Manages per-app subdomain ingress and TLS routing via `GET /api/v1/admin/ingress/configs` and `PUT /api/v1/admin/ingress/apps/:appName`, updating SQLite `app_ingress_configs` and triggering Apache2 Subdomain Gateway and Certbot SAN synchronization.
+- **External Access Settings (`<ExternalAccessSettings />`)**: The per-app ingress subpanel rendered under **Network → Automatic subdomain ingress & TLS**. It manages subdomain routing and TLS via `GET /api/v1/admin/ingress/configs` and `PUT /api/v1/admin/ingress/apps/:appName`, updating SQLite `app_ingress_configs`, updating Apache2 Subdomain Gateway reverse-proxy vhosts, and running Certbot Subject Alternative Name (SAN) certificate synchronization (`af-certbot-sync`).
 - **Host Network Hardware Inventory**: Displays host NIC/link inventory fetched from `GET /api/v1/auth/system/hardware`.
 
 ## Recovery and API
 
 Provider status distinguishes missing packages, stopped services, missing configuration, pending login/approval, and operational errors; an unreachable `aetherflow-runner.service` is reported explicitly. Diagnostics return bounded, sanitized service logs, IP forwarding status, and Tailscale connectivity checks. Service lifecycle actions (`start`, `stop`, `restart`) operate strictly on `wg-quick@wg0.service` and `tailscaled.service`.
 
-All VPN endpoints live under `/api/v1/admin/network`, require an active administrator session, enforce CSRF validation on mutations, return structured `{ code, message }` errors, and set `Cache-Control: no-store`. The unified status response is cached for 3 seconds to avoid repeated runner/CLI calls across compatibility endpoints.
+All VPN endpoints live under `/api/v1/admin/network`, require an active administrator session, enforce CSRF validation on mutations, return structured `{ code, message }` errors, and set `Cache-Control: no-store` (see [API Reference](./API.md#6-network--mesh-vpn-apiv1adminnetwork)). The unified status response is cached for 3 seconds to avoid repeated runner/CLI calls across compatibility endpoints.
 
 | Endpoint | Methods | Purpose |
 | :--- | :--- | :--- |
@@ -58,9 +58,9 @@ All VPN endpoints live under `/api/v1/admin/network`, require an active administ
 | `/api/v1/admin/network/wireguard/peers` | `GET`, `POST` | List or enroll a persistent WireGuard peer |
 | `/api/v1/admin/network/wireguard/peers/:key` | `PUT`, `DELETE` | Edit or remove a persistent WireGuard peer |
 | `/api/v1/admin/network/wireguard/keygen` | `POST` | Generate a one-time client keypair |
-| `/api/v1/admin/network/tailscale/status`, `/tailscale/peers` | `GET` | Compatibility inventory endpoints |
-| `/api/v1/admin/network/tailscale/connect` | `POST` | Connect (`Up / Interactive login`) or reauthenticate |
-| `/api/v1/admin/network/tailscale/disconnect`, `/tailscale/logout` | `POST` | Disconnect (`Down`) or log out |
+| `/api/v1/admin/network/tailscale/status`, `/api/v1/admin/network/tailscale/peers` | `GET` | Compatibility inventory endpoints |
+| `/api/v1/admin/network/tailscale/connect` | `POST` | Connect (`Up / interactive login`) or reauthenticate |
+| `/api/v1/admin/network/tailscale/disconnect`, `/api/v1/admin/network/tailscale/logout` | `POST` | Disconnect (`Down`) or log out |
 | `/api/v1/admin/network/tailscale/routes` | `GET`, `POST` | Read preferences or replace advertised subnet routes (`{"routes": []}` clears) |
 | `/api/v1/admin/network/tailscale/settings` | `POST` | Configure route acceptance, exit-node IP, and LAN access |
 | `/api/v1/admin/network/:provider/service` | `POST` | Start, stop, or restart `wg-quick@wg0.service` or `tailscaled.service` |
