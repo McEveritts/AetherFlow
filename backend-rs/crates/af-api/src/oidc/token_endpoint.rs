@@ -114,6 +114,20 @@ pub(super) fn authenticate_oidc_client(
     let Ok(conn) = af_db::get_read_conn() else {
         return Err(ClientAuthError::ServerError);
     };
+    authenticate_oidc_client_on(&conn, client_id, client_secret, allow_public)
+}
+
+/// Checks a client's credentials against `conn`. Inside a write transaction the answer
+/// holds until commit, so no secret rotation or client deletion can slip in between.
+fn authenticate_oidc_client_on(
+    conn: &rusqlite::Connection,
+    client_id: &str,
+    client_secret: &str,
+    allow_public: bool,
+) -> Result<bool, ClientAuthError> {
+    if client_id.is_empty() {
+        return Err(ClientAuthError::InvalidClient);
+    }
     let stored_hash = match conn
         .query_row(
             "SELECT COALESCE(client_secret_hash, '') FROM oidc_clients WHERE id = ?1",
@@ -199,17 +213,25 @@ pub(super) struct AccessTokenClaims {
     pub(super) fam: String,
 }
 
+/// Mints and stores tokens on `conn`, which callers hold in the write transaction that
+/// consumes the grant. The client's secret is checked again there: a request authenticated
+/// before a rotation committed gets `invalid_client` and changes nothing.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub(super) fn issue_oidc_tokens_in_tx(
     conn: &rusqlite::Connection,
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
     client_id: &str,
+    client_secret: &str,
     user_id: i64,
     scope: &str,
     nonce: Option<&str>,
     family_id: Option<&str>,
 ) -> Result<serde_json::Value, Response> {
+    if let Err(error) = authenticate_oidc_client_on(conn, client_id, client_secret, true) {
+        return Err(error.into_response());
+    }
+
     let Some(keys) = OIDC_KEYS.as_ref() else {
         return Err(oidc_server_error());
     };
@@ -381,8 +403,12 @@ fn oidc_token_blocking(
     };
 
     match grant_type.as_str() {
-        "authorization_code" => exchange_authorization_code(&headers, peer_ip, &client_id, &form),
-        "refresh_token" => exchange_refresh_token(&headers, peer_ip, &client_id, &form),
+        "authorization_code" => {
+            exchange_authorization_code(&headers, peer_ip, &client_id, &client_secret, &form)
+        }
+        "refresh_token" => {
+            exchange_refresh_token(&headers, peer_ip, &client_id, &client_secret, &form)
+        }
         "urn:ietf:params:oauth:grant-type:device_code" => {
             if is_public_client {
                 return (
@@ -391,7 +417,7 @@ fn oidc_token_blocking(
                 )
                     .into_response();
             }
-            exchange_device_code(&headers, peer_ip, &client_id, &form)
+            exchange_device_code(&headers, peer_ip, &client_id, &client_secret, &form)
         }
         _ => (
             StatusCode::BAD_REQUEST,
@@ -443,6 +469,7 @@ fn exchange_authorization_code(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
     client_id: &str,
+    client_secret: &str,
     form: &HashMap<String, String>,
 ) -> Response {
     let code = form.get("code").cloned().unwrap_or_default();
@@ -570,6 +597,7 @@ fn exchange_authorization_code(
         headers,
         peer_ip,
         client_id,
+        client_secret,
         user_id,
         &scope,
         Some(&nonce),
@@ -588,6 +616,7 @@ fn exchange_refresh_token(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
     client_id: &str,
+    client_secret: &str,
     form: &HashMap<String, String>,
 ) -> Response {
     let refresh_token = form.get("refresh_token").cloned().unwrap_or_default();
@@ -753,6 +782,7 @@ fn exchange_refresh_token(
         headers,
         peer_ip,
         client_id,
+        client_secret,
         user_id,
         &scope,
         None,
@@ -771,6 +801,7 @@ fn exchange_device_code(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
     client_id: &str,
+    client_secret: &str,
     form: &HashMap<String, String>,
 ) -> Response {
     let device_code = form.get("device_code").cloned().unwrap_or_default();
@@ -865,6 +896,7 @@ fn exchange_device_code(
                 headers,
                 peer_ip,
                 client_id,
+                client_secret,
                 uid,
                 &granted_scope,
                 None,
