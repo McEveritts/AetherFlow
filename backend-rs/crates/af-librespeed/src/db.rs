@@ -16,7 +16,7 @@ use crate::ulid::{
 };
 use anyhow::{bail, Context, Result};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -164,9 +164,7 @@ pub(super) fn ulid_suffix_blob(uuid: &str) -> Option<[u8; 12]> {
     let canon = canonicalize_ulid(uuid)?;
     let val = decode_ulid(&canon)?;
     let bytes = val.to_be_bytes();
-    let mut out = [0u8; 12];
-    out.copy_from_slice(&bytes[4..16]);
-    Some(out)
+    <[u8; 12]>::try_from(&bytes[4..16]).ok()
 }
 
 fn table_has_column(conn: &Connection, table: &str, col_name: &str) -> Result<bool> {
@@ -617,8 +615,7 @@ fn init_or_load_obfuscation_key(conn: &Connection) -> Result<[u8; 32]> {
             .context("failed backfilling ULID suffixes for pre-obfuscation SQLite share IDs")?;
     }
 
-    let mut candidate_key = [0u8; 32];
-    OsRng.fill_bytes(&mut candidate_key);
+    let candidate_key: [u8; 32] = OsRng.gen();
     conn.execute(
         "INSERT OR IGNORE INTO telemetry_meta (key, value) VALUES ('obfuscation_key', ?1)",
         params![candidate_key.as_slice()],
@@ -633,9 +630,7 @@ fn init_or_load_obfuscation_key(conn: &Connection) -> Result<[u8; 32]> {
         )
         .context("failed to load telemetry obfuscation_key")?;
 
-    if stored_blob.len() == 32 {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&stored_blob);
+    if let Ok(arr) = <[u8; 32]>::try_from(stored_blob.as_slice()) {
         Ok(arr)
     } else {
         conn.execute(

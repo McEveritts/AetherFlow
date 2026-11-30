@@ -65,9 +65,8 @@ pub(crate) fn parse_aes_key_secret(raw: &str) -> anyhow::Result<SecretBytes> {
 /// returned array is a plain copy that the caller is responsible for wiping.
 pub fn parse_aes_key_bytes(raw: &str) -> anyhow::Result<[u8; 32]> {
     let key = parse_aes_key_secret(raw)?;
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(key.expose_secret());
-    Ok(arr)
+    <[u8; AES_KEY_BYTES]>::try_from(key.expose_secret())
+        .map_err(|_| anyhow::anyhow!("parsed AES_MASTER_KEY was not {AES_KEY_BYTES} bytes"))
 }
 
 pub(crate) fn aes_key_candidate_env_files() -> Vec<std::path::PathBuf> {
