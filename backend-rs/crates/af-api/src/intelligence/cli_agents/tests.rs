@@ -2,6 +2,7 @@
 //! NDJSON, plus ignored live smoke tests against real CLIs.
 
 use super::*;
+use sandbox::KernelSupport;
 use serde_json::Value;
 use std::fs;
 
@@ -1134,7 +1135,7 @@ fn checks(commands: &[(&str, String)]) -> String {
 #[tokio::test]
 async fn the_sandbox_confines_files_processes_and_the_network() {
     let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
-    let abi = fixture.rt.sandbox.kernel_abi;
+    let abi = fixture.rt.sandbox.kernel().landlock_abi;
     if abi < 1 {
         eprintln!("SKIPPED: Landlock is not available on this test host");
         return;
@@ -1259,7 +1260,7 @@ async fn the_sandbox_confines_files_processes_and_the_network() {
 #[tokio::test]
 async fn the_sandbox_excludes_protected_paths_and_honours_its_mode() {
     let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
-    if fixture.rt.sandbox.kernel_abi < 1 {
+    if fixture.rt.sandbox.kernel().landlock_abi < 1 {
         eprintln!("SKIPPED: Landlock is not available on this test host");
         return;
     }
@@ -1285,8 +1286,12 @@ async fn the_sandbox_excludes_protected_paths_and_honours_its_mode() {
     fixture.rt.sandbox.protected = Default::default();
 
     // `required` refuses older kernels; `auto` runs with what they have.
+    let kernel = fixture.rt.sandbox.kernel();
     for abi in [0, 3] {
-        fixture.rt.sandbox.kernel_abi = abi;
+        fixture.rt.sandbox.kernel = Some(KernelSupport {
+            landlock_abi: abi,
+            ..kernel
+        });
         fixture.rt.sandbox.mode = sandbox::SandboxMode::Required;
         let error = shell(&fixture.rt, "true").await.unwrap_err();
         assert_eq!(error.kind, CliErrorKind::Failed);
@@ -1300,11 +1305,13 @@ async fn the_sandbox_excludes_protected_paths_and_honours_its_mode() {
     }
 }
 
-/// Prints `<name>=ok;` or `<name>=<errno name>;` for each socket operation.
-/// Arguments: a unix stream listener, a unix datagram socket, an allowed and a
-/// denied TCP port, and the number of the `socket` system call.
+/// Prints `<name>=ok;` or `<name>=<errno name>;` for each socket and process
+/// operation. Arguments: a unix stream listener, a unix datagram socket, an
+/// allowed and a denied TCP port, the number of the `socket` system call, the
+/// process that spawned the probe, and the numbers of `ioprio_set`,
+/// `ioprio_get`, `sched_setattr` and `sched_getattr`.
 const SOCKET_PROBE: &str = r#"
-import ctypes, errno, socket, subprocess, sys
+import ctypes, errno, os, resource, socket, subprocess, sys
 
 stream_path, datagram_path = sys.argv[1], sys.argv[2]
 allowed_port, denied_port, socket_call = map(int, sys.argv[3:6])
@@ -1374,7 +1381,88 @@ report("io_uring_enter", lambda: raw(426, -1, 0, 0, 0, 0, 0))
 report("io_uring_register", lambda: raw(427, -1, 0, 0, 0))
 # getpid through the x32 table.
 report("x32", lambda: raw(0x40000000 | 39))
+
+# Every change below writes back the value it just read, so the run without the
+# sandbox alters nothing.
+parent = int(sys.argv[6])
+ioprio_set, ioprio_get, sched_setattr, sched_getattr = map(int, sys.argv[7:11])
+NOFILE = resource.RLIMIT_NOFILE
+
+def limit(pid):
+    resource.prlimit(pid, NOFILE, resource.prlimit(pid, NOFILE))
+
+def priority(which, pid):
+    os.setpriority(which, pid, os.getpriority(which, pid))
+
+def io_priority(pid):
+    current = libc.syscall(ctypes.c_long(ioprio_get), 1, pid)
+    assert current >= 0
+    raw(ioprio_set, 1, pid, current)
+
+def attributes(pid):
+    attr = ctypes.create_string_buffer(56)
+    raw(sched_getattr, pid, attr, 56, 0)
+    raw(sched_setattr, pid, attr, 0)
+
+for target, pid in (("parent", parent), ("self", 0)):
+    report(f"limit_{target}", lambda: limit(pid))
+    report(f"limit_read_{target}", lambda: resource.prlimit(pid, NOFILE))
+    report(f"priority_{target}", lambda: priority(os.PRIO_PROCESS, pid))
+    report(f"io_priority_{target}", lambda: io_priority(pid))
+    report(f"affinity_{target}", lambda: os.sched_setaffinity(pid, os.sched_getaffinity(pid)))
+    report(f"scheduler_{target}", lambda: os.sched_setscheduler(pid, os.sched_getscheduler(pid), os.sched_getparam(pid)))
+    report(f"param_{target}", lambda: os.sched_setparam(pid, os.sched_getparam(pid)))
+    report(f"attributes_{target}", lambda: attributes(pid))
+# A process naming itself by number cannot be told from another one.
+report("limit_own_pid", lambda: limit(os.getpid()))
+report("priority_own_group", lambda: priority(os.PRIO_PGRP, 0))
+# The user forms reach every process of the user. Unsandboxed, these fail in the
+# kernel: nobody unprivileged may take nice -20, and class 7 does not exist.
+if os.geteuid() != 0:
+    report("priority_user", lambda: os.setpriority(os.PRIO_USER, 0, -20))
+report("io_priority_user", lambda: raw(ioprio_set, 3, 0, 7 << 13))
+
+def in_child(action):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            action()
+            os._exit(0)
+        except OSError as error:
+            os._exit(error.errno)
+    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if status:
+        raise OSError(status, "child")
+
+report("setsid", lambda: in_child(os.setsid))
+report("setpgid", lambda: in_child(lambda: os.setpgid(0, 0)))
+report("spawn_session", lambda: subprocess.run(["/bin/true"], start_new_session=True, check=True))
 "#;
+
+/// Probe results that must not change another process or leave the group.
+const OTHER_PROCESS_CALLS: &[&str] = &[
+    "limit_parent",
+    "priority_parent",
+    "io_priority_parent",
+    "affinity_parent",
+    "scheduler_parent",
+    "param_parent",
+    "attributes_parent",
+];
+
+/// Probe results a CLI still needs for itself.
+const OWN_PROCESS_CALLS: &[&str] = &[
+    "limit_self",
+    "limit_read_self",
+    "limit_read_parent",
+    "priority_self",
+    "priority_own_group",
+    "io_priority_self",
+    "affinity_self",
+    "scheduler_self",
+    "param_self",
+    "attributes_self",
+];
 
 const PYTHON: &str = "/usr/bin/python3";
 
@@ -1405,6 +1493,11 @@ impl SocketTargets {
             allowed_port.to_string(),
             denied.local_addr().unwrap().port().to_string(),
             libc::SYS_socket.to_string(),
+            std::process::id().to_string(),
+            libc::SYS_ioprio_set.to_string(),
+            libc::SYS_ioprio_get.to_string(),
+            libc::SYS_sched_setattr.to_string(),
+            libc::SYS_sched_getattr.to_string(),
         ];
         Self {
             _stream: stream,
@@ -1429,11 +1522,11 @@ impl SocketTargets {
 /// A fixture for the socket tests, or `None` when this host cannot run them.
 fn socket_fixture() -> Option<Fixture> {
     let fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
-    let sandbox = &fixture.rt.sandbox;
-    if sandbox.kernel_abi < 1 || !sandbox.seccomp {
+    let kernel = fixture.rt.sandbox.kernel();
+    if kernel.landlock_abi < 1 || !kernel.seccomp {
         eprintln!(
             "SKIPPED: needs Landlock and seccomp (Landlock ABI {}, seccomp {})",
-            sandbox.kernel_abi, sandbox.seccomp
+            kernel.landlock_abi, kernel.seccomp
         );
         return None;
     }
@@ -1442,6 +1535,12 @@ fn socket_fixture() -> Option<Fixture> {
         return None;
     }
     Some(fixture)
+}
+
+fn expect_all(output: &str, names: &[&str], result: &str) {
+    for name in names {
+        expect_results(output, &[(name, result)]);
+    }
 }
 
 fn expect_results(output: &str, expected: &[(&str, &str)]) {
@@ -1480,8 +1579,20 @@ async fn the_sandbox_denies_unix_sockets_but_keeps_socket_pairs() {
             ("child_unix", "ok"),
             ("tcp_allowed", "ok"),
             ("tcp_denied", "ok"),
+            ("limit_own_pid", "ok"),
+            ("io_priority_user", "EINVAL"),
+            ("setsid", "ok"),
+            ("setpgid", "ok"),
+            ("spawn_session", "ok"),
         ],
     );
+    // SAFETY: `geteuid` takes no argument and cannot fail.
+    let unprivileged = unsafe { libc::geteuid() } != 0;
+    expect_all(&control, OTHER_PROCESS_CALLS, "ok");
+    expect_all(&control, OWN_PROCESS_CALLS, "ok");
+    if unprivileged {
+        expect_results(&control, &[("priority_user", "EACCES")]);
+    }
 
     let mut required = fixture.rt.clone();
     required.sandbox.mode = sandbox::SandboxMode::Required;
@@ -1514,9 +1625,19 @@ async fn the_sandbox_denies_unix_sockets_but_keeps_socket_pairs() {
                 ("io_uring_setup", "ENOSYS"),
                 ("io_uring_enter", "ENOSYS"),
                 ("io_uring_register", "ENOSYS"),
+                ("limit_own_pid", "EPERM"),
+                ("io_priority_user", "EPERM"),
+                ("setsid", "EPERM"),
+                ("setpgid", "EPERM"),
+                ("spawn_session", "EPERM"),
             ],
         );
-        if rt.sandbox.kernel_abi >= 4 {
+        expect_all(&result, OTHER_PROCESS_CALLS, "EPERM");
+        expect_all(&result, OWN_PROCESS_CALLS, "ok");
+        if unprivileged {
+            expect_results(&result, &[("priority_user", "EPERM")]);
+        }
+        if rt.sandbox.kernel().landlock_abi >= 4 {
             expect_results(&result, &[("tcp_denied", "EACCES")]);
         }
         if cfg!(target_arch = "x86_64") {
@@ -1542,15 +1663,20 @@ async fn the_socket_filter_follows_the_sandbox_mode_and_works_without_landlock()
     let targets = SocketTargets::new(&fixture.root);
 
     // Without Landlock the filter still applies, and the state says so.
-    let abi = fixture.rt.sandbox.kernel_abi;
-    fixture.rt.sandbox.kernel_abi = 0;
+    let kernel = fixture.rt.sandbox.kernel();
+    fixture.rt.sandbox.kernel = Some(KernelSupport {
+        landlock_abi: 0,
+        ..kernel
+    });
     assert_eq!(fixture.rt.sandbox.state(), SandboxState::Partial);
     let result = targets.probe(&fixture.rt).await.unwrap();
     expect_results(&result, &[("unix_connect", "EACCES"), ("tcp_denied", "ok")]);
 
     // A host that cannot install the filter: `auto` runs, `required` refuses.
-    fixture.rt.sandbox.kernel_abi = abi;
-    fixture.rt.sandbox.seccomp = false;
+    fixture.rt.sandbox.kernel = Some(KernelSupport {
+        seccomp: false,
+        ..kernel
+    });
     assert_eq!(fixture.rt.sandbox.state(), SandboxState::Partial);
     let result = targets.probe(&fixture.rt).await.unwrap();
     expect_results(&result, &[("unix_connect", "ok")]);
@@ -1562,6 +1688,46 @@ async fn the_socket_filter_follows_the_sandbox_mode_and_works_without_landlock()
         "{}",
         error.message
     );
+}
+
+/// A descendant that tries to leave the CLI's process group, then lingers.
+const ESCAPING_DESCENDANT: &str = r#"/usr/bin/python3 - <<'PY' &
+import os, time
+child = os.fork()
+if child == 0:
+    for leave in (os.setsid, lambda: os.setpgid(0, 0)):
+        try:
+            leave()
+        except OSError:
+            pass
+    with open(os.environ["HOME"] + "/pid", "w") as out:
+        out.write(str(os.getpid()))
+    time.sleep(60)
+    os._exit(0)
+os.waitpid(child, 0)
+PY
+wait"#;
+
+#[tokio::test]
+async fn a_descendant_cannot_leave_the_process_group_that_is_killed() {
+    if socket_fixture().is_none() {
+        return;
+    }
+    for mode in [sandbox::SandboxMode::Off, sandbox::SandboxMode::Auto] {
+        let mut fixture = Fixture::new(CliTool::Claude, &claude_script(ESCAPING_DESCENDANT));
+        fixture.rt.sandbox.mode = mode;
+        fixture.rt.timeout = Duration::from_millis(2500);
+        let error = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::Timeout, "{error}");
+        let pid: i32 = fixture.read("pid").trim().parse().expect("descendant pid");
+        if mode == sandbox::SandboxMode::Auto {
+            assert_process_dies(&pid.to_string()).await;
+        } else {
+            // Without the filter it escapes, so the kill above is the filter's.
+            // SAFETY: `kill` takes no pointers; the process is this test's own.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "no escape");
+        }
+    }
 }
 
 #[tokio::test]

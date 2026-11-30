@@ -7,17 +7,17 @@
 //! cannot reach the API's database, secrets or backups. Where the kernel
 //! supports it, TCP is limited to the allowed ports and signals and abstract
 //! unix sockets stay inside the sandbox. Landlock does not cover unix sockets
-//! that have a path, so [`super::seccomp`] denies creating unix sockets. See
-//! `docs/flowai.md`.
+//! that have a path, resource limits, scheduling or process groups, so
+//! [`super::seccomp`] restricts those. See `docs/flowai.md`.
 
-use super::seccomp::{kernel_supports_filter, SocketFilter};
+use super::seccomp::{kernel_supports_filter, CliFilter};
 use super::{CliError, CliErrorKind};
 use landlock::{
     Access as _, AccessFs, AccessNet, BitFlags, NetPort, PathBeneath, PathFd, Ruleset,
     RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetError, RulesetStatus, Scope,
     ABI,
 };
-use once_cell::sync::Lazy;
+use once_cell::sync::OnceCell;
 use std::env;
 use std::ffi::OsStr;
 use std::io::Read as _;
@@ -54,6 +54,9 @@ const LINKED_SYSTEM_FILES: &[&str] = &["/etc/resolv.conf"];
 /// API configuration and releases below the readable system roots.
 const API_SECRET_PATHS: &[&str] = &["/etc/aetherflow", "/opt/AetherFlow"];
 const DEFAULT_DATA_DIR: &str = "/var/lib/aetherflow";
+/// The unit line that lets a systemd system call filter pass the sandbox calls.
+const UNIT_FILTER_LINE: &str =
+    "SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SandboxMode {
@@ -103,6 +106,26 @@ impl SandboxState {
     }
 }
 
+/// What the sandbox can use on this host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KernelSupport {
+    /// Landlock ABI of the kernel; 0 when Landlock is not usable.
+    pub(crate) landlock_abi: i32,
+    /// Whether the seccomp filter works on this kernel and architecture.
+    pub(crate) seccomp: bool,
+    /// A system call filter around the API kills a process that makes the
+    /// sandbox calls, so nothing can be installed or even detected.
+    pub(crate) blocked: bool,
+}
+
+impl KernelSupport {
+    const BLOCKED: Self = Self {
+        landlock_abi: 0,
+        seccomp: false,
+        blocked: true,
+    };
+}
+
 /// The Landlock ABI of the running kernel; 0 when Landlock is not usable.
 fn detect_kernel_abi() -> i32 {
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
@@ -119,8 +142,83 @@ fn detect_kernel_abi() -> i32 {
     i32::try_from(version).map_or(0, |v| v.max(0))
 }
 
-static KERNEL_ABI: Lazy<i32> = Lazy::new(detect_kernel_abi);
-static KERNEL_SECCOMP: Lazy<bool> = Lazy::new(kernel_supports_filter);
+/// Make every system call the sandbox needs, with arguments that change
+/// nothing, and encode the result as an exit status. Runs in a forked child, so
+/// it only makes system calls.
+fn probe_calls() -> libc::c_int {
+    let abi = detect_kernel_abi().min(0x0f);
+    // SAFETY: both calls fail on the descriptor -1 before reading anything.
+    unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            -1,
+            1,
+            std::ptr::null::<libc::c_void>(),
+            0,
+        );
+        libc::syscall(libc::SYS_landlock_restrict_self, -1, 0);
+    }
+    abi | (libc::c_int::from(kernel_supports_filter()) << 4)
+}
+
+/// Probe in a throwaway child. A service filter such as systemd's
+/// `SystemCallFilter=` kills the process that makes a filtered call, so probing
+/// in the API itself could take the whole server down.
+fn probe_kernel() -> std::io::Result<KernelSupport> {
+    // SAFETY: the child only makes system calls and leaves through `_exit`, so
+    // it needs no lock another thread may have held at the fork. `waitpid`
+    // writes one status through a valid pointer.
+    unsafe {
+        let child = libc::fork();
+        if child < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if child == 0 {
+            // A killed child must not leave a core dump of the API's memory.
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            libc::_exit(probe_calls());
+        }
+        let mut status = 0;
+        while libc::waitpid(child, &mut status, 0) < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(if libc::WIFEXITED(status) {
+            let code = libc::WEXITSTATUS(status);
+            KernelSupport {
+                landlock_abi: code & 0x0f,
+                seccomp: code & 0x10 != 0,
+                blocked: false,
+            }
+        } else {
+            KernelSupport::BLOCKED
+        })
+    }
+}
+
+/// Filled by the first sandbox that needs it, so a host that never runs a CLI
+/// never makes these calls.
+static KERNEL: OnceCell<KernelSupport> = OnceCell::new();
+
+fn host_support() -> KernelSupport {
+    KERNEL
+        .get_or_try_init(probe_kernel)
+        .copied()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not check the AI CLI sandbox support");
+            // Unknown support is no reason to run unconfined; the next use
+            // checks again.
+            KernelSupport::BLOCKED
+        })
+}
+
+/// Whether this process has checked the kernel yet.
+#[cfg(test)]
+pub(crate) fn kernel_probed() -> bool {
+    KERNEL.get().is_some()
+}
 
 /// Parse `AF_AI_CLI_ALLOWED_PORTS`: extra TCP ports besides 443.
 pub(crate) fn parse_ports(raw: Option<&str>) -> Vec<u16> {
@@ -214,10 +312,9 @@ pub(crate) struct SandboxConfig {
     pub(crate) mode: SandboxMode,
     pub(crate) ports: Vec<u16>,
     pub(crate) protected: ProtectedPaths,
-    /// Landlock ABI of the kernel; tests lower it to exercise older hosts.
-    pub(crate) kernel_abi: i32,
-    /// Whether the seccomp filter works on this kernel and architecture.
-    pub(crate) seccomp: bool,
+    /// Tests set this to exercise other hosts; `None` asks the kernel when
+    /// first needed.
+    pub(crate) kernel: Option<KernelSupport>,
 }
 
 impl SandboxConfig {
@@ -226,8 +323,7 @@ impl SandboxConfig {
             mode,
             ports: vec![DEFAULT_PORT],
             protected: ProtectedPaths::default(),
-            kernel_abi: *KERNEL_ABI,
-            seccomp: *KERNEL_SECCOMP,
+            kernel: None,
         }
     }
 
@@ -241,12 +337,26 @@ impl SandboxConfig {
         }
     }
 
+    /// Checks the kernel on first use; never call it while the sandbox is off.
+    pub(crate) fn kernel(&self) -> KernelSupport {
+        self.kernel.unwrap_or_else(host_support)
+    }
+
     pub(crate) fn state(&self) -> SandboxState {
-        match self.mode {
-            SandboxMode::Off => SandboxState::Off,
-            _ if self.kernel_abi >= FULL_ABI && self.seccomp => SandboxState::Enforced,
-            _ if self.kernel_abi >= 1 || self.seccomp => SandboxState::Partial,
-            _ => SandboxState::Unavailable,
+        if self.mode == SandboxMode::Off {
+            return SandboxState::Off;
+        }
+        let KernelSupport {
+            landlock_abi: abi,
+            seccomp,
+            blocked,
+        } = self.kernel();
+        if blocked || (abi < 1 && !seccomp) {
+            SandboxState::Unavailable
+        } else if abi >= FULL_ABI && seccomp {
+            SandboxState::Enforced
+        } else {
+            SandboxState::Partial
         }
     }
 
@@ -287,40 +397,53 @@ impl SandboxConfig {
     ) -> Result<(), CliError> {
         self.check_home(home)?;
         let state = self.state();
+        // `None` when the sandbox is off, which leaves the kernel unasked.
+        let kernel = (state != SandboxState::Off).then(|| self.kernel());
         if state != SandboxState::Enforced {
             static WARNED: Once = Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
                     sandbox = state.as_str(),
-                    landlock_abi = self.kernel_abi,
-                    seccomp = self.seccomp,
+                    support = ?kernel,
                     "The AI CLI sandbox is not fully enforced on this host"
                 );
             });
+        }
+        let Some(kernel) = kernel else {
+            return Ok(());
+        };
+        if kernel.blocked {
+            return Err(CliError::trusted(
+                CliErrorKind::Failed,
+                format!(
+                    "Refusing to start: the AI CLI sandbox cannot be set up, usually because a system call filter around AetherFlow blocks it. Add `{UNIT_FILTER_LINE}` to aetherflow-api.service and restart it."
+                ),
+            ));
         }
         if self.mode == SandboxMode::Required && state != SandboxState::Enforced {
             return Err(CliError::trusted(
                 CliErrorKind::Failed,
                 format!(
                     "AF_AI_CLI_SANDBOX requires full enforcement (Landlock ABI {FULL_ABI} or newer and a seccomp filter on x86_64 or aarch64), but this host provides Landlock ABI {} and {} seccomp filter",
-                    self.kernel_abi,
-                    if self.seccomp { "a" } else { "no" }
+                    kernel.landlock_abi,
+                    if kernel.seccomp { "a" } else { "no" }
                 ),
             ));
         }
-        if matches!(state, SandboxState::Off | SandboxState::Unavailable) {
+        if state == SandboxState::Unavailable {
             return Ok(());
         }
         let build_failed = |error: &dyn std::fmt::Display| {
             CliError::failed(format!("Cannot build the AI CLI sandbox: {error}"))
         };
-        let ruleset = (self.kernel_abi >= 1)
-            .then(|| self.ruleset(home, binary, search_path))
+        let abi = kernel.landlock_abi;
+        let ruleset = (abi >= 1)
+            .then(|| self.ruleset(abi, home, binary, search_path))
             .transpose()
             .map_err(|error| build_failed(&error))?;
-        let filter = self
+        let filter = kernel
             .seccomp
-            .then(SocketFilter::build)
+            .then(CliFilter::build)
             .transpose()
             .map_err(|error| build_failed(&error))?;
         // SAFETY: the closure runs in the forked child. It only duplicates a
@@ -350,11 +473,12 @@ impl SandboxConfig {
 
     fn ruleset(
         &self,
+        kernel_abi: i32,
         home: &Path,
         binary: &Path,
         search_path: &OsStr,
     ) -> Result<RulesetCreated, RulesetError> {
-        let abi = match self.kernel_abi {
+        let abi = match kernel_abi {
             ..=0 => ABI::Unsupported,
             1 => ABI::V1,
             2 => ABI::V2,
@@ -364,11 +488,11 @@ impl SandboxConfig {
             _ => ABI::V6,
         };
         let mut ruleset = Ruleset::default().handle_access(AccessFs::from_all(abi))?;
-        if self.kernel_abi >= 4 {
+        if kernel_abi >= 4 {
             // Only the listed ports are connectable; binding is always denied.
             ruleset = ruleset.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
         }
-        if self.kernel_abi >= 6 {
+        if kernel_abi >= 6 {
             ruleset = ruleset.scope(Scope::AbstractUnixSocket | Scope::Signal)?;
         }
         let mut rules = Rules {
@@ -414,7 +538,7 @@ impl SandboxConfig {
         // The home was checked above: it contains none of the API's state.
         rules.add(home, read_write)?;
 
-        if self.kernel_abi >= 4 {
+        if kernel_abi >= 4 {
             for &port in &self.ports {
                 rules.ruleset = rules
                     .ruleset
@@ -574,12 +698,85 @@ mod tests {
             (6, true, SandboxState::Enforced),
             (9, true, SandboxState::Enforced),
         ] {
-            config.kernel_abi = abi;
-            config.seccomp = seccomp;
+            config.kernel = Some(KernelSupport {
+                landlock_abi: abi,
+                seccomp,
+                blocked: false,
+            });
             assert_eq!(config.state(), state, "ABI {abi}, seccomp {seccomp}");
+        }
+        config.kernel = Some(KernelSupport::BLOCKED);
+        assert_eq!(config.state(), SandboxState::Unavailable);
+        // A blocked sandbox never runs a CLI unconfined, in either mode.
+        for mode in [SandboxMode::Auto, SandboxMode::Required] {
+            config.mode = mode;
+            let error = config
+                .apply(
+                    &mut std::process::Command::new("/bin/true"),
+                    &env::temp_dir().join("af-sandbox-blocked"),
+                    Path::new("/bin/true"),
+                    OsStr::new("/usr/bin"),
+                )
+                .unwrap_err();
+            assert!(
+                error.message.contains(UNIT_FILTER_LINE),
+                "{}",
+                error.message
+            );
         }
         config.mode = SandboxMode::Off;
         assert_eq!(config.state(), SandboxState::Off);
+    }
+
+    #[test]
+    fn the_packaged_unit_allows_the_sandbox_calls() {
+        let unit = include_str!("../../../../../../deploy/systemd/aetherflow-api.service");
+        let lines: Vec<&str> = unit.lines().collect();
+        let base = lines
+            .iter()
+            .position(|line| *line == "SystemCallFilter=@system-service")
+            .expect("the packaged filter");
+        // A later allow line adds to the list; before it, it would start one.
+        assert!(lines[base..].contains(&UNIT_FILTER_LINE), "{unit}");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn a_killing_system_call_filter_does_not_take_the_probing_process_down() {
+        use seccompiler::{apply_filter, BpfProgram, SeccompAction, SeccompFilter};
+        let open = probe_kernel().unwrap();
+        assert!(!open.blocked);
+        assert_eq!(open.landlock_abi, detect_kernel_abi().min(0x0f));
+        assert_eq!(open.seccomp, kernel_supports_filter());
+        if !open.seccomp {
+            eprintln!("SKIPPED: needs seccomp");
+            return;
+        }
+        // What `SystemCallFilter=@system-service` does before systemd 257. The
+        // filter covers this one thread and the child it forks.
+        for call in [
+            libc::SYS_landlock_create_ruleset,
+            libc::SYS_landlock_add_rule,
+            libc::SYS_landlock_restrict_self,
+            libc::SYS_seccomp,
+        ] {
+            let blocked = std::thread::spawn(move || {
+                let program: BpfProgram = SeccompFilter::new(
+                    [(call, Vec::new())].into(),
+                    SeccompAction::Allow,
+                    SeccompAction::KillProcess,
+                    std::env::consts::ARCH.try_into().unwrap(),
+                )
+                .unwrap()
+                .try_into()
+                .unwrap();
+                apply_filter(&program).unwrap();
+                probe_kernel().unwrap()
+            })
+            .join()
+            .unwrap();
+            assert!(blocked.blocked, "system call {call}");
+        }
     }
 
     #[test]

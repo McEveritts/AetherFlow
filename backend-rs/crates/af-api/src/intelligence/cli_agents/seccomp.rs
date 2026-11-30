@@ -1,4 +1,5 @@
-//! The seccomp-BPF layer of the CLI sandbox: no new unix sockets.
+//! The seccomp-BPF layer of the CLI sandbox: no new unix sockets, no changes to
+//! other processes' limits or scheduling, and no leaving the process group.
 //!
 //! Landlock cannot restrict `connect()` to a unix socket that has a path, and
 //! the privileged runner socket accepts the API's own user. A process that
@@ -10,6 +11,10 @@
 //! | `socketpair(AF_UNIX, SOCK_DGRAM or SOCK_RAW, ..)` | `EACCES` |
 //! | `socket(AF_INET or AF_INET6, .., IPPROTO_MPTCP or IPPROTO_SCTP)` | `EACCES` |
 //! | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | `ENOSYS` |
+//! | `setsid`, `setpgid` | `EPERM` |
+//! | `prlimit64(pid != 0, .., new_limit != NULL, ..)` | `EPERM` |
+//! | `setpriority`, `ioprio_set` for an id other than 0, or in the user form | `EPERM` |
+//! | `sched_setaffinity`, `sched_setscheduler`, `sched_setparam`, `sched_setattr` with `pid != 0` | `EPERM` |
 //! | any x32 call (x86_64) | `EPERM` |
 //! | any call of another architecture, such as `int 0x80` | process killed |
 //!
@@ -22,6 +27,17 @@
 //! Landlock's TCP port rules cover only `IPPROTO_TCP`. An MPTCP socket falls
 //! back to plain TCP and an SCTP socket is its own stream transport, so either
 //! would reach any port.
+//!
+//! A CLI runs as the API's user, and Landlock does not mediate resource limits
+//! or scheduling, so without these rules it could starve the API, for example
+//! by lowering the API's open file limit. Only the calling process (id 0) may be
+//! changed. A process that names itself or one of its threads by number is
+//! refused too, because the filter cannot tell whose number it is. The user
+//! forms of `setpriority` and `ioprio_set` reach every process of the user even
+//! with id 0.
+//!
+//! A CLI is stopped by killing its process group. `setsid` and `setpgid` are the
+//! calls that leave a group, so every descendant stays in it.
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod filter {
@@ -35,16 +51,18 @@ mod filter {
     const SOCK_TYPE_MASK: u64 = 0xf;
     /// `IPPROTO_MPTCP` from `<linux/in.h>`; not every libc release defines it.
     const IPPROTO_MPTCP: i32 = 262;
+    /// `IOPRIO_WHO_USER` from `<linux/ioprio.h>`.
+    const IOPRIO_WHO_USER: i32 = 3;
     /// Set in the number of every x32 system call.
     #[cfg(target_arch = "x86_64")]
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
     /// The compiled programs. They are built before `fork`, so installing them
     /// in the child allocates nothing.
-    pub(crate) struct SocketFilter {
+    pub(crate) struct CliFilter {
         /// A seccomp filter has one action for all its rules, so each error
         /// code needs its own program.
-        programs: [BpfProgram; 2],
+        programs: [BpfProgram; 3],
     }
 
     /// Whether this kernel can run the filter.
@@ -75,6 +93,45 @@ mod filter {
             SeccompCmpOp::MaskedEq(mask),
             value as u64,
         )
+    }
+
+    /// Match when argument `index` is not zero. `width` is how much of it the
+    /// kernel reads: 32 bits of an id, all 64 of a pointer.
+    fn non_zero(index: u8, width: SeccompCmpArgLen) -> Result<SeccompCondition, BackendError> {
+        SeccompCondition::new(index, width, SeccompCmpOp::Ne, 0)
+    }
+
+    /// Calls that would change another process, such as the API, or take a
+    /// descendant out of the process group that is killed to stop the CLI.
+    fn process_rules() -> Result<BTreeMap<i64, Vec<SeccompRule>>, BackendError> {
+        let id = |index| non_zero(index, SeccompCmpArgLen::Dword);
+        // `prlimit64(pid, resource, new, old)`: reading stays possible.
+        let set_limit = SeccompRule::new(vec![id(0)?, non_zero(2, SeccompCmpArgLen::Qword)?])?;
+        // `(which, who, value)`: another id, or every process of a user.
+        let priority = |user_form: i32| -> Result<Vec<SeccompRule>, BackendError> {
+            Ok(vec![
+                SeccompRule::new(vec![id(1)?])?,
+                SeccompRule::new(vec![argument(0, u64::from(u32::MAX), user_form)?])?,
+            ])
+        };
+        let mut rules = BTreeMap::from([
+            // An empty rule list matches every call.
+            (libc::SYS_setsid, Vec::new()),
+            (libc::SYS_setpgid, Vec::new()),
+            (libc::SYS_prlimit64, vec![set_limit]),
+            (libc::SYS_setpriority, priority(libc::PRIO_USER as i32)?),
+            (libc::SYS_ioprio_set, priority(IOPRIO_WHO_USER)?),
+        ]);
+        // `(pid, ..)`.
+        for call in [
+            libc::SYS_sched_setaffinity,
+            libc::SYS_sched_setscheduler,
+            libc::SYS_sched_setparam,
+            libc::SYS_sched_setattr,
+        ] {
+            rules.insert(call, vec![SeccompRule::new(vec![id(0)?])?]);
+        }
+        Ok(rules)
     }
 
     /// Return `errno` for the listed calls and allow every other one. The
@@ -131,7 +188,7 @@ mod filter {
         program
     }
 
-    impl SocketFilter {
+    impl CliFilter {
         pub(crate) fn build() -> Result<Self, BackendError> {
             let unix = || argument(0, u64::from(u32::MAX), libc::AF_UNIX);
             let datagram_pair =
@@ -171,6 +228,7 @@ mod filter {
                 programs: [
                     reject_x32(deny(sockets, libc::EACCES)?),
                     deny(io_uring, libc::ENOSYS)?,
+                    deny(process_rules()?, libc::EPERM)?,
                 ],
             })
         }
@@ -191,13 +249,13 @@ mod filter {
 /// No filter is defined for this architecture.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod filter {
-    pub(crate) struct SocketFilter;
+    pub(crate) struct CliFilter;
 
     pub(crate) fn kernel_supports_filter() -> bool {
         false
     }
 
-    impl SocketFilter {
+    impl CliFilter {
         pub(crate) fn build() -> Result<Self, std::convert::Infallible> {
             Ok(Self)
         }
@@ -208,4 +266,4 @@ mod filter {
     }
 }
 
-pub(super) use filter::{kernel_supports_filter, SocketFilter};
+pub(super) use filter::{kernel_supports_filter, CliFilter};

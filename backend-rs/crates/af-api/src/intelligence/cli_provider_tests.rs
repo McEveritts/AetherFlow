@@ -2,7 +2,7 @@
 
 use super::ai_providers::cli_default_model;
 use super::audit_tests::init_ai_test_settings;
-use super::cli_agents::CliRuntime;
+use super::cli_agents::{kernel_probed, CliRuntime};
 use super::flowai::run_chat_session;
 use super::metadata::{enrich_with_ai, metadata_status};
 use super::{
@@ -352,6 +352,56 @@ async fn connection_test_runs_one_turn_for_enabled_or_draft_enabled_clis() {
         body(check(json!({ "provider": "codex-cli", "codexCliEnabled": true })).await).await;
     assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{text}");
     assert!(text.contains("AI_CLI_NOT_INSTALLED"));
+}
+
+#[tokio::test]
+async fn the_kernel_is_only_checked_when_a_cli_starts_or_status_is_opened() {
+    // A fresh process: the check is remembered for the life of the API.
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    install_fake_claude();
+    init_ai_test_settings();
+    std::env::remove_var("AF_AI_CLI_SANDBOX");
+    let status = || async {
+        let query = serde_json::from_value(json!({ "refresh": "1" })).unwrap();
+        let (code, value, text) =
+            body(get_ai_providers_status(Extension(user("admin")), Query(query)).await).await;
+        assert_eq!(code, StatusCode::OK, "{text}");
+        provider(&value, "claude-cli").unwrap().clone()
+    };
+
+    // Catalog reads, with a CLI disabled or enabled, start nothing.
+    catalog("admin").await;
+    update("UPDATE settings SET claude_cli_enabled = 1 WHERE id = 1");
+    catalog("admin").await;
+    assert!(!kernel_probed());
+
+    // With the sandbox off nothing asks the kernel, not even a turn or status.
+    std::env::set_var("AF_AI_CLI_SANDBOX", "off");
+    let turn = run_chat_session(
+        Some(user("admin")),
+        false,
+        "",
+        "",
+        "",
+        "opus",
+        "claude-cli",
+        Vec::new(),
+        "hello".to_string(),
+    )
+    .await;
+    let (code, _, text) = body(turn).await;
+    assert_eq!(code, StatusCode::OK, "{text}");
+    assert_eq!(status().await["sandbox"], "off");
+    assert!(!kernel_probed());
+
+    std::env::remove_var("AF_AI_CLI_SANDBOX");
+    // The cached "off" answer is still fresh for a moment.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert_ne!(status().await["sandbox"], "off");
+    assert!(kernel_probed());
 }
 
 /// A local runtime that records the model of each request.
