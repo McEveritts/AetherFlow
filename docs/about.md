@@ -2,7 +2,7 @@
 
 AetherFlow is a self-hosted control plane for bare-metal Linux servers running media servers, seedboxes, and automation services directly under `systemd` and `Apache2`.
 
-Rather than layering container orchestration over host services, AetherFlow consolidates 77 bare-metal Marketplace applications, capability-scoped tenant file management, real-time hardware and streaming telemetry, peer-to-peer multi-server clustering, subdomain TLS ingress, and human-gated AI diagnostics behind a single Rust control plane.
+Rather than layering container orchestration over host services, AetherFlow consolidates 78 bare-metal Marketplace applications, capability-scoped tenant file management, real-time hardware and streaming telemetry, peer-to-peer multi-server clustering, subdomain TLS ingress, and human-gated AI diagnostics behind a single Rust control plane.
 
 > [!NOTE]
 > AetherFlow v4.0.3 compiles the 12-crate `backend-rs` workspace into `aetherflow-api` (unprivileged web API + `aetherflow-api runner` root socket daemon), `bin/af` (unified administrative CLI), `bin/speedtest-backend` (native Rust LibreSpeed server), and `bin/af-transcode` (Jellyfin FFmpeg shim and remote transcode worker), paired with the 4-crate Leptos Rust/WASM dashboard (`frontend-rs`) shipped as external `web/dist` assets.

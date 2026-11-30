@@ -100,7 +100,7 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
 ## 4. Install Your First Marketplace Application
 
-1. Open the **Marketplace** tab, use the **search bar (1)** or the **Category filter (2)** to locate any of the **77 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
+1. Open the **Marketplace** tab, use the **search bar (1)** or the **Category filter (2)** to locate any of the **78 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
 
    ![Step 1 — Use Marketplace search (1) or the Category filter (2) to find an app, then click Install (3)](assets/guides/quickstart/03-marketplace-install.png)
 

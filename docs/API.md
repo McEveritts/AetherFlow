@@ -84,7 +84,7 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 
 ### 3. AetherMarketplace (`/api/v1/public/marketplace`, `/api/v1/admin/packages`)
 
-Controls the lifecycle of the **77 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
+Controls the lifecycle of the **78 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
