@@ -18,6 +18,7 @@ mod gemini_storage;
 mod process;
 mod redact;
 mod sandbox;
+mod seccomp;
 
 #[cfg(test)]
 mod tests;

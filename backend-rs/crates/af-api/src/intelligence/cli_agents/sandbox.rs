@@ -1,13 +1,16 @@
-//! The OS-level boundary around every CLI process: a Landlock ruleset applied
-//! in the child between `fork` and `exec`.
+//! The OS-level boundary around every CLI process: a Landlock ruleset and a
+//! seccomp filter applied in the child between `fork` and `exec`.
 //!
 //! The vendor flags that disable tools are the first barrier. This one holds
 //! when a CLI runs a local operation anyway: it can read system files and its
 //! own installation, write only the CLI home and a few character devices, and
 //! cannot reach the API's database, secrets or backups. Where the kernel
 //! supports it, TCP is limited to the allowed ports and signals and abstract
-//! unix sockets stay inside the sandbox. See `docs/flowai.md`.
+//! unix sockets stay inside the sandbox. Landlock does not cover unix sockets
+//! that have a path, so [`super::seccomp`] denies creating unix sockets. See
+//! `docs/flowai.md`.
 
+use super::seccomp::{kernel_supports_filter, SocketFilter};
 use super::{CliError, CliErrorKind};
 use landlock::{
     Access as _, AccessFs, AccessNet, BitFlags, NetPort, PathBeneath, PathFd, Ruleset,
@@ -117,6 +120,7 @@ fn detect_kernel_abi() -> i32 {
 }
 
 static KERNEL_ABI: Lazy<i32> = Lazy::new(detect_kernel_abi);
+static KERNEL_SECCOMP: Lazy<bool> = Lazy::new(kernel_supports_filter);
 
 /// Parse `AF_AI_CLI_ALLOWED_PORTS`: extra TCP ports besides 443.
 pub(crate) fn parse_ports(raw: Option<&str>) -> Vec<u16> {
@@ -212,6 +216,8 @@ pub(crate) struct SandboxConfig {
     pub(crate) protected: ProtectedPaths,
     /// Landlock ABI of the kernel; tests lower it to exercise older hosts.
     pub(crate) kernel_abi: i32,
+    /// Whether the seccomp filter works on this kernel and architecture.
+    pub(crate) seccomp: bool,
 }
 
 impl SandboxConfig {
@@ -221,6 +227,7 @@ impl SandboxConfig {
             ports: vec![DEFAULT_PORT],
             protected: ProtectedPaths::default(),
             kernel_abi: *KERNEL_ABI,
+            seccomp: *KERNEL_SECCOMP,
         }
     }
 
@@ -237,8 +244,8 @@ impl SandboxConfig {
     pub(crate) fn state(&self) -> SandboxState {
         match self.mode {
             SandboxMode::Off => SandboxState::Off,
-            _ if self.kernel_abi >= FULL_ABI => SandboxState::Enforced,
-            _ if self.kernel_abi >= 1 => SandboxState::Partial,
+            _ if self.kernel_abi >= FULL_ABI && self.seccomp => SandboxState::Enforced,
+            _ if self.kernel_abi >= 1 || self.seccomp => SandboxState::Partial,
             _ => SandboxState::Unavailable,
         }
     }
@@ -286,7 +293,8 @@ impl SandboxConfig {
                 tracing::warn!(
                     sandbox = state.as_str(),
                     landlock_abi = self.kernel_abi,
-                    "The AI CLI filesystem sandbox is not fully enforced on this host"
+                    seccomp = self.seccomp,
+                    "The AI CLI sandbox is not fully enforced on this host"
                 );
             });
         }
@@ -294,27 +302,45 @@ impl SandboxConfig {
             return Err(CliError::trusted(
                 CliErrorKind::Failed,
                 format!(
-                    "AF_AI_CLI_SANDBOX requires full enforcement (Landlock ABI {FULL_ABI} or newer), but this kernel provides ABI {}",
-                    self.kernel_abi
+                    "AF_AI_CLI_SANDBOX requires full enforcement (Landlock ABI {FULL_ABI} or newer and a seccomp filter on x86_64 or aarch64), but this host provides Landlock ABI {} and {} seccomp filter",
+                    self.kernel_abi,
+                    if self.seccomp { "a" } else { "no" }
                 ),
             ));
         }
         if matches!(state, SandboxState::Off | SandboxState::Unavailable) {
             return Ok(());
         }
-        let ruleset = self.ruleset(home, binary, search_path).map_err(|error| {
+        let build_failed = |error: &dyn std::fmt::Display| {
             CliError::failed(format!("Cannot build the AI CLI sandbox: {error}"))
-        })?;
+        };
+        let ruleset = (self.kernel_abi >= 1)
+            .then(|| self.ruleset(home, binary, search_path))
+            .transpose()
+            .map_err(|error| build_failed(&error))?;
+        let filter = self
+            .seccomp
+            .then(SocketFilter::build)
+            .transpose()
+            .map_err(|error| build_failed(&error))?;
         // SAFETY: the closure runs in the forked child. It only duplicates a
-        // descriptor and makes the `prctl` and `landlock_restrict_self` system
-        // calls on a ruleset built beforehand, and builds its errors from raw OS
-        // codes, so it neither allocates nor takes locks.
+        // descriptor and makes the `prctl`, `landlock_restrict_self` and
+        // `seccomp` system calls on a ruleset and programs built beforehand,
+        // and builds its errors from raw OS codes, so it neither allocates nor
+        // takes locks.
         unsafe {
             command.pre_exec(move || {
-                let denied = || std::io::Error::from_raw_os_error(libc::EPERM);
-                let status = ruleset.try_clone()?.restrict_self().map_err(|_| denied())?;
-                if status.ruleset == RulesetStatus::NotEnforced {
-                    return Err(denied());
+                if let Some(ruleset) = &ruleset {
+                    let denied = || std::io::Error::from_raw_os_error(libc::EPERM);
+                    // Also sets `PR_SET_NO_NEW_PRIVS`.
+                    let status = ruleset.try_clone()?.restrict_self().map_err(|_| denied())?;
+                    if status.ruleset == RulesetStatus::NotEnforced {
+                        return Err(denied());
+                    }
+                }
+                // Last, so the filter cannot interfere with the setup above.
+                if let Some(filter) = &filter {
+                    filter.install()?;
                 }
                 Ok(())
             });
@@ -539,15 +565,18 @@ mod tests {
         assert_eq!(parse_ports(Some("53, 8443,443,0,x,70000")), [443, 53, 8443]);
 
         let mut config = SandboxConfig::new(SandboxMode::Auto);
-        for (abi, state) in [
-            (0, SandboxState::Unavailable),
-            (3, SandboxState::Partial),
-            (5, SandboxState::Partial),
-            (6, SandboxState::Enforced),
-            (9, SandboxState::Enforced),
+        for (abi, seccomp, state) in [
+            (0, false, SandboxState::Unavailable),
+            (0, true, SandboxState::Partial),
+            (3, true, SandboxState::Partial),
+            (5, true, SandboxState::Partial),
+            (6, false, SandboxState::Partial),
+            (6, true, SandboxState::Enforced),
+            (9, true, SandboxState::Enforced),
         ] {
             config.kernel_abi = abi;
-            assert_eq!(config.state(), state, "ABI {abi}");
+            config.seccomp = seccomp;
+            assert_eq!(config.state(), state, "ABI {abi}, seccomp {seccomp}");
         }
         config.mode = SandboxMode::Off;
         assert_eq!(config.state(), SandboxState::Off);

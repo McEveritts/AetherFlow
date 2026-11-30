@@ -1,0 +1,191 @@
+//! The seccomp-BPF layer of the CLI sandbox: no new unix sockets.
+//!
+//! Landlock cannot restrict `connect()` to a unix socket that has a path, and
+//! the privileged runner socket accepts the API's own user. A process that
+//! cannot create a unix socket cannot connect to one.
+//!
+//! | System call | Result |
+//! | :--- | :--- |
+//! | `socket(AF_UNIX, ..)` | `EACCES` |
+//! | `socketpair(AF_UNIX, SOCK_DGRAM or SOCK_RAW, ..)` | `EACCES` |
+//! | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | `ENOSYS` |
+//! | any x32 call (x86_64) | `EPERM` |
+//! | any call of another architecture, such as `int 0x80` | process killed |
+//!
+//! Stream and sequenced-packet socket pairs stay available: runtimes use them
+//! for child stdio and signal handling, and a connected one cannot be pointed
+//! at another address. A datagram pair could: it accepts `connect()` and
+//! `sendto()` with the path of any datagram socket, and the kernel turns a raw
+//! unix socket into a datagram one.
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod filter {
+    use seccompiler::{
+        apply_filter, BackendError, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp,
+        SeccompCondition, SeccompFilter, SeccompRule,
+    };
+    use std::collections::BTreeMap;
+
+    /// The socket type without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
+    const SOCK_TYPE_MASK: u64 = 0xf;
+    /// Set in the number of every x32 system call.
+    #[cfg(target_arch = "x86_64")]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+    /// The compiled programs. They are built before `fork`, so installing them
+    /// in the child allocates nothing.
+    pub(crate) struct SocketFilter {
+        /// A seccomp filter has one action for all its rules, so each error
+        /// code needs its own program.
+        programs: [BpfProgram; 2],
+    }
+
+    /// Whether this kernel can run the filter.
+    pub(crate) fn kernel_supports_filter() -> bool {
+        [libc::SECCOMP_RET_ERRNO, libc::SECCOMP_RET_KILL_PROCESS]
+            .iter()
+            .all(|action: &u32| {
+                // SAFETY: the query reads one `u32` through a valid pointer and
+                // writes no memory.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_seccomp,
+                        libc::SECCOMP_GET_ACTION_AVAIL,
+                        0 as libc::c_uint,
+                        std::ptr::from_ref(action),
+                    )
+                };
+                result == 0
+            })
+    }
+
+    /// Match when the low 32 bits of argument `index` (all the kernel reads of
+    /// an `int`) equal `value` under `mask`.
+    fn argument(index: u8, mask: u64, value: i32) -> Result<SeccompCondition, BackendError> {
+        SeccompCondition::new(
+            index,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(mask),
+            value as u64,
+        )
+    }
+
+    /// Return `errno` for the listed calls and allow every other one. The
+    /// program first kills a process calling through another architecture.
+    fn deny(
+        rules: BTreeMap<i64, Vec<SeccompRule>>,
+        errno: i32,
+    ) -> Result<BpfProgram, BackendError> {
+        SeccompFilter::new(
+            rules,
+            SeccompAction::Allow,
+            SeccompAction::Errno(errno as u32),
+            std::env::consts::ARCH.try_into()?,
+        )?
+        .try_into()
+    }
+
+    /// x32 calls report the x86_64 architecture under other numbers, which
+    /// would slip past rules that name the x86_64 numbers.
+    #[cfg(target_arch = "x86_64")]
+    fn reject_x32(program: BpfProgram) -> BpfProgram {
+        use seccompiler::sock_filter;
+        let instruction = |code: u32, jt: u8, jf: u8, k: u32| sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let mut guarded = vec![
+            // A = seccomp_data.nr, at offset 0.
+            instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+            // If the x32 bit is set run the next instruction, else skip it.
+            instruction(
+                libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
+                0,
+                1,
+                X32_SYSCALL_BIT,
+            ),
+            // Fail the call with EPERM.
+            instruction(
+                libc::BPF_RET | libc::BPF_K,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            ),
+        ];
+        // Jumps are relative, so the compiled program runs unchanged after.
+        guarded.extend(program);
+        guarded
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn reject_x32(program: BpfProgram) -> BpfProgram {
+        program
+    }
+
+    impl SocketFilter {
+        pub(crate) fn build() -> Result<Self, BackendError> {
+            let unix = || argument(0, u64::from(u32::MAX), libc::AF_UNIX);
+            let datagram_pair =
+                |kind: i32| SeccompRule::new(vec![unix()?, argument(1, SOCK_TYPE_MASK, kind)?]);
+            let sockets = BTreeMap::from([
+                (libc::SYS_socket, vec![SeccompRule::new(vec![unix()?])?]),
+                (
+                    libc::SYS_socketpair,
+                    vec![
+                        datagram_pair(libc::SOCK_DGRAM)?,
+                        datagram_pair(libc::SOCK_RAW)?,
+                    ],
+                ),
+            ]);
+            // io_uring creates and connects sockets without those system calls.
+            // An empty rule list matches every call. Runtimes treat `ENOSYS` as
+            // "not available" and fall back.
+            let io_uring = BTreeMap::from([
+                (libc::SYS_io_uring_setup, Vec::new()),
+                (libc::SYS_io_uring_enter, Vec::new()),
+                (libc::SYS_io_uring_register, Vec::new()),
+            ]);
+            Ok(Self {
+                programs: [
+                    reject_x32(deny(sockets, libc::EACCES)?),
+                    deny(io_uring, libc::ENOSYS)?,
+                ],
+            })
+        }
+
+        /// Restrict the calling thread and everything it execs or forks. Safe
+        /// between `fork` and `exec`: it only makes the `prctl` and `seccomp`
+        /// system calls and builds its error from a raw OS code.
+        pub(crate) fn install(&self) -> std::io::Result<()> {
+            for program in &self.programs {
+                apply_filter(program)
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// No filter is defined for this architecture.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod filter {
+    pub(crate) struct SocketFilter;
+
+    pub(crate) fn kernel_supports_filter() -> bool {
+        false
+    }
+
+    impl SocketFilter {
+        pub(crate) fn build() -> Result<Self, std::convert::Infallible> {
+            Ok(Self)
+        }
+
+        pub(crate) fn install(&self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+    }
+}
+
+pub(super) use filter::{kernel_supports_filter, SocketFilter};
