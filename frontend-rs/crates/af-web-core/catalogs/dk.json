@@ -2902,5 +2902,10 @@
   "Filter services": "Filtrer tjenester",
   "Click a service card to inspect details and connections.": "Klik på et tjenestekort for at inspicere detaljer og forbindelser.",
   "Scroll to zoom, drag the canvas to pan, or press Reset view.": "Rul for at zoome, træk lærredet for at panorere, eller tryk på Nulstil visning.",
-  "Type in the search box to filter and highlight matching services.": "Skriv i søgefeltet for at filtrere og fremhæve matchende tjenester."
+  "Type in the search box to filter and highlight matching services.": "Skriv i søgefeltet for at filtrere og fremhæve matchende tjenester.",
+  "SettingsUi": {
+    "copy": "Kopiér",
+    "copied": "Kopieret",
+    "copyFailed": "Kopiering mislykkedes"
+  }
 }

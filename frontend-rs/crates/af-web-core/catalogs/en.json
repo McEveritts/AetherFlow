@@ -2902,5 +2902,10 @@
   "Filter services": "Filter services",
   "Click a service card to inspect details and connections.": "Click a service card to inspect details and connections.",
   "Scroll to zoom, drag the canvas to pan, or press Reset view.": "Scroll to zoom, drag the canvas to pan, or press Reset view.",
-  "Type in the search box to filter and highlight matching services.": "Type in the search box to filter and highlight matching services."
+  "Type in the search box to filter and highlight matching services.": "Type in the search box to filter and highlight matching services.",
+  "SettingsUi": {
+    "copy": "Copy",
+    "copied": "Copied",
+    "copyFailed": "Copy failed"
+  }
 }

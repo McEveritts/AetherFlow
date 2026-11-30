@@ -725,6 +725,27 @@ html[data-theme="light"] {
     border-top: 0;
   }
 
+  /* Setting row: text on the left, control on the right; the control wraps below
+     the text when the container is narrow. */
+  .af-setting-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+  }
+
+  .af-setting-text {
+    flex: 1 1 16rem;
+    min-width: 0;
+  }
+
+  .af-setting-control {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   /* Option: a selectable tile or row. Selection is the indigo bar, never a fill. */
   .af-option {
     position: relative;

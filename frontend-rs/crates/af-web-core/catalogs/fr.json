@@ -2902,5 +2902,10 @@
   "Filter services": "Filtrer les services",
   "Click a service card to inspect details and connections.": "Cliquez sur une carte de service pour inspecter ses détails et connexions.",
   "Scroll to zoom, drag the canvas to pan, or press Reset view.": "Faites défiler pour zoomer, glissez le canevas pour vous déplacer ou cliquez sur Réinitialiser la vue.",
-  "Type in the search box to filter and highlight matching services.": "Saisissez un terme dans la recherche pour filtrer et mettre en évidence les services correspondants."
+  "Type in the search box to filter and highlight matching services.": "Saisissez un terme dans la recherche pour filtrer et mettre en évidence les services correspondants.",
+  "SettingsUi": {
+    "copy": "Copier",
+    "copied": "Copié",
+    "copyFailed": "Échec de la copie"
+  }
 }

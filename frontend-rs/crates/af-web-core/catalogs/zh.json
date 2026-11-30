@@ -2902,5 +2902,10 @@
   "Filter services": "筛选服务",
   "Click a service card to inspect details and connections.": "点击服务卡片以查看详情与连接关系。",
   "Scroll to zoom, drag the canvas to pan, or press Reset view.": "滚轮缩放、拖动画布平移，或点击重置视图。",
-  "Type in the search box to filter and highlight matching services.": "在搜索框中输入内容以筛选并高亮匹配的服务。"
+  "Type in the search box to filter and highlight matching services.": "在搜索框中输入内容以筛选并高亮匹配的服务。",
+  "SettingsUi": {
+    "copy": "复制",
+    "copied": "已复制",
+    "copyFailed": "复制失败"
+  }
 }
