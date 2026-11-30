@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 mod helpers;
+pub(crate) use helpers::valid_domain;
 use helpers::*;
 mod wireguard;
 use wireguard::*;

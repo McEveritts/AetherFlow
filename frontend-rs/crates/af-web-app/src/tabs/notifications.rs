@@ -80,8 +80,10 @@ fn notification_row(context: crate::state::AppContext, mut row: Value) -> Value 
     row["read_label"] = json!(tt(context, read));
     row
 }
+/// Settings → Notifications: recent activity for everyone, plus delivery
+/// channels and alert rules for administrators.
 #[component]
-pub fn NotificationsTab() -> impl IntoView {
+pub fn NotificationsSettings() -> impl IntoView {
     let context = app();
     let events = use_api("/api/v1/auth/notifications?limit=100&offset=0".to_string());
     poll_resource(events, 15_000);
@@ -99,14 +101,10 @@ pub fn NotificationsTab() -> impl IntoView {
             .collect::<Vec<_>>()
     });
     view! {
-        <section class="af-page">
-            <header class="af-page-intro">
-                <div class="min-w-0">
-                    <h2 class="af-page-title">
-                        {move || tt(context, "Tabs.notificationsHeading")}
-                    </h2>
-                </div>
-                <div class="af-actions">
+        <div class="space-y-6 min-w-0 max-w-full">
+            <Section>
+                <div class="af-section-head">
+                    <h2>{move || tt(context, "Recent notifications")}</h2>
                     <button
                         type="button"
                         class="af-btn"
@@ -116,8 +114,6 @@ pub fn NotificationsTab() -> impl IntoView {
                         {move || tt(context, "Common.refresh")}
                     </button>
                 </div>
-            </header>
-            <Section>
                 <ResourceFeedback resource=events />
                 <Show when=move || events.loading.get() || !activity.with(Vec::is_empty)>
                 <DataGrid
@@ -141,7 +137,7 @@ pub fn NotificationsTab() -> impl IntoView {
                     <NotificationsAdminContent events />
                 </GrantInvalidationBoundary>
             </Show>
-        </section>
+        </div>
     }
 }
 
@@ -589,7 +585,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                 <h3 class="font-semibold break-all">
                                                     {text(&channel, "name")}
                                                 </h3>
-                                                <p class="text-sm text-slate-400">
+                                                <p class="text-sm text-[var(--af-fg-muted)]">
                                                     {move || format!(
                                                         "{} · {}",
                                                         tt(context, match channel["type"].as_str().unwrap_or_default() {
@@ -665,7 +661,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                 .collect_view()
                         }}
                     </div>
-                    <p class="text-xs text-slate-400 mt-4">
+                    <p class="text-xs text-[var(--af-fg-muted)] mt-4">
                         {move || tt(
                             context,
                             "To change a channel, add and test its replacement before deleting the old channel. This server has no channel update API. Email uses an HTTP relay; direct SMTP is unavailable.",
@@ -673,7 +669,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     </p>
                 </Section>
                 <Section title="Alert rules & event triggers">
-                    <p class="text-sm text-slate-400 mb-4">
+                    <p class="text-sm text-[var(--af-fg-muted)] mb-4">
                         {move || tt(
                             context,
                             "Service failures and CPU, memory, or disk thresholds dispatch to enabled channels. Login anomaly and package lifecycle triggers are not configurable on this server.",
@@ -778,7 +774,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             rule_open.set(true);
                         })
                     />
-                    <p class="text-xs text-slate-400 mt-3">
+                    <p class="text-xs text-[var(--af-fg-muted)] mt-3">
                         {move || tt(
                             context,
                             "Select a rule to edit its trigger, threshold, severity, or enabled state.",
@@ -804,7 +800,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             row
                         }).collect::<Vec<_>>())
                     />
-                    <p class="text-xs text-slate-400 mt-3">
+                    <p class="text-xs text-[var(--af-fg-muted)] mt-3">
                         {move || tt(
                             context,
                             "Historical channel delivery receipts are not exposed by this server. The test log above records actual responses from this view.",

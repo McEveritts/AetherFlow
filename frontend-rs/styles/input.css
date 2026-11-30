@@ -746,6 +746,12 @@ html[data-theme="light"] {
     max-width: 100%;
   }
 
+  /* Fields in a setting row share one width so their edges line up. */
+  .af-setting-control > .af-input {
+    width: 18rem;
+    max-width: 100%;
+  }
+
   /* Option: a selectable tile or row. Selection is the indigo bar, never a fill. */
   .af-option {
     position: relative;
@@ -774,6 +780,16 @@ html[data-theme="light"] {
   .af-option:focus-visible {
     outline: 2px solid var(--af-focus-ring);
     outline-offset: -2px;
+  }
+
+  /* An option wrapping a native radio takes the same bar from its input. */
+  .af-option:has(> input:checked) {
+    box-shadow: inset 2px 0 0 var(--af-selection);
+    color: var(--af-fg-primary);
+  }
+
+  fieldset:disabled .af-option {
+    cursor: default;
   }
 
   /* Code, log and payload blocks are the one inline surface that keeps a tint. */

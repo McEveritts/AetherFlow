@@ -51,7 +51,7 @@ pub(super) fn state_word(context: crate::state::AppContext, value: &Value, key: 
         tt(context, &raw)
     }
 }
-pub(super) fn valid_domain(domain: &str) -> bool {
+pub(crate) fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= 253
         && domain.contains('.')
