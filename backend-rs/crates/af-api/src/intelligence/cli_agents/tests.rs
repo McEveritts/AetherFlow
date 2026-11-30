@@ -1300,6 +1300,259 @@ async fn the_sandbox_excludes_protected_paths_and_honours_its_mode() {
     }
 }
 
+/// Prints `<name>=ok;` or `<name>=<errno name>;` for each socket operation.
+/// Arguments: a unix stream listener, a unix datagram socket, an allowed and a
+/// denied TCP port, and the number of the `socket` system call.
+const SOCKET_PROBE: &str = r#"
+import ctypes, errno, socket, subprocess, sys
+
+stream_path, datagram_path = sys.argv[1], sys.argv[2]
+allowed_port, denied_port, socket_call = map(int, sys.argv[3:6])
+libc = ctypes.CDLL(None, use_errno=True)
+
+def report(name, action):
+    try:
+        action()
+        result = "ok"
+    except OSError as error:
+        result = errno.errorcode.get(error.errno, str(error.errno))
+    print(f"{name}={result};", flush=True)
+
+def raw(number, *args):
+    args = [ctypes.c_long(a) if isinstance(a, int) else a for a in args]
+    if libc.syscall(ctypes.c_long(number), *args) < 0:
+        raise OSError(ctypes.get_errno(), "syscall")
+
+def unix(kind):
+    return socket.socket(socket.AF_UNIX, kind)
+
+def pair(kind):
+    left, right = socket.socketpair(socket.AF_UNIX, kind)
+    left.send(b"x")
+    assert right.recv(1) == b"x"
+
+def repoint():
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    right.close()
+    left.connect(stream_path)
+
+def child():
+    code = "import socket, sys\ntry: socket.socket(socket.AF_UNIX)\nexcept OSError as e: sys.exit(e.errno)"
+    status = subprocess.run([sys.executable, "-c", code]).returncode
+    if status:
+        raise OSError(status, "child")
+
+def tcp(port):
+    socket.create_connection(("127.0.0.1", port), timeout=5).close()
+
+report("unix_stream", lambda: unix(socket.SOCK_STREAM))
+report("unix_datagram", lambda: unix(socket.SOCK_DGRAM))
+report("unix_seqpacket", lambda: unix(socket.SOCK_SEQPACKET))
+report("unix_connect", lambda: unix(socket.SOCK_STREAM).connect(stream_path))
+# The kernel reads only the low 32 bits of the address family.
+report("unix_high_bits", lambda: raw(socket_call, (1 << 32) | 1, 1, 0))
+report("pair_stream", lambda: pair(socket.SOCK_STREAM))
+report("pair_seqpacket", lambda: pair(socket.SOCK_SEQPACKET))
+report("pair_datagram", lambda: pair(socket.SOCK_DGRAM | socket.SOCK_NONBLOCK))
+report("pair_raw", lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_RAW))
+report("pair_datagram_send", lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)[0].sendto(b"x", datagram_path))
+report("pair_repoint", repoint)
+report("child_unix", child)
+report("inet", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+report("tcp_allowed", lambda: tcp(allowed_port))
+report("tcp_denied", lambda: tcp(denied_port))
+report("io_uring_setup", lambda: raw(425, 1, ctypes.create_string_buffer(120)))
+report("io_uring_enter", lambda: raw(426, -1, 0, 0, 0, 0, 0))
+report("io_uring_register", lambda: raw(427, -1, 0, 0, 0))
+# getpid through the x32 table.
+report("x32", lambda: raw(0x40000000 | 39))
+"#;
+
+const PYTHON: &str = "/usr/bin/python3";
+
+/// Targets for [`SOCKET_PROBE`], created outside the sandbox.
+struct SocketTargets {
+    _stream: std::os::unix::net::UnixListener,
+    _datagram: std::os::unix::net::UnixDatagram,
+    _allowed: std::net::TcpListener,
+    _denied: std::net::TcpListener,
+    allowed_port: u16,
+    args: Vec<String>,
+}
+
+impl SocketTargets {
+    fn new(root: &Path) -> Self {
+        let stream_path = root.join("api.sock");
+        let datagram_path = root.join("log.sock");
+        let stream = std::os::unix::net::UnixListener::bind(&stream_path).unwrap();
+        let datagram = std::os::unix::net::UnixDatagram::bind(&datagram_path).unwrap();
+        let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let denied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let allowed_port = allowed.local_addr().unwrap().port();
+        let args = vec![
+            "-c".into(),
+            SOCKET_PROBE.into(),
+            stream_path.display().to_string(),
+            datagram_path.display().to_string(),
+            allowed_port.to_string(),
+            denied.local_addr().unwrap().port().to_string(),
+            libc::SYS_socket.to_string(),
+        ];
+        Self {
+            _stream: stream,
+            _datagram: datagram,
+            _allowed: allowed,
+            _denied: denied,
+            allowed_port,
+            args,
+        }
+    }
+
+    /// Run the probe the way `run_to_end` runs a CLI.
+    async fn probe(&self, rt: &CliRuntime) -> Result<String, CliError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let output =
+            process::run_to_end(rt, Path::new(PYTHON), &self.args, &Vec::new(), deadline).await?;
+        assert!(output.success, "{}", output.stderr);
+        Ok(output.stdout)
+    }
+}
+
+/// A fixture for the socket tests, or `None` when this host cannot run them.
+fn socket_fixture() -> Option<Fixture> {
+    let fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    let sandbox = &fixture.rt.sandbox;
+    if sandbox.kernel_abi < 1 || !sandbox.seccomp {
+        eprintln!(
+            "SKIPPED: needs Landlock and seccomp (Landlock ABI {}, seccomp {})",
+            sandbox.kernel_abi, sandbox.seccomp
+        );
+        return None;
+    }
+    if !Path::new(PYTHON).exists() {
+        eprintln!("SKIPPED: {PYTHON} is not installed");
+        return None;
+    }
+    Some(fixture)
+}
+
+fn expect_results(output: &str, expected: &[(&str, &str)]) {
+    for (name, result) in expected {
+        let line = format!("{name}={result};");
+        assert!(output.contains(&line), "expected {line} in:\n{output}");
+    }
+}
+
+#[tokio::test]
+async fn the_sandbox_denies_unix_sockets_but_keeps_socket_pairs() {
+    let Some(mut fixture) = socket_fixture() else {
+        return;
+    };
+    let targets = SocketTargets::new(&fixture.root);
+    fixture.rt.sandbox.ports.push(targets.allowed_port);
+
+    // Without the sandbox these work, so the refusals below are its own.
+    let mut open = fixture.rt.clone();
+    open.sandbox.mode = sandbox::SandboxMode::Off;
+    let control = targets.probe(&open).await.unwrap();
+    expect_results(
+        &control,
+        &[
+            ("unix_stream", "ok"),
+            ("unix_datagram", "ok"),
+            ("unix_seqpacket", "ok"),
+            ("unix_connect", "ok"),
+            ("unix_high_bits", "ok"),
+            ("pair_stream", "ok"),
+            ("pair_seqpacket", "ok"),
+            ("pair_datagram", "ok"),
+            // Why datagram pairs are denied: they reach any datagram socket.
+            ("pair_datagram_send", "ok"),
+            ("pair_repoint", "EISCONN"),
+            ("child_unix", "ok"),
+            ("tcp_allowed", "ok"),
+            ("tcp_denied", "ok"),
+        ],
+    );
+
+    let mut required = fixture.rt.clone();
+    required.sandbox.mode = sandbox::SandboxMode::Required;
+    let mut runtimes = vec![&fixture.rt];
+    if fixture.rt.sandbox.state() == SandboxState::Enforced {
+        runtimes.push(&required);
+    }
+    for rt in runtimes {
+        let result = targets.probe(rt).await.unwrap();
+        expect_results(
+            &result,
+            &[
+                ("unix_stream", "EACCES"),
+                ("unix_datagram", "EACCES"),
+                ("unix_seqpacket", "EACCES"),
+                ("unix_connect", "EACCES"),
+                ("unix_high_bits", "EACCES"),
+                ("pair_stream", "ok"),
+                ("pair_seqpacket", "ok"),
+                ("pair_datagram", "EACCES"),
+                ("pair_raw", "EACCES"),
+                ("pair_datagram_send", "EACCES"),
+                ("pair_repoint", "EISCONN"),
+                ("child_unix", "EACCES"),
+                ("inet", "ok"),
+                ("tcp_allowed", "ok"),
+                ("io_uring_setup", "ENOSYS"),
+                ("io_uring_enter", "ENOSYS"),
+                ("io_uring_register", "ENOSYS"),
+            ],
+        );
+        if rt.sandbox.kernel_abi >= 4 {
+            expect_results(&result, &[("tcp_denied", "EACCES")]);
+        }
+        if cfg!(target_arch = "x86_64") {
+            expect_results(&result, &[("x32", "EPERM")]);
+        }
+    }
+
+    // A shell and what it starts are covered the same way.
+    let script = checks(&[(
+        "shell_unix",
+        format!("{PYTHON} -c 'import socket; socket.socket(socket.AF_UNIX)'"),
+    )]);
+    let result = shell(&fixture.rt, &script).await.unwrap();
+    assert!(result.contains("shell_unix=no;"), "{result}");
+    fixture.assert_runs_removed();
+}
+
+#[tokio::test]
+async fn the_socket_filter_follows_the_sandbox_mode_and_works_without_landlock() {
+    let Some(mut fixture) = socket_fixture() else {
+        return;
+    };
+    let targets = SocketTargets::new(&fixture.root);
+
+    // Without Landlock the filter still applies, and the state says so.
+    let abi = fixture.rt.sandbox.kernel_abi;
+    fixture.rt.sandbox.kernel_abi = 0;
+    assert_eq!(fixture.rt.sandbox.state(), SandboxState::Partial);
+    let result = targets.probe(&fixture.rt).await.unwrap();
+    expect_results(&result, &[("unix_connect", "EACCES"), ("tcp_denied", "ok")]);
+
+    // A host that cannot install the filter: `auto` runs, `required` refuses.
+    fixture.rt.sandbox.kernel_abi = abi;
+    fixture.rt.sandbox.seccomp = false;
+    assert_eq!(fixture.rt.sandbox.state(), SandboxState::Partial);
+    let result = targets.probe(&fixture.rt).await.unwrap();
+    expect_results(&result, &[("unix_connect", "ok")]);
+    fixture.rt.sandbox.mode = sandbox::SandboxMode::Required;
+    let error = targets.probe(&fixture.rt).await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Failed);
+    assert!(
+        error.message.contains("AF_AI_CLI_SANDBOX") && error.message.contains("no seccomp"),
+        "{}",
+        error.message
+    );
+}
+
 #[tokio::test]
 async fn a_planted_run_directory_link_is_refused() {
     let fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
