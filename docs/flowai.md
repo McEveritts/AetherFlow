@@ -6,7 +6,7 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
 - **Live Telemetry Context**: Injects instantaneous host hardware telemetry for administrator requests and supports diagnostic context modes (including UI-supplied `metrics_snapshot.service_health`) on the admin support endpoint.
 - **Action Approval Gate**: Intercepts AI-proposed service restarts and stops into `pending_actions` (**Approval Inbox**) for explicit administrator review before execution.
-- **Multi-Provider Support**: Routes requests to Gemini, OpenAI, Anthropic, or local runtimes (LM Studio, Ollama, Anthropic-Local) through a single Rust abstraction layer.
+- **Multi-Provider Support**: Routes requests to Gemini, OpenAI, Anthropic, local runtimes (LM Studio, Ollama, Anthropic-Local), or a signed-in [subscription CLI](#subscription-cli-providers) (Claude Code, Codex, Gemini or Antigravity over ACP) through a single Rust abstraction layer.
 
 ## Step-by-Step Workflow
 
@@ -66,11 +66,15 @@ FlowAI uses a provider-agnostic routing layer in the Rust control plane (`backen
 
 Provider selection follows this order:
 
-1. **Explicit `provider` field** in the request body (highest priority: `gemini`, `openai`, `anthropic`, `localai` [AetherFlow's internal generic local-runtime router, defined in Provider Setup below], `lm-studio`, `ollama`, or `anthropic-local`).
+1. **Explicit `provider` field** in the request body (highest priority: `gemini`, `openai`, `anthropic`, `localai` [AetherFlow's internal generic local-runtime router, defined in Provider Setup below], `lm-studio`, `ollama`, `anthropic-local`, `claude-cli`, `codex-cli`, or `gemini-acp`).
 2. **Runtime-prefixed local model ID**: `<runtime>:<model>` where `<runtime>` is `lm-studio`, `ollama`, or `anthropic-local` (e.g., `ollama:llama3.2`).
-3. **Model ID prefix auto-detection**: `gemini*` -> Gemini, `gpt*` / `chat-latest` / exact `o3` / `o3-*` / `o4-*` -> OpenAI, `claude*` -> Anthropic (`resolve_provider()` matches `gemini`, `gpt`, and `claude` without requiring a trailing hyphen, so unhyphenated custom local IDs such as `gpt4all` should pass an explicit `provider`).
-4. **Non-allowlisted valid local model IDs**: Any model ID not in the cloud allowlist that passes `is_valid_local_model_id` routes through AetherFlow's `localai` runtime selector (`infer_local_runtime`).
-5. **Default fallback**: Gemini (default model `gemini-4-argon`; if Gemini returns HTTP `404` on `gemini-4-argon`, FlowAI performs a single retry against `gemini-3.8-flash`).
+3. **Saved default provider** (`aiProvider`), when the request names no model or one that provider offers.
+
+When `aiProvider` is empty (the value after an upgrade), routing infers the provider as before:
+
+4. **Model ID prefix auto-detection**: `gemini*` -> Gemini, `gpt*` / `chat-latest` / exact `o3` / `o3-*` / `o4-*` -> OpenAI, `claude*` -> Anthropic (`resolve_provider()` matches `gemini`, `gpt`, and `claude` without requiring a trailing hyphen, so unhyphenated custom local IDs such as `gpt4all` should pass an explicit `provider`).
+5. **Non-allowlisted valid local model IDs**: Any model ID not in the cloud allowlist that passes `is_valid_local_model_id` routes through AetherFlow's `localai` runtime selector (`infer_local_runtime`).
+6. **Default fallback**: Gemini (default model `gemini-4-argon`; if Gemini returns HTTP `404` on `gemini-4-argon`, FlowAI performs a single retry against `gemini-3.8-flash`).
 
 > [!IMPORTANT]
 > **Forbidden Model Aliases**: Bare provider or locality aliases (`lm-studio`, `ollama`, `anthropic-local`, `localai`, `local-test`, `local`, `gemini`, `openai`, `anthropic`) are rejected as `model` IDs with HTTP `400` (`BAD_REQUEST` on `/api/v1/auth/ai/chat`, `/api/v1/auth/ai/support`, and `/api/v1/admin/settings/test-ai`; `INVALID_AI_SETTINGS` on `PUT /api/v1/admin/settings`). Specify the runtime in `provider` + concrete ID in `model` on `/chat` and `/test-ai` (or optional `local_provider` on `/test-ai`), use `localProvider` + `localModel` on `PUT /admin/settings`, or pass `<runtime>:<model>`.
@@ -109,6 +113,67 @@ LLM output is treated as untrusted. FlowAI queues detected service mutations in 
 
 > [!WARNING]
 > Confirm the proposed target is an AetherFlow-managed unit before approving (unmanaged host daemons such as `nginx` or `postgresql` return `403 SERVICE_CONTROL_FORBIDDEN`), and expect a brief dashboard disconnect before polling `restart/status` when approving a deferred `aetherflow-api` or `aetherflow-runner` restart.
+
+---
+
+## Subscription CLI Providers
+
+FlowAI can answer through an agent CLI that is installed on the server and signed in with its owner's subscription, so no API key is stored.
+
+| Provider id | Program | Protocol | Models |
+| :--- | :--- | :--- | :--- |
+| `claude-cli` | Claude Code (`claude`) | print mode, `stream-json` | Claude presets and the `opus`, `sonnet`, `haiku`, `fable` aliases |
+| `codex-cli` | Codex (`codex app-server`) | JSON-RPC over stdio | Reported by the CLI (`model/list`) |
+| `gemini-acp` | Gemini CLI (`gemini --acp`) or Antigravity (`agy acp`), chosen by `geminiAcpAgent` | Agent Client Protocol | Reported by the agent, otherwise Gemini presets |
+
+### Enabling a CLI provider
+
+1. **Install the CLI where the service user can run it.** A system-wide install (for example under `/usr/local/bin` or `/opt/<name>/bin`) works best. `aetherflow-api` runs as `aetherflow` and usually cannot read another user's home directory. If the program is not on the service `PATH`, set its override variable (see [Configuration Reference](./configuration.md#subscription-cli-providers)).
+2. **Sign in as the service user with the CLI home.** `GET /api/v1/admin/ai/providers/status` returns the exact command as `loginCommand`, built from the real service user, CLI home and binary path. With the defaults:
+
+   ```bash
+   sudo -u aetherflow env HOME=/var/lib/aetherflow/ai-cli claude auth login
+   sudo -u aetherflow env HOME=/var/lib/aetherflow/ai-cli codex login --device-auth
+   sudo -u aetherflow env HOME=/var/lib/aetherflow/ai-cli gemini              # choose sign-in in the interactive prompt
+   sudo -u aetherflow env HOME=/var/lib/aetherflow/ai-cli agy acp --login
+   ```
+
+   The API creates the CLI home on first use. To sign in before that, create it with `sudo install -d -m 0700 -o aetherflow -g aetherflow /var/lib/aetherflow/ai-cli`.
+3. **Enable the provider** (`claudeCliEnabled`, `codexCliEnabled`, `geminiAcpEnabled`; all off by default), then optionally make it the default with `aiProvider` and a matching `aiModel`. **Test** runs one real turn, which counts against the subscription.
+
+Usage is subject to each vendor's subscription terms and rate limits. Everyone who is allowed to use the provider shares the one signed-in account. Like cloud providers, CLI providers are administrator-only unless `AF_AI_ALLOW_USER_CLOUD_PROVIDERS` is set.
+
+Server-side features that need a model (metadata matching, bandwidth analysis and predictions) also use a CLI provider when it is the default. The optional McBrowser AI search planner does not start a CLI.
+
+### Safety model
+
+FlowAI uses these programs as chat models, not as coding agents.
+
+- **One process per request**, in a new empty working directory under the CLI home that is removed afterwards. The process group is killed on completion, timeout, error or client disconnect.
+- **Minimal environment**: `PATH`, `HOME`, `LANG`, `TERM=dumb` and the CLI's own configuration variables. No `*_API_KEY` or `*_TOKEN` variable is passed, so the CLI uses its subscription sign-in.
+- **No tools.**
+  - Claude Code starts with an empty tool list, no MCP servers, no settings files, no slash commands and no session persistence. `@path` mentions and attachments are disabled, because the empty tool list alone does not stop Claude Code reading mentioned files.
+  - Codex starts with a read-only sandbox, approvals set to `never`, no execution environment, and shell, web, plugin and sub-agent features off. It can still list MCP resources, which returns names only.
+  - ACP agents are offered no file system or terminal access.
+  - Every permission or approval request is declined. If a CLI reports that a tool ran anyway, the turn is discarded with `AI_CLI_FAILED`.
+- **Verification limits**: the Claude Code and Codex restrictions were checked against real CLIs (2.1.332 and 0.172.0). The ACP restrictions rely on the protocol: an agent that runs a tool without asking is only detected after the fact. Keep `geminiAcpEnabled` off unless you trust the installed agent.
+- **Keep the CLI home dedicated.** Instructions, configuration and MCP servers found there apply to FlowAI turns. Do not point `AF_AI_CLI_HOME` at a personal home directory.
+- **Limits**: a time limit per turn, 2 MiB of reply text, and a global concurrency limit.
+- **Fixed binaries**: paths come only from the environment and the host search order, never from the web UI.
+- Prompts (including the administrator telemetry context) are sent to the CLI vendor. Error details are redacted and shown only to administrators.
+
+### CLI error codes
+
+| Status and code | Meaning | Fix |
+| :--- | :--- | :--- |
+| `409 AI_PROVIDER_DISABLED` | The provider is not enabled | Enable it in FlowAI settings |
+| `424 AI_CLI_NOT_INSTALLED` | No executable found, or the override is not executable | Install the CLI or set its `AF_*_CLI` variable |
+| `424 AI_CLI_NOT_LOGGED_IN` | The CLI has no usable sign-in in the CLI home | Run the `loginCommand` |
+| `429 AI_CLI_BUSY` | All CLI slots stayed busy for 10 s | Retry, or raise `AF_AI_CLI_MAX_CONCURRENCY` |
+| `504 AI_CLI_TIMEOUT` | The turn exceeded `AF_AI_CLI_TIMEOUT_SECS` | Retry or raise the limit |
+| `502 AI_CLI_FAILED` | Any other CLI failure, with a redacted message for administrators | Check the CLI version and the `aetherflow-api` logs |
+
+`PUT /api/v1/admin/settings` also returns `400 INVALID_AI_PROVIDER` for an unknown `aiProvider` and `400 AI_MODEL_PROVIDER_MISMATCH` when the selected provider does not offer `aiModel`. The five provider fields (`aiProvider`, `claudeCliEnabled`, `codexCliEnabled`, `geminiAcpEnabled`, `geminiAcpAgent`) are optional on `PUT`: omitted fields keep their stored values. If an older client changes only `aiModel` to one the stored provider does not offer, `aiProvider` returns to empty (automatic).
 
 ---
 
@@ -174,7 +239,7 @@ Chat and Settings suggest the same text models, defined in the shared `af-models
 {
   "message": "string (required)",
   "model": "string (optional, defaults from settings)",
-  "provider": "gemini | openai | anthropic | localai | lm-studio | ollama | anthropic-local (optional)",
+  "provider": "gemini | openai | anthropic | localai | lm-studio | ollama | anthropic-local | claude-cli | codex-cli | gemini-acp (optional)",
   "history": [{ "role": "user | assistant", "text": "..." }]
 }
 ```
@@ -218,7 +283,7 @@ Tests connectivity for the selected provider and accepts unsaved credentials or 
 
 ```json
 {
-  "provider": "gemini | openai | anthropic | localai | lm-studio | ollama | anthropic-local (optional)",
+  "provider": "gemini | openai | anthropic | localai | lm-studio | ollama | anthropic-local | claude-cli | codex-cli | gemini-acp (optional)",
   "model": "string (optional)",
   "local_provider": "lm-studio | ollama | anthropic-local (optional)",
   "gemini_api_key": "string (optional)",
@@ -227,9 +292,15 @@ Tests connectivity for the selected provider and accepts unsaved credentials or 
   "endpoint": "string (optional generic endpoint override)",
   "anthropic_endpoint": "string (optional)",
   "lm_studio_endpoint": "string (optional)",
-  "ollama_endpoint": "string (optional)"
+  "ollama_endpoint": "string (optional)",
+  "claudeCliEnabled": "boolean (optional unsaved draft; also claude_cli_enabled)",
+  "codexCliEnabled": "boolean (optional unsaved draft; also codex_cli_enabled)",
+  "geminiAcpEnabled": "boolean (optional unsaved draft; also gemini_acp_enabled)",
+  "geminiAcpAgent": "gemini | antigravity (optional; also gemini_acp_agent)"
 }
 ```
+
+For a CLI provider the test requires it to be enabled in the saved settings or the draft fields, and runs one real turn.
 
 Model selection precedence for `test-ai`:
 

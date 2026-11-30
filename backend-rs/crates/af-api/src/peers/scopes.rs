@@ -781,6 +781,16 @@ const ALLOWED_RULES: &[AllowedRule] = &[
     },
     AllowedRule {
         method: "GET",
+        pattern: "/api/v1/auth/ai/catalog",
+        requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
+    },
+    AllowedRule {
+        method: "GET",
+        pattern: "/api/v1/admin/ai/providers/status",
+        requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
+    },
+    AllowedRule {
+        method: "GET",
         pattern: "/api/v1/admin/audit-log",
         requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
     },
@@ -1746,6 +1756,30 @@ mod tests {
                 .any(|e| e.contains("DELETE /api/v1/admin/services")),
             "expected failure naming added method, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn flowai_catalog_and_provider_status_require_settings_read() {
+        let routes = crate::routes::registered_production_routes();
+        for path in [
+            "/api/v1/auth/ai/catalog",
+            "/api/v1/admin/ai/providers/status",
+        ] {
+            assert!(
+                routes
+                    .iter()
+                    .any(|r| r.method == Method::GET && r.path == path),
+                "expected FlowAI registration for GET {path}"
+            );
+            for method in [Method::GET, Method::HEAD] {
+                let decision = classify(&method, &canonicalize(path).unwrap());
+                assert_eq!(
+                    decision,
+                    RouteDecision::Allowed(ScopeRequirement::Area(Area::Settings, Mode::Read)),
+                    "{method} {path}"
+                );
+            }
+        }
     }
 
     #[test]

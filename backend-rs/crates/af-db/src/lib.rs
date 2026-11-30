@@ -826,6 +826,29 @@ pub fn init_db() -> anyhow::Result<()> {
         "Distributed transcode dispatch policy settings migration v28 failed"
     );
 
+    migrate(
+        &conn,
+        29,
+        "Add FlowAI default provider and subscription CLI settings",
+        &[
+            "ALTER TABLE settings ADD COLUMN ai_provider TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE settings ADD COLUMN claude_cli_enabled BOOLEAN NOT NULL DEFAULT 0;",
+            "ALTER TABLE settings ADD COLUMN codex_cli_enabled BOOLEAN NOT NULL DEFAULT 0;",
+            "ALTER TABLE settings ADD COLUMN gemini_acp_enabled BOOLEAN NOT NULL DEFAULT 0;",
+            "ALTER TABLE settings ADD COLUMN gemini_acp_agent TEXT NOT NULL DEFAULT 'gemini';",
+        ],
+    )?;
+    // Reconcile the columns independently of the version number.
+    for (column, ddl) in [
+        ("ai_provider", "TEXT NOT NULL DEFAULT ''"),
+        ("claude_cli_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("codex_cli_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("gemini_acp_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("gemini_acp_agent", "TEXT NOT NULL DEFAULT 'gemini'"),
+    ] {
+        ensure_column(&conn, "settings", column, ddl)?;
+    }
+
     ensure_security_schema_invariants(&conn)?;
     ensure_notification_schema_invariants(&conn)?;
     ensure_pending_actions_schema_invariants(&conn)?;

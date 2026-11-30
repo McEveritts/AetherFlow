@@ -10,10 +10,10 @@ use crate::auth::{api_error, AuthUser};
 use crate::embed::spa_fallback_handler;
 use crate::intelligence::{
     ai_chat, ai_support, analyze_predictions, approve_mediaflow_item, bandwidth_analyze,
-    bandwidth_apply, bookmark_log, decline_mediaflow_item, get_auth_metrics_history, get_bookmarks,
-    get_log_sources, get_mediaflow_queue, get_metrics_history, get_predictions,
-    get_system_topology, metadata_results, metadata_scan, metadata_status, test_ai_connection,
-    trigger_mediaflow_scan,
+    bandwidth_apply, bookmark_log, decline_mediaflow_item, get_ai_catalog, get_ai_providers_status,
+    get_auth_metrics_history, get_bookmarks, get_log_sources, get_mediaflow_queue,
+    get_metrics_history, get_predictions, get_system_topology, metadata_results, metadata_scan,
+    metadata_status, test_ai_connection, trigger_mediaflow_scan,
 };
 use crate::middlewares::{
     ai_rate_limit_middleware, auth_rate_limit_middleware, host_validation_middleware,
@@ -543,6 +543,7 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/oidc/device/verify", post(oidc_device_verify))
         .route("/oidc/device/consent", post(oidc_device_consent))
         .merge(ai_limited_auth)
+        .route("/ai/catalog", get(get_ai_catalog))
         .route("/session", get(get_session))
         .route("/ready", get(authenticated_ready))
         .route("/sessions", get(list_active_sessions))
@@ -687,6 +688,7 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/backup/upload/:filename", post(upload_backup_chunk))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/settings/test-ai", post(test_ai_connection))
+        .route("/ai/providers/status", get(get_ai_providers_status))
         .route("/users", get(get_users))
         .route("/users/:id/role", put(update_user_role))
         .route("/users/:id", delete(delete_user))

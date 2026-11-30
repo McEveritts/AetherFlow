@@ -172,6 +172,32 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/GenericObject'
+  /admin/ai/providers/status:
+    get:
+      tags:
+        - AI
+      summary: Get ai provider status
+      description: Requires an administrator. Reports provider configuration, local runtime reachability and CLI install and sign-in state.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          description: Set to 1 or true to probe again instead of using the 30 second cache.
+          schema:
+            type: string
   /admin/ai/backup/optimal-window:
     get:
       tags:
@@ -3794,6 +3820,23 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/GenericObject'
+  /auth/ai/catalog:
+    get:
+      tags:
+        - AI
+      summary: Get ai catalog
+      description: Providers and models the caller may use. Never includes keys or endpoints.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
   /auth/ai/chat:
     post:
       tags:

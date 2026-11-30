@@ -533,12 +533,15 @@ pub(super) async fn enrich_nl_plan_with_flowai_llm(
         return base;
     }
     let ps = crate::intelligence::resolve_provider_settings();
-    let has_configured_provider = !ps.gemini_api_key.is_empty()
-        || !ps.openai_api_key.is_empty()
-        || !ps.anthropic_api_key.is_empty()
-        || ps.default_model == "ollama"
-        || ps.default_model == "lm-studio"
-        || ps.default_model == "anthropic-local";
+    // CLI providers are skipped: members can search, and a CLI turn cannot
+    // finish within this planner's time budget.
+    let has_configured_provider = !ps.defaults_to_cli()
+        && (!ps.gemini_api_key.is_empty()
+            || !ps.openai_api_key.is_empty()
+            || !ps.anthropic_api_key.is_empty()
+            || ps.default_model == "ollama"
+            || ps.default_model == "lm-studio"
+            || ps.default_model == "anthropic-local");
     if !has_configured_provider {
         return base;
     }

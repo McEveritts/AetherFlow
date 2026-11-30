@@ -1,5 +1,6 @@
 use super::ai_providers::{
-    call_gemini_api, clean_json_fence, resolve_configured_gemini_model, resolve_provider_settings,
+    call_configured_ai, call_gemini_api, clean_json_fence, resolve_configured_gemini_model,
+    resolve_provider_settings,
 };
 use super::scan_cursor::{
     commit_auto_continuing_scan, mediaflow_library_roots, prepare_auto_continuing_scan,
@@ -267,6 +268,8 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
 
     let ps = resolve_provider_settings();
     let has_gemini_key = !ps.gemini_api_key.is_empty();
+    // An explicit non-Gemini default provider also serves enrichment.
+    let use_default_provider = !ps.ai_provider.is_empty() && ps.ai_provider != "gemini";
     let configured_gemini_model = resolve_configured_gemini_model();
     let explicit_cursor = req
         .get("cursor")
@@ -383,7 +386,7 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
         st.next_cursor = scan_next_cursor.clone();
     }
 
-    if has_gemini_key && !media_files.is_empty() {
+    if (has_gemini_key || use_default_provider) && !media_files.is_empty() {
         scan_guard.keep_scanning = true;
         let api_key = ps.gemini_api_key.clone();
         let gemini_model = configured_gemini_model;
@@ -409,9 +412,12 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
                     "Parse these media filenames and extract structured metadata. Return a JSON array where each element has: \"filename\", \"title\", \"year\", \"language\" (ISO 639-1), \"quality\" (e.g., 1080p BluRay), \"subtitles\" (array of likely subtitle languages). Only return valid JSON, no markdown.\n\nFilenames:\n{}",
                     filenames.join("\n")
                 );
-                if let Ok(resp_text) =
+                let enriched = if use_default_provider {
+                    call_configured_ai(&ps, "", &prompt).await
+                } else {
                     call_gemini_api(&api_key, &gemini_model, "", &[], &prompt).await
-                {
+                };
+                if let Ok(resp_text) = enriched {
                     let cleaned = clean_json_fence(&resp_text);
                     if let Ok(parsed_arr) = serde_json::from_str::<Vec<serde_json::Value>>(&cleaned)
                     {

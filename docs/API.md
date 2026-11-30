@@ -136,7 +136,9 @@ Interfaces with the multi-provider FlowAI engine (`af-api::intelligence`). See [
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/auth/ai/chat` | Multi-provider chat (Gemini, OpenAI, Anthropic, Ollama, LM Studio, `anthropic-local`) with service action detection for admin callers. |
+| `GET` | `/api/v1/auth/ai/catalog` | Providers and models the caller may use, with the effective default. Members see only permitted providers; keys and endpoints are never included. Peer scope `settings: read`. |
+| `GET` | `/api/v1/admin/ai/providers/status` | Admin-only provider configuration, local runtime reachability and CLI install, version, sign-in state and login command (`?refresh=1` skips the 30 s cache). Peer scope `settings: read`. |
+| `POST` | `/api/v1/auth/ai/chat` | Multi-provider chat (Gemini, OpenAI, Anthropic, Ollama, LM Studio, `anthropic-local`, and the `claude-cli`, `codex-cli`, `gemini-acp` [subscription CLIs](./flowai.md#subscription-cli-providers)) with service action detection for admin callers. |
 | `POST` | `/api/v1/auth/ai/support` | Admin-only (`403` for non-admins) diagnostic session accepting optional `metrics_snapshot` and `system_logs` (falling back to recent `admin_audit_log` rows). |
 | `POST` | `/api/v1/admin/settings/test-ai` | Tests provider connectivity using saved or unsaved API keys and model/endpoint selections. |
 | `GET` | `/api/v1/admin/actions/pending` | Lists Approval Inbox actions filtered by `status` (`pending`, `approved`, `queued`, `approved_history`, `rejected`, `executed`, `failed`, `unavailable`, `all`), reconciling queued deferred core-restart receipts before returning results. |

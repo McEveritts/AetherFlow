@@ -129,6 +129,22 @@ Settings here act as fallback defaults; API keys configured in **Settings → Fl
 | `AF_AI_ALLOW_USER_CLOUD_PROVIDERS` | Allow non-admin users to dispatch paid cloud AI providers (`openai`, `gemini`, cloud `anthropic`) via `/api/v1/auth/ai/chat` (`1` or case-insensitive `true`). By default only administrators may dispatch paid cloud providers (`403 AI_PROVIDER_ADMIN_ONLY`; local runtimes remain available to all authenticated users). | `false` |
 | `AETHERFLOW_BLOCK_CGNAT` | Set to `1` to block RFC 6598 CGNAT (`100.64.0.0/10`) hosts in FlowAI and streaming server URL validation. | `false` (CGNAT permitted for Tailscale) |
 
+### Subscription CLI providers
+
+These control the [CLI providers](./flowai.md#subscription-cli-providers) (`claude-cli`, `codex-cli`, `gemini-acp`). They are read only from the process environment; the web UI cannot set a binary path.
+
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `AF_AI_CLI_HOME` | `HOME` for every CLI process and its sign-in. Must be an absolute path the API user can write; created with mode `0700`. A relative value is ignored. | `/var/lib/aetherflow/ai-cli` |
+| `AF_CLAUDE_CLI` | Absolute path of the Claude Code executable. | searched |
+| `AF_CODEX_CLI` | Absolute path of the Codex executable. | searched |
+| `AF_GEMINI_CLI` | Absolute path of the Gemini CLI executable. | searched |
+| `AF_ANTIGRAVITY_CLI` | Absolute path of the Antigravity executable. | searched |
+| `AF_AI_CLI_TIMEOUT_SECS` | Time limit for one CLI turn, in seconds (1 to 3600). | `180` |
+| `AF_AI_CLI_MAX_CONCURRENCY` | CLI turns that may run at once (1 to 16). A request that waits more than 10 s gets `429 AI_CLI_BUSY`. | `2` |
+
+Without an override, a CLI is looked up on the service `PATH`, then in `/usr/local/bin`, `/usr/bin`, `/opt/*/bin`, and the `.local/bin` and `.npm-global/bin` directories of the CLI home and the service user's home. An override that does not point to an executable makes the provider unavailable; it does not fall back to the search.
+
 Settings API payloads (`GET /api/v1/auth/settings` and admin-only `GET`/`PUT /api/v1/admin/settings`) serialize local AI preferences in camelCase (`localProvider`: `lm-studio`, `ollama`, or `anthropic-local`; `localModel`, e.g., `qwen2.5:14b`; `aiModel`), backed by snake_case SQLite `settings` columns (`local_provider`, `local_model`, `ai_model`).
 
 `anthropic-local` defaults to `http://127.0.0.1:8081` and strips stored cloud API keys; endpoints targeting `aetherflow-api`'s listener (`PORT`, `BIND_ADDR`, loopback, unspecified) fail with `400 AI_SELF_TARGET_REJECTED`. Provider/runtime aliases (`lm-studio`, `ollama`, `anthropic-local`, `localai`, `local-test`, `local`, `gemini`, `openai`, `anthropic`) are rejected as model IDs (legacy `<runtime>:<model>` remains readable; remembered local runtimes never override a selected cloud model). See [FlowAI Assistant](./flowai.md).

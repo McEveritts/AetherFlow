@@ -353,7 +353,7 @@ async fn test_oauth_only_admin_backup_stepup_against_current_schema() {
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 28);
+        assert_eq!(max_ver, 29);
         conn.execute(
             "INSERT INTO users (id, username, role, password_hash, totp_enabled) VALUES (77, 'oauth-admin', 'admin', '', 0)",
             [],

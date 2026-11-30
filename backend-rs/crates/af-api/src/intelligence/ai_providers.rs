@@ -1,10 +1,15 @@
-use af_models::ai_models::{CLOUD_PRESETS, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
+use super::cli_agents::{self, AcpAgent, CliError, CliProvider, CliRuntime, CliTurn};
+use af_models::ai_models::{
+    self, ProviderKind, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI, MODEL_PRESETS,
+};
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::net::IpAddr;
 
 pub(super) const DEFAULT_ANTHROPIC_LOCAL_ENDPOINT: &str = "http://127.0.0.1:8081";
+pub(super) const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434";
+pub(super) const DEFAULT_LM_STUDIO_ENDPOINT: &str = "http://localhost:1234";
 
 pub(super) fn allow_user_cloud_ai_providers() -> bool {
     env::var("AF_AI_ALLOW_USER_CLOUD_PROVIDERS")
@@ -81,7 +86,7 @@ pub(super) fn is_self_target_ai_endpoint_with(
 }
 
 // Older configurations can still request models omitted from the current picker.
-const LEGACY_CLOUD_MODELS: &[&str] = &[
+pub(super) const LEGACY_CLOUD_MODELS: &[&str] = &[
     "gemini-3.1-pro-preview",
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite-preview",
@@ -89,6 +94,7 @@ const LEGACY_CLOUD_MODELS: &[&str] = &[
     "gemini-3.1-flash-image-preview",
     "gemini-2.5-pro",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-1.5-pro",
@@ -105,27 +111,34 @@ const LEGACY_CLOUD_MODELS: &[&str] = &[
 ];
 
 pub(super) fn allowed_cloud_model(model: &str) -> bool {
-    CLOUD_PRESETS.contains(&model) || LEGACY_CLOUD_MODELS.contains(&model)
+    MODEL_PRESETS.iter().any(|preset| preset.id == model) || LEGACY_CLOUD_MODELS.contains(&model)
 }
 
-static FORBIDDEN_MODEL_ALIASES: &[&str] = &[
-    "lm-studio",
-    "ollama",
-    "anthropic-local",
-    "localai",
-    "local-test",
-    "local",
-    "gemini",
-    "openai",
-    "anthropic",
-];
-
 pub(crate) fn is_forbidden_model_alias(model_id: &str) -> bool {
-    let trimmed = model_id.trim();
-    trimmed.is_empty()
-        || FORBIDDEN_MODEL_ALIASES
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+    model_id.trim().is_empty() || ai_models::is_provider_alias(model_id)
+}
+
+pub(super) fn is_local_provider_id(provider: &str) -> bool {
+    ai_models::provider_info(provider).is_some_and(|p| p.kind == ProviderKind::Local)
+}
+
+/// Whether a stored default provider accepts a request's model override. Local
+/// runtimes accept any id, but not a hosted model name.
+pub(super) fn default_provider_accepts(provider: &str, model: &str) -> bool {
+    if is_local_provider_id(provider) {
+        ai_models::cloud_provider_for_model(model).is_none()
+    } else {
+        ai_models::model_matches_provider(provider, model)
+    }
+}
+
+/// The model to send to `provider`: the configured one when it fits, otherwise
+/// the provider's default.
+pub(super) fn model_for_provider<'a>(provider: &str, configured: &'a str) -> &'a str {
+    match ai_models::default_model_for(provider) {
+        Some(default) if !ai_models::model_matches_provider(provider, configured) => default,
+        _ => configured,
+    }
 }
 
 pub(crate) fn is_valid_local_model_id(model_id: &str) -> bool {
@@ -207,6 +220,31 @@ pub struct ProviderSettings {
     pub local_provider: String,
     pub local_model: String,
     pub system_prompt: String,
+    /// The explicit default provider; empty keeps inference from the model.
+    pub ai_provider: String,
+    pub claude_cli_enabled: bool,
+    pub codex_cli_enabled: bool,
+    pub gemini_acp_enabled: bool,
+    pub gemini_acp_agent: String,
+}
+
+impl ProviderSettings {
+    pub(super) fn cli_enabled(&self, provider: CliProvider) -> bool {
+        match provider {
+            CliProvider::Claude => self.claude_cli_enabled,
+            CliProvider::Codex => self.codex_cli_enabled,
+            CliProvider::GeminiAcp => self.gemini_acp_enabled,
+        }
+    }
+
+    pub(super) fn acp_agent(&self) -> AcpAgent {
+        AcpAgent::parse(&self.gemini_acp_agent).unwrap_or_default()
+    }
+
+    /// Whether the explicit default provider is a subscription CLI.
+    pub(crate) fn defaults_to_cli(&self) -> bool {
+        CliProvider::from_id(&self.ai_provider).is_some()
+    }
 }
 
 /// Renders a secret for `Debug` output: `"<unset>"` when empty, `"[REDACTED]"` otherwise.
@@ -241,6 +279,11 @@ impl std::fmt::Debug for ProviderSettings {
             .field("local_provider", &self.local_provider)
             .field("local_model", &self.local_model)
             .field("system_prompt", &self.system_prompt)
+            .field("ai_provider", &self.ai_provider)
+            .field("claude_cli_enabled", &self.claude_cli_enabled)
+            .field("codex_cli_enabled", &self.codex_cli_enabled)
+            .field("gemini_acp_enabled", &self.gemini_acp_enabled)
+            .field("gemini_acp_agent", &self.gemini_acp_agent)
             .finish()
     }
 }
@@ -278,6 +321,11 @@ pub fn resolve_provider_settings() -> ProviderSettings {
         local_provider: String::new(),
         local_model: String::new(),
         system_prompt: "You are FlowAI, a helpful server assistant.".to_string(),
+        ai_provider: String::new(),
+        claude_cli_enabled: false,
+        codex_cli_enabled: false,
+        gemini_acp_enabled: false,
+        gemini_acp_agent: "gemini".to_string(),
     };
 
     match af_db::get_read_conn() {
@@ -287,7 +335,10 @@ pub fn resolve_provider_settings() -> ProviderSettings {
                     "SELECT COALESCE(gemini_api_key, ''), COALESCE(openai_api_key, ''), COALESCE(anthropic_api_key, ''), \
                      COALESCE(anthropic_endpoint, ''), COALESCE(lm_studio_endpoint, ''), COALESCE(ollama_endpoint, ''), \
                      COALESCE(ai_model, ''), COALESCE(system_prompt, ''), \
-                     COALESCE(local_provider, ''), COALESCE(local_model, '') FROM settings WHERE id = 1",
+                     COALESCE(local_provider, ''), COALESCE(local_model, ''), COALESCE(ai_provider, ''), \
+                     COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), \
+                     COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini') \
+                     FROM settings WHERE id = 1",
                     [],
                     |r| {
                         ps.gemini_api_key = r.get(0)?;
@@ -335,6 +386,30 @@ pub fn resolve_provider_settings() -> ProviderSettings {
                         {
                             ps.local_provider = local_provider.trim().to_owned();
                         }
+                        let ai_provider: String = r.get(10)?;
+                        if let Some(info) = ai_models::provider_info(ai_provider.trim()) {
+                            ps.ai_provider = info.id.to_string();
+                            // An explicit default overrides the legacy runtime choice.
+                            if info.kind == ProviderKind::Local {
+                                ps.local_provider = info.id.to_string();
+                                let (_, clean_m) = split_runtime_prefixed_model(&m);
+                                if is_valid_local_model_id(clean_m) {
+                                    ps.default_model = clean_m.to_string();
+                                    ps.local_model = clean_m.to_string();
+                                }
+                            } else {
+                                ps.local_provider.clear();
+                                ps.default_model = m.trim().to_string();
+                                ps.local_model = local_model.trim().to_owned();
+                                if !is_valid_local_model_id(&ps.local_model) {
+                                    ps.local_model.clear();
+                                }
+                            }
+                        }
+                        ps.claude_cli_enabled = r.get(11)?;
+                        ps.codex_cli_enabled = r.get(12)?;
+                        ps.gemini_acp_enabled = r.get(13)?;
+                        ps.gemini_acp_agent = r.get(14)?;
                         Ok(())
                     },
                 )
@@ -430,25 +505,21 @@ pub(super) fn infer_local_runtime(provider_hint: &str, ps: &ProviderSettings) ->
     "lm-studio"
 }
 
+/// The dispatch target for a provider hint and model: a cloud or CLI provider
+/// id, or `"localai"` for any local runtime.
 pub(super) fn resolve_provider(provider_hint: &str, model_id: &str) -> &'static str {
-    match provider_hint.trim() {
-        "gemini" => return "gemini",
-        "openai" => return "openai",
-        "anthropic" => return "anthropic",
-        "localai" | "lm-studio" | "ollama" | "anthropic-local" => return "localai",
-        _ => {}
+    let hint = provider_hint.trim();
+    if hint == "localai" {
+        return "localai";
     }
-    if model_id.starts_with("gemini") {
-        "gemini"
-    } else if model_id == "chat-latest"
-        || model_id.starts_with("gpt")
-        || model_id == "o3"
-        || model_id.starts_with("o3-")
-        || model_id.starts_with("o4-")
-    {
-        "openai"
-    } else if model_id.starts_with("claude") {
-        "anthropic"
+    if let Some(info) = ai_models::provider_info(hint) {
+        return match info.kind {
+            ProviderKind::Local => "localai",
+            ProviderKind::Cloud | ProviderKind::Cli => info.id,
+        };
+    }
+    if let Some(provider) = ai_models::cloud_provider_for_model(model_id) {
+        provider
     } else if !allowed_cloud_model(model_id) && is_valid_local_model_id(model_id) {
         "localai"
     } else {
@@ -458,7 +529,9 @@ pub(super) fn resolve_provider(provider_hint: &str, model_id: &str) -> &'static 
 
 const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-async fn read_bounded_ai_response_bytes(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+pub(super) async fn read_bounded_ai_response_bytes(
+    mut resp: reqwest::Response,
+) -> anyhow::Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         if len > MAX_AI_RESPONSE_BYTES as u64 {
             anyhow::bail!(
@@ -762,11 +835,119 @@ pub(crate) fn clean_json_fence(raw: &str) -> String {
     s.trim().to_string()
 }
 
+/// One turn on an enabled subscription CLI.
+pub(super) async fn call_cli_provider(
+    ps: &ProviderSettings,
+    provider: CliProvider,
+    model: &str,
+    system_prompt: &str,
+    history: &[ChatMessage],
+    message: &str,
+) -> Result<String, CliError> {
+    if !ps.cli_enabled(provider) {
+        return Err(CliError::disabled(provider));
+    }
+    cli_agents::run_turn(
+        &CliRuntime::from_env(),
+        CliTurn {
+            provider,
+            agent: ps.acp_agent(),
+            model,
+            system_prompt,
+            history,
+            message,
+        },
+    )
+    .await
+}
+
+/// One single-message completion on a local runtime.
+async fn call_local_runtime(
+    ps: &ProviderSettings,
+    runtime: &str,
+    system_prompt: &str,
+    message: &str,
+) -> anyhow::Result<String> {
+    let local_model = if !ps.local_model.is_empty() {
+        ps.local_model.as_str()
+    } else if !is_forbidden_model_alias(&ps.default_model) {
+        ps.default_model.as_str()
+    } else {
+        anyhow::bail!("Local AI model identifier is not configured");
+    };
+    let (configured, fallback) = match runtime {
+        "anthropic-local" => (&ps.anthropic_endpoint, DEFAULT_ANTHROPIC_LOCAL_ENDPOINT),
+        "ollama" => (&ps.ollama_endpoint, DEFAULT_OLLAMA_ENDPOINT),
+        _ => (&ps.lm_studio_endpoint, DEFAULT_LM_STUDIO_ENDPOINT),
+    };
+    let endpoint = match configured.trim() {
+        "" => fallback,
+        endpoint => endpoint,
+    };
+    if is_self_target_ai_endpoint(endpoint) {
+        anyhow::bail!(
+            "AI_SELF_TARGET_REJECTED: AI endpoint cannot target the AetherFlow API server itself"
+        );
+    }
+    if runtime == "anthropic-local" {
+        call_anthropic_api(endpoint, "", local_model, system_prompt, &[], message).await
+    } else {
+        call_openai_compatible_api(endpoint, "", local_model, system_prompt, &[], message).await
+    }
+}
+
+/// A completion on the explicitly selected default provider.
+async fn call_default_provider(
+    ps: &ProviderSettings,
+    system_prompt: &str,
+    message: &str,
+) -> anyhow::Result<String> {
+    let provider = ps.ai_provider.as_str();
+    if is_local_provider_id(provider) {
+        return call_local_runtime(ps, provider, system_prompt, message).await;
+    }
+    let model = model_for_provider(provider, &ps.default_model);
+    if let Some(cli) = CliProvider::from_id(provider) {
+        return Ok(call_cli_provider(ps, cli, model, system_prompt, &[], message).await?);
+    }
+    match provider {
+        "openai" if !ps.openai_api_key.is_empty() => {
+            call_openai_compatible_api(
+                "https://api.openai.com",
+                &ps.openai_api_key,
+                model,
+                system_prompt,
+                &[],
+                message,
+            )
+            .await
+        }
+        "anthropic" => {
+            call_anthropic_api(
+                &ps.anthropic_endpoint,
+                &ps.anthropic_api_key,
+                model,
+                system_prompt,
+                &[],
+                message,
+            )
+            .await
+        }
+        "gemini" if !ps.gemini_api_key.is_empty() => {
+            call_gemini_api(&ps.gemini_api_key, model, system_prompt, &[], message).await
+        }
+        _ => anyhow::bail!("{provider} API key not configured"),
+    }
+}
+
 pub(crate) async fn call_configured_ai(
     ps: &ProviderSettings,
     system_prompt: &str,
     message: &str,
 ) -> anyhow::Result<String> {
+    if !ps.ai_provider.is_empty() {
+        return call_default_provider(ps, system_prompt, message).await;
+    }
     let provider = resolve_provider(&ps.local_provider, &ps.default_model);
     match provider {
         "openai" if !ps.openai_api_key.is_empty() => {
@@ -792,57 +973,8 @@ pub(crate) async fn call_configured_ai(
             .await
         }
         "localai" => {
-            let local_model = if !ps.local_model.is_empty() {
-                ps.local_model.as_str()
-            } else if !is_forbidden_model_alias(&ps.default_model) {
-                ps.default_model.as_str()
-            } else {
-                anyhow::bail!("Local AI model identifier is not configured");
-            };
             let runtime = infer_local_runtime(&ps.local_provider, ps);
-            match runtime {
-                "anthropic-local" => {
-                    let ep = if ps.anthropic_endpoint.trim().is_empty() {
-                        DEFAULT_ANTHROPIC_LOCAL_ENDPOINT.to_string()
-                    } else {
-                        ps.anthropic_endpoint.trim().to_string()
-                    };
-                    if is_self_target_ai_endpoint(&ep) {
-                        anyhow::bail!(
-                            "AI_SELF_TARGET_REJECTED: AI endpoint cannot target the AetherFlow API server itself"
-                        );
-                    }
-                    call_anthropic_api(&ep, "", local_model, system_prompt, &[], message).await
-                }
-                "ollama" => {
-                    let ep = if ps.ollama_endpoint.trim().is_empty() {
-                        "http://localhost:11434".to_string()
-                    } else {
-                        ps.ollama_endpoint.trim().to_string()
-                    };
-                    if is_self_target_ai_endpoint(&ep) {
-                        anyhow::bail!(
-                            "AI_SELF_TARGET_REJECTED: AI endpoint cannot target the AetherFlow API server itself"
-                        );
-                    }
-                    call_openai_compatible_api(&ep, "", local_model, system_prompt, &[], message)
-                        .await
-                }
-                _ => {
-                    let ep = if ps.lm_studio_endpoint.trim().is_empty() {
-                        "http://localhost:1234".to_string()
-                    } else {
-                        ps.lm_studio_endpoint.trim().to_string()
-                    };
-                    if is_self_target_ai_endpoint(&ep) {
-                        anyhow::bail!(
-                            "AI_SELF_TARGET_REJECTED: AI endpoint cannot target the AetherFlow API server itself"
-                        );
-                    }
-                    call_openai_compatible_api(&ep, "", local_model, system_prompt, &[], message)
-                        .await
-                }
-            }
+            call_local_runtime(ps, runtime, system_prompt, message).await
         }
         _ => {
             if !ps.gemini_api_key.is_empty() {
@@ -896,6 +1028,11 @@ mod provider_settings_debug_tests {
             local_provider: "ollama".to_string(),
             local_model: "llama3".to_string(),
             system_prompt: "be helpful".to_string(),
+            ai_provider: String::new(),
+            claude_cli_enabled: false,
+            codex_cli_enabled: false,
+            gemini_acp_enabled: false,
+            gemini_acp_agent: "gemini".to_string(),
         };
         for rendered in [format!("{settings:?}"), format!("{settings:#?}")] {
             for secret in [
