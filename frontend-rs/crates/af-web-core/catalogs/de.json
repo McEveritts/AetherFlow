@@ -3197,5 +3197,16 @@
     "uriScheme": "Nur http- und https-Adressen werden akzeptiert.",
     "userinfoEndpoint": "Benutzerinfo-Endpunkt",
     "issuerUnavailable": "Die öffentliche Adresse dieses Servers lässt sich über eine Peer-Verbindung nicht bestimmen, daher werden Aussteller- und Endpunkt-URLs nicht angezeigt. Setzen Sie PUBLIC_URL oder OIDC_ISSUER auf diesem Server."
-  }
+  },
+  "Outline Manager access": "Outline Manager-Zugang",
+  "Copy the connection config, then open the Outline Manager desktop app, choose Set up Outline anywhere, and paste it. It grants full control of this VPN server, so keep it private.": "Kopieren Sie die Verbindungskonfiguration, öffnen Sie dann die Desktop-App Outline Manager, wählen Sie Set up Outline anywhere und fügen Sie sie ein. Sie gewährt volle Kontrolle über diesen VPN-Server, halten Sie sie daher privat.",
+  "Copy Manager config": "Manager-Konfiguration kopieren",
+  "Reading config…": "Konfiguration wird gelesen…",
+  "Show config": "Konfiguration anzeigen",
+  "Hide config": "Konfiguration ausblenden",
+  "Get Outline Manager": "Outline Manager herunterladen",
+  "Outline Manager config": "Outline Manager-Konfiguration",
+  "Outline Manager config copied": "Outline Manager-Konfiguration kopiert",
+  "Outline Manager config unavailable": "Outline Manager-Konfiguration nicht verfügbar",
+  "Clipboard unavailable. The config is selected below; copy it manually.": "Zwischenablage nicht verfügbar. Die Konfiguration ist unten markiert; kopieren Sie sie manuell."
 }

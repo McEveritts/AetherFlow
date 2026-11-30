@@ -439,6 +439,10 @@ const FORBIDDEN_RULES: &[ForbiddenRule] = &[
     },
     ForbiddenRule {
         method: None,
+        pattern: "/api/v1/admin/services/outlinevpn/manager-config",
+    },
+    ForbiddenRule {
+        method: None,
         pattern: "/api/v1/admin/apps/launch",
     },
     ForbiddenRule {
@@ -1949,6 +1953,14 @@ mod tests {
         for (method, p) in [
             (Method::GET, "/api/v1/admin/peers"),
             (Method::GET, "/api/v1/admin/peers/"),
+            (
+                Method::POST,
+                "/api/v1/admin/services/outlinevpn/manager-config",
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/services/OUTLINEVPN/Manager-Config",
+            ),
             (Method::PUT, "/api/v1/admin/peers/link-1/grant"),
             (Method::POST, "/api/v1/admin/PEERS/link-1/grant-offer"),
             (Method::GET, "/api/v1/admin/peers/link-1/exports"),

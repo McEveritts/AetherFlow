@@ -3236,6 +3236,40 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/GenericObject'
+  /admin/services/outlinevpn/manager-config:
+    post:
+      tags:
+        - Services
+      summary: Reveal the Outline Manager connection config
+      description: >-
+        Returns the validated Outline Manager JSON (apiUrl and certSha256) for
+        the local Outline VPN. Local administrators only; never delegated to
+        peers; responses are not cacheable and each reveal is audited.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - manager_config
+                properties:
+                  manager_config:
+                    type: string
+                    description: One-line JSON to paste into Outline Manager.
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
   /admin/settings:
     get:
       tags:

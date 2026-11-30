@@ -715,6 +715,10 @@ pub fn build_runner_router() -> Router {
             "/v1/dispatcharr-credentials",
             post(handle_dispatcharr_credentials),
         )
+        .route(
+            "/v1/outline/manager-config",
+            post(outline_manager::handle_outline_manager_config),
+        )
         .route("/v1/ingress/vhost", post(handle_ingress_vhost))
         .route("/v1/certbot-sync", post(handle_certbot_sync))
         .route("/v1/ingress/resync-tls", post(handle_resync_tls_vhosts))
@@ -1193,6 +1197,12 @@ pub use network_quota_handlers::{
     resolve_setdisk_script_path,
 };
 use network_quota_handlers::{handle_network, handle_quota};
+
+mod outline_manager;
+pub use outline_manager::{
+    dispatch_outline_manager_config, normalize_outline_manager_config,
+    OUTLINE_MANAGER_CONFIG_INVALID, OUTLINE_MANAGER_CONFIG_MISSING,
+};
 
 mod runner_client;
 pub(crate) use runner_client::post_runner_json;

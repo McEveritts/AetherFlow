@@ -635,3 +635,163 @@ async fn service_control_contention_returns_409_without_lock_details() {
     std::fs::remove_file(socket).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outline_manager_config_is_admin_only_uncached_audited_and_validated() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    if std::env::var_os("AES_MASTER_KEY").is_none() {
+        std::env::set_var("AES_MASTER_KEY", "ci-test-aes-key-exactly-32bytes!");
+    }
+    af_db::init_aes_key().unwrap();
+    ensure_shared_test_db();
+    let writer = af_db::get_conn().unwrap();
+    writer
+        .execute(
+            "INSERT INTO users (id, username, role) VALUES (61, 'outline-admin', 'admin'), (62, 'outline-member', 'user')",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+
+    let socket = short_test_socket_path(&format!(
+        "o-{}.sock",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    std::env::set_var("AETHERFLOW_RUNNER_SOCK", &socket);
+    let cert = "AB".repeat(32);
+    let api_url = "https://203.0.113.7:28441/AbCdEf0123456789";
+    let mut replies = vec![
+        (
+            "200 OK",
+            af_models::RunnerResponse {
+                success: true,
+                output: format!(
+                    "  {{\"certSha256\":\"{cert}\",\"apiUrl\":\"{api_url}\",\"extra\":\"drop-me\"}}\n"
+                ),
+                error: String::new(),
+            },
+        ),
+        (
+            "404 Not Found",
+            af_models::RunnerResponse {
+                success: false,
+                output: String::new(),
+                error: af_runner::OUTLINE_MANAGER_CONFIG_MISSING.into(),
+            },
+        ),
+        (
+            "200 OK",
+            af_models::RunnerResponse {
+                success: true,
+                output: r#"{"apiUrl":"http://evil.example/x","certSha256":"00"}"#.into(),
+                error: String::new(),
+            },
+        ),
+    ]
+    .into_iter();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let fake_runner = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let count = stream.read(&mut buffer).await.unwrap();
+            if count == 0 {
+                continue;
+            }
+            let request = String::from_utf8_lossy(&buffer[..count]);
+            assert!(
+                request.starts_with("POST /v1/outline/manager-config "),
+                "unexpected runner request: {request}"
+            );
+            let (status, response) = replies.next().expect("no further runner calls");
+            let body = serde_json::to_string(&response).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+
+    let app = super::super::build_v1_router();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::USER_AGENT, "outline-route-test".parse().unwrap());
+    let send = |user_id: i64| {
+        let app = app.clone();
+        let (token, _) = crate::auth::create_standard_jwt(user_id, &headers).unwrap();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/admin/services/outlinevpn/manager-config")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::USER_AGENT, "outline-route-test")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let cache = response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            (status, cache, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+
+    // Non-admins are rejected before the runner is ever contacted.
+    let (status, _, _) = send(62).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, cache, body) = send(61).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(cache.as_deref(), Some("no-store"));
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let config: serde_json::Value =
+        serde_json::from_str(payload["manager_config"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        config,
+        serde_json::json!({ "apiUrl": api_url, "certSha256": cert })
+    );
+    assert!(!body.contains("drop-me"));
+
+    let (status, cache, body) = send(61).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(cache.as_deref(), Some("no-store"));
+    assert!(body.contains("OUTLINE_NOT_CONFIGURED"));
+
+    let (status, cache, body) = send(61).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cache.as_deref(), Some("no-store"));
+    assert!(body.contains("OUTLINE_MANAGER_CONFIG_UNAVAILABLE"));
+    assert!(!body.contains("evil.example"));
+
+    fake_runner.abort();
+    let reveals: i64 = af_db::get_read_conn()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM admin_audit_log WHERE user_id = 61 AND action = 'outline_manager_config_reveal' AND target_id = 'outlinevpn'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reveals, 1, "only the successful reveal is audited");
+    std::fs::remove_file(socket).unwrap();
+}

@@ -3197,5 +3197,16 @@
     "uriScheme": "仅接受 http 和 https 地址。",
     "userinfoEndpoint": "用户信息端点",
     "issuerUnavailable": "无法通过对等连接确定此服务器的公开地址，因此不显示签发者和端点 URL。请在该服务器上设置 PUBLIC_URL 或 OIDC_ISSUER。"
-  }
+  },
+  "Outline Manager access": "Outline Manager 访问",
+  "Copy the connection config, then open the Outline Manager desktop app, choose Set up Outline anywhere, and paste it. It grants full control of this VPN server, so keep it private.": "复制连接配置，然后打开 Outline Manager 桌面应用，选择 Set up Outline anywhere 并粘贴。它可完全控制此 VPN 服务器，请妥善保密。",
+  "Copy Manager config": "复制 Manager 配置",
+  "Reading config…": "正在读取配置…",
+  "Show config": "显示配置",
+  "Hide config": "隐藏配置",
+  "Get Outline Manager": "获取 Outline Manager",
+  "Outline Manager config": "Outline Manager 配置",
+  "Outline Manager config copied": "已复制 Outline Manager 配置",
+  "Outline Manager config unavailable": "Outline Manager 配置不可用",
+  "Clipboard unavailable. The config is selected below; copy it manually.": "剪贴板不可用。下方配置已选中，请手动复制。"
 }

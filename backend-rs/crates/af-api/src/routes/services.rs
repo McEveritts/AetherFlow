@@ -41,6 +41,65 @@ pub(crate) fn service_inventory_unavailable() -> Response {
     )
 }
 
+/// Returns the Outline Manager connection config ("Set up Outline anywhere")
+/// for the local Outline VPN. It grants full Outline administration, so it is
+/// admin-only, never peer-delegable, never cached, read on demand through the
+/// root runner, and every successful reveal is audited.
+pub(super) async fn get_outline_manager_config(
+    Extension(auth_user): Extension<AuthUser>,
+    peer: Option<Extension<PeerPrincipal>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = crate::auth::require_admin(&auth_user) {
+        return *response;
+    }
+    let mut response = if peer.is_some() {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "PEER_ROUTE_FORBIDDEN",
+            "Outline Manager access cannot be delegated to peers",
+        )
+    } else {
+        match af_runner::dispatch_outline_manager_config().await {
+            Ok(Some(config)) => {
+                let ua = headers
+                    .get(header::USER_AGENT)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("");
+                af_db::record_audit(
+                    auth_user.user_id,
+                    &auth_user.username,
+                    "outline_manager_config_reveal",
+                    "service",
+                    "outlinevpn",
+                    "",
+                    &extract_client_ip(&headers),
+                    ua,
+                );
+                Json(serde_json::json!({ "manager_config": config })).into_response()
+            }
+            Ok(None) => api_error(
+                StatusCode::NOT_FOUND,
+                "OUTLINE_NOT_CONFIGURED",
+                "Outline VPN has not written a Manager config; install or reinstall Outline VPN",
+            ),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "Outline Manager config read failed");
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "OUTLINE_MANAGER_CONFIG_UNAVAILABLE",
+                    "The Outline Manager config could not be read; reinstall Outline VPN or check aetherflow-runner",
+                )
+            }
+        }
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 #[derive(Clone, Deserialize)]
 pub(super) struct ServiceControlReq {
     pub(super) action: String,

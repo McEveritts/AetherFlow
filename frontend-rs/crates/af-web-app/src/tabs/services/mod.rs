@@ -2,6 +2,7 @@
 mod helpers;
 mod launch;
 mod logs;
+mod outline;
 mod restart;
 
 #[cfg(test)]
@@ -13,6 +14,7 @@ pub(crate) use self::helpers::{
 };
 pub(crate) use self::launch::launch_app;
 pub(crate) use self::logs::ServiceLogsModal;
+use self::outline::{is_outline_service, OutlineManagerAccess};
 use self::restart::{CoreRestartPhase, CoreRestartTracker};
 use crate::state::{app, run_resource_read, ApiResource, PeerArea, ResourceReads, TabId};
 use crate::tabs::l10n::{
@@ -583,6 +585,7 @@ fn ServiceCard(
     let img_failed = RwSignal::new(false);
     let confirm_action = RwSignal::new(None::<&'static str>);
     let credentials_open = RwSignal::new(false);
+    let outline_open = RwSignal::new(false);
     let credentials = Signal::derive(move || {
         if !context.is_admin() {
             return Vec::new();
@@ -624,6 +627,7 @@ fn ServiceCard(
         confirm_open.set(false);
         confirm_action.set(None);
         credentials_open.set(false);
+        outline_open.set(false);
     });
     Effect::new(move |_| {
         if !context.can_write_area(PeerArea::Services) {
@@ -1231,6 +1235,13 @@ fn ServiceCard(
                                 }
                             }>{move || tt(context, "Service credentials")}</button>
                         </Show>
+                        <Show when=move || !context.is_remote() && info.with(is_outline_service)>
+                            <button type="button" class="af-btn" on:click=move |_| {
+                                if context.is_admin_untracked() && !context.is_remote_untracked() {
+                                    outline_open.set(true);
+                                }
+                            }>{move || tt(context, "Outline Manager access")}</button>
+                        </Show>
                         <Show when=move || info.with(external_access_target).is_some()>
                             <button
                                 type="button"
@@ -1349,6 +1360,14 @@ fn ServiceCard(
                         tt_with(context, "Credentials for {name}", &[("name", &field(row, &["name", "slug", "id"]))])
                     }))>
                         <ServiceCredentials credentials />
+                    </Modal>
+                </Show>
+                <Show when=move || outline_open.get() && !context.is_remote()>
+                    <Modal
+                        open=outline_open
+                        title=Signal::derive(move || tt(context, "Outline Manager access"))
+                    >
+                        <OutlineManagerAccess />
                     </Modal>
                 </Show>
             </Show>

@@ -3197,5 +3197,16 @@
     "uriScheme": "Kun http- og https-adresser accepteres.",
     "userinfoEndpoint": "Endepunkt for brugeroplysninger",
     "issuerUnavailable": "Serverens offentlige adresse kan ikke fastslås via en peer-forbindelse, så udsteder- og slutpunkts-URL'er vises ikke. Angiv PUBLIC_URL eller OIDC_ISSUER på den server."
-  }
+  },
+  "Outline Manager access": "Outline Manager-adgang",
+  "Copy the connection config, then open the Outline Manager desktop app, choose Set up Outline anywhere, and paste it. It grants full control of this VPN server, so keep it private.": "Kopiér forbindelseskonfigurationen, åbn derefter skrivebordsappen Outline Manager, vælg Set up Outline anywhere, og indsæt den. Den giver fuld kontrol over denne VPN-server, så hold den privat.",
+  "Copy Manager config": "Kopiér Manager-konfiguration",
+  "Reading config…": "Læser konfiguration…",
+  "Show config": "Vis konfiguration",
+  "Hide config": "Skjul konfiguration",
+  "Get Outline Manager": "Hent Outline Manager",
+  "Outline Manager config": "Outline Manager-konfiguration",
+  "Outline Manager config copied": "Outline Manager-konfiguration kopieret",
+  "Outline Manager config unavailable": "Outline Manager-konfiguration er ikke tilgængelig",
+  "Clipboard unavailable. The config is selected below; copy it manually.": "Udklipsholderen er ikke tilgængelig. Konfigurationen er markeret nedenfor; kopiér den manuelt."
 }

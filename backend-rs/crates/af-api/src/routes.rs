@@ -148,7 +148,9 @@ use notifications::{
     dismiss_all_notifications, get_audit_log, get_notification_channels, get_notification_rules,
     get_notifications, mark_notification_read,
 };
-use services::{control_service_handler, get_core_restart_status, get_services};
+use services::{
+    control_service_handler, get_core_restart_status, get_outline_manager_config, get_services,
+};
 #[allow(unused_imports)]
 pub(crate) use services::{
     is_valid_core_restart_job_unit, read_service_inventory, reconcile_pending_action,
@@ -702,6 +704,10 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/services/:name/control", post(control_service_handler))
         .route("/apps/launch", post(crate::app_launch::issue))
         .route("/services/restart/status", get(get_core_restart_status))
+        .route(
+            "/services/outlinevpn/manager-config",
+            post(get_outline_manager_config),
+        )
         .route("/packages/:id/install", post(install_package))
         .route("/packages/:id/reinstall", post(reinstall_package))
         .route("/packages/:id/uninstall", post(uninstall_package))
