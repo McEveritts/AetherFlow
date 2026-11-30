@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Règles sur ce que McBrowser peut lire et modifier.",
     "openPolicy": "Ouvrir la politique",
     "changeInSettings": "Modifier dans les paramètres",
-    "ingressNoBaseDomain": "Aucun domaine de base défini. Ajoutez-en un dans les paramètres pour construire les adresses publiques."
+    "ingressNoBaseDomain": "Aucun domaine de base défini. Ajoutez-en un dans les paramètres pour construire les adresses publiques.",
+    "saveConflict": "Les paramètres ont changé sur le serveur pendant l’enregistrement. Vos modifications sont toujours là ; vérifiez-les et enregistrez à nouveau."
   },
   "SettingsAppearance": {
     "tab": "Apparence et appareil",
@@ -3109,7 +3110,11 @@
     "tableLabel": "Liste des sauvegardes",
     "totalSize": "Taille totale",
     "verified": "Vérifiée",
-    "window": "Heure la plus calme : {window}"
+    "window": "Heure la plus calme : {window}",
+    "errorChanged": "Cette sauvegarde a changé après l’ouverture de la liste. Rien n’a été supprimé. Vérifiez le nouveau fichier et réessayez.",
+    "importedAt": "Importée le {time}",
+    "createdUnknown": "Date de création inconnue",
+    "noneMadeHere": "Aucune créée sur ce serveur"
   },
   "SettingsOidc": {
     "addApp": "Ajouter une application",
@@ -3190,6 +3195,7 @@
     "uriNotAUrl": "Saisissez une adresse complète, par exemple https://app.example.com/callback.",
     "uriPlaceholder": "Remplacez l’espace réservé <…> par votre propre valeur.",
     "uriScheme": "Seules les adresses http et https sont acceptées.",
-    "userinfoEndpoint": "Point de terminaison des informations utilisateur"
+    "userinfoEndpoint": "Point de terminaison des informations utilisateur",
+    "issuerUnavailable": "L’adresse publique de ce serveur ne peut pas être déterminée via une connexion entre pairs ; les URL de l’émetteur et des points de terminaison ne sont donc pas affichées. Définissez PUBLIC_URL ou OIDC_ISSUER sur ce serveur."
   }
 }

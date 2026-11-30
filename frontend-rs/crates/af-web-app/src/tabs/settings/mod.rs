@@ -6,7 +6,7 @@ use crate::tabs::l10n::{ConfirmDialog, DataGrid, Modal, Section, TabPanel, TabsB
 use crate::tabs::notifications::NotificationsSettings;
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{
-    api::{storage_get, storage_set, ApiClient},
+    api::{storage_get, storage_set, ApiClient, ApiError},
     draft::FormDraft,
     models::SelfUpdateJobStatus,
 };
@@ -14,6 +14,7 @@ use af_web_ui::{GridColumn, QrCodeSvg};
 use futures::future::{select, Either};
 use leptos::prelude::*;
 use serde_json::{json, Value};
+use std::future::Future;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
@@ -120,6 +121,43 @@ fn settings_value(server: Value) -> Value {
         }
     }
     value
+}
+
+/// Applies this device's changed fields to a fresh server read and writes the
+/// result. The payload carries that read's `revision`, so if another save lands
+/// in between, the server refuses the write; then this reads again, reapplies
+/// the same fields and tries once more.
+async fn save_changed_fields<Reading, Writing>(
+    fields: &[String],
+    submitted: &Value,
+    mut read: impl FnMut() -> Reading,
+    mut write: impl FnMut(Value) -> Writing,
+) -> Result<(), ApiError>
+where
+    Reading: Future<Output = Result<Value, ApiError>>,
+    Writing: Future<Output = Result<Value, ApiError>>,
+{
+    let mut retried = false;
+    loop {
+        // The backend accepts the complete schema, so everything this device did
+        // not change comes from the server.
+        let mut payload = settings_value(read().await?);
+        for field in fields {
+            if let (Some(target), Some(value)) =
+                (payload.pointer_mut(field), submitted.pointer(field))
+            {
+                *target = value.clone();
+            }
+        }
+        match write(payload).await {
+            Err(error) if !retried && is_save_conflict(&error) => retried = true,
+            result => return result.map(|_| ()),
+        }
+    }
+}
+
+fn is_save_conflict(error: &ApiError) -> bool {
+    error.code.as_deref() == Some("SETTINGS_CHANGED")
 }
 
 fn use_settings_resource(can_read: Signal<bool>) -> ApiResource {
@@ -326,32 +364,34 @@ pub fn SettingsTab() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, save_ticket, ticket);
         spawn_local(async move {
             let result = async {
-                // The backend accepts the complete schema. Merge only dirty fields
-                // into a fresh server snapshot to preserve concurrent operator saves.
-                let mut payload = settings_value(ApiClient.get("/api/v1/auth/settings").await?);
-                if save_ticket.try_get_untracked() != Some(ticket)
-                    || context.session_epoch.try_get_untracked() != Some(session_epoch)
-                    || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                    || context.area_revocation_epoch_untracked(PeerArea::Settings) != settings_grant
-                    || !context.is_admin_untracked()
-                    || !context.can_write_area_untracked(PeerArea::Settings)
-                {
-                    return Err(af_web_core::api::ApiError {
-                        status: 0,
-                        code: Some("SERVER_CHANGED".into()),
-                        message: "Server changed; request cancelled".into(),
-                    });
-                }
-                for field in fields {
-                    if let (Some(target), Some(value)) =
-                        (payload.pointer_mut(&field), submitted.pointer(&field))
-                    {
-                        *target = value.clone();
-                    }
-                }
-                ApiClient
-                    .put("/api/v1/admin/settings", Some(&payload))
-                    .await?;
+                save_changed_fields(
+                    &fields,
+                    &submitted,
+                    || async move {
+                        let server = ApiClient.get("/api/v1/auth/settings").await?;
+                        if save_ticket.try_get_untracked() != Some(ticket)
+                            || context.session_epoch.try_get_untracked() != Some(session_epoch)
+                            || context.server_epoch.try_get_untracked() != Some(server_epoch)
+                            || context.area_revocation_epoch_untracked(PeerArea::Settings)
+                                != settings_grant
+                            || !context.is_admin_untracked()
+                            || !context.can_write_area_untracked(PeerArea::Settings)
+                        {
+                            return Err(ApiError {
+                                status: 0,
+                                code: Some("SERVER_CHANGED".into()),
+                                message: "Server changed; request cancelled".into(),
+                            });
+                        }
+                        Ok(server)
+                    },
+                    |payload| async move {
+                        ApiClient
+                            .put("/api/v1/admin/settings", Some(&payload))
+                            .await
+                    },
+                )
+                .await?;
                 ApiClient.get("/api/v1/auth/settings").await
             }
             .await;
@@ -375,6 +415,11 @@ pub fn SettingsTab() -> impl IntoView {
                     context.publish_settings_save(server.clone());
                     settings.commit(server);
                     context.toast(tt(context, "Settings saved"), false);
+                }
+                Err(error) if is_save_conflict(&error) => {
+                    // The draft keeps the edits; show them over the newest values.
+                    settings.refresh();
+                    context.toast(tt(context, "Settings.saveConflict"), true);
                 }
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
@@ -472,6 +517,73 @@ pub fn SettingsTab() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a save against a server that refuses the first `conflicts` writes,
+    /// with another administrator changing the timezone before each re-read.
+    fn save_against(conflicts: usize) -> (Result<(), ApiError>, usize, Vec<Value>) {
+        let mut reads = 0;
+        let mut writes = Vec::new();
+        let result = futures::executor::block_on(save_changed_fields(
+            &["/language".into()],
+            &json!({"language":"fr","timezone":"stale"}),
+            || {
+                reads += 1;
+                let server =
+                    json!({"language":"en","timezone":format!("zone-{reads}"),"revision":reads});
+                std::future::ready(Ok(server))
+            },
+            |payload| {
+                writes.push(payload);
+                std::future::ready(if writes.len() <= conflicts {
+                    Err(ApiError {
+                        status: 409,
+                        code: Some("SETTINGS_CHANGED".into()),
+                        message: "changed".into(),
+                    })
+                } else {
+                    Ok(Value::Null)
+                })
+            },
+        ));
+        (result, reads, writes)
+    }
+
+    #[test]
+    fn a_conflicting_save_rereads_and_reapplies_the_changed_fields_once() {
+        for (conflicts, attempts) in [(0, 1), (1, 2), (2, 2), (3, 2)] {
+            let (result, reads, writes) = save_against(conflicts);
+            assert_eq!((reads, writes.len()), (attempts, attempts), "{conflicts}");
+            assert_eq!(result.is_ok(), conflicts < 2, "{conflicts}");
+            if let Err(error) = result {
+                assert!(is_save_conflict(&error));
+            }
+            for (index, payload) in writes.iter().enumerate() {
+                assert_eq!(payload["language"], "fr");
+                assert_eq!(payload["timezone"], format!("zone-{}", index + 1));
+                assert_eq!(payload["revision"], index + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn other_save_errors_are_not_retried() {
+        let mut writes = 0;
+        let result = futures::executor::block_on(save_changed_fields(
+            &[],
+            &Value::Null,
+            || std::future::ready(Ok(json!({}))),
+            |_| {
+                writes += 1;
+                std::future::ready(Err(ApiError {
+                    status: 409,
+                    code: Some("AI_PROVIDER_DISABLED".into()),
+                    message: "disabled".into(),
+                }))
+            },
+        ));
+        assert!(result.is_err());
+        assert_eq!(writes, 1);
+    }
 
     #[test]
     fn settings_refresh_masks_credentials_and_preserves_extra_fields() {

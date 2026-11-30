@@ -205,3 +205,18 @@ fn connected_app_rows_summarise_only_known_facts() {
         assert_eq!(client_error(context, None, "Disk full"), "Disk full");
     });
 }
+
+#[test]
+fn a_provider_without_an_address_is_recognised() {
+    assert!(issuer_unavailable(&json!({
+        "issuer": null,
+        "issuerUnavailableReason": "PEER_REQUEST_WITHOUT_PUBLIC_URL",
+    })));
+    for provider in [
+        json!({"issuer":"https://id.example.test","issuerUnavailableReason":null}),
+        json!({"issuer":"https://id.example.test"}),
+        Value::Null,
+    ] {
+        assert!(!issuer_unavailable(&provider), "{provider}");
+    }
+}

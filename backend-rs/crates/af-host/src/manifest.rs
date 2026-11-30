@@ -154,6 +154,8 @@ pub struct BackupManifest {
     /// RFC-3339 UTC timestamp when the backup was created.
     pub created_at: String,
     /// AetherFlow application version that created the backup (e.g., `"v4.0.0"` or `"4.0.0"`).
+    /// For an imported snapshot (`imported_at` set) this is the importing host's version,
+    /// which restore compatibility checks use; the source version is unknown.
     pub app_version: String,
     /// Minimum AetherFlow application version compatible with this backup (e.g., `"4.0.0"`).
     pub min_compatible_app_version: String,
@@ -167,6 +169,10 @@ pub struct BackupManifest {
     pub sqlite_snapshot: Option<SqliteSnapshotMetadata>,
     /// Ordered list of all verified files included in the backup.
     pub entries: Vec<BackupManifestEntry>,
+    /// RFC-3339 UTC timestamp when a snapshot made elsewhere was imported into this backup
+    /// directory. `created_at` and `app_version` then describe the import, not the source.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub imported_at: Option<String>,
     /// Optional chunk count (`0` when unchunked).
     #[serde(default)]
     pub chunk_count: usize,
@@ -209,6 +215,7 @@ impl BackupManifest {
             primary_artifact: primary,
             sqlite_snapshot: None,
             entries: Vec::new(),
+            imported_at: None,
             chunk_count: 0,
             chunk_size_bytes: None,
         })

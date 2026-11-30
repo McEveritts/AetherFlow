@@ -657,13 +657,16 @@ paths:
       tags:
         - Backup
       summary: Get backup list
+      description: Verified `.sqlite` snapshots with a checksum and manifest, named without a leading dot, `..`, `.tmp` or `.staging`. For an uploaded file `imported_at` is set and `app_version` and `created_at` are null.
       responses:
         '200':
           description: OK
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GenericObject'
+                type: array
+                items:
+                  $ref: '#/components/schemas/BackupFile'
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -675,7 +678,7 @@ paths:
       tags:
         - Backup
       summary: Get backup overview
-      description: Backup directory, retention policy, schedule, totals, latest verified snapshot, count of files that failed verification, and the host restore workflow.
+      description: Backup directory, retention policy, schedule, totals, latest verified snapshot made by this server (imports are ignored), count of files that failed verification, and the host restore workflow.
       responses:
         '200':
           description: OK
@@ -763,7 +766,7 @@ paths:
       tags:
         - Backup
       summary: Delete one backup
-      description: Removes a verified backup and its sidecar files and writes a `backup_delete` audit entry. Responds `409` with code `LAST_BACKUP` when it is the only verified backup, or `INTEGRITY_ERROR` when it cannot be verified.
+      description: Removes a listed backup and its sidecar files under the host maintenance lock and writes a `backup_delete` audit entry. Responds `409` with code `LAST_BACKUP` when it is the only listed backup, `INTEGRITY_ERROR` when the file is not a listed backup, or `BACKUP_CHANGED` when the file differs from the confirmed or verified generation.
       responses:
         '200':
           description: Backup deleted
@@ -787,6 +790,12 @@ paths:
         - cookieAuth: []
       parameters:
         - $ref: '#/components/parameters/CsrfToken'
+        - in: query
+          name: checksum
+          required: false
+          description: SHA-256 of the backup the caller confirmed. A different file is not deleted.
+          schema:
+            type: string
   /admin/blueprints/{appName}/sync:
     parameters:
       - in: path
@@ -3249,9 +3258,15 @@ paths:
       tags:
         - System
       summary: Update settings
+      description: >-
+        Send the `revision` returned by GET to reject the save with 409
+        SETTINGS_CHANGED if the settings changed in between. A request without
+        `revision` is not checked.
       responses:
         '200':
-          description: OK
+          description: >-
+            Saved. `revision` and `data.revision` hold the new settings revision;
+            API keys are omitted from `data`.
           content:
             application/json:
               schema:
@@ -3259,6 +3274,8 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
+          $ref: '#/components/responses/Error'
+        '409':
           $ref: '#/components/responses/Error'
       security:
         - cookieAuth: []
@@ -3269,7 +3286,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/GenericObject'
+              $ref: '#/components/schemas/Settings'
   /admin/settings/test-ai:
     post:
       tags:
@@ -5887,11 +5904,11 @@ paths:
       summary: Get settings
       responses:
         '200':
-          description: OK
+          description: Settings for the caller's role, including their `revision`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GenericObject'
+                $ref: '#/components/schemas/Settings'
         '401':
           $ref: '#/components/responses/Error'
       security:
@@ -7893,6 +7910,12 @@ components:
     Settings:
       type: object
       properties:
+        revision:
+          type: integer
+          format: int64
+          description: >-
+            Increases whenever a stored setting changes. Optional on PUT; a stale
+            value is rejected with 409 SETTINGS_CHANGED. Omitting it skips the check.
         aiModel:
           type: string
         systemPrompt:
@@ -8073,6 +8096,35 @@ components:
         pending_cleanup_count:
           type: integer
           minimum: 0
+    BackupFile:
+      type: object
+      properties:
+        filename:
+          type: string
+        size:
+          type: integer
+        timestamp:
+          type: string
+          description: Creation time, or the import time for an uploaded file.
+        checksum:
+          type: string
+        app_version:
+          type:
+            - string
+            - 'null'
+        kind:
+          type: string
+        verified:
+          type: boolean
+        created_at:
+          type:
+            - string
+            - 'null'
+          description: Null when the creation time is unknown (uploaded files).
+        imported_at:
+          type:
+            - string
+            - 'null'
     BackupOverview:
       type: object
       required:
@@ -8182,25 +8234,51 @@ components:
           type: string
     OidcProviderInfo:
       type: object
+      description: The issuer and every URL are null when `issuerUnavailableReason` is set.
       properties:
         issuer:
-          type: string
+          type:
+            - string
+            - 'null'
+        issuerUnavailableReason:
+          type:
+            - string
+            - 'null'
+          enum:
+            - PEER_REQUEST_WITHOUT_PUBLIC_URL
+            - null
         discoveryUrl:
-          type: string
+          type:
+            - string
+            - 'null'
         authorizationEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         tokenEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         userinfoEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         jwksUri:
-          type: string
+          type:
+            - string
+            - 'null'
         revocationEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         introspectionEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         deviceAuthorizationEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         scopes:
           type: array
           items:

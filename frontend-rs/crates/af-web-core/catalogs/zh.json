@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "控制 McBrowser 可读取和修改内容的规则。",
     "openPolicy": "打开策略",
     "changeInSettings": "在设置中更改",
-    "ingressNoBaseDomain": "尚未设置基础域名。请在设置中添加，以生成公开地址。"
+    "ingressNoBaseDomain": "尚未设置基础域名。请在设置中添加，以生成公开地址。",
+    "saveConflict": "保存时服务器上的设置发生了变化。您的更改仍然保留，请检查后重新保存。"
   },
   "SettingsAppearance": {
     "tab": "外观与设备",
@@ -3109,7 +3110,11 @@
     "tableLabel": "备份列表",
     "totalSize": "总大小",
     "verified": "已验证",
-    "window": "最空闲时段：{window}"
+    "window": "最空闲时段：{window}",
+    "errorChanged": "打开列表后此备份已发生变化，未删除任何内容。请检查新文件后重试。",
+    "importedAt": "导入时间：{time}",
+    "createdUnknown": "创建时间未知",
+    "noneMadeHere": "本服务器尚未创建备份"
   },
   "SettingsOidc": {
     "addApp": "添加应用",
@@ -3190,6 +3195,7 @@
     "uriNotAUrl": "请输入完整地址，例如 https://app.example.com/callback。",
     "uriPlaceholder": "请将 <…> 占位符替换为您自己的值。",
     "uriScheme": "仅接受 http 和 https 地址。",
-    "userinfoEndpoint": "用户信息端点"
+    "userinfoEndpoint": "用户信息端点",
+    "issuerUnavailable": "无法通过对等连接确定此服务器的公开地址，因此不显示签发者和端点 URL。请在该服务器上设置 PUBLIC_URL 或 OIDC_ISSUER。"
   }
 }

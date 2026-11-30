@@ -1530,7 +1530,11 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       } finally {
         try {
           await memberContext.close();
-          if (originalSettings) await putSettings(originalSettings);
+          if (originalSettings) {
+            // The snapshot predates the save above; without its revision it restores unconditionally.
+            const { revision: _snapshot, ...restored } = originalSettings;
+            await putSettings(restored);
+          }
           await new Promise<void>((resolve) => (fakeOllama ? fakeOllama.close(() => resolve()) : resolve()));
           const removed = await page.request.delete(`/api/v1/admin/users/${userId}`, {
             headers: await mutationHeaders(page),

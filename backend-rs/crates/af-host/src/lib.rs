@@ -33,8 +33,9 @@ pub mod verify;
 
 pub use backup::{
     create_host_archive_backup, create_sqlite_snapshot_backup, default_host_targets_for_root,
-    delete_backup_artifacts, list_backup_inventory, maintenance_helper_ownership_registry,
-    prune_backup_inventory, verify_backup_artifact, verify_backup_artifact_with_trusted_uid,
+    delete_backup_artifacts, delete_backup_generation, is_backup_primary_name,
+    list_backup_inventory, maintenance_helper_ownership_registry, prune_backup_inventory,
+    verify_backup_artifact, verify_backup_artifact_with_trusted_uid, BackupGeneration,
     BackupInventoryItem, HostBackupConfig, HostBackupReceipt, HostBackupTargetSpec,
     MaintenanceHelperOwnership, MaintenanceOwnerCrate, DEFAULT_MAX_RETAINED_BACKUPS,
     DEFAULT_RETENTION_DAYS,

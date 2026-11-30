@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Regler for, hvad McBrowser må læse og ændre.",
     "openPolicy": "Åbn politik",
     "changeInSettings": "Skift i Indstillinger",
-    "ingressNoBaseDomain": "Der er ikke angivet et basisdomæne. Tilføj et i Indstillinger for at danne offentlige adresser."
+    "ingressNoBaseDomain": "Der er ikke angivet et basisdomæne. Tilføj et i Indstillinger for at danne offentlige adresser.",
+    "saveConflict": "Indstillingerne blev ændret på serveren, mens du gemte. Dine ændringer er her stadig; kontrollér dem, og gem igen."
   },
   "SettingsAppearance": {
     "tab": "Udseende & enhed",
@@ -3109,7 +3110,11 @@
     "tableLabel": "Liste over sikkerhedskopier",
     "totalSize": "Samlet størrelse",
     "verified": "Verificeret",
-    "window": "Roligste time: {window}"
+    "window": "Roligste time: {window}",
+    "errorChanged": "Denne sikkerhedskopi blev ændret, efter du åbnede listen. Intet blev slettet. Kontrollér den nye fil, og prøv igen.",
+    "importedAt": "Importeret {time}",
+    "createdUnknown": "Oprettelsesdato ukendt",
+    "noneMadeHere": "Ingen oprettet på denne server"
   },
   "SettingsOidc": {
     "addApp": "Tilføj app",
@@ -3190,6 +3195,7 @@
     "uriNotAUrl": "Indtast en fuld adresse, f.eks. https://app.example.com/callback.",
     "uriPlaceholder": "Erstat pladsholderen <…> med din egen værdi.",
     "uriScheme": "Kun http- og https-adresser accepteres.",
-    "userinfoEndpoint": "Endepunkt for brugeroplysninger"
+    "userinfoEndpoint": "Endepunkt for brugeroplysninger",
+    "issuerUnavailable": "Serverens offentlige adresse kan ikke fastslås via en peer-forbindelse, så udsteder- og slutpunkts-URL'er vises ikke. Angiv PUBLIC_URL eller OIDC_ISSUER på den server."
   }
 }

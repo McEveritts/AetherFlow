@@ -17,7 +17,7 @@ use crate::verify::{
     ensure_private_dir_all, open_existing_regular_file_nofollow, open_or_create_dir_nofollow,
     parse_exact_chunk_index, reject_if_symlink, reject_symlink_chain, safe_backup_file_path,
     split_backup_into_chunks, sync_parent_directory, validate_backup_filename,
-    validate_no_parent_traversal, validate_relative_backup_path, verify_file_with_sidecar,
+    validate_no_parent_traversal, validate_relative_backup_path,
     verify_file_with_sidecar_and_trusted_uid, write_sha256_sidecar,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -173,6 +173,28 @@ pub struct BackupInventoryItem {
     pub checksum_sha256: Option<String>,
     pub manifest_present: bool,
     pub chunk_count: usize,
+}
+
+/// The exact generation of a published backup that a caller verified before deleting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupGeneration {
+    /// Device number of the verified primary artifact.
+    pub device: u64,
+    /// Inode number of the verified primary artifact.
+    pub inode: u64,
+    /// Lowercase SHA-256 digest of the verified primary artifact.
+    pub sha256: String,
+}
+
+/// Name rules for a primary backup artifact: a safe basename ending in `.sqlite` or `.tar.gz`
+/// that is not a temporary or staging file. Inventory, listing, upload and delete all share
+/// this, so a file is either a backup everywhere or nowhere.
+pub fn is_backup_primary_name(name: &str) -> bool {
+    (name.ends_with(".sqlite") || name.ends_with(".tar.gz"))
+        && !name.contains(".staging")
+        && !name.contains(".tmp")
+        // Rejects leading dots, separators, `..` and surrounding whitespace.
+        && validate_backup_filename(name).is_ok_and(|clean| clean == name)
 }
 
 /// Creates a consistent SQLite snapshot backup (`aetherflow_<timestamp>.sqlite`), its `.sha256`
@@ -848,6 +870,13 @@ fn append_directory_tree_to_tar(
 /// `.sha256` sidecar status, `.manifest.json` presence, and exact 5-digit `.part.NNNNN`
 /// non-symlink regular file chunk counts.
 pub fn list_backup_inventory(backup_dir: &Path) -> HostBackupResult<Vec<BackupInventoryItem>> {
+    list_backup_inventory_with_trusted_uid(backup_dir, None)
+}
+
+fn list_backup_inventory_with_trusted_uid(
+    backup_dir: &Path,
+    trusted_uid: Option<u32>,
+) -> HostBackupResult<Vec<BackupInventoryItem>> {
     validate_no_parent_traversal(backup_dir, "backup_dir")?;
     if !backup_dir.exists() {
         return Ok(Vec::new());
@@ -874,14 +903,7 @@ pub fn list_backup_inventory(backup_dir: &Path) -> HostBackupResult<Vec<BackupIn
 
     let mut items = Vec::new();
     for (name, path, meta, is_regular_non_symlink) in &all_entries {
-        if !*is_regular_non_symlink || name.starts_with('.') {
-            continue;
-        }
-        let is_primary = (name.ends_with(".sqlite") || name.ends_with(".tar.gz"))
-            && !name.contains(".staging")
-            && !name.contains(".tmp")
-            && safe_primary_check(name);
-        if !is_primary {
+        if !*is_regular_non_symlink || !is_backup_primary_name(name) {
             continue;
         }
 
@@ -894,7 +916,7 @@ pub fn list_backup_inventory(backup_dir: &Path) -> HostBackupResult<Vec<BackupIn
         let sidecar = checksum_sidecar_path(path);
         let checksum_sha256 = crate::verify::read_verified_text_file_nofollow(
             &sidecar,
-            None,
+            trusted_uid,
             16 * 1024,
             "checksum sidecar",
         )
@@ -935,10 +957,6 @@ pub fn list_backup_inventory(backup_dir: &Path) -> HostBackupResult<Vec<BackupIn
     Ok(items)
 }
 
-fn safe_primary_check(name: &str) -> bool {
-    validate_backup_filename(name).is_ok()
-}
-
 /// Deletes a specific backup artifact along with its `.sha256` sidecar, `.manifest.json`,
 /// `.manifest.json.sha256`, and any exact 5-digit `.part.NNNNN` regular non-symlink chunk files
 /// inside `backup_dir`.
@@ -947,13 +965,35 @@ fn safe_primary_check(name: &str) -> bool {
 /// 1. Only inventoried primary backup artifacts (`list_backup_inventory(backup_dir)`) ending in
 ///    `.sqlite` or `.tar.gz` may be deleted — arbitrary files in `backup_dir` (such as `.conf`,
 ///    `.db`, `.env`, lockfiles, or non-backup files) are rejected.
-/// 2. The primary artifact MUST have a valid, matching `.sha256` sidecar (`verify_file_with_sidecar`),
+/// 2. The primary artifact MUST have a valid, matching `.sha256` sidecar (`verify_file_with_sidecar_and_trusted_uid`),
 ///    and if `<filename>.manifest.json` exists it must pass `BackupManifest::load_from_path(..., true)`
 ///    with `manifest.primary_artifact == filename`.
 /// 3. Uses dirfd-relative `unlink_file_at_destination` (`unlinkat` on Unix) after rejecting symlinks.
 pub fn delete_backup_artifacts(
     backup_dir: &Path,
     filename: &str,
+) -> HostBackupResult<Vec<PathBuf>> {
+    delete_backup_artifacts_inner(backup_dir, filename, None, None)
+}
+
+/// [`delete_backup_artifacts`] bound to the generation the caller verified. Fails with
+/// [`HostBackupError::GenerationChanged`], removing nothing, when `filename` now refers to
+/// different content or a different file. Hold the maintenance lock across verification and
+/// this call.
+pub fn delete_backup_generation(
+    backup_dir: &Path,
+    filename: &str,
+    trusted_uid: Option<u32>,
+    expected: &BackupGeneration,
+) -> HostBackupResult<Vec<PathBuf>> {
+    delete_backup_artifacts_inner(backup_dir, filename, trusted_uid, Some(expected))
+}
+
+fn delete_backup_artifacts_inner(
+    backup_dir: &Path,
+    filename: &str,
+    trusted_uid: Option<u32>,
+    expected: Option<&BackupGeneration>,
 ) -> HostBackupResult<Vec<PathBuf>> {
     let clean_filename = validate_backup_filename(filename)?;
     if !(clean_filename.ends_with(".sqlite") || clean_filename.ends_with(".tar.gz")) {
@@ -996,7 +1036,7 @@ pub fn delete_backup_artifacts(
     }
 
     // Require the target file to be present in the verified backup inventory for `backup_dir`
-    let inventory = list_backup_inventory(backup_dir)?;
+    let inventory = list_backup_inventory_with_trusted_uid(backup_dir, trusted_uid)?;
     let inv_item = inventory
         .iter()
         .find(|item| item.filename == clean_filename)
@@ -1016,12 +1056,23 @@ pub fn delete_backup_artifacts(
     }
 
     // Verify primary artifact against its `.sha256` sidecar before allowing deletion
-    let _verified_sidecar = verify_file_with_sidecar(&primary)?;
+    let verified_sidecar = verify_file_with_sidecar_and_trusted_uid(&primary, trusted_uid)?;
+    if expected.is_some_and(|generation| {
+        !generation
+            .sha256
+            .eq_ignore_ascii_case(&verified_sidecar.actual_sha256)
+    }) {
+        return Err(HostBackupError::GenerationChanged { path: primary });
+    }
 
     // If a companion `.manifest.json` exists, verify its `.sha256` sidecar and `primary_artifact` binding
     let manifest_companion = backup_dir.join(format!("{}.manifest.json", clean_filename));
     if manifest_companion.exists() {
-        let loaded_manifest = BackupManifest::load_from_path(&manifest_companion, true)?;
+        let loaded_manifest = BackupManifest::load_from_path_with_trusted_uid(
+            &manifest_companion,
+            true,
+            trusted_uid,
+        )?;
         if loaded_manifest.primary_artifact != clean_filename {
             return Err(HostBackupError::InvalidManifest(format!(
                 "refusing to delete '{}': companion manifest primary_artifact is '{}'",
@@ -1084,6 +1135,16 @@ pub fn delete_backup_artifacts(
     chunk_candidates.sort_by_key(|(idx, _)| *idx);
     for (_, p) in chunk_candidates {
         to_remove.push(p);
+    }
+
+    // Last check before the first unlink: the name must still be the verified file.
+    if let Some(generation) = expected {
+        use std::os::unix::fs::MetadataExt;
+        let current = fs::symlink_metadata(&primary)
+            .map_err(|e| HostBackupError::io(format!("stat {}", primary.display()), e))?;
+        if (current.dev(), current.ino()) != (generation.device, generation.inode) {
+            return Err(HostBackupError::GenerationChanged { path: primary });
+        }
     }
 
     let mut removed = Vec::with_capacity(to_remove.len());

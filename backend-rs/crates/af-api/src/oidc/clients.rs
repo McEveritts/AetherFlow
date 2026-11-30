@@ -20,6 +20,8 @@ fn request_client_ip(req: &Request) -> String {
 
 const REDIRECT_URI_ERROR: &str =
     "redirect_uris must use valid http or https URLs without credentials or fragments";
+const REDIRECT_URI_WHITESPACE_ERROR: &str =
+    "redirect_uris must not start or end with whitespace or contain control characters";
 
 /// Client authentication method reported to the dashboard. Public clients (empty secret hash)
 /// authenticate with PKCE only; confidential clients may use HTTP Basic (the RFC 7591 default)
@@ -52,6 +54,14 @@ fn client_json(
 
 /// Shared by create and update so both accept exactly the same redirect URIs.
 fn validate_redirect_uris(redirect_uris: &[String]) -> Result<(), &'static str> {
+    // Authorization matches the stored string exactly, while URL parsing silently drops
+    // surrounding whitespace and embedded tabs or newlines.
+    if redirect_uris
+        .iter()
+        .any(|u| u.trim() != u || u.chars().any(char::is_control))
+    {
+        return Err(REDIRECT_URI_WHITESPACE_ERROR);
+    }
     if redirect_uris.iter().any(|u| !is_safe_redirect_uri(u)) {
         return Err(REDIRECT_URI_ERROR);
     }

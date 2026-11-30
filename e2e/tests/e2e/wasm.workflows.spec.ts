@@ -22,6 +22,7 @@ test.describe('WASM restored workflows', () => {
     await page.route('**/api/v1/admin/backup/list', route => json(route, [{
       filename: 'snapshot.sqlite', size: 100, checksum: 'abc', timestamp: '2026-11-17T00:00:00Z',
       app_version: '4.0.3', kind: 'sqlite-snapshot', verified: true,
+      created_at: '2026-11-17T00:00:00Z', imported_at: null,
     }]));
     await page.route('**/api/v1/admin/ai/backup/optimal-window', route => {
       reads++;

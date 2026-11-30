@@ -56,6 +56,12 @@ fn backup_authorization_error(
 
 fn backup_staging_error(context: crate::state::AppContext, status: u16, text: &str) -> String {
     if let Ok(body) = serde_json::from_str::<Value>(text) {
+        if [&body["code"], &body["error"]["code"]]
+            .iter()
+            .any(|code| **code == "BUSY")
+        {
+            return tt(context, "SettingsBackups.errorBusy");
+        }
         if let Some(message) = [
             body["error"]["message"].as_str(),
             body["message"].as_str(),
@@ -85,6 +91,12 @@ fn parse_backup_staging_response(
         return Err(backup_staging_error(context, status, body));
     }
     serde_json::from_str::<Value>(body).map_err(|_| "Invalid staging response".to_string())
+}
+
+fn created_cell(context: crate::state::AppContext, row: &Value, now_ms: f64) -> (String, String) {
+    created_lines(context, row, now_ms, |raw| {
+        crate::tabs::l10n::fmt_time(context, raw)
+    })
 }
 
 /// Copies `text` and reports the outcome in a toast.
@@ -319,6 +331,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
     let backup_ticket = RwSignal::new(0u64);
     let delete_open = RwSignal::new(false);
     let delete_name = RwSignal::new(String::new());
+    let delete_checksum = RwSignal::new(String::new());
     let upload = StoredValue::new_local(None::<web_sys::File>);
     let upload_name = RwSignal::new(String::new());
     let upload_open = RwSignal::new(false);
@@ -335,6 +348,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         download_open.set(false);
         delete_open.set(false);
         delete_name.set(String::new());
+        delete_checksum.set(String::new());
         upload.set_value(None);
         upload_name.set(String::new());
         upload_open.set(false);
@@ -416,6 +430,10 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         if filename.is_empty() {
             return;
         }
+        let path = delete_path(
+            &encode(&filename),
+            &encode(&delete_checksum.get_untracked()),
+        );
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
@@ -425,9 +443,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, backup_ticket, ticket);
         spawn_local(async move {
-            let result = ApiClient
-                .delete(&format!("/api/v1/admin/backup/{}", encode(&filename)), None)
-                .await;
+            let result = ApiClient.delete(&path, None).await;
             if busy.try_get_untracked().is_none()
                 || backup_ticket.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(session_epoch)
@@ -816,9 +832,8 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                         .into_iter()
                                         .map(|row| {
                                             let filename = text(&row, "filename");
-                                            let timestamp = text(&row, "timestamp");
-                                            let relative_time = timestamp.clone();
-                                            let absolute_time = timestamp.clone();
+                                            let first_line = row.clone();
+                                            let second_line = row.clone();
                                             let size = row["size"].as_f64().unwrap_or(0.0);
                                             let version = row["app_version"]
                                                 .as_str()
@@ -832,17 +847,18 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                             let download_name = filename.clone();
                                             let menu_name = filename.clone();
                                             let remove_name = filename.clone();
+                                            let remove_checksum = checksum.clone();
                                             view! {
                                                 <tr>
                                                     <td class="px-3 py-2 align-top">
                                                         <p>
                                                             {move || {
-                                                                elapsed_label(context, &relative_time, clock.get())
+                                                                created_cell(context, &first_line, clock.get()).0
                                                             }}
                                                         </p>
                                                         <p class="text-xs text-[var(--af-fg-muted)]">
                                                             {move || {
-                                                                crate::tabs::l10n::fmt_time(context, &absolute_time)
+                                                                created_cell(context, &second_line, clock.get()).1
                                                             }}
                                                         </p>
                                                         <p class="text-xs font-mono text-[var(--af-fg-muted)] break-all">
@@ -928,6 +944,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                                                 }
                                                                 on:click=move |_| {
                                                                     delete_name.set(remove_name.clone());
+                                                                    delete_checksum.set(remove_checksum.clone());
                                                                     delete_open.set(true);
                                                                 }
                                                             >

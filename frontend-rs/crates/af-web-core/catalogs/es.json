@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Reglas sobre lo que McBrowser puede leer y modificar.",
     "openPolicy": "Abrir la política",
     "changeInSettings": "Cambiar en Configuración",
-    "ingressNoBaseDomain": "No hay un dominio base. Añada uno en Configuración para crear direcciones públicas."
+    "ingressNoBaseDomain": "No hay un dominio base. Añada uno en Configuración para crear direcciones públicas.",
+    "saveConflict": "Los ajustes cambiaron en el servidor mientras se guardaban. Sus cambios siguen aquí; revíselos y vuelva a guardar."
   },
   "SettingsAppearance": {
     "tab": "Apariencia y dispositivo",
@@ -3109,7 +3110,11 @@
     "tableLabel": "Lista de copias de seguridad",
     "totalSize": "Tamaño total",
     "verified": "Verificada",
-    "window": "Hora de menor actividad: {window}"
+    "window": "Hora de menor actividad: {window}",
+    "errorChanged": "Esta copia de seguridad cambió después de abrir la lista. No se eliminó nada. Revise el archivo nuevo e inténtelo de nuevo.",
+    "importedAt": "Importada el {time}",
+    "createdUnknown": "Fecha de creación desconocida",
+    "noneMadeHere": "Ninguna creada en este servidor"
   },
   "SettingsOidc": {
     "addApp": "Añadir aplicación",
@@ -3190,6 +3195,7 @@
     "uriNotAUrl": "Introduzca una dirección completa, como https://app.example.com/callback.",
     "uriPlaceholder": "Sustituya el marcador <…> por su propio valor.",
     "uriScheme": "Solo se aceptan direcciones http y https.",
-    "userinfoEndpoint": "Punto de información de usuario"
+    "userinfoEndpoint": "Punto de información de usuario",
+    "issuerUnavailable": "No se puede determinar la dirección pública de este servidor a través de una conexión entre pares, por lo que no se muestran las URL del emisor ni de los puntos de conexión. Defina PUBLIC_URL u OIDC_ISSUER en ese servidor."
   }
 }

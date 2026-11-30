@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Rules for what McBrowser can read and change.",
     "openPolicy": "Open policy",
     "changeInSettings": "Change in Settings",
-    "ingressNoBaseDomain": "No base domain is set. Add one in Settings to build public addresses."
+    "ingressNoBaseDomain": "No base domain is set. Add one in Settings to build public addresses.",
+    "saveConflict": "Settings changed on the server while saving. Your changes are still here; check them and save again."
   },
   "SettingsAppearance": {
     "tab": "Appearance & device",
@@ -3109,7 +3110,11 @@
     "tableLabel": "Backup list",
     "totalSize": "Total size",
     "verified": "Verified",
-    "window": "Quietest hour: {window}"
+    "window": "Quietest hour: {window}",
+    "errorChanged": "This backup changed after you opened the list. Nothing was deleted. Check the new file and try again.",
+    "importedAt": "Imported {time}",
+    "createdUnknown": "Creation date unknown",
+    "noneMadeHere": "None made on this server"
   },
   "SettingsOidc": {
     "addApp": "Add app",
@@ -3190,6 +3195,7 @@
     "uriNotAUrl": "Enter a full address such as https://app.example.com/callback.",
     "uriPlaceholder": "Replace the <…> placeholder with your own value.",
     "uriScheme": "Only http and https addresses are accepted.",
-    "userinfoEndpoint": "User info endpoint"
+    "userinfoEndpoint": "User info endpoint",
+    "issuerUnavailable": "This server’s public address can’t be determined over a peer connection, so its issuer and endpoint URLs aren’t shown. Set PUBLIC_URL or OIDC_ISSUER on that server."
   }
 }

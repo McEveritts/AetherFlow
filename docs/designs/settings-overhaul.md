@@ -298,8 +298,12 @@ legacy.
 ### Backend
 
 *   **List:** `GET /admin/backup/list` keeps its bare-array shape and adds these fields to
-    each item: `app_version` (string or null), `kind: "sqlite-snapshot"`, and
-    `verified: true`.
+    each item: `app_version` (string or null), `kind: "sqlite-snapshot"`,
+    `verified: true`, `created_at`, and `imported_at` (both string or null).
+*   **Eligibility:** list, overview, and delete share one rule (name, trusted owner,
+    checksum and manifest verification). Upload rejects names the rule excludes.
+*   **Imports:** an uploaded file shows "Imported <time>". Its source version and
+    creation time stay unknown, and it never counts as the latest backup.
 *   **Overview:** new route `GET /admin/backup/overview` returns
     `{directory, retention:{maxBackups, maxAgeDays}, schedule:{mode, optimalWindow, nextRunAt, lastRunAt, running}, totals:{count, bytes}, latest:{filename, timestamp, size}|null, skipped, restore:{steps:[...], command}}`.
     *   `skipped` counts files that failed verification.
@@ -308,7 +312,9 @@ legacy.
 *   **Delete:** new route `DELETE /admin/backup/:filename`. It uses the same filename
     validation as download, writes an audit-log entry, and returns 404 when the file is
     missing. It never removes the newest remaining backup when only one is left. The UI
-    asks for confirmation first.
+    asks for confirmation first. Delete and upload publication hold the same maintenance
+    lock, and delete is bound to the verified file: `409 BACKUP_CHANGED` if it differs
+    from that generation or from the checksum the UI sends.
 
 ### UI
 
@@ -317,7 +323,8 @@ legacy.
     explanation and the optimal window.
 *   A `DataGrid` with these columns: Created (relative plus absolute), Size, App
     version, Checksum (short, copyable), and Verified badge. Each row has one action
-    (Download) and an `ActionMenu` (Copy checksum, Delete).
+    (Download) and an `ActionMenu` (Copy checksum, Delete). An imported row shows
+    "Imported <time>" with an unknown creation date and app version.
 *   A restore section with stage-upload and the real recovery steps, the retention
     policy, and the storage directory.
 
@@ -334,12 +341,15 @@ AetherFlow account.
     discoveryUrl, authorizationEndpoint, tokenEndpoint, userinfoEndpoint, jwksUri,
     revocationEndpoint, introspectionEndpoint, deviceAuthorizationEndpoint, scopes,
     grantTypes, pkce, signingAlg, googleLogin:{configured, redirectUri}}`. The values
-    match `/.well-known/openid-configuration` for the current peer.
+    match `/.well-known/openid-configuration` for the current peer. Over a peer tunnel
+    without `OIDC_ISSUER` or `PUBLIC_URL`, the issuer and endpoints are `null` with
+    `issuerUnavailableReason`, and the page says which variable to set.
 *   **Edit:** new route `PATCH /admin/oidc/clients/:id` takes `{name?, redirect_uris?}`
-    and applies the same validation as create.
+    and applies the same validation as create. Both reject surrounding whitespace.
 *   **Rotate secret:** new route `POST /admin/oidc/clients/:id/rotate-secret` works on
     confidential clients only and returns `{client_id, client_secret}` once. It doesn't
-    revoke issued tokens; the UI says so.
+    revoke issued tokens; the UI says so. Token issuance rechecks the secret inside its
+    write transaction.
 
 ### UI
 
@@ -377,6 +387,21 @@ AetherFlow account.
     current UI. Remove dead ones, and leave their old `localStorage` keys in place.
     Group the survivors as Theme & language, Display, Motion & feedback, and
     Layout.
+
+## Concurrent saves
+
+Every Settings subtab edits one shared draft, and a save reads the settings, applies
+only the fields changed on this device, and writes the whole object back. To stop two
+administrators undoing each other between that read and write:
+
+*   `settings.revision` increases whenever a value served by the settings API changes.
+    A database trigger maintains it, so every writer is covered.
+*   `GET /api/v1/auth/settings` and the PUT response return `revision`. A PUT that
+    carries a stale one is rejected with `409 SETTINGS_CHANGED` inside the write
+    transaction. Clients that omit it keep last-write-wins behaviour.
+*   The web client sends the revision of its fresh read. On a conflict it reads again,
+    reapplies its changed fields, and retries once; a second conflict shows a toast and
+    keeps the draft.
 
 ## Verification
 

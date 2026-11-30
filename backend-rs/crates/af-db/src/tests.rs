@@ -212,7 +212,7 @@ fn test_round3_64hex_aes_key_schema24_and_revoked_lineage_epoch_mfa() {
     let max_ver: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(max_ver, 29, "MAX(schema_versions.version) must be 29");
+    assert_eq!(max_ver, 30, "MAX(schema_versions.version) must be 30");
 
     conn.execute(
         "INSERT INTO users (id, username, role) VALUES (777, 'r3_db_user', 'user')",
@@ -954,19 +954,19 @@ fn migration_v26_fresh_db_creates_peer_tables_and_omits_legacy_cluster_tables() 
     let db_file = dir.0.join("fresh.sqlite");
     env::set_var("DB_PATH", &db_file);
 
-    init_db().expect("fresh init_db must apply migrations through 29");
+    init_db().expect("fresh init_db must apply migrations through 30");
 
     {
         let conn = get_conn().unwrap();
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
 
         let version_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_count, 29, "versions 1..=29 must all be recorded");
+        assert_eq!(version_count, 30, "versions 1..=30 must all be recorded");
 
         let v25_desc: String = conn
             .query_row(
@@ -1007,7 +1007,7 @@ fn migration_v26_fresh_db_creates_peer_tables_and_omits_legacy_cluster_tables() 
             "Add distributed transcode dispatch policy settings"
         );
 
-        for expected_ver in [5, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
+        for expected_ver in [5, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM schema_versions WHERE version = ?1",
@@ -1082,7 +1082,7 @@ fn migration_v26_fresh_db_creates_peer_tables_and_omits_legacy_cluster_tables() 
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
         assert_no_legacy_cluster_objects(&conn);
         let account_type: String = conn
             .query_row(
@@ -1127,7 +1127,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
              DROP TABLE peer_grants;
              DROP TABLE peer_links;
              DROP TABLE peer_identity;
-             DELETE FROM schema_versions WHERE version IN (25, 26, 27, 28, 29);
+             DELETE FROM schema_versions WHERE version IN (25, 26, 27, 28, 29, 30);
              DROP TABLE users;
              CREATE TABLE users (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1249,7 +1249,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
 
         let v25_rows: i64 = conn
             .query_row(
@@ -1322,7 +1322,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
         assert_no_legacy_cluster_objects(&conn);
         for (table, _) in expected_peer_table_columns() {
             assert!(
@@ -1490,7 +1490,7 @@ fn migration_v26_upgrades_real_v25_legacy_fixture_and_preserves_peer_auth_and_ap
              DROP TABLE IF EXISTS peer_grant_epochs;
              DROP TABLE IF EXISTS peer_received_grant_cleanups;
              DROP TABLE IF EXISTS peer_received_grants;
-             DELETE FROM schema_versions WHERE version IN (26, 27, 28, 29);",
+             DELETE FROM schema_versions WHERE version IN (26, 27, 28, 29, 30);",
         )
         .unwrap();
         seed_legacy_master_worker_tables(&conn);
@@ -1599,14 +1599,14 @@ fn migration_v26_upgrades_real_v25_legacy_fixture_and_preserves_peer_auth_and_ap
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
 
         let total_versions: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            total_versions, 29,
-            "all prior migrations 1..=25 plus 26 through 29 must be preserved"
+            total_versions, 30,
+            "all prior migrations 1..=25 plus 26 through 30 must be preserved"
         );
         let v26_desc: String = conn
             .query_row(
@@ -2043,7 +2043,7 @@ fn migration_v27_upgrades_v26_fixture_preserving_existing_grants_and_separating_
              DROP TABLE IF EXISTS peer_grant_epochs;
              DROP TABLE IF EXISTS peer_received_grant_cleanups;
              DROP TABLE IF EXISTS peer_received_grants;
-             DELETE FROM schema_versions WHERE version IN (27, 28, 29);",
+             DELETE FROM schema_versions WHERE version IN (27, 28, 29, 30);",
         )
         .unwrap();
         peers::insert_peer_link(&conn, &seeded_link).unwrap();
@@ -2060,7 +2060,7 @@ fn migration_v27_upgrades_v26_fixture_preserving_existing_grants_and_separating_
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
         assert!(sqlite_object_exists(&conn, "table", "peer_received_grants"));
         assert!(sqlite_object_exists(
             &conn,
@@ -2168,7 +2168,7 @@ fn migration_v28_upgrades_v27_fixture_and_persists_transcode_dispatch_settings()
         let conn = get_conn().unwrap();
         conn.execute_batch(
             "DROP TABLE IF EXISTS transcode_dispatch_settings;
-             DELETE FROM schema_versions WHERE version IN (28, 29);",
+             DELETE FROM schema_versions WHERE version IN (28, 29, 30);",
         )
         .unwrap();
         let pre_max: i64 = conn
@@ -2193,7 +2193,7 @@ fn migration_v28_upgrades_v27_fixture_and_persists_transcode_dispatch_settings()
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 29);
+        assert_eq!(max_ver, 30);
         assert!(sqlite_object_exists(
             &conn,
             "table",
@@ -2238,12 +2238,13 @@ fn migration_v29_adds_flowai_cli_settings_with_safe_defaults() {
     {
         let conn = get_conn().unwrap();
         conn.execute_batch(
-            "ALTER TABLE settings DROP COLUMN ai_provider;
+            "DROP TRIGGER settings_revision_bump;
+             ALTER TABLE settings DROP COLUMN ai_provider;
              ALTER TABLE settings DROP COLUMN claude_cli_enabled;
              ALTER TABLE settings DROP COLUMN codex_cli_enabled;
              ALTER TABLE settings DROP COLUMN gemini_acp_enabled;
              ALTER TABLE settings DROP COLUMN gemini_acp_agent;
-             DELETE FROM schema_versions WHERE version = 29;
+             DELETE FROM schema_versions WHERE version IN (29, 30);
              UPDATE settings SET ai_model = 'gpt-6.1-sol' WHERE id = 1;",
         )
         .unwrap();
@@ -2342,4 +2343,65 @@ fn legacy_model_rewrites_leave_cli_and_local_provider_models_alone() {
     ] {
         assert_eq!(restart(Some(provider), model), model, "{provider}");
     }
+}
+
+#[test]
+fn migration_v30_adds_a_settings_revision_that_tracks_api_visible_changes() {
+    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _db_path_guard = TestDbPathGuard(env::var_os("DB_PATH"));
+
+    let dir = TempDirGuard(env::temp_dir().join(format!(
+        "af-settings-revision-v29-to-v30-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    )));
+    fs::create_dir_all(&dir.0).unwrap();
+    env::set_var("DB_PATH", dir.0.join("v29_fixture.sqlite"));
+
+    init_db().unwrap();
+    {
+        let conn = get_conn().unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER settings_revision_bump;
+             ALTER TABLE settings DROP COLUMN revision;
+             DELETE FROM schema_versions WHERE version = 30;
+             UPDATE settings SET language = 'fr' WHERE id = 1;",
+        )
+        .unwrap();
+    }
+
+    let revision_after = |change: &str| -> i64 {
+        let conn = get_conn().unwrap();
+        conn.execute_batch(change).unwrap();
+        conn.query_row("SELECT revision FROM settings WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+
+    init_db().expect("v29 -> v30 upgrade must succeed");
+    assert_eq!(revision_after(""), 0);
+    assert_eq!(
+        revision_after("UPDATE settings SET language = 'de' WHERE id = 1"),
+        1
+    );
+    // Rewriting the same values, or changing only backup scheduling, is not a
+    // change to what the settings API serves.
+    assert_eq!(
+        revision_after("UPDATE settings SET language = 'de' WHERE id = 1"),
+        1
+    );
+    assert_eq!(
+        revision_after("UPDATE settings SET backup_next_run_at = 'later' WHERE id = 1"),
+        1
+    );
+    assert_eq!(
+        revision_after(
+            "UPDATE settings SET base_domain = 'example.test', gemini_api_key = 'k' WHERE id = 1"
+        ),
+        2
+    );
+
+    init_db().expect("re-init on a v30 database must succeed");
+    assert_eq!(revision_after(""), 2);
 }

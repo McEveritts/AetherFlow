@@ -171,6 +171,7 @@ async fn oidc_refresh_reuse_wipes_family_and_revoke_or_client_delete_invalidates
         &HeaderMap::new(),
         None,
         "rev-client",
+        "rev-secret",
         888,
         "openid profile email",
         None,
@@ -249,6 +250,7 @@ async fn oidc_refresh_reuse_wipes_family_and_revoke_or_client_delete_invalidates
         &HeaderMap::new(),
         None,
         "rev-client",
+        "rev-secret",
         888,
         "openid profile email",
         None,
@@ -260,6 +262,7 @@ async fn oidc_refresh_reuse_wipes_family_and_revoke_or_client_delete_invalidates
         &HeaderMap::new(),
         None,
         "rev-client",
+        "rev-secret",
         888,
         "openid profile email",
         None,
@@ -845,6 +848,7 @@ async fn oidc_introspect_propagates_sqlite_errors_instead_of_returning_active_fa
             &HeaderMap::new(),
             None,
             "intr-client",
+            "intr-secret",
             793,
             "openid profile",
             None,
@@ -942,4 +946,119 @@ async fn oidc_introspect_propagates_sqlite_errors_instead_of_returning_active_fa
         StatusCode::INTERNAL_SERVER_ERROR,
         "refresh-token table lookup failure must return 500 server_error rather than 200 active=false"
     );
+}
+
+#[tokio::test]
+async fn token_requests_authenticated_before_a_secret_rotation_issue_nothing() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    let db = ensure_shared_test_db();
+    env::set_var(
+        "OIDC_KEY_PATH",
+        db.parent().unwrap().join("oidc-rotate.pem"),
+    );
+    let hash = |secret: &str| hex::encode(Sha256::digest(secret.as_bytes()));
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    {
+        let conn = af_db::get_conn().unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, role) VALUES (794, 'rotate-user', 'user')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO oidc_clients (id, client_secret_hash, name, redirect_uris) VALUES ('rotating', ?1, 'rotating', '[\"https://rotate.example/cb\"]')",
+            params![hash("old-secret")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO oidc_auth_codes (code, client_id, user_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at) VALUES ('rotate-code', 'rotating', 794, 'https://rotate.example/cb', 'openid', ?1, 'S256', '2099-01-01T00:00:00+00:00')",
+            params![challenge],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO oidc_refresh_tokens (token, client_id, user_id, scope, expires_at) VALUES ('rotate-refresh', 'rotating', 794, 'openid', '2099-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO oidc_device_codes (device_code, user_code, client_id, scope, user_id, expires_at, status) VALUES ('rotate-device', 'ROTA-TION', 'rotating', 'openid', 794, '2099-01-01T00:00:00+00:00', 'approved')",
+            [],
+        )
+        .unwrap();
+    }
+    let grants: [Vec<(&str, &str)>; 3] = [
+        vec![
+            ("grant_type", "authorization_code"),
+            ("code", "rotate-code"),
+            ("redirect_uri", "https://rotate.example/cb"),
+            ("code_verifier", verifier),
+        ],
+        vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", "rotate-refresh"),
+        ],
+        vec![
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", "rotate-device"),
+        ],
+    ];
+    let request = |grant: &[(&str, &str)], secret: &str| {
+        let mut form: HashMap<String, String> = grant
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        form.insert("client_id".into(), "rotating".into());
+        form.insert("client_secret".into(), secret.into());
+        tokio::spawn(oidc_token(
+            crate::ws::PeerIp(None),
+            HeaderMap::new(),
+            Form(form),
+        ))
+    };
+    let tokens = || -> i64 {
+        af_db::get_conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM oidc_refresh_tokens WHERE client_id = 'rotating'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    for (round, grant) in grants.iter().enumerate() {
+        let current = format!("secret-{round}");
+        let next = format!("secret-{}", round + 1);
+        let previous = if round == 0 { "old-secret" } else { &current };
+        // Holding the only writer connection parks the request after it has authenticated.
+        let writer = af_db::get_conn().unwrap();
+        let pending = request(grant, previous);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!pending.is_finished(), "request must reach its transaction");
+        writer
+            .execute(
+                "UPDATE oidc_clients SET client_secret_hash = ?1 WHERE id = 'rotating'",
+                params![hash(&next)],
+            )
+            .unwrap();
+        drop(writer);
+
+        let response = pending.await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "round {round}");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "invalid_client", "round {round}");
+        assert_eq!(tokens(), 1 + round as i64, "round {round}");
+
+        // The grant was not consumed, so the new secret can still redeem it.
+        let redeemed = request(grant, &next).await.unwrap();
+        assert_eq!(redeemed.status(), StatusCode::OK, "round {round}");
+        assert_eq!(tokens(), 2 + round as i64, "round {round}");
+    }
 }

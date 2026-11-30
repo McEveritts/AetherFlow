@@ -529,6 +529,44 @@ test('a delayed shell Settings bootstrap cannot replace an acknowledged save', a
   }
 });
 
+for (const conflicts of [1, 2]) {
+  test(`a save that loses a race ${conflicts === 1 ? 'is reapplied over the newer settings' : 'twice keeps the draft and says so'}`, async ({ page }) => {
+    await installAetherFlowMocks(page);
+    let server = { revision: 7, timezone: 'UTC', language: 'en', baseDomain: '', setupCompleted: true };
+    const writes: Array<typeof server> = [];
+    await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: server }));
+    await page.route('**/api/v1/admin/settings', route => {
+      const payload = route.request().postDataJSON() as typeof server;
+      writes.push(payload);
+      if (writes.length <= conflicts) {
+        // Another administrator saved a different field first.
+        server = { ...server, revision: server.revision + 1, baseDomain: `other-${writes.length}.example.com` };
+        return route.fulfill({ status: 409, json: { code: 'SETTINGS_CHANGED', message: 'Settings changed' } });
+      }
+      server = { ...payload, revision: server.revision + 1 };
+      return route.fulfill({ json: { message: 'Settings saved successfully', revision: server.revision } });
+    });
+    await page.goto('/?tab=settings');
+    const timezone = page.getByLabel('Timezone', { exact: true });
+    const domain = page.locator('#main-content').getByLabel('Base domain', { exact: true });
+    const save = page.getByRole('button', { name: 'Save settings', exact: true });
+    await expect(timezone).toHaveValue('UTC');
+    await timezone.fill('Europe/Berlin');
+    await save.click();
+
+    const outcome = conflicts === 1 ? /^Settings saved$/ : /Settings changed on the server while saving/;
+    await expect(page.getByText(outcome)).toBeVisible();
+    expect(writes.map(write => [write.revision, write.timezone, write.baseDomain])).toEqual([
+      [7, 'Europe/Berlin', ''],
+      [8, 'Europe/Berlin', 'other-1.example.com'],
+    ]);
+    await expect(timezone).toHaveValue('Europe/Berlin');
+    await expect(domain).toHaveValue(`other-${conflicts}.example.com`);
+    if (conflicts === 1) await expect(save).toBeDisabled();
+    else await expect(save).toBeEnabled();
+  });
+}
+
 test('enrolls the authenticator through the CSRF-protected setup action', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true });
   let method = '';
@@ -657,11 +695,14 @@ test('backups show retention facts, restore guidance and delete behind a confirm
   const newest = {
     filename: 'aetherflow_backup_20261120_040000.sqlite', size: 2048, checksum: 'a'.repeat(64),
     timestamp: '2026-11-20T04:00:00Z', app_version: '4.0.3', kind: 'sqlite-snapshot', verified: true,
+    created_at: '2026-11-20T04:00:00Z', imported_at: null,
   };
+  // An upload: only the time it arrived is known.
   const oldest = { ...newest, filename: 'aetherflow_backup_20261119_040000.sqlite', checksum: 'b'.repeat(64),
-    timestamp: '2026-11-19T04:00:00Z', app_version: null };
+    timestamp: '2026-11-19T04:00:00Z', app_version: null, created_at: null,
+    imported_at: '2026-11-19T04:00:00Z' };
   let backups = [newest, oldest];
-  const deletes: Array<{ name: string; csrf: string | undefined }> = [];
+  const deletes: Array<{ name: string; checksum: string | null; csrf: string | undefined }> = [];
   await page.route('**/api/v1/admin/backup/list', route => route.fulfill({ json: backups }));
   await page.route('**/api/v1/admin/backup/overview', route => route.fulfill({ json: {
     directory: '/var/lib/aetherflow/backups',
@@ -680,8 +721,9 @@ test('backups show retention facts, restore guidance and delete behind a confirm
   } }));
   await page.route('**/api/v1/admin/backup/aetherflow_backup_*', route => {
     expect(route.request().method()).toBe('DELETE');
-    const name = new URL(route.request().url()).pathname.split('/').pop()!;
-    deletes.push({ name, csrf: route.request().headers()['x-csrf-token'] });
+    const url = new URL(route.request().url());
+    const name = url.pathname.split('/').pop()!;
+    deletes.push({ name, checksum: url.searchParams.get('checksum'), csrf: route.request().headers()['x-csrf-token'] });
     backups = backups.filter(item => item.filename !== name);
     return route.fulfill({ json: { message: 'Backup deleted', filename: name } });
   });
@@ -701,6 +743,9 @@ test('backups show retention facts, restore guidance and delete behind a confirm
   await expect(table.locator('tbody tr').first()).toContainText('4.0.3');
   await expect(table.locator('tbody tr').first()).toContainText('aaaaaaaaaaaa…');
   await expect(table.locator('tbody tr').first()).toContainText('Verified');
+  await expect(table.locator('tbody tr').first()).not.toContainText('Imported');
+  await expect(table.locator('tbody tr').nth(1)).toContainText(/Imported .*2026/);
+  await expect(table.locator('tbody tr').nth(1)).toContainText('Creation date unknown');
 
   await expect(page.getByTestId('backup-restore-steps')).toContainText('sudo af backup restore <backup-filename> --apply');
   await expect(page.getByTestId('backup-retention')).toContainText('10 newest backups');
@@ -714,11 +759,33 @@ test('backups show retention facts, restore guidance and delete behind a confirm
   await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect.poll(() => deletes.map(item => item.name)).toEqual([oldest.filename]);
   expect(deletes[0].csrf).toBeTruthy();
+  expect(deletes[0].checksum).toBe(oldest.checksum);
   await expect(table.locator('tbody tr')).toHaveCount(1);
   await expect(summary).toContainText('1 of 10');
   // The server refuses to delete the only backup, so the action is unavailable.
   await table.getByRole('button', { name: `More actions for ${newest.filename}` }).click();
   await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
+});
+
+test('single sign-on says why the issuer is unavailable instead of showing addresses', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/admin/oidc/provider', route => route.fulfill({ json: {
+    issuer: null, discoveryUrl: null, authorizationEndpoint: null, tokenEndpoint: null,
+    userinfoEndpoint: null, jwksUri: null, revocationEndpoint: null, introspectionEndpoint: null,
+    deviceAuthorizationEndpoint: null, issuerUnavailableReason: 'PEER_REQUEST_WITHOUT_PUBLIC_URL',
+    scopes: ['openid'], grantTypes: ['authorization_code'], pkce: ['S256'], signingAlg: 'RS256',
+    googleLogin: { configured: false, redirectUri: null },
+  } }));
+  await page.goto('/?tab=settings');
+  await page.getByRole('tab', { name: /Single sign-on|OIDC/ }).click();
+
+  await expect(page.getByTestId('oidc-issuer-unavailable')).toContainText('PUBLIC_URL or OIDC_ISSUER');
+  await expect(page.getByTestId('oidc-issuer')).toHaveCount(0);
+  await expect(page.getByTestId('oidc-discovery-url')).toHaveCount(0);
+  const endpoints = page.getByTestId('oidc-endpoints');
+  await endpoints.locator('summary').click();
+  await expect(endpoints).toContainText('openid');
+  await expect(endpoints).not.toContainText('Token endpoint');
 });
 
 test('single sign-on adds an app from a preset, shows its secret once, then edits and rotates it', async ({ page }) => {

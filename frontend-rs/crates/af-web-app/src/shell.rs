@@ -1299,6 +1299,10 @@ pub fn OnboardingWizard() -> impl IntoView {
         }
         busy.set(true);
         let mut settings = context.settings.get_untracked();
+        // This copy may be old, and a stale revision would block first-run setup.
+        if let Some(fields) = settings.as_object_mut() {
+            fields.remove("revision");
+        }
         settings["setupCompleted"] = json!(true);
         settings["baseDomain"] = json!(domain.get_untracked().trim());
         let epoch = context.session_epoch.get_untracked();

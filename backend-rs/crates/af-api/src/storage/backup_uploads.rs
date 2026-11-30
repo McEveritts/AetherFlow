@@ -1,6 +1,7 @@
 use super::backup_staging::{self, BackupStaging, StagingLimits};
 use super::backups::{
-    compute_file_sha256, get_active_db_path, get_backup_dir, is_valid_backup_filename,
+    backup_maintenance_lock_path, compute_file_sha256, get_active_db_path, get_backup_dir,
+    is_eligible_backup_name, is_valid_backup_filename, read_verified_backup_checksum,
     safe_backup_path, BACKUP_BLOCKING_LIMIT, VALID_UPLOAD_SESSION_ID_RE,
 };
 use super::updater::get_local_version;
@@ -17,6 +18,20 @@ use std::path::{Path as StdPath, PathBuf};
 
 const MAX_BACKUP_UPLOAD_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_BACKUP_UPLOAD_CHUNKS: usize = 4096;
+/// How long a finished upload waits for a backup run, delete or `af backup` command.
+const PUBLICATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The maintenance lock stayed held, so a verified upload could not be published.
+#[derive(Debug)]
+struct PublicationBusy(String);
+
+impl std::fmt::Display for PublicationBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "backup maintenance lock busy: {}", self.0)
+    }
+}
+
+impl std::error::Error for PublicationBusy {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BackupUploadSessionMeta {
@@ -161,11 +176,11 @@ pub(super) fn process_backup_chunk_upload(
             "Invalid filename".to_string(),
         ));
     };
-    if !is_valid_backup_filename(filename) {
+    if !is_valid_backup_filename(filename) || !is_eligible_backup_name(filename) {
         return Err((
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
-            "Backup filename must end with .sqlite and contain only safe characters".to_string(),
+            "Backup filename must start with a letter or digit, end with .sqlite, use only letters, digits, '.', '_' and '-', and must not contain '..', '.tmp' or '.staging'".to_string(),
         ));
     }
     let expected_sha256 = expected_checksum
@@ -408,7 +423,18 @@ fn assemble_backup_upload(
 
     let size =
         finalize_assembled_backup_upload(backup_dir, filename, temp_final, final_path, &checksum)
-            .map_err(backup_staging_error)?;
+            .map_err(|error| {
+            if error.is::<PublicationBusy>() {
+                tracing::warn!(%error, "backup upload publication deferred");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "BUSY",
+                    "Backup maintenance is in progress; retry the last chunk shortly".to_owned(),
+                )
+            } else {
+                backup_staging_error(error)
+            }
+        })?;
 
     Ok(serde_json::json!({
         "message": "Chunked upload completed",
@@ -571,6 +597,28 @@ pub(crate) fn finalize_assembled_backup_upload(
             true,
         )
         .map_err(|err| anyhow::anyhow!("Failed to record backup manifest entry: {}", err))?;
+
+    // Publication replaces files by name, so it must not interleave with a delete, a backup
+    // run or `af backup`. The staging lock held by the caller is always taken first; holders
+    // of the maintenance lock only ever try the staging lock without waiting.
+    let _maint_lock = af_runner::af_host::HostMaintenanceLockGuard::acquire(
+        backup_maintenance_lock_path(backup_dir),
+        PUBLICATION_LOCK_TIMEOUT,
+    )
+    .map_err(|error| anyhow::Error::new(PublicationBusy(error.to_string())))?;
+
+    // Only an upload is known to this server as of now. The one verified source of earlier
+    // metadata is an identical snapshot already published under this name.
+    match read_verified_backup_checksum(backup_dir, clean_base) {
+        Ok((existing, source)) if existing.actual_sha256 == actual_checksum => {
+            manifest.created_at = source.created_at;
+            manifest.app_version = source.app_version;
+            manifest.min_compatible_app_version = source.min_compatible_app_version;
+            manifest.host_platform = source.host_platform;
+            manifest.imported_at = source.imported_at;
+        }
+        _ => manifest.imported_at = Some(manifest.created_at.clone()),
+    }
 
     let sha_path = PathBuf::from(format!("{}.sha256", final_path.display()));
     let manifest_path = PathBuf::from(format!("{}.manifest.json", final_path.display()));
