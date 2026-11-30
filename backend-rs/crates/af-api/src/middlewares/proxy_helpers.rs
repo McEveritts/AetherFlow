@@ -28,7 +28,13 @@ pub(super) static PROXY_HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
-pub(super) static PROXY_LOOPBACK_TLS_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+// Loopback-only TLS clients for local upstreams with self-signed certificates
+// (e.g. KasmVNC, whose installer provisions a 0600 af-kasmvnc:af-kasmvnc CN-only
+// `/CN=localhost` cert without IP SANs that `User=aetherflow` cannot read, and
+// admin-configured `AETHERFLOW_TLS_UPSTREAM_APPS`).
+// Kept private and exposed exclusively via `loopback_tls_clients_for_url`, with
+// `redirect(Policy::none())` and `no_proxy()` so unverified TLS can never leave loopback.
+static PROXY_LOOPBACK_TLS_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -38,7 +44,7 @@ pub(super) static PROXY_LOOPBACK_TLS_CLIENT: Lazy<reqwest::Client> = Lazy::new(|
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
-pub(super) static PROXY_LOOPBACK_TLS_WS_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+static PROXY_LOOPBACK_TLS_WS_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -48,6 +54,18 @@ pub(super) static PROXY_LOOPBACK_TLS_WS_CLIENT: Lazy<reqwest::Client> = Lazy::ne
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 });
+
+pub(super) fn loopback_tls_clients_for_url(
+    target_url: &str,
+) -> Option<(&'static reqwest::Client, reqwest::Client)> {
+    if !is_strict_loopback_https_url(target_url) {
+        return None;
+    }
+    Some((
+        &*PROXY_LOOPBACK_TLS_CLIENT,
+        PROXY_LOOPBACK_TLS_WS_CLIENT.clone(),
+    ))
+}
 
 pub(crate) fn upstream_uses_tls(app_name: &str, port: u16) -> bool {
     let clean = app_name.trim().to_ascii_lowercase();
@@ -80,6 +98,9 @@ pub(super) fn is_strict_loopback_https_url(target_url: &str) -> bool {
         return false;
     };
     if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     matches!(parsed.host_str(), Some("127.0.0.1" | "::1" | "[::1]"))
@@ -841,5 +862,36 @@ pub(super) fn strip_gateway_session_cookies(headers: &mut axum::http::HeaderMap,
     headers.remove(header::COOKIE);
     for cookie in cookies {
         headers.append(header::COOKIE, cookie);
+    }
+}
+
+#[cfg(test)]
+mod loopback_tls_guard_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_tls_clients_only_issued_for_strict_loopback_https_urls() {
+        assert!(loopback_tls_clients_for_url("https://127.0.0.1:6081/vnc.html").is_some());
+        assert!(loopback_tls_clients_for_url("https://[::1]:6081/").is_some());
+
+        for rejected in [
+            "http://127.0.0.1:6081/",
+            "https://localhost:6081/",
+            "https://127.0.0.2:6081/",
+            "https://192.168.1.50:6081/",
+            "https://evil.example.com/",
+            "https://user:pass@127.0.0.1:6081/",
+            "https://127.0.0.1:6081@evil.example.com/",
+            "not-a-url",
+        ] {
+            assert!(
+                !is_strict_loopback_https_url(rejected),
+                "expected is_strict_loopback_https_url to reject {rejected}"
+            );
+            assert!(
+                loopback_tls_clients_for_url(rejected).is_none(),
+                "expected loopback_tls_clients_for_url to reject {rejected}"
+            );
+        }
     }
 }

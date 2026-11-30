@@ -8,11 +8,11 @@ use super::proxy_helpers::{
     internal_domain_forbidden, is_forwarded_header_name, is_hop_by_hop_header,
     is_spoofable_identity_header, is_strict_loopback_https_url, is_trusted_proxy_ip,
     is_unauth_local_lan_ip, is_websocket_upgrade_request, librespeed_tls_client,
-    local_domain_client_allowed, managed_app_route_unavailable, read_rutorrent_proxy_token,
-    resolve_optional_authenticated_user, strip_gateway_session_cookies, unauth_local_lan_enabled,
-    upstream_uses_tls, verify_proxy_basic_credentials, wait_for_cancel_watch, CancelWaiter,
-    GuardedBody, StreamProxyErrorKind, StreamProxyOptions, StreamProxyUpgradePolicy,
-    PROXY_HTTP_CLIENT, PROXY_LOOPBACK_TLS_CLIENT, PROXY_LOOPBACK_TLS_WS_CLIENT,
+    local_domain_client_allowed, loopback_tls_clients_for_url, managed_app_route_unavailable,
+    read_rutorrent_proxy_token, resolve_optional_authenticated_user, strip_gateway_session_cookies,
+    unauth_local_lan_enabled, upstream_uses_tls, verify_proxy_basic_credentials,
+    wait_for_cancel_watch, CancelWaiter, GuardedBody, StreamProxyErrorKind, StreamProxyOptions,
+    StreamProxyUpgradePolicy, PROXY_HTTP_CLIENT,
 };
 use super::rate_limit::{rate_limited_response, PROXY_BASIC_AUTH_LIMITER};
 use crate::auth::api_error;
@@ -1169,19 +1169,25 @@ pub async fn app_subdomain_proxy_middleware(req: Request, next: Next) -> Respons
         }
     }
 
-    let client = if use_tls {
-        pinned_client.as_ref().unwrap_or(&PROXY_LOOPBACK_TLS_CLIENT)
+    let (client, tls_ws_client): (&reqwest::Client, Option<reqwest::Client>) = if use_tls {
+        if let Some(pinned) = pinned_client.as_ref() {
+            (pinned, Some(pinned.clone()))
+        } else {
+            let Some((http_client, ws_client)) = loopback_tls_clients_for_url(target_url.as_str())
+            else {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": "bad_gateway",
+                        "message": format!("Upstream service {} on port {} is unavailable.", app_name, target_port),
+                    })),
+                )
+                    .into_response();
+            };
+            (http_client, Some(ws_client))
+        }
     } else {
-        &*PROXY_HTTP_CLIENT
-    };
-    let tls_ws_client = if use_tls {
-        Some(
-            pinned_client
-                .clone()
-                .unwrap_or_else(|| PROXY_LOOPBACK_TLS_WS_CLIENT.clone()),
-        )
-    } else {
-        None
+        (&*PROXY_HTTP_CLIENT, None)
     };
 
     let is_upgrade =
