@@ -41,11 +41,11 @@ use crate::plugins::{
     ProxiedPluginResponse,
 };
 use crate::storage::{
-    check_update, delete_shared_file, download_backup, download_file, get_backups_list,
-    get_files_list, get_optimal_backup_window, get_own_quota, get_system_update_status,
-    handle_deploy_process, handle_deploy_stream, list_user_quotas, prepare_backup_download,
-    refresh_user_quota, run_backup, run_update, set_backup_schedule, update_user_quota,
-    upload_backup_chunk, upload_file,
+    check_update, delete_backup, delete_shared_file, download_backup, download_file,
+    get_backup_overview, get_backups_list, get_files_list, get_optimal_backup_window,
+    get_own_quota, get_system_update_status, handle_deploy_process, handle_deploy_stream,
+    list_user_quotas, prepare_backup_download, refresh_user_quota, run_backup, run_update,
+    set_backup_schedule, update_user_quota, upload_backup_chunk, upload_file,
 };
 use crate::streaming_ext::{
     control_streaming_session, get_streaming_artwork, sync_streaming_server_history,
@@ -680,6 +680,8 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/plugins/:id/token", post(mint_plugin_token_handler))
         .route("/backup/run", post(run_backup))
         .route("/backup/list", get(get_backups_list))
+        .route("/backup/overview", get(get_backup_overview))
+        .route("/backup/:filename", delete(delete_backup))
         .route(
             "/backup/download/:filename",
             get(download_backup).post(prepare_backup_download),

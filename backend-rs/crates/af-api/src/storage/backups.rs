@@ -2,7 +2,7 @@ use super::backup_staging::maintain_backup_upload_staging;
 use super::stream_file;
 use super::updater::get_local_version;
 use crate::auth::{api_error, blocking_auth_work, secure_cookie_enabled, AuthUser};
-use crate::ws::{build_set_cookie, extract_client_ip, extract_cookie};
+use crate::ws::{build_set_cookie, extract_client_ip, extract_client_ip_for_peer, extract_cookie};
 use axum::extract::{Path, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -28,6 +28,13 @@ pub(super) static VALID_UPLOAD_SESSION_ID_RE: Lazy<Regex> =
 pub(super) const DEFAULT_BACKUP_CHUNK_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
 const MAX_RETAINED_BACKUPS: usize = 10;
 const RETENTION_DAYS: i64 = 7;
+const DEFAULT_BACKUP_DIR: &str = "/var/lib/aetherflow/backups";
+/// Dashboard, scheduled, and uploaded backups are all standalone SQLite snapshots.
+const BACKUP_KIND_SQLITE_SNAPSHOT: &str = "sqlite-snapshot";
+
+fn default_backup_kind() -> String {
+    BACKUP_KIND_SQLITE_SNAPSHOT.to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupFile {
@@ -36,6 +43,14 @@ pub struct BackupFile {
     pub timestamp: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub checksum: String,
+    /// AetherFlow version recorded in the backup manifest.
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default = "default_backup_kind")]
+    pub kind: String,
+    /// Only artifacts that passed checksum and manifest verification are ever listed.
+    #[serde(default)]
+    pub verified: bool,
 }
 
 pub fn get_active_db_path() -> PathBuf {
@@ -99,11 +114,7 @@ pub fn get_active_db_path() -> PathBuf {
 
 pub fn get_backup_dir() -> PathBuf {
     let active_db = get_active_db_path();
-    af_models::resolve_active_backup_dir_from_env(
-        None,
-        Some(&active_db),
-        "/var/lib/aetherflow/backups",
-    )
+    af_models::resolve_active_backup_dir_from_env(None, Some(&active_db), DEFAULT_BACKUP_DIR)
 }
 
 pub(super) fn is_valid_backup_filename(name: &str) -> bool {
@@ -833,8 +844,11 @@ pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
     Ok(BackupFile {
         filename,
         size,
+        app_version: manifest_app_version(&receipt.manifest.app_version),
         timestamp: receipt.manifest.created_at,
         checksum,
+        kind: default_backup_kind(),
+        verified: true,
     })
 }
 
@@ -857,42 +871,43 @@ pub async fn run_backup() -> Response {
     }
 }
 
+/// Serializes the list and overview scans so two dashboard requests never compete for the
+/// verification workers; the second scan then reuses the per-file verification cache.
+static BACKUP_INVENTORY_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
 pub async fn get_backups_list() -> Response {
+    let _inventory = BACKUP_INVENTORY_LOCK.lock().await;
     match blocking_backup_work(list_verified_backups).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-pub(super) fn list_verified_backups_in_dir(backup_dir: &StdPath) -> Response {
+fn manifest_app_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(super) struct BackupInventory {
+    pub(super) backups: Vec<BackupFile>,
+    /// `.sqlite` files that failed verification and are therefore not listed.
+    pub(super) skipped: usize,
+}
+
+/// Verifies every `.sqlite` backup in `backup_dir`. A missing directory is an empty inventory.
+pub(super) fn scan_backup_inventory(backup_dir: &StdPath) -> std::io::Result<BackupInventory> {
+    let mut inventory = BackupInventory {
+        backups: Vec::new(),
+        skipped: 0,
+    };
     let entries = match fs::read_dir(backup_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Json(Vec::<BackupFile>::new()).into_response();
-        }
-        Err(error) => {
-            tracing::warn!(%error, dir = %backup_dir.display(), "Failed to read backup directory");
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                "Failed to read backup directory",
-            );
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(inventory),
+        Err(error) => return Err(error),
     };
-
-    let mut backups = Vec::new();
     for entry_result in entries {
-        let entry = match entry_result {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!(%error, dir = %backup_dir.display(), "Failed to iterate backup directory entry");
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
-                    "Failed to read backup directory",
-                );
-            }
-        };
+        let entry = entry_result?;
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -906,8 +921,10 @@ pub(super) fn list_verified_backups_in_dir(backup_dir: &StdPath) -> Response {
         let Ok((_file, verification, manifest)) =
             open_verified_backup_with_manifest(backup_dir, &name)
         else {
+            inventory.skipped += 1;
             continue;
         };
+        let app_version = manifest_app_version(&manifest.app_version);
         let ts = if !manifest.created_at.trim().is_empty() {
             manifest.created_at
         } else {
@@ -918,19 +935,331 @@ pub(super) fn list_verified_backups_in_dir(backup_dir: &StdPath) -> Response {
                 .map(|m| DateTime::<Utc>::from(m).to_rfc3339())
                 .unwrap_or_else(|| Utc::now().to_rfc3339())
         };
-        backups.push(BackupFile {
+        inventory.backups.push(BackupFile {
             filename: name,
             size: verification.size_bytes as i64,
             timestamp: ts,
             checksum: verification.actual_sha256,
+            app_version,
+            kind: default_backup_kind(),
+            verified: true,
         });
     }
-    Json(backups).into_response()
+    Ok(inventory)
+}
+
+fn backup_directory_error(backup_dir: &StdPath, error: &std::io::Error) -> Response {
+    tracing::warn!(%error, dir = %backup_dir.display(), "Failed to read backup directory");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "Failed to read backup directory",
+    )
+}
+
+pub(super) fn list_verified_backups_in_dir(backup_dir: &StdPath) -> Response {
+    match scan_backup_inventory(backup_dir) {
+        Ok(inventory) => Json(inventory.backups).into_response(),
+        Err(error) => backup_directory_error(backup_dir, &error),
+    }
 }
 
 fn list_verified_backups() -> Response {
     let backup_dir = get_backup_dir();
     list_verified_backups_in_dir(&backup_dir)
+}
+
+fn shell_quote(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+    if safe {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// The host recovery workflow for a dashboard backup, as documented in `docs/RUNBOOK.md`
+/// ("Backup & Staged Restore"). Restores run through the root `af` CLI on the host; the API
+/// never overwrites its own live database.
+pub(super) fn backup_restore_guidance(backup_dir: &StdPath) -> serde_json::Value {
+    // `sudo` drops `AETHERFLOW_BACKUP_DIR`, so a non-default directory has to be explicit.
+    let dir_flag = if backup_dir == StdPath::new(DEFAULT_BACKUP_DIR) {
+        String::new()
+    } else {
+        format!(
+            " --backup-dir {}",
+            shell_quote(&backup_dir.to_string_lossy())
+        )
+    };
+    let restore = format!(
+        "sudo af backup restore <backup-filename>{dir_flag} --target-root / --allow-overwrite --confirm-destructive-restore --trusted-sqlite-uid \"$(id -u aetherflow)\" --trusted-sqlite-gid \"$(id -g aetherflow)\""
+    );
+    let step = |id: &str, description: &str, command: String| serde_json::json!({"id": id, "description": description, "command": command});
+    serde_json::json!({
+        "steps": [
+            step(
+                "verify",
+                "Check the backup file against its checksum and manifest.",
+                format!("sudo af backup verify <backup-filename>{dir_flag}"),
+            ),
+            step(
+                "preflight",
+                "Preview the restore. Nothing is written and no service stops.",
+                format!("sudo af backup restore-preflight <backup-filename>{dir_flag} --target-root / --allow-overwrite"),
+            ),
+            step(
+                "restore",
+                "Restore the database. aetherflow-api stops while it is replaced, then starts again.",
+                restore.clone(),
+            ),
+            step(
+                "health",
+                "Confirm the host is healthy.",
+                "sudo af health".to_string(),
+            ),
+            step(
+                "recover",
+                "Only if a restore was interrupted by a crash or power loss: finish recovery.",
+                format!("sudo af backup recover-interrupted{dir_flag} --target-root /"),
+            ),
+        ],
+        "command": restore,
+    })
+}
+
+fn query_backup_schedule_conn(conn: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let window = query_optimal_backup_window_conn(conn)?;
+    // `smart_backup_last_run` is created lazily by the scheduler, so it may not exist yet.
+    let last_run: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(smart_backup_last_run, '') FROM settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .filter(|value: &String| !value.trim().is_empty());
+    Ok(serde_json::json!({
+        "mode": window["mode"],
+        "optimalWindow": window["optimal_window"],
+        "nextRunAt": window.get("next_backup_at").cloned().unwrap_or(serde_json::Value::Null),
+        "lastRunAt": last_run,
+        "running": window["running"],
+    }))
+}
+
+pub(super) fn build_backup_overview(
+    conn: &rusqlite::Connection,
+    backup_dir: &StdPath,
+) -> anyhow::Result<serde_json::Value> {
+    let schedule = query_backup_schedule_conn(conn)?;
+    let inventory = scan_backup_inventory(backup_dir)?;
+    let bytes: i64 = inventory
+        .backups
+        .iter()
+        .map(|backup| backup.size.max(0))
+        .fold(0, i64::saturating_add);
+    let latest = inventory
+        .backups
+        .iter()
+        .max_by_key(|backup| {
+            (
+                DateTime::parse_from_rfc3339(&backup.timestamp).ok(),
+                backup.filename.as_str(),
+            )
+        })
+        .map(|backup| {
+            serde_json::json!({
+                "filename": backup.filename,
+                "timestamp": backup.timestamp,
+                "size": backup.size,
+            })
+        });
+    Ok(serde_json::json!({
+        "directory": backup_dir.to_string_lossy(),
+        "retention": {
+            "maxBackups": MAX_RETAINED_BACKUPS,
+            "maxAgeDays": RETENTION_DAYS,
+        },
+        "schedule": schedule,
+        "totals": {"count": inventory.backups.len(), "bytes": bytes},
+        "latest": latest,
+        "skipped": inventory.skipped,
+        "restore": backup_restore_guidance(backup_dir),
+    }))
+}
+
+pub async fn get_backup_overview() -> Response {
+    let _inventory = BACKUP_INVENTORY_LOCK.lock().await;
+    let result = blocking_backup_work(|| -> anyhow::Result<serde_json::Value> {
+        let conn = af_db::get_read_conn()?;
+        build_backup_overview(&conn, &get_backup_dir())
+    })
+    .await;
+    match result {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Failed to build backup overview");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Failed to read backup overview",
+            )
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum BackupDeleteError {
+    NotFound,
+    LastBackup,
+    Integrity(String),
+    Busy(String),
+    Internal(String),
+}
+
+impl BackupDeleteError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NotFound => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Backup not found"),
+            Self::LastBackup => api_error(
+                StatusCode::CONFLICT,
+                "LAST_BACKUP",
+                "This is the only remaining backup. Create another backup before deleting it.",
+            ),
+            Self::Integrity(error) => {
+                tracing::warn!(%error, "Refusing to delete an unverifiable backup");
+                api_error(
+                    StatusCode::CONFLICT,
+                    "INTEGRITY_ERROR",
+                    "Backup failed integrity verification; inspect it with `af backup verify` on the host",
+                )
+            }
+            Self::Busy(error) => {
+                tracing::warn!(%error, "Backup maintenance lock unavailable");
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "BUSY",
+                    "Backup maintenance is in progress; retry shortly",
+                )
+            }
+            Self::Internal(error) => {
+                tracing::warn!(%error, "Backup deletion failed");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL_ERROR",
+                    "Failed to delete backup",
+                )
+            }
+        }
+    }
+}
+
+fn require_backup_file(backup_dir: &StdPath, filename: &str) -> Result<(), BackupDeleteError> {
+    match fs::symlink_metadata(backup_dir.join(filename)) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(BackupDeleteError::Integrity(format!(
+            "{filename} is not a regular file"
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(BackupDeleteError::NotFound)
+        }
+        Err(error) => Err(BackupDeleteError::Internal(error.to_string())),
+    }
+}
+
+/// Removes one backup and its sidecars while holding the host maintenance lock, so the
+/// "keep at least one" check cannot race another delete, a backup run, or the `af` CLI.
+/// `filename` must already have passed [`is_valid_backup_filename`].
+pub(super) fn delete_backup_in_dir(
+    backup_dir: &StdPath,
+    lock_path: &StdPath,
+    filename: &str,
+) -> Result<(), BackupDeleteError> {
+    require_backup_file(backup_dir, filename)?;
+    let _maint_lock = af_runner::af_host::HostMaintenanceLockGuard::acquire(
+        lock_path,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|error| BackupDeleteError::Busy(error.to_string()))?;
+    require_backup_file(backup_dir, filename)?;
+
+    let inventory = scan_backup_inventory(backup_dir)
+        .map_err(|error| BackupDeleteError::Internal(error.to_string()))?;
+    if matches!(inventory.backups.as_slice(), [only] if only.filename == filename) {
+        return Err(BackupDeleteError::LastBackup);
+    }
+
+    use af_runner::af_host::HostBackupError;
+    af_runner::af_host::delete_backup_artifacts(backup_dir, filename)
+        .map(|_| ())
+        .map_err(|error| match error {
+            HostBackupError::Io { .. } => BackupDeleteError::Internal(error.to_string()),
+            _ => BackupDeleteError::Integrity(error.to_string()),
+        })
+}
+
+pub async fn delete_backup(Path(filename): Path<String>, req: Request) -> Response {
+    let Some(user) = req.extensions().get::<AuthUser>().cloned() else {
+        return api_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid session");
+    };
+    if user.role != "admin" {
+        return api_error(StatusCode::FORBIDDEN, "FORBIDDEN", "Admin access required");
+    }
+    if !is_valid_backup_filename(&filename)
+        || safe_backup_path(&get_backup_dir(), &filename).is_err()
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "Invalid backup path",
+        );
+    }
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    let ip = extract_client_ip_for_peer(req.headers(), peer_ip);
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let result = blocking_backup_work(move || -> Result<String, BackupDeleteError> {
+        let active_db_path = get_active_db_path();
+        let backup_dir = get_backup_dir();
+        let lock_path = af_models::resolve_canonical_maintenance_lock_path_from_env(
+            None,
+            Some(&active_db_path),
+            Some(&backup_dir),
+        );
+        delete_backup_in_dir(&backup_dir, &lock_path, &filename)?;
+        af_db::record_audit(
+            user.user_id,
+            &user.username,
+            "backup_delete",
+            "backup",
+            &filename,
+            "",
+            &ip,
+            &ua,
+        );
+        Ok(filename)
+    })
+    .await;
+    match result {
+        Ok(Ok(filename)) => {
+            Json(serde_json::json!({"message": "Backup deleted", "filename": filename}))
+                .into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 pub async fn download_backup(

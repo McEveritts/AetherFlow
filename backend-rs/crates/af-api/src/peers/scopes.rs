@@ -795,6 +795,16 @@ const ALLOWED_RULES: &[AllowedRule] = &[
         requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
     },
     AllowedRule {
+        method: "GET",
+        pattern: "/api/v1/admin/backup/overview",
+        requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
+    },
+    AllowedRule {
+        method: "DELETE",
+        pattern: "/api/v1/admin/backup/:filename",
+        requirement: ScopeRequirement::Area(Area::Settings, Mode::Write),
+    },
+    AllowedRule {
         method: "POST",
         pattern: "/api/v1/admin/backup/run",
         requirement: ScopeRequirement::Area(Area::Settings, Mode::Write),
@@ -2018,6 +2028,35 @@ mod tests {
             &partial,
             ScopeRequirement::Area(Area::Services, Mode::Read)
         ));
+    }
+
+    #[test]
+    fn backup_management_routes_require_settings_scopes() {
+        for (method, path, mode) in [
+            (Method::GET, "/api/v1/admin/backup/overview", Mode::Read),
+            (
+                Method::DELETE,
+                "/api/v1/admin/backup/aetherflow_20261130.sqlite",
+                Mode::Write,
+            ),
+        ] {
+            let RouteDecision::Allowed(requirement) =
+                classify(&method, &canonicalize(path).unwrap())
+            else {
+                panic!("expected Allowed classification for {method} {path}");
+            };
+            assert_eq!(
+                requirement,
+                ScopeRequirement::Area(Area::Settings, mode),
+                "{method} {path}"
+            );
+            assert!(!access_allows(&AccessMap::none(), requirement));
+            assert_eq!(
+                access_allows(&AccessMap::read_only_all(), requirement),
+                mode == Mode::Read,
+                "{method} {path}"
+            );
+        }
     }
 
     #[test]

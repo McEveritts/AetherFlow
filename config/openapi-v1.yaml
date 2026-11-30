@@ -644,6 +644,29 @@ paths:
           $ref: '#/components/responses/Error'
       security:
         - cookieAuth: []
+  /admin/backup/overview:
+    get:
+      tags:
+        - Backup
+      summary: Get backup overview
+      description: Backup directory, retention policy, schedule, totals, latest verified snapshot, count of files that failed verification, and the host restore workflow.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupOverview'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
   /admin/backup/run:
     post:
       tags:
@@ -702,6 +725,42 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/GenericObject'
+  /admin/backup/{filename}:
+    parameters:
+      - in: path
+        name: filename
+        required: true
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9_.-]+\.sqlite$'
+    delete:
+      tags:
+        - Backup
+      summary: Delete one backup
+      description: Removes a verified backup and its sidecar files and writes a `backup_delete` audit entry. Responds `409` with code `LAST_BACKUP` when it is the only verified backup, or `INTEGRITY_ERROR` when it cannot be verified.
+      responses:
+        '200':
+          description: Backup deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
   /admin/blueprints/{appName}/sync:
     parameters:
       - in: path
@@ -7880,6 +7939,83 @@ components:
         pending_cleanup_count:
           type: integer
           minimum: 0
+    BackupOverview:
+      type: object
+      required:
+        - directory
+        - retention
+        - schedule
+        - totals
+        - latest
+        - skipped
+        - restore
+      properties:
+        directory:
+          type: string
+        retention:
+          type: object
+          properties:
+            maxBackups:
+              type: integer
+            maxAgeDays:
+              type: integer
+        schedule:
+          type: object
+          properties:
+            mode:
+              type: string
+              enum:
+                - manual
+                - smart
+            optimalWindow:
+              type: object
+              additionalProperties: true
+            nextRunAt:
+              type:
+                - string
+                - 'null'
+            lastRunAt:
+              type:
+                - string
+                - 'null'
+            running:
+              type: boolean
+        totals:
+          type: object
+          properties:
+            count:
+              type: integer
+            bytes:
+              type: integer
+        latest:
+          type:
+            - object
+            - 'null'
+          properties:
+            filename:
+              type: string
+            timestamp:
+              type: string
+            size:
+              type: integer
+        skipped:
+          type: integer
+        restore:
+          type: object
+          properties:
+            command:
+              type: string
+            steps:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  description:
+                    type: string
+                  command:
+                    type: string
     GenericObject:
       type: object
       additionalProperties: true
