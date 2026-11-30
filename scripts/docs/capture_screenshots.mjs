@@ -2279,10 +2279,10 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     route.fulfill({ status: 200, contentType: 'image/svg+xml', body: buildAvatarSvg() }),
   );
 
-  // FlowAI provider catalog and CLI status. A 404 catalog makes the UI build its
-  // pickers from the settings fixture.
+  // FlowAI provider catalog and CLI status. A catalog without providers makes
+  // the UI build its pickers from the settings fixture.
   await page.route(/\/api\/v1\/auth\/ai\/catalog(?:\?.*)?$/, (route) =>
-    json(route, { message: 'Not found' }, 404),
+    json(route, {}),
   );
   await page.route(/\/api\/v1\/admin\/ai\/providers\/status(?:\?.*)?$/, (route) =>
     json(route, {

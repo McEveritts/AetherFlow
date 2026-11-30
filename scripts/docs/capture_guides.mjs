@@ -1556,14 +1556,13 @@ const GUIDE_STEPS = [
         const card = modelInput.locator(SECTION_ANCESTOR).first();
         const providerSelect = card.locator('select').first();
         const geminiRow = page.getByTestId('provider-row-gemini');
-        const testBtn = geminiRow.getByRole('button', { name: 'Test Google Gemini', exact: true });
-        await testBtn.waitFor({ state: 'visible', timeout: 15_000 });
+        await geminiRow.waitFor({ state: 'visible', timeout: 15_000 });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: providerSelect, placement: 'left' },
             { num: 2, locator: modelInput, placement: 'right' },
-            { num: 3, locator: testBtn, placement: 'left' },
+            { num: 3, locator: geminiRow, placement: 'left' },
           ],
           contextLocators: [card, geminiRow],
           minWidth: 1680,
