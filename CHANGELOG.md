@@ -1,3 +1,18 @@
+## Nightly Patch Notes — November 30, 2026 — Settings overhaul
+
+Settings now has nine tabs: General, Appearance & device, FlowAI, Notifications, Updates, Backups & restore, Single sign-on, Security & 2FA, and Metadata. Settings that lived on other tabs moved here, duplicate toggles were removed, and every tab uses the one-surface layout.
+
+- **FlowAI** saves its fields again, the Test button checks the provider you picked, and Save asks you to choose a model the default provider can use. Members see a summary of the providers they may use. Ollama and LM Studio are detected at their default addresses (`localhost:11434`, `localhost:1234`) without a saved endpoint.
+- **Subscription CLIs:** FlowAI can chat through Claude Code CLI, Codex CLI and an ACP agent (Gemini CLI or Antigravity) signed in on the server. They run as the `aetherflow` service user with their tools turned off, inside a Landlock and seccomp sandbox (`AF_AI_CLI_SANDBOX=auto|required|off`). Each row shows whether the CLI is installed, how it signs in, and the sandbox state.
+- **Updates** has its own tab showing the current and latest versions, the channel and the last check.
+- **Backups & restore** summarizes the last backup, backups kept, total size and next run. Imported backups show when they were imported, and a backup can no longer be deleted while it is being uploaded.
+- **Single sign-on** explains that AetherFlow is the identity provider, adds Copy buttons for the issuer and discovery URL, and walks through adding a connected app. Redirect URIs containing whitespace are rejected, and the page says why the issuer is unavailable when it is.
+- Server settings saves detect changes made elsewhere and retry once on the fresh values instead of overwriting them. Two database migrations add the FlowAI CLI settings and a settings revision counter.
+
+**Upgrade note:** the packaged API unit adds `SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp`. Hosts that keep an older `/etc/systemd/system/aetherflow-api.service` must add this line before the subscription CLIs will start; the API runs either way. See [docs/upgrading.md](./docs/upgrading.md).
+
+---
+
 ## Nightly Patch Notes — November 29, 2026 — v4.0.3
 
 - FlowAI adds Claude Fable 5.2, Gemini 3.8 Flash and ChatGPT Instant to the model picker. Chat and Settings share the same presets. Desktop chat groups provider controls and history in a side column, and phones put the composer first once a provider is selected.
