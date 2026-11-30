@@ -1,4 +1,5 @@
 use super::*;
+use crate::tabs::l10n::fmt_time;
 use serde::Deserialize;
 
 const MAX_AVATAR_URI_BYTES: usize = 2 * 1024 * 1024;
@@ -315,7 +316,7 @@ pub(super) fn ProfileSecurity() -> impl IntoView {
                         tt(context, "PeerSwitch.localSecurityOnlyTitle")
                     })>
                         <div class="space-y-4" data-testid="remote-security-local-only">
-                            <p class="text-sm text-slate-300">
+                            <p class="text-sm text-[var(--af-fg-secondary)]">
                                 {move || {
                                     let server = context.active_server_name().unwrap_or_default();
                                     tt_with(
@@ -662,8 +663,8 @@ fn LocalProfileSecurity() -> impl IntoView {
                 }}
                 <div class="flex flex-wrap gap-x-4 gap-y-2 items-end min-w-0">
                     <label class="block text-sm space-y-2 min-w-0">
-                        <span class="block text-slate-300">{move || tt(context, "Upload avatar")}</span>
-                        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="block max-w-full text-sm text-slate-400" disabled=move || avatar_busy.get()
+                        <span class="block text-[var(--af-fg-secondary)]">{move || tt(context, "Upload avatar")}</span>
+                        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="block max-w-full text-sm text-[var(--af-fg-muted)]" disabled=move || avatar_busy.get()
                             on:change=move |event| {
                                 let input = event_target::<web_sys::HtmlInputElement>(&event);
                                 if let Some(file) = input.files().and_then(|files| files.get(0)) { update_avatar(Some(file)); }
@@ -674,7 +675,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                         on:click=move |_| update_avatar(None)>{move || tt(context, "Remove avatar")}</button>
                 </div>
             </div>
-            <p class="text-sm text-slate-400 mb-5">
+            <p class="text-sm text-[var(--af-fg-muted)] mb-5">
                 {move || {
                     context
                         .user
@@ -824,7 +825,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                     let updated = if summary.updated_at.trim().is_empty() {
                         tt(context, "Not reported")
                     } else {
-                        summary.updated_at.clone()
+                        fmt_time(context, &summary.updated_at)
                     };
                     let configured = summary.configured;
                     let valuenow = summary.percentage.min(100.0);
@@ -869,7 +870,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                                             />
                                         </svg>
                                     </div>
-                                    <p class="text-xs text-slate-400">
+                                    <p class="text-xs text-[var(--af-fg-muted)]">
                                         {tt_with(
                                             context,
                                             "{pct}% used · {available} available",
@@ -878,7 +879,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                                     </p>
                                 }
                             })}
-                            <p class="text-xs text-slate-400">
+                            <p class="text-xs text-[var(--af-fg-muted)]">
                                 {tt_with(
                                     context,
                                     "Status: {status} · Source: {source} · Updated: {updated}",
@@ -911,14 +912,14 @@ fn LocalProfileSecurity() -> impl IntoView {
                             text(&session, "jti"),
                             if session["is_current"] == true { tt(context, " · Current session") } else { String::new() },
                         );
-                        let activity = tt_with(context, "Last active: {last} · Expires: {expires}", &[("last", &(text(&session, "last_active")).to_string()), ("expires", &(text(&session, "expires_at")).to_string())]);
+                        let activity = tt_with(context, "Last active: {last} · Expires: {expires}", &[("last", &fmt_time(context, &text(&session, "last_active"))), ("expires", &fmt_time(context, &text(&session, "expires_at")))]);
                         let agent = text(&session, "user_agent");
                         view! {
                             <div class="af-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                                 <div class="min-w-0">
                                     <p class="text-sm break-all">{title}</p>
-                                    <p class="text-xs text-slate-400 break-words">{agent}</p>
-                                    <p class="text-xs text-slate-500">{activity}</p>
+                                    <p class="text-xs text-[var(--af-fg-muted)] break-words">{agent}</p>
+                                    <p class="text-xs text-[var(--af-fg-muted)]">{activity}</p>
                                 </div>
                                 <button
                                     type="button"
@@ -936,7 +937,7 @@ fn LocalProfileSecurity() -> impl IntoView {
             }}
         </Section>
         <Modal open=enroll_open title="Enroll TOTP authenticator">
-            <p class="text-sm text-slate-400 mb-4">
+            <p class="text-sm text-[var(--af-fg-muted)] mb-4">
                 {move || tt(
                     context,
                     "Scan this QR code, then enter a six-digit code within five minutes.",
