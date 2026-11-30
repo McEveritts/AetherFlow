@@ -128,7 +128,7 @@ FlowAI can answer through an agent CLI that is installed on the server and signe
 
 ### Enabling a CLI provider
 
-1. **Install the CLI where the service user can run it.** A system-wide install (for example under `/usr/local/bin` or `/opt/<name>/bin`) works best. `aetherflow-api` runs as `aetherflow` and usually cannot read another user's home directory, and the [sandbox](#os-sandbox) opens only system directories, the CLI's own installation and the CLI home. If the program is not on the service `PATH`, set its override variable (see [Configuration Reference](./configuration.md#subscription-cli-providers)).
+1. **Install the CLI where the service user can run it.** A system-wide install (for example under `/usr/local/bin` or `/opt/<name>/bin`) works best, and it must be outside the CLI home: the sandbox [does not run programs from there](#programs-inside-the-cli-home). `aetherflow-api` runs as `aetherflow` and usually cannot read another user's home directory, and the [sandbox](#os-sandbox) opens only system directories, the CLI's own installation and the CLI home. If the program is not on the service `PATH`, set its override variable (see [Configuration Reference](./configuration.md#subscription-cli-providers)).
 2. **Sign in as the service user with the CLI home.** `GET /api/v1/admin/ai/providers/status` returns the exact command as `loginCommand`, built from the real service user, CLI home and binary path. With the defaults:
 
    ```bash
@@ -149,7 +149,7 @@ Server-side features that need a model (metadata matching, bandwidth analysis an
 
 FlowAI uses these programs as chat models, not as coding agents.
 
-- **One process per request**, in a new empty working directory under the CLI home that is removed afterwards. The process group is killed on completion, timeout, error or client disconnect.
+- **One process per request**, in a new empty working directory under the CLI home that is removed afterwards. The process group is killed on completion, timeout, error or client disconnect, and the sandbox [keeps every process of the CLI in that group](#other-processes-seccomp). Without the seccomp filter, a process that starts its own group or session survives.
 - **[OS sandbox](#os-sandbox)**: every CLI process, status probes included, is confined by Landlock and a seccomp filter before it starts.
 - **Minimal environment**: `PATH`, `HOME`, `LANG`, `TERM=dumb`, a `TMPDIR` inside the per-run directory and the CLI's own configuration variables. No `*_API_KEY` or `*_TOKEN` variable is passed, so the CLI uses its subscription sign-in.
 - **No tools.**
@@ -160,7 +160,7 @@ FlowAI uses these programs as chat models, not as coding agents.
 - **Verification limits**: the Claude Code and Codex restrictions were checked against real CLIs (2.1.332 and 0.172.0). The ACP restrictions rely on the protocol: an agent that runs a tool without asking is only detected after the fact, and the sandbox is what limits that tool. Keep `geminiAcpEnabled` off unless you trust the installed agent.
 - **No kept conversations**:
   - Claude Code runs with `--no-session-persistence` and Codex with ephemeral threads. In live turns with the versions above, no file in the CLI home held the conversation. Both still update their own bookkeeping files.
-  - Gemini CLI has no setting that turns chat recording off. AetherFlow deletes the run's directories below `.gemini/tmp` and `.gemini/history` after every turn and probe, including after errors, timeouts and cancelled requests, and removes those left by runs that no longer exist. Gemini's project list keeps the removed paths.
+  - Gemini CLI has no setting that turns chat recording off. AetherFlow deletes the run's directories below `.gemini/tmp` and `.gemini/history` after every turn and probe, including after errors, timeouts and cancelled requests, and removes those left by runs that no longer exist. It reaches them only through directories opened without following links, so a CLI cannot redirect the deletion. When `.gemini`, `.gemini/tmp` or `.gemini/history` is a symbolic link, nothing below it is removed and the API logs a warning. Gemini's project list keeps the removed paths.
   - Where Antigravity stores conversations is **unverified**, so assume it keeps them in the CLI home.
 - **Keep the CLI home dedicated.** Instructions, configuration and MCP servers found there apply to FlowAI turns. Do not point `AF_AI_CLI_HOME` at a personal home directory.
 - **Limits**: a time limit per turn, 2 MiB of reply text, and a global concurrency limit that status probes share.
@@ -185,9 +185,17 @@ Landlock limits files, TCP ports and signals:
 Everything else is denied, including the rest of `/var/lib/aetherflow`, `/run`, `/home`, `/root` and `/tmp`. `/etc/aetherflow`, `/opt/AetherFlow`, the `AETHERFLOW_ENV_FILE` file, the working directory's `.env`, and the API's data directories, database and backups stay closed even below a readable directory. Other processes' environment and memory cannot be read.
 
 - A CLI does not start (`AI_CLI_FAILED`) when the CLI home equals or contains a data directory, the database or the backup directory, overlaps the configuration paths above, or when its `.aetherflow-runs` directory links outside it.
-- A CLI installed inside the CLI home can be rewritten by a CLI, so it gets no access outside the home beyond the system directories. If it is a link to a program elsewhere, point `AF_*_CLI` at the real path.
 - **Network** (Landlock ABI 4 and newer): outgoing TCP only to port 443, plus the ports in `AF_AI_CLI_ALLOWED_PORTS`; listening is denied. List the port of a proxy or custom endpoint, and `53` if your resolver needs DNS over TCP.
 - **Processes** (ABI 6 and newer): no signals to, and no abstract unix sockets of, processes outside the sandbox.
+
+#### Programs inside the CLI home
+
+A CLI can write its home, so the sandbox gives that tree no execute right. A program inside the CLI home, or a link that is inside it or leads into it, is therefore not used while the sandbox is on:
+
+- The search skips it and takes the next installation outside the home.
+- When there is no other, or when `AF_*_CLI` names it, status shows `installed: false` and a request or **Test** returns `424 AI_CLI_NOT_INSTALLED`. Both explain why.
+
+Install the CLI outside the home, or set `AF_*_CLI` to the real path of an installation elsewhere. With `AF_AI_CLI_SANDBOX=off` such a program runs.
 
 #### Unix sockets (seccomp)
 
@@ -209,7 +217,41 @@ The filter applies to every local service reached through a unix socket, so insi
 - D-Bus (and so a desktop keyring), syslog, the journal and container engine sockets are unavailable.
 - A proxy or agent reachable only through a unix socket does not work.
 
-Claude Code 2.1.332 and Codex 0.172.0 completed a turn with the filter active. The ACP agents were not tested with it.
+#### Other processes (seccomp)
+
+A CLI runs as the API's user, and Landlock does not control resource limits or scheduling. The same filter keeps a CLI from changing other processes, such as the API, and from leaving the process group that is killed to stop it:
+
+| System call | Result |
+| :--- | :--- |
+| `setsid`, `setpgid` | `EPERM`: every descendant stays in the CLI's process group |
+| `prlimit64` with a process id other than 0 and a new limit | `EPERM`: reading limits stays possible |
+| `setpriority`, `ioprio_set` for an id other than 0 | `EPERM` |
+| `setpriority`, `ioprio_set` in the user form (`PRIO_USER`, `IOPRIO_WHO_USER`) | `EPERM`: even with id 0 it reaches every process of the user |
+| `sched_setaffinity`, `sched_setscheduler`, `sched_setparam`, `sched_setattr` with a process id other than 0 | `EPERM` |
+
+A process can still change itself through id 0, but not by giving its own process or thread id. A tool or runtime that needs its own session or process group (for example `setsid`, Python's `start_new_session`, or Rust's `process_group`) fails inside the sandbox.
+
+Claude Code 2.1.332 and Codex 0.172.0 completed a turn with the whole filter active and the packaged unit's system call restrictions. The ACP agents were not tested with it.
+
+#### systemd unit
+
+`aetherflow-api.service` restricts the API and every CLI to `SystemCallFilter=@system-service`. Before systemd 257 that set does not include the calls that build the sandbox, and a filtered call kills the process. The packaged unit therefore allows them on a second line, after the first:
+
+```ini
+SystemCallFilter=@system-service
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp
+```
+
+Upgrades preserve installed units. If yours has `SystemCallFilter=@system-service` without the second line, run `sudo systemctl edit aetherflow-api`, add the following, and restart the service:
+
+```ini
+[Service]
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp
+```
+
+Add it only to a unit that has the first line: on its own, the second line would allow nothing but these calls and the few systemd always permits.
+
+The API checks what the host supports only when a CLI starts or an administrator opens the provider status, never with `AF_AI_CLI_SANDBOX=off`, and does so in a short-lived forked process. A filter that kills the calls therefore leaves the API running: the status shows `sandbox: unavailable`, and CLIs are refused with `AI_CLI_FAILED` and a message that names the missing line.
 
 #### Not covered
 
@@ -217,17 +259,18 @@ The sandbox is a second barrier behind the disabled tools. It does not stop thes
 
 - **UDP**: the port list covers TCP only, and the filter blocks Multipath TCP and SCTP. UDP stays open to any host and port, including local services.
 - **File names**: a process can see that a path exists.
-- **Older hosts**: in the `partial` state one of the two layers is missing or incomplete. Without the filter, a CLI can connect to the runner socket.
+- **Older hosts**: in the `partial` state one of the two layers is missing or incomplete. Without the filter, a CLI can connect to the runner socket, change the API's resource limits and scheduling, and leave processes behind.
+- **Other processes**: their limits and scheduling can still be read.
 
 #### Modes
 
-`AF_AI_CLI_SANDBOX` selects the behaviour. The status response reports the result as `sandbox` on each CLI, and the API logs one warning when it is not `enforced`. A layer the host supports but cannot install in a CLI process stops that process in every mode except `off`.
+`AF_AI_CLI_SANDBOX` selects the behaviour. The status response reports the result as `sandbox` on each CLI, and the API logs one warning when it is not `enforced`. A layer the host supports but cannot install in a CLI process stops that process in every mode except `off`, and so does a [system call filter that kills the sandbox calls](#systemd-unit).
 
 | Mode | Behaviour |
 | :--- | :--- |
 | `auto` (default) | Enforce what the host supports: `enforced` (Landlock ABI 6, Linux 6.12 and newer, and the seccomp filter), `partial` (an older Landlock ABI, or only one of the two layers) or `unavailable` (neither; the CLI runs without a sandbox) |
 | `required` | Refuse to run (`AI_CLI_FAILED`) unless the state is `enforced` and both layers install. Unknown values count as `required` |
-| `off` | No sandbox (`off`) |
+| `off` | No sandbox and no check of the host (`off`) |
 
 ### Models, status and background jobs
 
@@ -241,7 +284,7 @@ The sandbox is a second barrier behind the disabled tools. It does not stop thes
 | Status and code | Meaning | Fix |
 | :--- | :--- | :--- |
 | `409 AI_PROVIDER_DISABLED` | The provider is not enabled | Enable it in FlowAI settings |
-| `424 AI_CLI_NOT_INSTALLED` | No executable found, or the override is not executable | Install the CLI or set its `AF_*_CLI` variable |
+| `424 AI_CLI_NOT_INSTALLED` | No executable found, the override is not executable, or the only program is [inside the CLI home](#programs-inside-the-cli-home) | Install the CLI outside the CLI home or set its `AF_*_CLI` variable |
 | `424 AI_CLI_NOT_LOGGED_IN` | The CLI has no usable sign-in in the CLI home | Run the `loginCommand` |
 | `429 AI_CLI_BUSY` | All CLI slots stayed busy for 10 s | Retry, or raise `AF_AI_CLI_MAX_CONCURRENCY` |
 | `504 AI_CLI_TIMEOUT` | The turn exceeded `AF_AI_CLI_TIMEOUT_SECS` | Retry or raise the limit |
@@ -267,7 +310,7 @@ Configure providers in **Settings → FlowAI**:
 | **Anthropic-Local** | None (never attaches stored cloud `anthropic_api_key`) | `anthropic_endpoint` | Defaults to `http://127.0.0.1:8081` (`DEFAULT_ANTHROPIC_LOCAL_ENDPOINT`). Select via `provider`/`local_provider="anthropic-local"` (or `PUT /admin/settings` `localProvider="anthropic-local"`, `localModel`) and concrete `model`. |
 | **LocalAI (`localai`)** | Inherits resolved runtime | Inherits resolved runtime | Generic local-runtime router (`infer_local_runtime`): uses explicit `local_provider`/`localProvider`, else custom `anthropic_endpoint` (`anthropic-local`), else custom `ollama_endpoint` (`ollama`), else `lm-studio`. |
 
-**Settings API JSON Field Naming**: `GET /api/v1/auth/settings` and `GET`/`PUT /api/v1/admin/settings` serialize all provider settings in camelCase (`aiModel`, `localProvider`, `localModel`, `geminiApiKey`, `openaiApiKey`, `anthropicApiKey`, `anthropicEndpoint`, `lmStudioEndpoint`, `ollamaEndpoint`), backed by the snake_case SQLite `settings` columns listed in the table above. By contrast, `POST /api/v1/admin/settings/test-ai` accepts snake_case request fields (`provider`, `model`, `local_provider`, `gemini_api_key`, `openai_api_key`, `anthropic_api_key`, `endpoint`, etc.; it does not read `"api_key"` or `"local_model"`, falling back to saved SQLite `local_model` when `model` is omitted).
+**Settings API JSON Field Naming**: `GET /api/v1/auth/settings` and `GET`/`PUT /api/v1/admin/settings` serialize all provider settings in camelCase (`aiModel`, `localProvider`, `localModel`, `geminiApiKey`, `openaiApiKey`, `anthropicApiKey`, `anthropicEndpoint`, `lmStudioEndpoint`, `ollamaEndpoint`), backed by the snake_case SQLite `settings` columns listed in the table above. By contrast, `POST /api/v1/admin/settings/test-ai` accepts snake_case request fields (`provider`, `model`, `local_provider`, `gemini_api_key`, `openai_api_key`, `anthropic_api_key`, `endpoint`, etc.; it does not read `"api_key"` or `"local_model"`; when `model` is omitted, the saved SQLite `local_model` applies only to the saved local runtime).
 
 > [!IMPORTANT]
 > **Local Runtime Default Port & Key Isolation**: When `anthropic_endpoint` is unset, `anthropic-local` defaults to `http://127.0.0.1:8081` (`DEFAULT_ANTHROPIC_LOCAL_ENDPOINT`) to avoid colliding with `aetherflow-api`'s port `8080`. Local runtimes (`ollama`, `lm-studio`, `anthropic-local` / `localai`) never attach stored cloud API keys (`anthropic_api_key`) and never fall back to `https://api.anthropic.com`.
@@ -276,7 +319,7 @@ Configure providers in **Settings → FlowAI**:
 
 - API keys are **AES-256-GCM encrypted** (`enc:v1:<base64(nonce || ciphertext)>`) at rest in SQLite `settings` (`af-db`) and decrypted in memory only on dispatch.
 - `Settings` API responses (`mask_secret()`) return `****<last4>` for keys longer than 4 chars (`****` otherwise; UI normalizes to `****`) and strip keys and local endpoints for non-admin users (`redact_settings_for_role`).
-- **Endpoint Rebinding Guard (`400 ENDPOINT_KEY_REBIND_DENIED`)**: Because cloud **Anthropic** and **Anthropic-Local** share `anthropic_endpoint`, changing `anthropicEndpoint`/`anthropic_endpoint` in `PUT /api/v1/admin/settings` or `POST /api/v1/admin/settings/test-ai` while a cloud `anthropic_api_key` is stored requires a new key (or clearing it via `""` in `PUT /settings`; `test-ai` ignores empty strings).
+- **Endpoint Rebinding Guard (`400 ENDPOINT_KEY_REBIND_DENIED`)**: Because cloud **Anthropic** and **Anthropic-Local** share `anthropic_endpoint`, changing `anthropicEndpoint`/`anthropic_endpoint` in `PUT /api/v1/admin/settings` or `POST /api/v1/admin/settings/test-ai` while a cloud `anthropic_api_key` is stored requires a new key (or clearing it via `""` in `PUT /settings`). In `test-ai` an empty key is ignored, while an empty endpoint counts as a change to the default address.
 - **Self-Target Guard (`400 AI_SELF_TARGET_REJECTED`)**: Saves, probes, and dispatches reject literal `"localhost"`, loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`), unspecified (`0.0.0.0`, `[::]`), or exact bare `BIND_ADDR` matching configured `PORT` (including implicit `80`/`443`). Note `v4.0.3` checks neither DNS hostname aliases, nor host NIC/LAN/WireGuard/Tailscale IPs when `BIND_ADDR=0.0.0.0`/`[::]` (`af provision` / non-isolated default), nor `BIND_ADDR` written in `host:port` syntax.
 - **Transport Guard (`400 INSECURE_AI_ENDPOINT`)**: Non-loopback endpoints with an API key must use `https://`. Validated URLs allow loopback and private LAN hosts while blocking unspecified, link-local, cloud metadata, multicast, and redirects (`af_services::validate_server_url`).
 
@@ -374,12 +417,14 @@ Tests connectivity for the selected provider and accepts unsaved credentials or 
 }
 ```
 
+An omitted endpoint field keeps the saved address. An empty string means the field was cleared, so the test uses what saving it would use: `OLLAMA_ENDPOINT` or `LM_STUDIO_ENDPOINT` when set, otherwise the provider's default address. An empty generic `endpoint` resets only the runtime being tested.
+
 For a CLI provider the test requires it to be enabled in the saved settings or the draft fields, and runs one real turn.
 
 Model selection precedence for `test-ai`:
 
 1. Explicit `model` in the request body (validated against the chosen provider and `FORBIDDEN_MODEL_ALIASES`).
-2. Saved matching provider model (`settings.ai_model` for cloud providers; `settings.local_model`, then non-allowlisted non-alias `settings.ai_model` for local runtimes).
-3. Provider fallback defaults: `gemini` -> `gemini-4-argon`, `openai` -> `gpt-6.2-sol`, `anthropic` -> `claude-sonnet-5-5`, and local runtimes (`localai`, `lm-studio`, `ollama`, `anthropic-local`) -> `qwen2.5-coder:7b` when neither request `model`, `settings.local_model`, nor a non-allowlisted non-alias `settings.ai_model` is provided.
+2. Saved matching provider model: `settings.ai_model` for cloud providers. For local runtimes, `settings.local_model`, then non-allowlisted non-alias `settings.ai_model`, and only when the tested runtime is the saved local runtime.
+3. Provider fallback defaults: `gemini` -> `gemini-4-argon`, `openai` -> `gpt-6.2-sol`, `anthropic` -> `claude-sonnet-5-5`, and local runtimes (`localai`, `lm-studio`, `ollama`, `anthropic-local`) -> `qwen2.5-coder:7b` when neither the request nor an applicable saved model names one.
 
 In **Settings → FlowAI**, click **Test** on a provider row to validate unsaved keys, endpoints or CLI switches before saving.

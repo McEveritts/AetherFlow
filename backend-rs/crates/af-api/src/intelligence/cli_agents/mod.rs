@@ -9,7 +9,8 @@
 //! * an OS filesystem and network sandbox around every process;
 //! * bounded runtime, output size and concurrency;
 //! * binaries come only from the host (environment override, `PATH` or
-//!   well-known directories), never from web settings.
+//!   well-known directories), never from web settings, and never from the home
+//!   the CLI can write while the sandbox is on.
 
 mod acp;
 mod claude;
@@ -40,6 +41,8 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub(crate) use redact::sanitize_detail;
+#[cfg(test)]
+pub(crate) use sandbox::kernel_probed;
 pub(crate) use sandbox::{SandboxConfig, SandboxState};
 
 pub(crate) const DEFAULT_CLI_HOME: &str = "/var/lib/aetherflow/ai-cli";
@@ -438,11 +441,15 @@ impl CliRuntime {
     }
 
     /// Resolve a binary: environment override, then `PATH`, then well-known
-    /// directories. An override that is not executable is an error rather than
-    /// a reason to fall back.
+    /// directories. An override that cannot be run is an error rather than a
+    /// reason to fall back. A program the sandbox would refuse to execute does
+    /// not count as installed.
     pub(crate) fn resolve(&self, tool: CliTool) -> Result<PathBuf, CliError> {
         if let Some(path) = self.overrides.get(&tool) {
             if path.is_absolute() && is_executable_file(path) {
+                if self.sandbox.blocks_program(&self.home, path) {
+                    return Err(self.unrunnable(tool, path));
+                }
                 return Ok(path.clone());
             }
             return Err(CliError::new(
@@ -457,13 +464,20 @@ impl CliRuntime {
         let search = env::split_paths(&self.path)
             .filter(|dir| dir.is_absolute())
             .chain(self.well_known_dirs.iter().cloned());
+        let mut unrunnable = None;
         for dir in search {
             for name in tool.binary_names() {
                 let candidate = dir.join(name);
                 if is_executable_file(&candidate) {
-                    return Ok(candidate);
+                    if !self.sandbox.blocks_program(&self.home, &candidate) {
+                        return Ok(candidate);
+                    }
+                    unrunnable.get_or_insert(candidate);
                 }
             }
+        }
+        if let Some(path) = unrunnable {
+            return Err(self.unrunnable(tool, &path));
         }
         Err(CliError::new(
             CliErrorKind::NotInstalled,
@@ -474,6 +488,21 @@ impl CliRuntime {
                 tool.override_env()
             ),
         ))
+    }
+
+    /// A program found where the sandbox does not let it run.
+    fn unrunnable(&self, tool: CliTool, path: &Path) -> CliError {
+        CliError::trusted(
+            CliErrorKind::NotInstalled,
+            format!(
+                "{} at {} cannot run: it is inside, or leads into, the writable AI CLI home {}. Install `{}` outside that directory, or set {} to an installation elsewhere.",
+                tool.label(),
+                path.display(),
+                self.home.display(),
+                tool.binary_names()[0],
+                tool.override_env()
+            ),
+        )
     }
 
     /// The command an operator runs to sign the CLI in as the service user.

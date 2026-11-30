@@ -2,7 +2,7 @@
 
 use super::ai_providers::cli_default_model;
 use super::audit_tests::init_ai_test_settings;
-use super::cli_agents::CliRuntime;
+use super::cli_agents::{kernel_probed, CliRuntime};
 use super::flowai::run_chat_session;
 use super::metadata::{enrich_with_ai, metadata_status};
 use super::{
@@ -352,6 +352,219 @@ async fn connection_test_runs_one_turn_for_enabled_or_draft_enabled_clis() {
         body(check(json!({ "provider": "codex-cli", "codexCliEnabled": true })).await).await;
     assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{text}");
     assert!(text.contains("AI_CLI_NOT_INSTALLED"));
+}
+
+#[tokio::test]
+async fn the_kernel_is_only_checked_when_a_cli_starts_or_status_is_opened() {
+    // A fresh process: the check is remembered for the life of the API.
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    install_fake_claude();
+    init_ai_test_settings();
+    std::env::remove_var("AF_AI_CLI_SANDBOX");
+    let status = || async {
+        let query = serde_json::from_value(json!({ "refresh": "1" })).unwrap();
+        let (code, value, text) =
+            body(get_ai_providers_status(Extension(user("admin")), Query(query)).await).await;
+        assert_eq!(code, StatusCode::OK, "{text}");
+        provider(&value, "claude-cli").unwrap().clone()
+    };
+
+    // Catalog reads, with a CLI disabled or enabled, start nothing.
+    catalog("admin").await;
+    update("UPDATE settings SET claude_cli_enabled = 1 WHERE id = 1");
+    catalog("admin").await;
+    assert!(!kernel_probed());
+
+    // With the sandbox off nothing asks the kernel, not even a turn or status.
+    std::env::set_var("AF_AI_CLI_SANDBOX", "off");
+    let turn = run_chat_session(
+        Some(user("admin")),
+        false,
+        "",
+        "",
+        "",
+        "opus",
+        "claude-cli",
+        Vec::new(),
+        "hello".to_string(),
+    )
+    .await;
+    let (code, _, text) = body(turn).await;
+    assert_eq!(code, StatusCode::OK, "{text}");
+    assert_eq!(status().await["sandbox"], "off");
+    assert!(!kernel_probed());
+
+    std::env::remove_var("AF_AI_CLI_SANDBOX");
+    // The cached "off" answer is still fresh for a moment.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert_ne!(status().await["sandbox"], "off");
+    assert!(kernel_probed());
+}
+
+#[tokio::test]
+async fn status_and_test_agree_about_a_cli_in_the_writable_home() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    let home = install_fake_claude();
+    init_ai_test_settings();
+    std::env::remove_var("AF_AI_CLI_SANDBOX");
+    let outside = std::env::var_os("AF_CLAUDE_CLI").unwrap();
+    let inside = home.join(".local/bin/claude");
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::copy(outside, &inside).unwrap();
+    std::env::set_var("AF_CLAUDE_CLI", &inside);
+
+    let query = serde_json::from_value(json!({ "refresh": "1" })).unwrap();
+    let (code, value, text) =
+        body(get_ai_providers_status(Extension(user("admin")), Query(query)).await).await;
+    assert_eq!(code, StatusCode::OK, "{text}");
+    let status = provider(&value, "claude-cli").unwrap();
+    assert_eq!(status["installed"], false);
+    let reason = status["error"].as_str().unwrap();
+    assert!(reason.contains("writable AI CLI home"), "{reason}");
+
+    let request = json!({ "provider": "claude-cli", "claude_cli_enabled": true });
+    let (code, value, text) =
+        body(test_ai_connection(Extension(user("admin")), Json(request)).await).await;
+    assert_eq!(code, StatusCode::FAILED_DEPENDENCY, "{text}");
+    assert_eq!(value["code"], "AI_CLI_NOT_INSTALLED");
+    assert_eq!(value["message"], reason);
+}
+
+/// A local runtime that records the model of each request.
+async fn recording_runtime() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let (seen, models) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let app = axum::Router::new().fallback(move |Json(request): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let _ = seen.send(request["model"].as_str().unwrap_or_default().to_string());
+            Json(json!({
+                "choices": [{ "message": { "content": "SUCCESS" } }],
+                "content": [{ "type": "text", "text": "SUCCESS" }],
+            }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (endpoint, models)
+}
+
+#[tokio::test]
+async fn a_cleared_endpoint_tests_what_saving_it_would_use() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    init_ai_test_settings();
+    let (saved, mut saved_calls) = recording_runtime().await;
+    let (fallback, mut fallback_calls) = recording_runtime().await;
+    update(&format!(
+        "UPDATE settings SET ollama_endpoint = '{saved}', lm_studio_endpoint = '{saved}', \
+         anthropic_endpoint = '{saved}', local_provider = '', local_model = '' WHERE id = 1"
+    ));
+    // The environment supplies what an empty setting resolves to, which keeps
+    // this test off the real default ports.
+    std::env::set_var("OLLAMA_ENDPOINT", &fallback);
+    std::env::set_var("LM_STUDIO_ENDPOINT", &fallback);
+
+    for (runtime, field) in [
+        ("ollama", "ollama_endpoint"),
+        ("lm-studio", "lm_studio_endpoint"),
+    ] {
+        let test = |request: Value| async {
+            let (code, _, text) =
+                body(test_ai_connection(Extension(user("admin")), Json(request)).await).await;
+            assert_eq!(code, StatusCode::OK, "{text}");
+        };
+        // Omitted: the saved endpoint.
+        test(json!({ "provider": runtime, "model": "m" })).await;
+        assert!(saved_calls.try_recv().is_ok(), "{runtime}");
+        assert!(fallback_calls.try_recv().is_err(), "{runtime}");
+        // Cleared, through either field or both as the page sends them.
+        for fields in [vec![field], vec!["endpoint"], vec!["endpoint", field]] {
+            let mut request = json!({ "provider": runtime, "model": "m" });
+            for name in &fields {
+                request[*name] = json!("  ");
+            }
+            test(request).await;
+            assert!(fallback_calls.try_recv().is_ok(), "{runtime} {fields:?}");
+            assert!(saved_calls.try_recv().is_err(), "{runtime} {fields:?}");
+        }
+    }
+
+    // An Anthropic-compatible runtime has no variable: a cleared field means its
+    // default address, never the saved one.
+    let request = json!({
+        "provider": "anthropic-local", "model": "m",
+        "endpoint": "", "anthropic_endpoint": "",
+    });
+    let _ = test_ai_connection(Extension(user("admin")), Json(request)).await;
+    assert!(saved_calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_saved_local_model_is_only_tested_on_its_own_runtime() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    init_ai_test_settings();
+    let (endpoint, mut models) = recording_runtime().await;
+    for (assignment, saved_runtime) in [
+        // The assigned runtime, with a cloud default.
+        (
+            "ai_provider = 'gemini', ai_model = 'gemini-4-argon', \
+             local_provider = 'ollama', local_model = 'ollama-only'",
+            "ollama",
+        ),
+        // The older form: no explicit default.
+        (
+            "ai_provider = '', ai_model = 'gemini-4-argon', \
+             local_provider = 'ollama', local_model = 'ollama-only'",
+            "ollama",
+        ),
+        // A local default provider.
+        (
+            "ai_provider = 'ollama', ai_model = 'ollama-only', \
+             local_provider = '', local_model = ''",
+            "ollama",
+        ),
+        // A runtime named by the model prefix, with no separate local model.
+        (
+            "ai_provider = '', ai_model = 'ollama:ollama-only', \
+             local_provider = '', local_model = ''",
+            "ollama",
+        ),
+    ] {
+        update(&format!(
+            "UPDATE settings SET {assignment}, ollama_endpoint = '{endpoint}', \
+             lm_studio_endpoint = '{endpoint}' WHERE id = 1"
+        ));
+        for runtime in ["ollama", "lm-studio"] {
+            let request = json!({ "provider": runtime, "local_provider": runtime });
+            let (code, _, text) =
+                body(test_ai_connection(Extension(user("admin")), Json(request)).await).await;
+            assert_eq!(code, StatusCode::OK, "{text}");
+            let expected = if runtime == saved_runtime {
+                "ollama-only"
+            } else {
+                "qwen2.5-coder:7b"
+            };
+            assert_eq!(
+                models.try_recv().unwrap(),
+                expected,
+                "{runtime} with {assignment}"
+            );
+        }
+    }
 }
 
 #[test]

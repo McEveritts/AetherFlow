@@ -128,6 +128,10 @@ arbitrary executable would be an RCE primitive. Resolution order:
 3.  Well-known locations: `/usr/local/bin`, `/usr/bin`, `/opt/*/bin`, and the
     `~/.local/bin` and `~/.npm-global/bin` directories of the service user.
 
+While the sandbox is on, a program inside the writable CLI home, or a link into it, is
+skipped. A provider with no other installation reports `installed: false` and
+`AI_CLI_NOT_INSTALLED` with the reason.
+
 ### Runtime and safety contract for CLI providers
 
 *   **Process model.** Spawn one process per chat request with `kill_on_drop(true)`.
@@ -146,8 +150,12 @@ arbitrary executable would be an RCE primitive. Resolution order:
     *   ACP: `initialize` with `fs.readTextFile=false`, `fs.writeTextFile=false`, and `terminal=false`, then `session/new{cwd, mcpServers:[]}`, an optional `session/set_config_option` for the model, then `session/prompt`. Answer every `session/request_permission` with a reject option, or `cancelled`.
 *   **OS sandbox.** The tool flags are the first barrier. Each process also starts under
     a Landlock ruleset (files, TCP ports, signals) and a seccomp filter that denies new
-    unix sockets and io_uring, so it cannot reach the privileged runner socket. See
-    [OS sandbox](../flowai.md#os-sandbox) for the rules and the remaining gaps.
+    unix sockets and io_uring, so it cannot reach the privileged runner socket. The
+    filter also refuses changes to other processes' limits and scheduling, and
+    `setsid` and `setpgid`, so every descendant stays in the process group that is
+    killed. The host is checked lazily, in a forked process, and the packaged unit
+    allows the sandbox system calls. See [OS sandbox](../flowai.md#os-sandbox) for the
+    rules and the remaining gaps.
 *   **Conversation shape.** FlowAI sends the history on every request. Fold the history
     into a single turn: send the system prompt through the CLI's system or instructions
     channel, and the transcript plus the new message as one user turn. Return the
@@ -242,6 +250,8 @@ unless `refresh=1`)
 *   `POST /api/v1/admin/settings/test-ai` accepts the new provider ids and runs one real
     turn. For a CLI provider it requires that provider to be enabled, either in the
     draft or in the stored settings.
+    An omitted endpoint keeps the saved one; an empty string tests the default that
+    saving it would use. The saved local model applies only to the saved local runtime.
 *   `POST /api/v1/auth/ai/chat` accepts the new provider ids as `provider`.
 
 ### Model catalog refresh

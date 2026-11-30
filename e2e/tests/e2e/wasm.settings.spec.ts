@@ -232,8 +232,8 @@ test('FlowAI settings report key state truthfully and test the values on the pag
   await installAetherFlowMocks(page);
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
     aiProvider: '', aiModel: 'gemini-4-argon', geminiApiKey: '****1234', openaiApiKey: '',
-    anthropicApiKey: '****9f2a', anthropicEndpoint: '', ollamaEndpoint: '', lmStudioEndpoint: '',
-    configuredAiProviders: ['gemini', 'anthropic'], claudeCliEnabled: false, codexCliEnabled: false,
+    anthropicApiKey: '****9f2a', anthropicEndpoint: '', ollamaEndpoint: 'http://10.0.0.5:11434',
+    lmStudioEndpoint: '', configuredAiProviders: ['gemini', 'anthropic'], claudeCliEnabled: false, codexCliEnabled: false,
     geminiAcpEnabled: false, geminiAcpAgent: 'gemini', setupCompleted: true,
   } }));
   const tests: Record<string, unknown>[] = [];
@@ -277,6 +277,15 @@ test('FlowAI settings report key state truthfully and test the values on the pag
   await claude.getByRole('button', { name: 'Test Claude Code CLI' }).click();
   await expect(claude.getByRole('status')).toHaveText('Claude Code CLI answered the test.');
   expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', claude_cli_enabled: true });
+
+  // A cleared endpoint is sent as empty, so the default address is tested, not the saved one.
+  const ollama = page.getByTestId('provider-row-ollama');
+  await ollama.getByRole('button', { name: 'More actions for Ollama' }).click();
+  await ollama.getByRole('button', { name: 'Edit settings' }).click();
+  await expect(page.locator('#ollamaEndpoint')).toHaveValue('http://10.0.0.5:11434');
+  await page.locator('#ollamaEndpoint').fill('');
+  await ollama.getByRole('button', { name: 'Test Ollama' }).click();
+  await expect.poll(() => tests.at(-1)).toMatchObject({ provider: 'ollama', endpoint: '', ollama_endpoint: '' });
 });
 
 test('FlowAI settings block a mismatched default model and a keyed endpoint move', async ({ page }) => {
