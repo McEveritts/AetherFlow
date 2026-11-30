@@ -215,17 +215,13 @@ pub fn upsert_user_link(
 
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> ImportResult<()> {
-        let account_type_column = if crate::auth::column_exists(conn, "users", "account_type")? {
-            "COALESCE(account_type, 'human')"
+        let query = if crate::auth::column_exists(conn, "users", "account_type")? {
+            "SELECT COALESCE(account_type, 'human') FROM users WHERE id = ?1"
         } else {
-            "'human'"
+            "SELECT 'human' FROM users WHERE id = ?1"
         };
         let account_type: Option<String> = conn
-            .query_row(
-                &format!("SELECT {account_type_column} FROM users WHERE id = ?1"),
-                params![request.af_user_id],
-                |row| row.get(0),
-            )
+            .query_row(query, params![request.af_user_id], |row| row.get(0))
             .optional()?;
         let Some(account_type) = account_type else {
             return Err(StreamingImportError::bad_request(

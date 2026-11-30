@@ -190,46 +190,95 @@ pub(crate) fn load_active_subject(
     if context == SubjectAccountContext::PeerOnly && !has_account_type {
         return Err(SubjectStatusError::MissingOrPlugin);
     }
-    let acct_expr = if has_account_type {
-        "COALESCE(account_type, 'human')"
-    } else {
-        "'human'"
-    };
-    let role_expr = if has_role {
-        "COALESCE(role, 'user')"
-    } else {
-        "'user'"
-    };
-    let ver_expr = if has_ver {
-        "COALESCE(sessions_revoked_after, 0)"
-    } else {
-        "0"
-    };
-    let username_expr =
-        if column_exists(conn, "users", "username").map_err(|_| SubjectStatusError::DbError)? {
-            "COALESCE(username, '')"
-        } else {
-            "''"
-        };
-    let sql = format!(
-        "SELECT id, {username_expr}, {role_expr}, {ver_expr}, {acct_expr} FROM users WHERE id = ?1"
-    );
-    let row = conn
-        .query_row(&sql, params![user_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })
-        .optional()
-        .map_err(|_| SubjectStatusError::DbError)?;
+    let has_username =
+        column_exists(conn, "users", "username").map_err(|_| SubjectStatusError::DbError)?;
 
-    let Some((id, username, role, sessions_revoked_after, account_type)) = row else {
-        return Err(SubjectStatusError::MissingOrPlugin);
-    };
+    let (id, username, role, sessions_revoked_after, account_type) =
+        if has_username && has_role && has_ver && has_account_type {
+            let row = conn
+                .query_row(
+                    concat!(
+                        "SELECT id, COALESCE(username, ''), COALESCE(role, 'user'), ",
+                        "COALESCE(sessions_revoked_after, 0), COALESCE(account_type, 'human') ",
+                        "FROM users WHERE id = ?1",
+                    ),
+                    params![user_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|_| SubjectStatusError::DbError)?;
+            let Some(row) = row else {
+                return Err(SubjectStatusError::MissingOrPlugin);
+            };
+            row
+        } else {
+            let id = conn
+                .query_row(
+                    "SELECT id FROM users WHERE id = ?1",
+                    params![user_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|_| SubjectStatusError::DbError)?
+                .ok_or(SubjectStatusError::MissingOrPlugin)?;
+            let username = if has_username {
+                conn.query_row(
+                    "SELECT COALESCE(username, '') FROM users WHERE id = ?1",
+                    params![user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|_| SubjectStatusError::DbError)?
+                .ok_or(SubjectStatusError::MissingOrPlugin)?
+            } else {
+                String::new()
+            };
+            let role = if has_role {
+                conn.query_row(
+                    "SELECT COALESCE(role, 'user') FROM users WHERE id = ?1",
+                    params![user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|_| SubjectStatusError::DbError)?
+                .ok_or(SubjectStatusError::MissingOrPlugin)?
+            } else {
+                "user".to_string()
+            };
+            let sessions_revoked_after = if has_ver {
+                conn.query_row(
+                    "SELECT COALESCE(sessions_revoked_after, 0) FROM users WHERE id = ?1",
+                    params![user_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|_| SubjectStatusError::DbError)?
+                .ok_or(SubjectStatusError::MissingOrPlugin)?
+            } else {
+                0
+            };
+            let account_type = if has_account_type {
+                conn.query_row(
+                    "SELECT COALESCE(account_type, 'human') FROM users WHERE id = ?1",
+                    params![user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|_| SubjectStatusError::DbError)?
+                .ok_or(SubjectStatusError::MissingOrPlugin)?
+            } else {
+                "human".to_string()
+            };
+            (id, username, role, sessions_revoked_after, account_type)
+        };
     if username.trim().to_ascii_lowercase().starts_with("plugin:") {
         return Err(SubjectStatusError::MissingOrPlugin);
     }
