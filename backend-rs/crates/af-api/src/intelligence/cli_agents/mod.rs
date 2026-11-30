@@ -14,6 +14,7 @@ mod acp;
 mod claude;
 mod codex;
 mod process;
+mod redact;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+
+pub(crate) use redact::sanitize_detail;
 
 pub(crate) const DEFAULT_CLI_HOME: &str = "/var/lib/aetherflow/ai-cli";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -243,34 +246,6 @@ impl std::fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
-
-static EMAIL_PATTERN: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
-        .expect("valid email pattern")
-});
-static ANSI_PATTERN: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI pattern"));
-
-const MAX_DETAIL_CHARS: usize = 1200;
-
-/// Strip terminal control codes, secrets and email addresses from CLI output,
-/// keeping the most recent part.
-pub(crate) fn sanitize_detail(raw: &str) -> String {
-    let plain = ANSI_PATTERN.replace_all(raw, "");
-    let redacted = af_services::redact_secrets(&plain);
-    let masked = EMAIL_PATTERN.replace_all(&redacted, "[email]");
-    let cleaned: String = masked
-        .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
-        .collect();
-    let cleaned = cleaned.trim();
-    let count = cleaned.chars().count();
-    if count <= MAX_DETAIL_CHARS {
-        return cleaned.to_string();
-    }
-    let tail: String = cleaned.chars().skip(count - MAX_DETAIL_CHARS).collect();
-    format!("\u{2026}{tail}")
-}
 
 /// Whether CLI error text says the subscription sign-in is missing or expired.
 pub(crate) fn looks_unauthenticated(text: &str) -> bool {
