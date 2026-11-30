@@ -37,7 +37,7 @@
 │  │  • af-api (Axum HTTP/WS, McBrowser, Plugins, Peer Clustering)  │  │
 │  │  • af-files (openat2 Scoped Filesystem Confinement)            │  │
 │  │  • af-hardware (Zero-Fork sysinfo + NVML GPU FFI)              │  │
-│  │  • af-services (77-App Catalog, Mutators, Background Workers)  │  │
+│  │  • af-services (78-App Catalog, Mutators, Background Workers)  │  │
 │  └──────────────────┬─────────────────────────────┬───────────────┘  │
 │                     │                             │                  │
 │                     ▼                             ▼                  │
@@ -144,7 +144,7 @@ Expected response:
 The compiled `af` (`af-cli`) binary provides direct command-line control over the platform (add `--json` for structured machine output):
 
 ```bash
-# Package lifecycle (77 bare-metal apps; Bash installers by default, 9 opt-in Rust recipes via AETHERFLOW_ENABLE_RUST_PACKAGES=1)
+# Package lifecycle (78 bare-metal apps; Bash installers by default, 9 opt-in Rust recipes via AETHERFLOW_ENABLE_RUST_PACKAGES=1)
 sudo af package list --installed
 sudo af package install jellyfin qbittorrent
 sudo af package update jellyfin

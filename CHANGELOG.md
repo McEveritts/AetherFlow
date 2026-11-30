@@ -1,3 +1,9 @@
+## Nightly Patch Notes — November 30, 2026 — Mopidy
+
+Marketplace adds Mopidy, an extensible music server, as its 78th app. It installs from the official apt.mopidy.com repository on Debian 12 and 13, with a pinned signing key. HTTP/JSON-RPC listens on loopback port 6680 and MPD on loopback port 6600. Mopidy has no login of its own, so the Rust Subdomain Gateway requires an administrator session. A daily timer rescans the library in `/srv/music`. Uninstall keeps the configuration and library database unless you purge, and never deletes music. No web client is bundled yet, because Iris does not support Mopidy 4.
+
+---
+
 ## Nightly Patch Notes — November 29, 2026 — v4.0.3
 
 - FlowAI adds Claude Fable 5.2, Gemini 3.8 Flash and ChatGPT Instant to the model picker. Chat and Settings share the same presets. Desktop chat groups provider controls and history in a side column, and phones put the composer first once a provider is selected.
