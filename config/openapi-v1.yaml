@@ -8220,25 +8220,51 @@ components:
           type: string
     OidcProviderInfo:
       type: object
+      description: The issuer and every URL are null when `issuerUnavailableReason` is set.
       properties:
         issuer:
-          type: string
+          type:
+            - string
+            - 'null'
+        issuerUnavailableReason:
+          type:
+            - string
+            - 'null'
+          enum:
+            - PEER_REQUEST_WITHOUT_PUBLIC_URL
+            - null
         discoveryUrl:
-          type: string
+          type:
+            - string
+            - 'null'
         authorizationEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         tokenEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         userinfoEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         jwksUri:
-          type: string
+          type:
+            - string
+            - 'null'
         revocationEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         introspectionEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         deviceAuthorizationEndpoint:
-          type: string
+          type:
+            - string
+            - 'null'
         scopes:
           type: array
           items:

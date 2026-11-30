@@ -330,12 +330,15 @@ AetherFlow account.
     discoveryUrl, authorizationEndpoint, tokenEndpoint, userinfoEndpoint, jwksUri,
     revocationEndpoint, introspectionEndpoint, deviceAuthorizationEndpoint, scopes,
     grantTypes, pkce, signingAlg, googleLogin:{configured, redirectUri}}`. The values
-    match `/.well-known/openid-configuration` for the current peer.
+    match `/.well-known/openid-configuration` for the current peer. Over a peer tunnel
+    without `OIDC_ISSUER` or `PUBLIC_URL`, the issuer and endpoints are `null` with
+    `issuerUnavailableReason`, and the page says which variable to set.
 *   **Edit:** new route `PATCH /admin/oidc/clients/:id` takes `{name?, redirect_uris?}`
-    and applies the same validation as create.
+    and applies the same validation as create. Both reject surrounding whitespace.
 *   **Rotate secret:** new route `POST /admin/oidc/clients/:id/rotate-secret` works on
     confidential clients only and returns `{client_id, client_secret}` once. It doesn't
-    revoke issued tokens; the UI says so.
+    revoke issued tokens; the UI says so. Token issuance rechecks the secret inside its
+    write transaction.
 
 ### UI
 

@@ -1,7 +1,8 @@
-use crate::auth::blocking_response;
+use crate::auth::{blocking_response, PeerPrincipal};
 use af_models::secret_zeroize::SecretBytes;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
+use axum::Extension;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::{DecodingKey, EncodingKey};
@@ -338,12 +339,16 @@ fn is_allowed_request_host(host: &str) -> bool {
     is_valid_host_authority(host) && crate::middlewares::is_trusted_request_host(host)
 }
 
+/// An operator-configured absolute URL, without a trailing slash.
+fn configured_url(key: &str) -> Option<String> {
+    let value = env::var(key).ok()?;
+    let trimmed = value.trim().trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub fn get_base_url_for_peer(headers: &HeaderMap, peer_ip: Option<std::net::IpAddr>) -> String {
-    if let Ok(public_url) = env::var("PUBLIC_URL") {
-        let trimmed = public_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    if let Some(public_url) = configured_url("PUBLIC_URL") {
+        return public_url;
     }
     let trust_forwarded = match peer_ip {
         Some(ip) => crate::ws::is_trusted_proxy_peer(ip),
@@ -402,13 +407,15 @@ pub fn get_base_url(headers: &HeaderMap) -> String {
 }
 
 pub fn get_oidc_issuer_for_peer(headers: &HeaderMap, peer_ip: Option<std::net::IpAddr>) -> String {
-    if let Ok(issuer) = env::var("OIDC_ISSUER") {
-        if !issuer.trim().is_empty() {
-            return issuer.trim().trim_end_matches('/').to_string();
-        }
+    if let Some(issuer) = configured_url("OIDC_ISSUER") {
+        return issuer;
     }
     get_base_url_for_peer(headers, peer_ip)
 }
+
+/// Why the provider summary has no issuer: the request carries no public host name and the
+/// operator configured none.
+pub(crate) const ISSUER_UNAVAILABLE_PEER: &str = "PEER_REQUEST_WITHOUT_PUBLIC_URL";
 
 pub(super) fn is_accepted_oidc_issuer(
     token_iss: &str,
@@ -498,23 +505,39 @@ pub async fn oidc_discovery(
 
 /// Admin summary of the identity provider, derived from the discovery document the same caller
 /// would receive so the two can never disagree. Google relying-party secrets are never included.
+///
+/// A peer tunnel request has had `Host` and forwarding headers removed, so without
+/// `OIDC_ISSUER` or `PUBLIC_URL` the request cannot name this server. The issuer and every
+/// URL are then `null`, with `issuerUnavailableReason` saying why, instead of a localhost guess.
 pub async fn get_oidc_provider(
+    peer: Option<Extension<PeerPrincipal>>,
     crate::ws::PeerIp(peer_ip): crate::ws::PeerIp,
     headers: HeaderMap,
 ) -> Response {
+    let unavailable = peer.is_some()
+        && configured_url("OIDC_ISSUER").is_none()
+        && configured_url("PUBLIC_URL").is_none();
     let issuer = get_oidc_issuer_for_peer(&headers, peer_ip);
     let document = discovery_document(&issuer);
     let google_redirect_uri = super::google::google_login_redirect_uri();
+    let url = |value: serde_json::Value| {
+        if unavailable {
+            serde_json::Value::Null
+        } else {
+            value
+        }
+    };
     Json(serde_json::json!({
-        "issuer": document["issuer"],
-        "discoveryUrl": format!("{issuer}/.well-known/openid-configuration"),
-        "authorizationEndpoint": document["authorization_endpoint"],
-        "tokenEndpoint": document["token_endpoint"],
-        "userinfoEndpoint": document["userinfo_endpoint"],
-        "jwksUri": document["jwks_uri"],
-        "revocationEndpoint": document["revocation_endpoint"],
-        "introspectionEndpoint": document["introspection_endpoint"],
-        "deviceAuthorizationEndpoint": document["device_authorization_endpoint"],
+        "issuer": url(document["issuer"].clone()),
+        "issuerUnavailableReason": unavailable.then_some(ISSUER_UNAVAILABLE_PEER),
+        "discoveryUrl": url(format!("{issuer}/.well-known/openid-configuration").into()),
+        "authorizationEndpoint": url(document["authorization_endpoint"].clone()),
+        "tokenEndpoint": url(document["token_endpoint"].clone()),
+        "userinfoEndpoint": url(document["userinfo_endpoint"].clone()),
+        "jwksUri": url(document["jwks_uri"].clone()),
+        "revocationEndpoint": url(document["revocation_endpoint"].clone()),
+        "introspectionEndpoint": url(document["introspection_endpoint"].clone()),
+        "deviceAuthorizationEndpoint": url(document["device_authorization_endpoint"].clone()),
         "scopes": document["scopes_supported"],
         "grantTypes": document["grant_types_supported"],
         "pkce": document["code_challenge_methods_supported"],

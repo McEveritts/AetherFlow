@@ -132,6 +132,33 @@ async fn client_list_reports_type_and_auth_method_and_update_matches_create_vali
         let (status, body) = admin.call("PATCH", &path, Some(invalid.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
     }
+    // Authorization matches exactly, so neither write path stores padded URIs.
+    for padded in [
+        " https://grafana.example/cb",
+        "https://grafana.example/cb ",
+        "https://grafana.example/cb\n",
+        "\thttps://grafana.example/cb",
+        "\u{a0}https://grafana.example/cb",
+        "https://grafana.example/c\nb",
+        "\u{1}https://grafana.example/cb",
+    ] {
+        for (method, target) in [
+            ("PATCH", path.as_str()),
+            ("POST", "/api/v1/admin/oidc/clients"),
+        ] {
+            let body = json!({"name": "Padded", "redirect_uris": [padded]});
+            let (status, response) = admin.call(method, target, Some(body)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {padded:?}: {response}"
+            );
+            assert!(
+                response.to_string().contains("whitespace"),
+                "{method} {padded:?}: {response}"
+            );
+        }
+    }
     let unchanged = admin.listed(&confidential_id).await;
     assert_eq!(unchanged["name"], "Grafana");
     assert_eq!(audit_count("oidc_client_update", &confidential_id), 0);
@@ -350,4 +377,82 @@ async fn provider_summary_equals_the_discovery_document_and_never_leaks_google_s
     let raw = provider.to_string();
     assert!(!raw.contains("google-fixture-secret"), "{raw}");
     assert!(!raw.contains("google-client-id"), "{raw}");
+}
+
+#[tokio::test]
+async fn provider_summary_over_a_peer_tunnel_needs_a_configured_public_url() {
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    env::remove_var("OIDC_ISSUER");
+    env::remove_var("PUBLIC_URL");
+    ensure_shared_test_db();
+    let app = crate::routes::build_router();
+    // What the tunnel listener dispatches: trusted peer identity and no Host header.
+    let summary = || async {
+        let request = Request::builder()
+            .uri("/api/v1/admin/oidc/provider")
+            .extension(crate::auth::PeerPrincipal {
+                link_id: "link".to_string(),
+                link_name: "controller".to_string(),
+                local_server: "remote".to_string(),
+                grant_id: "grant".to_string(),
+                run_as_user_id: 815,
+                run_as_username: "peer:controller".to_string(),
+                access: af_db::peers::AccessMap::default(),
+                origin_operator: None,
+                request_id: "request".to_string(),
+            })
+            .extension(crate::auth::AuthUser {
+                user_id: 815,
+                username: "peer:controller".to_string(),
+                role: "admin".to_string(),
+                jti: "peer-grant:grant".to_string(),
+                plugin_id: None,
+                plugin_scopes: Vec::new(),
+            })
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+
+    let unavailable = summary().await;
+    assert_eq!(
+        unavailable["issuerUnavailableReason"],
+        "PEER_REQUEST_WITHOUT_PUBLIC_URL"
+    );
+    for key in [
+        "issuer",
+        "discoveryUrl",
+        "authorizationEndpoint",
+        "tokenEndpoint",
+        "userinfoEndpoint",
+        "jwksUri",
+        "revocationEndpoint",
+        "introspectionEndpoint",
+        "deviceAuthorizationEndpoint",
+    ] {
+        assert!(unavailable[key].is_null(), "{key}: {unavailable}");
+    }
+    assert!(
+        !unavailable.to_string().contains("localhost"),
+        "{unavailable}"
+    );
+    assert_eq!(unavailable["signingAlg"], "RS256");
+    assert_eq!(unavailable["scopes"], json!(["openid", "profile", "email"]));
+
+    for (key, value) in [
+        ("PUBLIC_URL", "https://remote.example.test/"),
+        ("OIDC_ISSUER", "https://id.remote.example.test"),
+    ] {
+        env::set_var(key, value);
+        let provider = summary().await;
+        assert!(provider["issuerUnavailableReason"].is_null(), "{provider}");
+        assert_eq!(provider["issuer"], value.trim_end_matches('/'));
+    }
 }
