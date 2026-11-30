@@ -239,10 +239,11 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
 
   // Registered after the settings route, whose pattern also matches this path.
   await page.route(/\/api\/v1\/admin\/settings\/test-ai$/, async (route: Route) => {
-    const body = route.request().postDataJSON() as { provider?: string; enabled?: boolean };
-    const provider = body.provider ?? '';
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    const provider = typeof body.provider === 'string' ? body.provider : '';
     if (provider in CLI_LOGIN) {
-      if (body.enabled !== true) {
+      // Mirrors the API: the draft switch arrives as `<provider>_enabled` in snake_case.
+      if (body[`${provider.replace('-', '_')}_enabled`] !== true) {
         await json(route, { code: 'AI_PROVIDER_DISABLED', message: 'The provider is disabled' }, 409);
         return;
       }

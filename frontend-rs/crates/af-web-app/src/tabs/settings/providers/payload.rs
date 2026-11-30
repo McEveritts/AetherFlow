@@ -23,6 +23,14 @@ fn local_test_model(provider: &str, value: &Value) -> Option<String> {
     ((runtime.is_empty() || runtime == provider) && !local.is_empty()).then_some(local)
 }
 
+fn cli_enabled_draft_key(provider: &str) -> &'static str {
+    match provider {
+        PROVIDER_CLAUDE_CLI => "claude_cli_enabled",
+        PROVIDER_CODEX_CLI => "codex_cli_enabled",
+        _ => "gemini_acp_enabled",
+    }
+}
+
 /// `POST /api/v1/admin/settings/test-ai` takes snake_case fields. Masked `****`
 /// keys tell the server to use the stored key.
 pub(super) fn build_test_ai_payload(provider: &str, value: &Value) -> Value {
@@ -53,7 +61,10 @@ pub(super) fn build_test_ai_payload(provider: &str, value: &Value) -> Value {
         }
         Some(ProviderKind::Cli) => {
             if let Some(field) = cli_enabled_field(provider) {
-                payload["enabled"] = json!(value[field].as_bool().unwrap_or(false));
+                // The server reads the draft switch under the settings key's
+                // snake_case name, for example `claude_cli_enabled`.
+                payload[cli_enabled_draft_key(provider)] =
+                    json!(value[field].as_bool().unwrap_or(false));
             }
             if provider == PROVIDER_GEMINI_ACP {
                 let agent = text(value, "geminiAcpAgent");
@@ -201,12 +212,15 @@ mod tests {
         let claude = build_test_ai_payload("claude-cli", &settings);
         assert_eq!(
             claude,
-            json!({"provider":"claude-cli","enabled":true,"model":"opus"})
+            json!({"provider":"claude-cli","claude_cli_enabled":true,"model":"opus"})
         );
         let codex = build_test_ai_payload("codex-cli", &settings);
-        assert_eq!(codex, json!({"provider":"codex-cli","enabled":false}));
+        assert_eq!(
+            codex,
+            json!({"provider":"codex-cli","codex_cli_enabled":false})
+        );
         let acp = build_test_ai_payload("gemini-acp", &settings);
-        assert_eq!(acp["enabled"], true);
+        assert_eq!(acp["gemini_acp_enabled"], true);
         assert_eq!(acp["gemini_acp_agent"], "antigravity");
         assert_eq!(
             build_test_ai_payload("gemini-acp", &json!({}))["gemini_acp_agent"],
