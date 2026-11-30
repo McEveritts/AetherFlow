@@ -404,6 +404,38 @@ async fn the_kernel_is_only_checked_when_a_cli_starts_or_status_is_opened() {
     assert!(kernel_probed());
 }
 
+#[tokio::test]
+async fn status_and_test_agree_about_a_cli_in_the_writable_home() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    let home = install_fake_claude();
+    init_ai_test_settings();
+    std::env::remove_var("AF_AI_CLI_SANDBOX");
+    let outside = std::env::var_os("AF_CLAUDE_CLI").unwrap();
+    let inside = home.join(".local/bin/claude");
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::copy(outside, &inside).unwrap();
+    std::env::set_var("AF_CLAUDE_CLI", &inside);
+
+    let query = serde_json::from_value(json!({ "refresh": "1" })).unwrap();
+    let (code, value, text) =
+        body(get_ai_providers_status(Extension(user("admin")), Query(query)).await).await;
+    assert_eq!(code, StatusCode::OK, "{text}");
+    let status = provider(&value, "claude-cli").unwrap();
+    assert_eq!(status["installed"], false);
+    let reason = status["error"].as_str().unwrap();
+    assert!(reason.contains("writable AI CLI home"), "{reason}");
+
+    let request = json!({ "provider": "claude-cli", "claude_cli_enabled": true });
+    let (code, value, text) =
+        body(test_ai_connection(Extension(user("admin")), Json(request)).await).await;
+    assert_eq!(code, StatusCode::FAILED_DEPENDENCY, "{text}");
+    assert_eq!(value["code"], "AI_CLI_NOT_INSTALLED");
+    assert_eq!(value["message"], reason);
+}
+
 /// A local runtime that records the model of each request.
 async fn recording_runtime() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
     let (seen, models) = tokio::sync::mpsc::unbounded_channel::<String>();

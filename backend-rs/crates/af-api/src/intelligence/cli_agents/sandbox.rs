@@ -360,6 +360,13 @@ impl SandboxConfig {
         }
     }
 
+    /// Whether `binary` sits in, or leads into, the home the CLI can write. The
+    /// sandbox gives that tree no execute right.
+    pub(super) fn blocks_program(&self, home: &Path, binary: &Path) -> bool {
+        self.mode != SandboxMode::Off
+            && (binary.starts_with(home) || resolve_path(binary).starts_with(resolve_path(home)))
+    }
+
     /// Refuse a CLI home that would hand the API's own state to the CLI.
     fn check_home(&self, home: &Path) -> Result<(), CliError> {
         let home = resolve_path(home);

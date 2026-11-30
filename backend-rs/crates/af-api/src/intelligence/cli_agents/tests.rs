@@ -1795,6 +1795,61 @@ fn binaries_resolve_from_override_then_path_then_well_known_directories() {
     );
 }
 
+#[tokio::test]
+async fn a_cli_in_the_writable_home_is_not_installed() {
+    let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    let outside = fixture.rt.overrides[&CliTool::Claude].clone();
+    let home_bin = fixture.rt.home.join(".local/bin");
+    let inside = home_bin.join("claude");
+    write_executable(&inside, "#!/bin/sh\necho 1.0.0\n");
+    // Links crossing the boundary in either direction.
+    let leads_in = fixture.root.join("leads-in");
+    std::os::unix::fs::symlink(&inside, &leads_in).unwrap();
+    let leads_out = fixture.rt.home.join("leads-out");
+    std::os::unix::fs::symlink(&outside, &leads_out).unwrap();
+
+    for path in [&inside, &leads_in, &leads_out] {
+        fixture
+            .rt
+            .overrides
+            .insert(CliTool::Claude, path.to_path_buf());
+        let error = fixture.rt.resolve(CliTool::Claude).unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::NotInstalled);
+        assert!(
+            error.message.contains("writable AI CLI home")
+                && error.message.contains("AF_CLAUDE_CLI")
+                && error.message.contains(path.to_str().unwrap()),
+            "{}",
+            error.message
+        );
+        // Status and a turn report the same thing.
+        let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
+        assert!(status.binary.is_none());
+        assert_eq!(status.error.as_deref(), Some(error.message.as_str()));
+        let turn = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
+        assert_eq!(turn.kind, CliErrorKind::NotInstalled);
+        assert_eq!(turn.message, error.message);
+    }
+
+    // Discovery passes over it to a usable installation.
+    fixture.rt.overrides.clear();
+    fixture.rt.path = "".into();
+    let known = fixture.root.join("known");
+    write_executable(&known.join("claude"), "#!/bin/sh\n");
+    fixture.rt.well_known_dirs = vec![home_bin, known.clone()];
+    assert_eq!(
+        fixture.rt.resolve(CliTool::Claude).unwrap(),
+        known.join("claude")
+    );
+    fs::remove_file(known.join("claude")).unwrap();
+    let error = fixture.rt.resolve(CliTool::Claude).unwrap_err();
+    assert!(error.message.contains("writable AI CLI home"));
+
+    // Without a sandbox it runs from there.
+    fixture.rt.sandbox.mode = sandbox::SandboxMode::Off;
+    assert_eq!(fixture.rt.resolve(CliTool::Claude).unwrap(), inside);
+}
+
 #[test]
 fn environment_configuration_has_safe_defaults() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {
