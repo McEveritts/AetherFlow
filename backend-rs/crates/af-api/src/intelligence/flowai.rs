@@ -4,8 +4,8 @@ use super::ai_providers::{
     infer_local_runtime, is_forbidden_model_alias, is_local_provider_id, is_loopback_ai_endpoint,
     is_self_target_ai_endpoint, is_valid_gemini_model_id, is_valid_local_model_id,
     member_may_use_provider, model_for_provider, resolve_provider, resolve_provider_settings,
-    sanitize_chat_history, split_runtime_prefixed_model, ChatMessage, ProposedAction,
-    DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
+    sanitize_chat_history, split_runtime_prefixed_model, unset_local_endpoint, ChatMessage,
+    ProposedAction, DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
 };
 use super::cli_agents::{AcpAgent, CliError, CliProvider};
 use super::telemetry::{get_system_metrics_context, AUDIT_LOG_FALLBACK_SQL};
@@ -876,6 +876,41 @@ async fn test_cli_connection(
     }
 }
 
+/// An endpoint field of a Test request. `None` when omitted, an empty string
+/// when the field was cleared, otherwise the validated address.
+fn requested_endpoint(
+    req: &serde_json::Value,
+    field: &str,
+) -> Result<Option<String>, Box<Response>> {
+    let Some(raw) = req.get(field).and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let self_target = || {
+        Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "AI_SELF_TARGET_REJECTED",
+            "AI endpoint cannot target the AetherFlow API server itself",
+        ))
+    };
+    if is_self_target_ai_endpoint(raw) {
+        return Err(self_target());
+    }
+    let Ok(clean) = af_services::validate_server_url(raw) else {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "Invalid or disallowed endpoint URL",
+        )));
+    };
+    if is_self_target_ai_endpoint(&clean) {
+        return Err(self_target());
+    }
+    Ok(Some(clean))
+}
+
 pub async fn test_ai_connection(
     axum::Extension(user): axum::Extension<AuthUser>,
     Json(req): Json<serde_json::Value>,
@@ -891,6 +926,9 @@ pub async fn test_ai_connection(
     };
     let had_stored_anth_key = !ps.anthropic_api_key.trim().is_empty();
     let mut supplied_fresh_anth_key = false;
+    // Where the saved settings send the saved local model, read before any
+    // draft value replaces them.
+    let saved_local_runtime = infer_local_runtime(&ps.local_model_runtime, &ps);
 
     let provider_type = req
         .get("provider")
@@ -925,130 +963,52 @@ pub async fn test_ai_connection(
         ps.anthropic_api_key = k.to_string();
         supplied_fresh_anth_key = true;
     }
-    if let Some(ep) = req
-        .get("endpoint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if is_self_target_ai_endpoint(ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        let Ok(clean_ep) = af_services::validate_server_url(ep) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "Invalid or disallowed endpoint URL",
-            );
-        };
-        if is_self_target_ai_endpoint(&clean_ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        let wants_anth = matches!(provider_type, "anthropic" | "anthropic-local")
-            || req
+    // An omitted endpoint keeps the saved one. An empty string is a field the
+    // page has cleared: test what saving it would use.
+    match requested_endpoint(&req, "endpoint") {
+        Err(response) => return *response,
+        Ok(None) => {}
+        Ok(Some(endpoint)) => {
+            let local_hint = req
                 .get("local_provider")
                 .and_then(|v| v.as_str())
-                .is_some_and(|lp| lp.trim() == "anthropic-local");
-        if wants_anth {
-            ps.anthropic_endpoint = clean_ep.clone();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wants_anth = matches!(provider_type, "anthropic" | "anthropic-local")
+                || local_hint == Some("anthropic-local");
+            if !endpoint.is_empty() {
+                if wants_anth {
+                    ps.anthropic_endpoint = endpoint.clone();
+                }
+                ps.lm_studio_endpoint = endpoint.clone();
+                ps.ollama_endpoint = endpoint;
+            } else if wants_anth {
+                ps.anthropic_endpoint = unset_local_endpoint("anthropic-local");
+            } else {
+                match infer_local_runtime(local_hint.unwrap_or(provider_type), &ps) {
+                    "ollama" => ps.ollama_endpoint = unset_local_endpoint("ollama"),
+                    "lm-studio" => ps.lm_studio_endpoint = unset_local_endpoint("lm-studio"),
+                    _ => ps.anthropic_endpoint = unset_local_endpoint("anthropic-local"),
+                }
+            }
         }
-        ps.lm_studio_endpoint = clean_ep.clone();
-        ps.ollama_endpoint = clean_ep;
     }
-    if let Some(ep) = req
-        .get("anthropic_endpoint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if is_self_target_ai_endpoint(ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        let Ok(clean_ep) = af_services::validate_server_url(ep) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "Invalid or disallowed endpoint URL",
-            );
+    for (field, runtime) in [
+        ("anthropic_endpoint", "anthropic-local"),
+        ("lm_studio_endpoint", "lm-studio"),
+        ("ollama_endpoint", "ollama"),
+    ] {
+        let endpoint = match requested_endpoint(&req, field) {
+            Err(response) => return *response,
+            Ok(None) => continue,
+            Ok(Some(endpoint)) if endpoint.is_empty() => unset_local_endpoint(runtime),
+            Ok(Some(endpoint)) => endpoint,
         };
-        if is_self_target_ai_endpoint(&clean_ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
+        match runtime {
+            "ollama" => ps.ollama_endpoint = endpoint,
+            "lm-studio" => ps.lm_studio_endpoint = endpoint,
+            _ => ps.anthropic_endpoint = endpoint,
         }
-        ps.anthropic_endpoint = clean_ep;
-    }
-    if let Some(ep) = req
-        .get("lm_studio_endpoint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if is_self_target_ai_endpoint(ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        let Ok(clean_ep) = af_services::validate_server_url(ep) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "Invalid or disallowed endpoint URL",
-            );
-        };
-        if is_self_target_ai_endpoint(&clean_ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        ps.lm_studio_endpoint = clean_ep;
-    }
-    if let Some(ep) = req
-        .get("ollama_endpoint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if is_self_target_ai_endpoint(ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        let Ok(clean_ep) = af_services::validate_server_url(ep) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "Invalid or disallowed endpoint URL",
-            );
-        };
-        if is_self_target_ai_endpoint(&clean_ep) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "AI_SELF_TARGET_REJECTED",
-                "AI endpoint cannot target the AetherFlow API server itself",
-            );
-        }
-        ps.ollama_endpoint = clean_ep;
     }
 
     let is_local_provider = matches!(
@@ -1187,12 +1147,16 @@ pub async fn test_ai_connection(
         }
         "localai" | "lm-studio" | "ollama" | "anthropic-local" => {
             let local_runtime = infer_local_runtime(explicit_local_rt, &ps);
+            // A saved model belongs to the saved runtime; another runtime
+            // is unlikely to have it.
+            let saved_model_applies = saved_local_runtime == local_runtime;
             let local_model = if let Some(m) = requested_model {
                 let (_, clean_m) = split_runtime_prefixed_model(m);
                 clean_m
-            } else if !ps.local_model.is_empty() {
+            } else if saved_model_applies && !ps.local_model.is_empty() {
                 ps.local_model.as_str()
-            } else if !is_forbidden_model_alias(&ps.default_model)
+            } else if saved_model_applies
+                && !is_forbidden_model_alias(&ps.default_model)
                 && !allowed_cloud_model(ps.default_model.as_str())
             {
                 ps.default_model.as_str()

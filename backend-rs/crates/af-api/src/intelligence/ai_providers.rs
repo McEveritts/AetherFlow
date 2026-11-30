@@ -234,6 +234,8 @@ pub struct ProviderSettings {
     pub default_model: String,
     pub local_provider: String,
     pub local_model: String,
+    /// The runtime the settings assign `local_model` to; empty when unassigned.
+    pub local_model_runtime: String,
     pub system_prompt: String,
     /// The explicit default provider; empty keeps inference from the model.
     pub ai_provider: String,
@@ -293,6 +295,7 @@ impl std::fmt::Debug for ProviderSettings {
             .field("default_model", &self.default_model)
             .field("local_provider", &self.local_provider)
             .field("local_model", &self.local_model)
+            .field("local_model_runtime", &self.local_model_runtime)
             .field("system_prompt", &self.system_prompt)
             .field("ai_provider", &self.ai_provider)
             .field("claude_cli_enabled", &self.claude_cli_enabled)
@@ -335,6 +338,7 @@ pub fn resolve_provider_settings() -> ProviderSettings {
         default_model: DEFAULT_GEMINI.to_string(),
         local_provider: String::new(),
         local_model: String::new(),
+        local_model_runtime: String::new(),
         system_prompt: "You are FlowAI, a helpful server assistant.".to_string(),
         ai_provider: String::new(),
         claude_cli_enabled: false,
@@ -421,6 +425,18 @@ pub fn resolve_provider_settings() -> ProviderSettings {
                                 }
                             }
                         }
+                        // Kept apart from `local_provider`, which routing clears
+                        // when the default is not local.
+                        ps.local_model_runtime = if is_local_provider_id(&ps.ai_provider) {
+                            ps.ai_provider.clone()
+                        } else if is_local_provider_id(local_provider.trim()) {
+                            local_provider.trim().to_owned()
+                        } else {
+                            split_runtime_prefixed_model(&m)
+                                .0
+                                .unwrap_or_default()
+                                .to_owned()
+                        };
                         ps.claude_cli_enabled = r.get(11)?;
                         ps.codex_cli_enabled = r.get(12)?;
                         ps.gemini_acp_enabled = r.get(13)?;
@@ -458,21 +474,28 @@ pub fn resolve_provider_settings() -> ProviderSettings {
         ps.anthropic_api_key = env::var("ANTHROPIC_API_KEY").unwrap_or_default();
     }
     if ps.ollama_endpoint.trim().is_empty() {
-        ps.ollama_endpoint = env::var("OLLAMA_ENDPOINT")
-            .ok()
-            .map(|v| v.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default();
+        ps.ollama_endpoint = unset_local_endpoint("ollama");
     }
     if ps.lm_studio_endpoint.trim().is_empty() {
-        ps.lm_studio_endpoint = env::var("LM_STUDIO_ENDPOINT")
-            .ok()
-            .map(|v| v.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default();
+        ps.lm_studio_endpoint = unset_local_endpoint("lm-studio");
     }
 
     ps
+}
+
+/// What a local runtime's endpoint resolves to when its setting is empty: the
+/// environment variable, or nothing, which selects the default address.
+pub(super) fn unset_local_endpoint(runtime: &str) -> String {
+    let variable = match runtime {
+        "ollama" => "OLLAMA_ENDPOINT",
+        "lm-studio" => "LM_STUDIO_ENDPOINT",
+        _ => return String::new(),
+    };
+    env::var(variable)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
 }
 
 fn sanitize_chat_history_role(raw_role: &str) -> &'static str {
@@ -1043,6 +1066,7 @@ mod provider_settings_debug_tests {
             default_model: "gemini-2.5-flash".to_string(),
             local_provider: "ollama".to_string(),
             local_model: "llama3".to_string(),
+            local_model_runtime: "ollama".to_string(),
             system_prompt: "be helpful".to_string(),
             ai_provider: String::new(),
             claude_cli_enabled: false,
