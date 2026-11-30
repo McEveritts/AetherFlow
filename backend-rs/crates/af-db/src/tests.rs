@@ -2290,3 +2290,56 @@ fn migration_v29_adds_flowai_cli_settings_with_safe_defaults() {
     assert_eq!(read().2, [false, true, false]);
     assert_db_integrity(&get_conn().unwrap());
 }
+
+#[test]
+fn legacy_model_rewrites_leave_cli_and_local_provider_models_alone() {
+    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _db_path_guard = TestDbPathGuard(env::var_os("DB_PATH"));
+
+    let dir = TempDirGuard(env::temp_dir().join(format!(
+        "af-legacy-model-rewrite-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    )));
+    fs::create_dir_all(&dir.0).unwrap();
+    env::set_var("DB_PATH", dir.0.join("models.sqlite"));
+    init_db().unwrap();
+
+    // The model stored for `provider` after another start.
+    let restart = |provider: Option<&str>, model: &str| -> String {
+        get_conn()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET ai_provider = COALESCE(?1, ''), ai_model = ?2 WHERE id = 1",
+                [provider, Some(model)],
+            )
+            .unwrap();
+        init_db().unwrap();
+        get_conn()
+            .unwrap()
+            .query_row("SELECT ai_model FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    for (provider, retired, replacement) in [
+        (None, "gemini-2.5-pro", "gemini-4-argon"),
+        (Some(""), "gpt-4o", "gpt-6.2-sol"),
+        (Some("gemini"), "gemini-2.0-flash", "gemini-4-argon"),
+        (Some("openai"), "gpt-5.4", "gpt-6.2-sol"),
+        (Some("anthropic"), "claude-opus-4.6", "claude-opus-5-5"),
+        (Some("anthropic"), "claude-4-6-haiku", "claude-haiku-5-5"),
+    ] {
+        assert_eq!(restart(provider, retired), replacement, "{provider:?}");
+    }
+    for (provider, model) in [
+        ("gemini-acp", "gemini-2.5-pro"),
+        ("codex-cli", "gpt-5.4"),
+        ("claude-cli", "claude-opus-4.6"),
+        ("ollama", "gpt-4o"),
+        ("lm-studio", "gemini-1.5-flash"),
+        ("anthropic-local", "claude-sonnet-4.5"),
+    ] {
+        assert_eq!(restart(Some(provider), model), model, "{provider}");
+    }
+}
