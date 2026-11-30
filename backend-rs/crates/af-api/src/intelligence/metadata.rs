@@ -1,7 +1,8 @@
 use super::ai_providers::{
     call_configured_ai, call_gemini_api, clean_json_fence, resolve_configured_gemini_model,
-    resolve_provider_settings,
+    resolve_provider_settings, ProviderSettings,
 };
+use super::cli_agents::{CliError, CliProvider};
 use super::scan_cursor::{
     commit_auto_continuing_scan, mediaflow_library_roots, prepare_auto_continuing_scan,
     validate_mediaflow_directory, PagedScanOutcome, MAX_SCAN_DEPTH, MAX_SCAN_FILES,
@@ -207,6 +208,176 @@ pub(super) fn upsert_media_metadata_row(
     }))
 }
 
+/// An explicit non-Gemini default provider also serves enrichment.
+fn uses_default_provider(ps: &ProviderSettings) -> bool {
+    !ps.ai_provider.is_empty() && ps.ai_provider != "gemini"
+}
+
+/// Consecutive failed batches after which enrichment stops.
+const MAX_PROVIDER_FAILURES: usize = 3;
+
+/// Why a job started with `started` must not send another batch under the
+/// settings in force now.
+fn provider_stop_reason(
+    started: &ProviderSettings,
+    current: &ProviderSettings,
+) -> Option<&'static str> {
+    // Automatic routing and an explicit `gemini` both use the Gemini key.
+    let selected = |ps: &ProviderSettings| {
+        if uses_default_provider(ps) {
+            ps.ai_provider.clone()
+        } else {
+            "gemini".to_string()
+        }
+    };
+    let provider = selected(started);
+    if selected(current) != provider {
+        return Some("the default AI provider changed");
+    }
+    match CliProvider::from_id(&provider) {
+        Some(cli) if !current.cli_enabled(cli) => Some("the selected AI provider was disabled"),
+        Some(CliProvider::GeminiAcp) if current.acp_agent() != started.acp_agent() => {
+            Some("the ACP agent changed")
+        }
+        None if provider == "gemini" && current.gemini_api_key.is_empty() => {
+            Some("the Gemini API key was removed")
+        }
+        _ => None,
+    }
+}
+
+/// Improve the filename-derived metadata of `media_files` in batches. Settings
+/// are read again before each batch, so disabling or replacing the provider
+/// stops the job, as do repeated provider failures.
+pub(super) async fn enrich_with_ai(started: ProviderSettings, media_files: Vec<PathBuf>) {
+    let _async_guard = EnricherScanGuard {
+        keep_scanning: false,
+    };
+    let batch_size = 10usize;
+    let total = media_files.len();
+    let mut updated_results = Vec::new();
+    let mut last_persist_err = String::new();
+    let mut failures = 0usize;
+    let mut stopped = None;
+
+    for (start, chunk) in media_files.chunks(batch_size).enumerate() {
+        let current = resolve_provider_settings();
+        if let Some(reason) = provider_stop_reason(&started, &current) {
+            stopped = Some(reason.to_string());
+            break;
+        }
+        let filenames: Vec<String> = chunk
+            .iter()
+            .filter_map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        let prompt = format!(
+            "Parse these media filenames and extract structured metadata. Return a JSON array where each element has: \"filename\", \"title\", \"year\", \"language\" (ISO 639-1), \"quality\" (e.g., 1080p BluRay), \"subtitles\" (array of likely subtitle languages). Only return valid JSON, no markdown.\n\nFilenames:\n{}",
+            filenames.join("\n")
+        );
+        let enriched = if uses_default_provider(&current) {
+            call_configured_ai(&current, "", &prompt).await
+        } else {
+            let model = resolve_configured_gemini_model();
+            call_gemini_api(&current.gemini_api_key, &model, "", &[], &prompt).await
+        };
+        match &enriched {
+            Ok(_) => failures = 0,
+            Err(error) => {
+                failures += 1;
+                // Only the stable code: provider text stays in the logs.
+                let code = error
+                    .downcast_ref::<CliError>()
+                    .map_or("provider error", |e| e.kind.code());
+                tracing::warn!(code, failures, "AI metadata enrichment batch failed");
+                if failures >= MAX_PROVIDER_FAILURES {
+                    stopped = Some(format!(
+                        "{MAX_PROVIDER_FAILURES} consecutive provider failures ({code})"
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Ok(resp_text) = enriched {
+            let cleaned = clean_json_fence(&resp_text);
+            if let Ok(parsed_arr) = serde_json::from_str::<Vec<serde_json::Value>>(&cleaned) {
+                for (i, item) in parsed_arr.iter().enumerate() {
+                    if let Some(full_path) = chunk.get(i) {
+                        let fp_str = full_path.to_string_lossy().to_string();
+                        let fname = full_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let (def_title, def_year, def_lang, def_qual, def_subs) =
+                            parse_filename_metadata(fname);
+                        let title = item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&def_title);
+                        let year = item
+                            .get("year")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&def_year);
+                        let language = item
+                            .get("language")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&def_lang);
+                        let quality = item
+                            .get("quality")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&def_qual);
+                        let subs: Vec<String> = item
+                            .get("subtitles")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or(def_subs);
+                        match upsert_media_metadata_row(
+                            &fp_str, fname, title, year, language, quality, &subs,
+                        ) {
+                            Ok(row) => updated_results.push(row),
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    file_path = %fp_str,
+                                    "Failed to persist AI-enriched metadata row"
+                                );
+                                last_persist_err =
+                                    format!("Failed to persist enriched metadata: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let done_count = ((start + 1) * batch_size).min(total);
+        let mut st = ENRICHER_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.done = done_count;
+        st.processed = done_count;
+        st.progress = (done_count as f64 / total as f64) * 100.0;
+        if !updated_results.is_empty() {
+            st.results = updated_results.clone();
+        }
+        if !last_persist_err.is_empty() {
+            st.last_err = last_persist_err.clone();
+        }
+    }
+
+    let mut st = ENRICHER_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    st.scanning = false;
+    match stopped {
+        // Progress stays where the job stopped.
+        Some(reason) => st.last_err = format!("AI enrichment stopped: {reason}"),
+        None => st.progress = 100.0,
+    }
+}
+
 pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
     let raw_path = req
         .get("path")
@@ -268,9 +439,7 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
 
     let ps = resolve_provider_settings();
     let has_gemini_key = !ps.gemini_api_key.is_empty();
-    // An explicit non-Gemini default provider also serves enrichment.
-    let use_default_provider = !ps.ai_provider.is_empty() && ps.ai_provider != "gemini";
-    let configured_gemini_model = resolve_configured_gemini_model();
+    let use_default_provider = uses_default_provider(&ps);
     let explicit_cursor = req
         .get("cursor")
         .and_then(|v| v.as_str())
@@ -388,109 +557,7 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
 
     if (has_gemini_key || use_default_provider) && !media_files.is_empty() {
         scan_guard.keep_scanning = true;
-        let api_key = ps.gemini_api_key.clone();
-        let gemini_model = configured_gemini_model;
-        tokio::spawn(async move {
-            let _async_guard = EnricherScanGuard {
-                keep_scanning: false,
-            };
-            let batch_size = 10usize;
-            let total = media_files.len();
-            let mut updated_results = Vec::new();
-            let mut last_persist_err = String::new();
-
-            for (start, chunk) in media_files.chunks(batch_size).enumerate() {
-                let filenames: Vec<String> = chunk
-                    .iter()
-                    .filter_map(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|s| s.to_string())
-                    })
-                    .collect();
-                let prompt = format!(
-                    "Parse these media filenames and extract structured metadata. Return a JSON array where each element has: \"filename\", \"title\", \"year\", \"language\" (ISO 639-1), \"quality\" (e.g., 1080p BluRay), \"subtitles\" (array of likely subtitle languages). Only return valid JSON, no markdown.\n\nFilenames:\n{}",
-                    filenames.join("\n")
-                );
-                let enriched = if use_default_provider {
-                    call_configured_ai(&ps, "", &prompt).await
-                } else {
-                    call_gemini_api(&api_key, &gemini_model, "", &[], &prompt).await
-                };
-                if let Ok(resp_text) = enriched {
-                    let cleaned = clean_json_fence(&resp_text);
-                    if let Ok(parsed_arr) = serde_json::from_str::<Vec<serde_json::Value>>(&cleaned)
-                    {
-                        for (i, item) in parsed_arr.iter().enumerate() {
-                            if let Some(full_path) = chunk.get(i) {
-                                let fp_str = full_path.to_string_lossy().to_string();
-                                let fname =
-                                    full_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                                let (def_title, def_year, def_lang, def_qual, def_subs) =
-                                    parse_filename_metadata(fname);
-                                let title = item
-                                    .get("title")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&def_title);
-                                let year = item
-                                    .get("year")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&def_year);
-                                let language = item
-                                    .get("language")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&def_lang);
-                                let quality = item
-                                    .get("quality")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&def_qual);
-                                let subs: Vec<String> = item
-                                    .get("subtitles")
-                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                    .unwrap_or(def_subs);
-                                match upsert_media_metadata_row(
-                                    &fp_str, fname, title, year, language, quality, &subs,
-                                ) {
-                                    Ok(row) => updated_results.push(row),
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            %err,
-                                            file_path = %fp_str,
-                                            "Failed to persist AI-enriched metadata row"
-                                        );
-                                        last_persist_err =
-                                            format!("Failed to persist enriched metadata: {err}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let done_count = ((start + 1) * batch_size).min(total);
-                let mut st = ENRICHER_STATE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st.done = done_count;
-                st.processed = done_count;
-                st.progress = (done_count as f64 / total as f64) * 100.0;
-                if !updated_results.is_empty() {
-                    st.results = updated_results.clone();
-                }
-                if !last_persist_err.is_empty() {
-                    st.last_err = last_persist_err.clone();
-                }
-            }
-
-            let mut st = ENRICHER_STATE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.scanning = false;
-            st.progress = 100.0;
-        });
+        tokio::spawn(enrich_with_ai(ps, media_files));
     }
 
     let scan_status = if scan_truncated {
