@@ -3,7 +3,7 @@
 use super::process::{self, EnvVars, RunDir, Session};
 use super::{
     defuse_file_mentions, looks_unauthenticated, AuthState, CliError, CliErrorKind, CliRuntime,
-    DriverProbe, TurnRequest,
+    DriverProbe, SignInMethod, TurnRequest,
 };
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -153,7 +153,7 @@ pub(super) async fn run(
         binary,
         &args(request.model, system_prompt_file.as_deref()),
         &env(),
-        run_dir.cwd(),
+        &run_dir,
     )
     .await?;
     let content = defuse_file_mentions(request.prompt);
@@ -232,6 +232,16 @@ async fn converse(session: &mut Session, cap: usize) -> Result<String, CliError>
         .await)
 }
 
+/// The `authMethod` values of `claude auth status`. Third-party clouds and
+/// unknown values are left unreported.
+fn sign_in_method(auth_method: &str) -> Option<SignInMethod> {
+    match auth_method {
+        "claude.ai" | "oauth_token" => Some(SignInMethod::Subscription),
+        "api_key" | "api_key_helper" => Some(SignInMethod::ApiKey),
+        _ => None,
+    }
+}
+
 /// `claude auth status` prints JSON and exits non-zero when signed out.
 pub(super) async fn probe(
     rt: &CliRuntime,
@@ -262,7 +272,7 @@ pub(super) async fn probe(
             .filter(|_| logged_in)
             .and_then(|v| v.get("authMethod"))
             .and_then(Value::as_str)
-            .map(str::to_string),
+            .and_then(sign_in_method),
         // Claude Code has no model listing; the shared presets apply.
         models: Vec::new(),
     })

@@ -8,7 +8,9 @@ use super::ai_providers::{
     resolve_provider_settings, ProviderSettings, DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
     DEFAULT_LM_STUDIO_ENDPOINT, DEFAULT_OLLAMA_ENDPOINT, LEGACY_CLOUD_MODELS,
 };
-use super::cli_agents::{self, AcpAgent, CliModel, CliProvider, CliRuntime, CliStatus, CliTool};
+use super::cli_agents::{
+    self, AcpAgent, CliModel, CliProvider, CliRuntime, CliStatus, CliTool, PROBE_SKIPPED_DETAIL,
+};
 use crate::auth::{api_error, AuthUser};
 use af_models::ai_models::{
     self, ProviderInfo, ProviderKind, PROVIDERS, PROVIDER_ANTHROPIC, PROVIDER_ANTHROPIC_LOCAL,
@@ -18,6 +20,7 @@ use axum::extract::{Extension, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::SecondsFormat;
+use futures::StreamExt as _;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -385,6 +388,8 @@ struct CachedStatus {
     at: Instant,
     agent: AcpAgent,
     statuses: Vec<CliStatus>,
+    /// False when a probe was skipped and there was no earlier result.
+    complete: bool,
 }
 
 static CLI_STATUS: Lazy<Mutex<Option<CachedStatus>>> = Lazy::new(Mutex::default);
@@ -414,24 +419,41 @@ async fn cli_statuses(rt: &CliRuntime, agent: AcpAgent, refresh: bool) -> Vec<Cl
             let age = cached.at.elapsed();
             let fresh = if refresh {
                 cached.at >= requested || age < STATUS_REFRESH_FLOOR
-            } else {
+            } else if cached.complete {
                 age < STATUS_TTL
+            } else {
+                age < STATUS_REFRESH_FLOOR
             };
             if fresh {
                 return cached.statuses.clone();
             }
         }
     }
-    let (claude, codex, acp) = tokio::join!(
-        cli_agents::probe(rt, CliProvider::Claude, agent),
-        cli_agents::probe(rt, CliProvider::Codex, agent),
-        cli_agents::probe(rt, CliProvider::GeminiAcp, agent),
-    );
-    let statuses = vec![claude, codex, acp];
+    // Run no more probes at once than there are free slots, so probes do not
+    // make each other look busy.
+    let parallel = rt.semaphore.available_permits().max(1);
+    let probes = [
+        CliProvider::Claude,
+        CliProvider::Codex,
+        CliProvider::GeminiAcp,
+    ]
+    .map(|provider| cli_agents::probe(rt, provider, agent));
+    let mut statuses: Vec<CliStatus> = futures::stream::iter(probes)
+        .buffered(parallel)
+        .collect()
+        .await;
+    let mut complete = true;
+    for status in statuses.iter_mut().filter(|s| s.skipped) {
+        match last_cli_status(status.provider, agent).filter(|earlier| !earlier.skipped) {
+            Some(earlier) => *status = earlier,
+            None => complete = false,
+        }
+    }
     *CLI_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedStatus {
         at: Instant::now(),
         agent,
         statuses: statuses.clone(),
+        complete,
     });
     statuses
 }
@@ -671,7 +693,7 @@ pub struct StatusQuery {
 }
 
 fn cli_status_json(status: &CliStatus, enabled: bool) -> serde_json::Value {
-    serde_json::json!({
+    let mut entry = serde_json::json!({
         "id": status.provider.id(),
         "kind": ProviderKind::Cli.as_str(),
         "enabled": enabled,
@@ -679,12 +701,21 @@ fn cli_status_json(status: &CliStatus, enabled: bool) -> serde_json::Value {
         "binary": status.binary.as_ref().map(|p| p.to_string_lossy()),
         "version": status.version,
         // Account identifiers are never reported.
-        "auth": { "state": status.auth.as_str(), "method": status.method, "account": null },
+        "auth": {
+            "state": status.auth.as_str(),
+            "method": status.method.map(|method| method.as_str()),
+            "account": null,
+        },
         "loginCommand": status.login_command,
         "models": status.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         "error": status.error,
+        "sandbox": status.sandbox.as_str(),
         "checkedAt": status.checked_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-    })
+    });
+    if status.skipped {
+        entry["detail"] = serde_json::json!(PROBE_SKIPPED_DETAIL);
+    }
+    entry
 }
 
 /// `GET /api/v1/admin/ai/providers/status[?refresh=1]`

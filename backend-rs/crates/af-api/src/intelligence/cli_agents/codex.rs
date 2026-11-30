@@ -3,7 +3,7 @@
 use super::process::{EnvVars, RunDir, Session};
 use super::{
     looks_unauthenticated, process, AuthState, CliError, CliErrorKind, CliModel, CliRuntime,
-    DriverProbe, TurnRequest,
+    DriverProbe, SignInMethod, TurnRequest,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -302,10 +302,11 @@ async fn handshake(session: &mut Session, turn: &mut Turn) -> Result<(), CliErro
 async fn account(session: &mut Session, turn: &mut Turn) -> Result<DriverProbe, CliError> {
     let response = request(session, turn, ACCOUNT_ID, "account/read", json!({})).await?;
     let result = result_of("account/read", response)?;
-    let method = result
-        .pointer("/account/type")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let method = match result.pointer("/account/type").and_then(Value::as_str) {
+        Some("chatgpt" | "chatgptAuthTokens") => Some(SignInMethod::Subscription),
+        Some("apiKey") => Some(SignInMethod::ApiKey),
+        _ => None,
+    };
     let signed_out = result.get("account").is_none_or(Value::is_null)
         && result.get("requiresOpenaiAuth").and_then(Value::as_bool) != Some(false);
     Ok(DriverProbe {
@@ -326,7 +327,7 @@ pub(super) async fn run(
     deadline: Instant,
 ) -> Result<String, CliError> {
     let run_dir = RunDir::create(rt)?;
-    let session = Session::spawn(rt, binary, &args(), &env(rt)?, run_dir.cwd()).await?;
+    let session = Session::spawn(rt, binary, &args(), &env(rt)?, &run_dir).await?;
     let cwd = run_dir.cwd().to_string_lossy().into_owned();
     let cap = rt.max_output_bytes;
     session
@@ -443,7 +444,7 @@ pub(super) async fn probe(
     deadline: Instant,
 ) -> Result<DriverProbe, CliError> {
     let run_dir = RunDir::create(rt)?;
-    let session = Session::spawn(rt, binary, &args(), &env(rt)?, run_dir.cwd()).await?;
+    let session = Session::spawn(rt, binary, &args(), &env(rt)?, &run_dir).await?;
     session
         .run_until(rt, deadline, async |session| {
             let mut turn = Turn::default();

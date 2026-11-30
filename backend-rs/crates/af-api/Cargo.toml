@@ -53,6 +53,7 @@ url.workspace = true
 urlencoding.workspace = true
 anyhow.workspace = true
 libc.workspace = true
+landlock = "0.4.8"
 rsa.workspace = true
 
 flate2.workspace = true

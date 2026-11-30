@@ -1,7 +1,10 @@
 //! The CLI providers and the model catalog through the HTTP handlers.
 
+use super::ai_providers::cli_default_model;
 use super::audit_tests::init_ai_test_settings;
+use super::cli_agents::CliRuntime;
 use super::flowai::run_chat_session;
+use super::metadata::{enrich_with_ai, metadata_status};
 use super::{
     call_configured_ai, get_ai_catalog, get_ai_providers_status, resolve_provider_settings,
     test_ai_connection,
@@ -210,8 +213,11 @@ async fn provider_status_is_admin_only_and_reports_probes_without_accounts() {
     assert_eq!(claude["version"], "2.1.332");
     assert_eq!(
         claude["auth"],
-        json!({ "state": "logged_in", "method": "claude.ai", "account": null })
+        json!({ "state": "logged_in", "method": "subscription", "account": null })
     );
+    let sandbox = claude["sandbox"].as_str().unwrap();
+    assert!(["enforced", "partial", "unavailable"].contains(&sandbox));
+    assert!(claude.get("detail").is_none());
     assert!(claude["loginCommand"]
         .as_str()
         .unwrap()
@@ -346,4 +352,182 @@ async fn connection_test_runs_one_turn_for_enabled_or_draft_enabled_clis() {
         body(check(json!({ "provider": "codex-cli", "codexCliEnabled": true })).await).await;
     assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{text}");
     assert!(text.contains("AI_CLI_NOT_INSTALLED"));
+}
+
+#[test]
+fn an_acp_agent_keeps_its_default_model_unless_the_settings_choose_one() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    init_ai_test_settings();
+    let mut settings = resolve_provider_settings();
+    for (default_provider, stored, expected) in [
+        ("", "gemini-4-argon", ""),
+        ("gemini", "gemini-4-argon", ""),
+        ("claude-cli", "opus", ""),
+        ("gemini-acp", "", ""),
+        ("gemini-acp", "gemini-4-neon", "gemini-4-neon"),
+    ] {
+        settings.ai_provider = default_provider.to_string();
+        settings.default_model = stored.to_string();
+        assert_eq!(
+            cli_default_model(&settings, "gemini-acp"),
+            expected,
+            "{default_provider} {stored}"
+        );
+    }
+    // The other CLIs still fall back to their preset.
+    settings.ai_provider = String::new();
+    assert!(!cli_default_model(&settings, "claude-cli").is_empty());
+}
+
+#[tokio::test]
+async fn busy_cli_sessions_skip_status_probes_and_keep_earlier_results() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    install_fake_claude();
+    init_ai_test_settings();
+    update("UPDATE settings SET claude_cli_enabled = 1 WHERE id = 1");
+    let status = || async {
+        let query = serde_json::from_value(json!({ "refresh": "1" })).unwrap();
+        let (code, value, text) =
+            body(get_ai_providers_status(Extension(user("admin")), Query(query)).await).await;
+        assert_eq!(code, StatusCode::OK, "{text}");
+        provider(&value, "claude-cli").unwrap().clone()
+    };
+    let semaphore = CliRuntime::from_env().semaphore;
+    let hold = || {
+        let slots = u32::try_from(semaphore.available_permits()).unwrap();
+        semaphore.clone().try_acquire_many_owned(slots).unwrap()
+    };
+
+    let held = hold();
+    let skipped = status().await;
+    assert_eq!(skipped["auth"]["state"], "unknown");
+    assert!(skipped["auth"]["method"].is_null());
+    assert!(skipped["detail"].as_str().unwrap().contains("busy"));
+    assert!(skipped["error"].is_null());
+    assert_eq!(skipped["installed"], true);
+    drop(held);
+
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let probed = status().await;
+    assert_eq!(probed["auth"]["state"], "logged_in");
+    assert!(probed.get("detail").is_none());
+
+    let _held = hold();
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert_eq!(status().await, probed);
+}
+
+/// Replace the fake Claude with `turn` as its print-mode behaviour.
+fn fake_claude_turn(turn: &str) {
+    let binary = std::env::var("AF_CLAUDE_CLI").unwrap();
+    // A failed turn is followed by `auth status`; only turns run the script.
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "auth" ]; then echo '{{"loggedIn":true,"authMethod":"claude.ai"}}'; exit 0; fi
+cat > /dev/null
+{turn}
+"#
+    );
+    std::fs::write(binary, script).unwrap();
+}
+
+fn media_files(count: usize) -> Vec<PathBuf> {
+    (0..count)
+        .map(|i| PathBuf::from(format!("/media/Film.{i}.2024.1080p.mkv")))
+        .collect()
+}
+
+async fn enrichment_status() -> Value {
+    body(metadata_status().await).await.1
+}
+
+#[tokio::test]
+async fn enrichment_stops_when_its_provider_is_disabled_or_replaced() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    let home = install_fake_claude();
+    init_ai_test_settings();
+    // Each batch waits for the test to let it finish.
+    fake_claude_turn(
+        r#"echo call >> "$HOME/calls"
+while [ ! -f "$HOME/go" ]; do sleep 0.05; done
+echo '{"type":"result","subtype":"success","is_error":false,"result":"[]"}'"#,
+    );
+    for (change, reason) in [
+        ("claude_cli_enabled = 0", "disabled"),
+        ("ai_provider = 'ollama'", "default AI provider changed"),
+    ] {
+        update(
+            "UPDATE settings SET claude_cli_enabled = 1, ai_provider = 'claude-cli', \
+             ai_model = 'opus' WHERE id = 1",
+        );
+        for marker in ["calls", "go"] {
+            let _ = std::fs::remove_file(home.join(marker));
+        }
+        let job = tokio::spawn(enrich_with_ai(resolve_provider_settings(), media_files(25)));
+        for _ in 0..200 {
+            if home.join("calls").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        update(&format!("UPDATE settings SET {change} WHERE id = 1"));
+        std::fs::write(home.join("go"), "").unwrap();
+        job.await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(home.join("calls")).unwrap(),
+            "call\n"
+        );
+        let status = enrichment_status().await;
+        assert_eq!(status["scanning"], false);
+        assert_eq!(status["status"], "error");
+        let error = status["error"].as_str().unwrap();
+        assert!(error.starts_with("AI enrichment stopped: "), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(status["done"], 10);
+    }
+}
+
+#[tokio::test]
+async fn enrichment_stops_after_consecutive_provider_failures() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    let home = install_fake_claude();
+    init_ai_test_settings();
+    update(
+        "UPDATE settings SET claude_cli_enabled = 1, ai_provider = 'claude-cli', \
+         ai_model = 'opus' WHERE id = 1",
+    );
+    fake_claude_turn(
+        r#"echo call >> "$HOME/calls"
+echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"upstream-detail"}'
+exit 1"#,
+    );
+    enrich_with_ai(resolve_provider_settings(), media_files(50)).await;
+
+    assert_eq!(
+        std::fs::read_to_string(home.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    let status = enrichment_status().await;
+    assert_eq!(status["scanning"], false);
+    let error = status["error"].as_str().unwrap();
+    assert!(
+        error.contains("3 consecutive provider failures (AI_CLI_FAILED)"),
+        "{error}"
+    );
+    assert!(!error.contains("upstream-detail"), "{error}");
 }

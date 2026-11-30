@@ -141,6 +141,21 @@ pub(super) fn model_for_provider<'a>(provider: &str, configured: &'a str) -> &'a
     }
 }
 
+/// The model a CLI turn gets when the request names none. An ACP agent's
+/// inventory is its own, so it keeps its default unless the stored default
+/// provider and model select one. Other providers fall back to a preset.
+pub(super) fn cli_default_model<'a>(ps: &'a ProviderSettings, provider: &str) -> &'a str {
+    if provider != ai_models::PROVIDER_GEMINI_ACP {
+        return model_for_provider(provider, &ps.default_model);
+    }
+    if ps.ai_provider == provider && ai_models::model_matches_provider(provider, &ps.default_model)
+    {
+        &ps.default_model
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn is_valid_local_model_id(model_id: &str) -> bool {
     let trimmed = model_id.trim();
     !trimmed.is_empty()
@@ -906,10 +921,11 @@ async fn call_default_provider(
     if is_local_provider_id(provider) {
         return call_local_runtime(ps, provider, system_prompt, message).await;
     }
-    let model = model_for_provider(provider, &ps.default_model);
     if let Some(cli) = CliProvider::from_id(provider) {
+        let model = cli_default_model(ps, provider);
         return Ok(call_cli_provider(ps, cli, model, system_prompt, &[], message).await?);
     }
+    let model = model_for_provider(provider, &ps.default_model);
     match provider {
         "openai" if !ps.openai_api_key.is_empty() => {
             call_openai_compatible_api(
