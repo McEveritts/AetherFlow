@@ -222,6 +222,12 @@ fn ClientCredentials(secret: RwSignal<Value>, provider: ApiResource) -> impl Int
     }
 }
 
+/// The server withholds its addresses when the request cannot name it, as over a
+/// peer connection without a configured public URL.
+fn issuer_unavailable(provider: &Value) -> bool {
+    provider["issuerUnavailableReason"].is_string()
+}
+
 /// What other apps need to know about AetherFlow as their identity provider.
 #[component]
 fn IdentityProvider(provider: ApiResource) -> impl IntoView {
@@ -236,43 +242,65 @@ fn IdentityProvider(provider: ApiResource) -> impl IntoView {
                 .with(|value| joined_strings(&value[key], separator))
         })
     };
+    let addressed = Memo::new(move |_| !provider.data.with(issuer_unavailable));
     view! {
         <Section title=Signal::derive(move || tt(context, "SettingsOidc.providerTitle"))>
             <ResourceFeedback resource=provider />
             <div class="space-y-4 min-w-0">
-                <CopyField label="SettingsOidc.issuer" value=field("issuer") testid="oidc-issuer" />
-                <CopyField
-                    label="SettingsOidc.discoveryUrl"
-                    value=field("discoveryUrl")
-                    testid="oidc-discovery-url"
-                />
+                <Show
+                    when=move || addressed.get()
+                    fallback=move || {
+                        view! {
+                            <p
+                                role="status"
+                                class="af-notice af-notice-warn text-sm"
+                                data-testid="oidc-issuer-unavailable"
+                            >
+                                {move || tt(context, "SettingsOidc.issuerUnavailable")}
+                            </p>
+                        }
+                    }
+                >
+                    <CopyField
+                        label="SettingsOidc.issuer"
+                        value=field("issuer")
+                        testid="oidc-issuer"
+                    />
+                    <CopyField
+                        label="SettingsOidc.discoveryUrl"
+                        value=field("discoveryUrl")
+                        testid="oidc-discovery-url"
+                    />
+                </Show>
                 <details class="af-disclosure-group" data-testid="oidc-endpoints">
                     <summary class="af-disclosure">
                         {move || tt(context, "SettingsOidc.endpoints")}
                     </summary>
                     <div class="space-y-4 pt-3 min-w-0">
-                        <CopyField
-                            label="SettingsOidc.authorizationEndpoint"
-                            value=field("authorizationEndpoint")
-                        />
-                        <CopyField label="SettingsOidc.tokenEndpoint" value=field("tokenEndpoint") />
-                        <CopyField
-                            label="SettingsOidc.userinfoEndpoint"
-                            value=field("userinfoEndpoint")
-                        />
-                        <CopyField label="SettingsOidc.jwksUri" value=field("jwksUri") />
-                        <CopyField
-                            label="SettingsOidc.revocationEndpoint"
-                            value=field("revocationEndpoint")
-                        />
-                        <CopyField
-                            label="SettingsOidc.introspectionEndpoint"
-                            value=field("introspectionEndpoint")
-                        />
-                        <CopyField
-                            label="SettingsOidc.deviceEndpoint"
-                            value=field("deviceAuthorizationEndpoint")
-                        />
+                        <Show when=move || addressed.get()>
+                            <CopyField
+                                label="SettingsOidc.authorizationEndpoint"
+                                value=field("authorizationEndpoint")
+                            />
+                            <CopyField label="SettingsOidc.tokenEndpoint" value=field("tokenEndpoint") />
+                            <CopyField
+                                label="SettingsOidc.userinfoEndpoint"
+                                value=field("userinfoEndpoint")
+                            />
+                            <CopyField label="SettingsOidc.jwksUri" value=field("jwksUri") />
+                            <CopyField
+                                label="SettingsOidc.revocationEndpoint"
+                                value=field("revocationEndpoint")
+                            />
+                            <CopyField
+                                label="SettingsOidc.introspectionEndpoint"
+                                value=field("introspectionEndpoint")
+                            />
+                            <CopyField
+                                label="SettingsOidc.deviceEndpoint"
+                                value=field("deviceAuthorizationEndpoint")
+                            />
+                        </Show>
                         <CopyField label="SettingsOidc.scopes" value=list("scopes", " ") />
                         <CopyField label="SettingsOidc.grantTypes" value=list("grantTypes", ", ") />
                         <CopyField label="SettingsOidc.pkce" value=list("pkce", ", ") />

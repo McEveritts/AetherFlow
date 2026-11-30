@@ -3195,6 +3195,7 @@
     "uriNotAUrl": "Saisissez une adresse complète, par exemple https://app.example.com/callback.",
     "uriPlaceholder": "Remplacez l’espace réservé <…> par votre propre valeur.",
     "uriScheme": "Seules les adresses http et https sont acceptées.",
-    "userinfoEndpoint": "Point de terminaison des informations utilisateur"
+    "userinfoEndpoint": "Point de terminaison des informations utilisateur",
+    "issuerUnavailable": "L’adresse publique de ce serveur ne peut pas être déterminée via une connexion entre pairs ; les URL de l’émetteur et des points de terminaison ne sont donc pas affichées. Définissez PUBLIC_URL ou OIDC_ISSUER sur ce serveur."
   }
 }

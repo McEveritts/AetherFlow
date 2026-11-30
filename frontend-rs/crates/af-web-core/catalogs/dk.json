@@ -3195,6 +3195,7 @@
     "uriNotAUrl": "Indtast en fuld adresse, f.eks. https://app.example.com/callback.",
     "uriPlaceholder": "Erstat pladsholderen <…> med din egen værdi.",
     "uriScheme": "Kun http- og https-adresser accepteres.",
-    "userinfoEndpoint": "Endepunkt for brugeroplysninger"
+    "userinfoEndpoint": "Endepunkt for brugeroplysninger",
+    "issuerUnavailable": "Serverens offentlige adresse kan ikke fastslås via en peer-forbindelse, så udsteder- og slutpunkts-URL'er vises ikke. Angiv PUBLIC_URL eller OIDC_ISSUER på den server."
   }
 }

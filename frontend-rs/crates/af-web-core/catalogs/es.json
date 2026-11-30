@@ -3195,6 +3195,7 @@
     "uriNotAUrl": "Introduzca una dirección completa, como https://app.example.com/callback.",
     "uriPlaceholder": "Sustituya el marcador <…> por su propio valor.",
     "uriScheme": "Solo se aceptan direcciones http y https.",
-    "userinfoEndpoint": "Punto de información de usuario"
+    "userinfoEndpoint": "Punto de información de usuario",
+    "issuerUnavailable": "No se puede determinar la dirección pública de este servidor a través de una conexión entre pares, por lo que no se muestran las URL del emisor ni de los puntos de conexión. Defina PUBLIC_URL u OIDC_ISSUER en ese servidor."
   }
 }

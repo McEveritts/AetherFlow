@@ -3195,6 +3195,7 @@
     "uriNotAUrl": "请输入完整地址，例如 https://app.example.com/callback。",
     "uriPlaceholder": "请将 <…> 占位符替换为您自己的值。",
     "uriScheme": "仅接受 http 和 https 地址。",
-    "userinfoEndpoint": "用户信息端点"
+    "userinfoEndpoint": "用户信息端点",
+    "issuerUnavailable": "无法通过对等连接确定此服务器的公开地址，因此不显示签发者和端点 URL。请在该服务器上设置 PUBLIC_URL 或 OIDC_ISSUER。"
   }
 }

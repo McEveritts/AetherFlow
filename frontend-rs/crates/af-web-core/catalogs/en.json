@@ -3195,6 +3195,7 @@
     "uriNotAUrl": "Enter a full address such as https://app.example.com/callback.",
     "uriPlaceholder": "Replace the <…> placeholder with your own value.",
     "uriScheme": "Only http and https addresses are accepted.",
-    "userinfoEndpoint": "User info endpoint"
+    "userinfoEndpoint": "User info endpoint",
+    "issuerUnavailable": "This server’s public address can’t be determined over a peer connection, so its issuer and endpoint URLs aren’t shown. Set PUBLIC_URL or OIDC_ISSUER on that server."
   }
 }
