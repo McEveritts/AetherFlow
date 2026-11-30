@@ -1510,7 +1510,8 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         const provider = member.getByRole('combobox', { name: 'Provider', exact: true });
         await expect(provider).toBeVisible();
         await expect(provider.locator('option[value="gemini"]')).toHaveCount(0);
-        await expect(send).toBeDisabled();
+        // A member whose server default is off limits starts on a provider they may use.
+        await expect(provider).toHaveValue('ollama');
         await provider.selectOption('ollama');
         await expect(send).toBeEnabled();
         await expect(member.getByLabel('Attach live telemetry and service health')).toHaveCount(0);
