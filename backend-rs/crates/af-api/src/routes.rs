@@ -31,9 +31,10 @@ use crate::notifications_ext::{
     test_notification_channel, update_notification_rule,
 };
 use crate::oidc::{
-    create_oidc_client, delete_oidc_client, get_oidc_clients, google_callback, google_login,
-    oidc_authorize, oidc_consent, oidc_device_authorize, oidc_device_consent, oidc_device_verify,
-    oidc_discovery, oidc_introspect, oidc_jwks, oidc_revoke, oidc_token, oidc_userinfo,
+    create_oidc_client, delete_oidc_client, get_oidc_clients, get_oidc_provider, google_callback,
+    google_login, oidc_authorize, oidc_consent, oidc_device_authorize, oidc_device_consent,
+    oidc_device_verify, oidc_discovery, oidc_introspect, oidc_jwks, oidc_revoke, oidc_token,
+    oidc_userinfo, rotate_oidc_client_secret, update_oidc_client,
 };
 use crate::plugins::{
     control_plugin_handler, list_plugins_handler, mint_plugin_token_handler,
@@ -725,7 +726,15 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
             "/oidc/clients",
             get(get_oidc_clients).post(create_oidc_client),
         )
-        .route("/oidc/clients/:id", delete(delete_oidc_client))
+        .route(
+            "/oidc/clients/:id",
+            delete(delete_oidc_client).patch(update_oidc_client),
+        )
+        .route(
+            "/oidc/clients/:id/rotate-secret",
+            post(rotate_oidc_client_secret),
+        )
+        .route("/oidc/provider", get(get_oidc_provider))
         .route("/ai/metadata/scan", post(metadata_scan))
         .route("/ai/metadata/status", get(metadata_status))
         .route("/ai/metadata/results", get(metadata_results))

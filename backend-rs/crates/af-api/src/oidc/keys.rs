@@ -462,12 +462,9 @@ pub(super) fn is_accepted_oidc_issuer(
     }
 }
 
-pub async fn oidc_discovery(
-    crate::ws::PeerIp(peer_ip): crate::ws::PeerIp,
-    headers: HeaderMap,
-) -> Response {
-    let issuer = get_oidc_issuer_for_peer(&headers, peer_ip);
-    Json(serde_json::json!({
+/// The `/.well-known/openid-configuration` document for `issuer`.
+fn discovery_document(issuer: &str) -> serde_json::Value {
+    serde_json::json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{}/api/v1/public/oidc/authorize", issuer),
         "device_authorization_endpoint": format!("{}/api/v1/public/oidc/device/authorize", issuer),
@@ -488,6 +485,44 @@ pub async fn oidc_discovery(
         "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
         "claims_supported": ["sub", "iss", "aud", "exp", "iat", "name", "email", "picture", "role"],
         "code_challenge_methods_supported": ["S256"]
+    })
+}
+
+pub async fn oidc_discovery(
+    crate::ws::PeerIp(peer_ip): crate::ws::PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    let issuer = get_oidc_issuer_for_peer(&headers, peer_ip);
+    Json(discovery_document(&issuer)).into_response()
+}
+
+/// Admin summary of the identity provider, derived from the discovery document the same caller
+/// would receive so the two can never disagree. Google relying-party secrets are never included.
+pub async fn get_oidc_provider(
+    crate::ws::PeerIp(peer_ip): crate::ws::PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    let issuer = get_oidc_issuer_for_peer(&headers, peer_ip);
+    let document = discovery_document(&issuer);
+    let google_redirect_uri = super::google::google_login_redirect_uri();
+    Json(serde_json::json!({
+        "issuer": document["issuer"],
+        "discoveryUrl": format!("{issuer}/.well-known/openid-configuration"),
+        "authorizationEndpoint": document["authorization_endpoint"],
+        "tokenEndpoint": document["token_endpoint"],
+        "userinfoEndpoint": document["userinfo_endpoint"],
+        "jwksUri": document["jwks_uri"],
+        "revocationEndpoint": document["revocation_endpoint"],
+        "introspectionEndpoint": document["introspection_endpoint"],
+        "deviceAuthorizationEndpoint": document["device_authorization_endpoint"],
+        "scopes": document["scopes_supported"],
+        "grantTypes": document["grant_types_supported"],
+        "pkce": document["code_challenge_methods_supported"],
+        "signingAlg": document["id_token_signing_alg_values_supported"][0],
+        "googleLogin": {
+            "configured": google_redirect_uri.is_some(),
+            "redirectUri": google_redirect_uri,
+        },
     }))
     .into_response()
 }

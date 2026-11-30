@@ -83,6 +83,11 @@ pub(crate) fn google_login_available() -> bool {
     GoogleConfig::load().is_some()
 }
 
+/// The configured Google relying-party redirect URI, only when Google sign-in is usable.
+pub(super) fn google_login_redirect_uri() -> Option<String> {
+    GoogleConfig::load().map(|config| config.redirect_uri)
+}
+
 pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response {
     let destination = q
         .get("return_to")

@@ -426,6 +426,14 @@ const FORBIDDEN_RULES: &[ForbiddenRule] = &[
         pattern: "/api/v1/admin/oidc/clients/:id",
     },
     ForbiddenRule {
+        method: Some("PATCH"),
+        pattern: "/api/v1/admin/oidc/clients/:id",
+    },
+    ForbiddenRule {
+        method: Some("POST"),
+        pattern: "/api/v1/admin/oidc/clients/:id/rotate-secret",
+    },
+    ForbiddenRule {
         method: None,
         pattern: "/api/v1/admin/plugins/:id/token",
     },
@@ -787,6 +795,11 @@ const ALLOWED_RULES: &[AllowedRule] = &[
     AllowedRule {
         method: "GET",
         pattern: "/api/v1/admin/oidc/clients",
+        requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
+    },
+    AllowedRule {
+        method: "GET",
+        pattern: "/api/v1/admin/oidc/provider",
         requirement: ScopeRequirement::Area(Area::Settings, Mode::Read),
     },
     AllowedRule {
@@ -1924,6 +1937,11 @@ mod tests {
             (Method::POST, "/api/v1/auth/user/2fa/disable"),
             (Method::POST, "/api/v1/admin/oidc/clients"),
             (Method::DELETE, "/api/v1/admin/oidc/clients/client-1"),
+            (Method::PATCH, "/api/v1/admin/oidc/clients/client-1"),
+            (
+                Method::POST,
+                "/api/v1/admin/oidc/clients/client-1/rotate-secret",
+            ),
             (Method::POST, "/api/v1/admin/plugins/demo/token"),
             (Method::POST, "/api/v1/admin/apps/launch"),
             (Method::GET, "/api/v1/auth/plugins/demo/ui"),
@@ -2031,7 +2049,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_management_routes_require_settings_scopes() {
+    fn backup_management_and_provider_routes_require_settings_scopes() {
         for (method, path, mode) in [
             (Method::GET, "/api/v1/admin/backup/overview", Mode::Read),
             (
@@ -2039,6 +2057,7 @@ mod tests {
                 "/api/v1/admin/backup/aetherflow_20261130.sqlite",
                 Mode::Write,
             ),
+            (Method::GET, "/api/v1/admin/oidc/provider", Mode::Read),
         ] {
             let RouteDecision::Allowed(requirement) =
                 classify(&method, &canonicalize(path).unwrap())

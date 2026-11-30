@@ -2681,6 +2681,97 @@ paths:
         - cookieAuth: []
       parameters:
         - $ref: '#/components/parameters/CsrfToken'
+    patch:
+      tags:
+        - OIDC
+        - Operator
+      summary: Edit an OIDC client
+      description: Renames a client or replaces its redirect URIs using the same validation as create. Not reachable through a peer grant.
+      responses:
+        '200':
+          description: Updated client
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcClient'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                redirect_uris:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+  /admin/oidc/clients/{id}/rotate-secret:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - OIDC
+        - Operator
+      summary: Rotate a confidential client secret
+      description: Returns the new secret once. Issued tokens are not revoked. Responds `409` with code `PUBLIC_CLIENT` for public clients. Not reachable through a peer grant.
+      responses:
+        '200':
+          description: New secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcClientSecret'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+  /admin/oidc/provider:
+    get:
+      tags:
+        - OIDC
+        - Operator
+      summary: Get identity provider details
+      description: Issuer and endpoints matching `/.well-known/openid-configuration` for the current request, plus read-only Google sign-in state.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcProviderInfo'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
   /admin/packages/updates/check:
     post:
       tags:
@@ -8016,6 +8107,80 @@ components:
                     type: string
                   command:
                     type: string
+    OidcClient:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        redirect_uris:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+        public:
+          type: boolean
+        token_endpoint_auth_method:
+          type: string
+          enum:
+            - none
+            - client_secret_basic
+    OidcClientSecret:
+      type: object
+      required:
+        - client_id
+        - client_secret
+      properties:
+        client_id:
+          type: string
+        client_secret:
+          type: string
+    OidcProviderInfo:
+      type: object
+      properties:
+        issuer:
+          type: string
+        discoveryUrl:
+          type: string
+        authorizationEndpoint:
+          type: string
+        tokenEndpoint:
+          type: string
+        userinfoEndpoint:
+          type: string
+        jwksUri:
+          type: string
+        revocationEndpoint:
+          type: string
+        introspectionEndpoint:
+          type: string
+        deviceAuthorizationEndpoint:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        grantTypes:
+          type: array
+          items:
+            type: string
+        pkce:
+          type: array
+          items:
+            type: string
+        signingAlg:
+          type: string
+        googleLogin:
+          type: object
+          properties:
+            configured:
+              type: boolean
+            redirectUri:
+              type:
+                - string
+                - 'null'
     GenericObject:
       type: object
       additionalProperties: true
