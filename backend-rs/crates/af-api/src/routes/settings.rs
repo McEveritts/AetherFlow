@@ -4,7 +4,7 @@ use super::blueprints_ingress::{
 };
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::peers::errors::PeerError;
-use af_models::AppIngressConfig;
+use af_models::{ai_models, AppIngressConfig};
 use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -37,6 +37,100 @@ pub struct SettingsPayload {
     pub ollama_endpoint: String,
     pub anthropic_api_key: String,
     pub anthropic_endpoint: String,
+    // The FlowAI provider fields are optional on PUT: omitted values keep what
+    // is stored. GET always returns them.
+    #[serde(default)]
+    pub ai_provider: Option<String>,
+    #[serde(default)]
+    pub claude_cli_enabled: Option<bool>,
+    #[serde(default)]
+    pub codex_cli_enabled: Option<bool>,
+    #[serde(default)]
+    pub gemini_acp_enabled: Option<bool>,
+    #[serde(default)]
+    pub gemini_acp_agent: Option<String>,
+}
+
+impl SettingsPayload {
+    fn fill_ai_defaults(&mut self) {
+        self.ai_provider.get_or_insert_with(String::new);
+        self.claude_cli_enabled.get_or_insert(false);
+        self.codex_cli_enabled.get_or_insert(false);
+        self.gemini_acp_enabled.get_or_insert(false);
+        self.gemini_acp_agent
+            .get_or_insert_with(|| "gemini".to_string());
+    }
+}
+
+/// The stored values the FlowAI provider rules compare a PUT against.
+#[derive(Default)]
+struct StoredAiSettings {
+    ai_provider: String,
+    claude_cli_enabled: bool,
+    codex_cli_enabled: bool,
+    gemini_acp_enabled: bool,
+    gemini_acp_agent: String,
+}
+
+/// Fill omitted provider fields from storage and check the result.
+fn merge_ai_provider_settings(
+    req: &mut SettingsPayload,
+    stored: StoredAiSettings,
+) -> Result<(), Box<Response>> {
+    let provider_requested = req.ai_provider.is_some();
+    let provider = req.ai_provider.get_or_insert(stored.ai_provider).clone();
+    let claude = *req
+        .claude_cli_enabled
+        .get_or_insert(stored.claude_cli_enabled);
+    let codex = *req
+        .codex_cli_enabled
+        .get_or_insert(stored.codex_cli_enabled);
+    let acp = *req
+        .gemini_acp_enabled
+        .get_or_insert(stored.gemini_acp_enabled);
+    req.gemini_acp_agent.get_or_insert_with(|| {
+        if stored.gemini_acp_agent.is_empty() {
+            "gemini".to_string()
+        } else {
+            stored.gemini_acp_agent
+        }
+    });
+    if provider.is_empty() {
+        return Ok(());
+    }
+    let disabled = match provider.as_str() {
+        ai_models::PROVIDER_CLAUDE_CLI => !claude,
+        ai_models::PROVIDER_CODEX_CLI => !codex,
+        ai_models::PROVIDER_GEMINI_ACP => !acp,
+        _ => false,
+    };
+    if disabled {
+        return Err(Box::new(api_error(
+            StatusCode::CONFLICT,
+            "AI_PROVIDER_DISABLED",
+            "Enable this CLI provider before selecting it as the default",
+        )));
+    }
+    if !ai_models::model_matches_provider(&provider, &req.ai_model) {
+        if !provider_requested {
+            // An older client changed only the model: infer the provider again.
+            req.ai_provider = Some(String::new());
+            return Ok(());
+        }
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "AI_MODEL_PROVIDER_MISMATCH",
+            "The selected model is not offered by the selected provider",
+        )));
+    }
+    if !ai_models::is_valid_model_id(&req.ai_model) {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_AI_SETTINGS",
+            "The model identifier contains unsupported characters",
+        )));
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for SettingsPayload {
@@ -66,7 +160,32 @@ impl std::fmt::Debug for SettingsPayload {
             .field("ollama_endpoint", &self.ollama_endpoint)
             .field("anthropic_api_key", &redact(&self.anthropic_api_key))
             .field("anthropic_endpoint", &self.anthropic_endpoint)
+            .field("ai_provider", &self.ai_provider)
+            .field("claude_cli_enabled", &self.claude_cli_enabled)
+            .field("codex_cli_enabled", &self.codex_cli_enabled)
+            .field("gemini_acp_enabled", &self.gemini_acp_enabled)
+            .field("gemini_acp_agent", &self.gemini_acp_agent)
             .finish()
+    }
+}
+
+impl SettingsPayload {
+    fn provider_config(&self) -> crate::intelligence::ProviderConfig<'_> {
+        crate::intelligence::ProviderConfig {
+            gemini_key: !self.gemini_api_key.trim().is_empty(),
+            openai_key: !self.openai_api_key.trim().is_empty(),
+            anthropic_key: !self.anthropic_api_key.trim().is_empty(),
+            anthropic_endpoint: &self.anthropic_endpoint,
+            ollama_endpoint: &self.ollama_endpoint,
+            lm_studio_endpoint: &self.lm_studio_endpoint,
+            ai_model: &self.ai_model,
+            local_provider: &self.local_provider,
+            ai_provider: self.ai_provider.as_deref().unwrap_or(""),
+            claude_cli_enabled: self.claude_cli_enabled == Some(true),
+            codex_cli_enabled: self.codex_cli_enabled == Some(true),
+            gemini_acp_enabled: self.gemini_acp_enabled == Some(true),
+            gemini_acp_agent: self.gemini_acp_agent.as_deref().unwrap_or(""),
+        }
     }
 }
 
@@ -120,68 +239,34 @@ fn settings_response(mut settings: SettingsPayload, role: &str) -> Response {
         #[serde(skip_serializing_if = "Option::is_none")]
         permitted_ai_providers: Option<Vec<&'static str>>,
     }
-    let from_env = |key| env::var(key).is_ok_and(|value| !value.trim().is_empty());
-    let anthropic_key =
-        !settings.anthropic_api_key.trim().is_empty() || from_env("ANTHROPIC_API_KEY");
-    let has_local_runtime = |id| {
-        settings.local_provider.trim() == id
-            || settings.ai_model.trim().split(':').next() == Some(id)
-    };
+    settings.fill_ai_defaults();
+    let anthropic_key = !settings.anthropic_api_key.trim().is_empty()
+        || env::var("ANTHROPIC_API_KEY").is_ok_and(|value| !value.trim().is_empty());
     let (configured, permitted) = if role == "admin" {
-        let providers = [
-            (
-                "gemini",
-                !settings.gemini_api_key.trim().is_empty() || from_env("GEMINI_API_KEY"),
-            ),
-            (
-                "openai",
-                !settings.openai_api_key.trim().is_empty() || from_env("OPENAI_API_KEY"),
-            ),
-            (
-                "anthropic",
-                anthropic_key
-                    || crate::intelligence::is_loopback_ai_endpoint(&settings.anthropic_endpoint),
-            ),
-            (
-                "ollama",
-                !settings.ollama_endpoint.trim().is_empty()
-                    || from_env("OLLAMA_ENDPOINT")
-                    || has_local_runtime("ollama"),
-            ),
-            (
-                "lm-studio",
-                !settings.lm_studio_endpoint.trim().is_empty()
-                    || from_env("LM_STUDIO_ENDPOINT")
-                    || has_local_runtime("lm-studio"),
-            ),
-            (
-                "anthropic-local",
-                !matches!(
-                    settings.anthropic_endpoint.trim().trim_end_matches('/'),
-                    "" | "https://api.anthropic.com"
-                ) || has_local_runtime("anthropic-local"),
-            ),
-        ];
-        (
-            Some(
-                providers
-                    .into_iter()
-                    .filter_map(|(id, configured)| configured.then_some(id))
-                    .collect(),
-            ),
-            None,
-        )
+        let providers = crate::intelligence::configured_ai_providers(&settings.provider_config());
+        (Some(providers), None)
     } else {
         // Describe the account's permissions without exposing installation status,
         // environment values, credentials or endpoints through member settings.
         let mut allowed = vec!["ollama", "lm-studio", "anthropic-local"];
-        allowed.extend(["gemini", "anthropic", "openai"].into_iter().filter(|id| {
-            crate::intelligence::member_may_use_provider(
-                id,
-                anthropic_key,
-                &settings.anthropic_endpoint,
-            )
-        }));
+        allowed.extend(
+            [
+                "gemini",
+                "anthropic",
+                "openai",
+                "claude-cli",
+                "codex-cli",
+                "gemini-acp",
+            ]
+            .into_iter()
+            .filter(|id| {
+                crate::intelligence::member_may_use_provider(
+                    id,
+                    anthropic_key,
+                    &settings.anthropic_endpoint,
+                )
+            }),
+        );
         (None, Some(allowed))
     };
     redact_settings_for_role(&mut settings, role);
@@ -212,7 +297,9 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
          COALESCE(setup_completed, 0), COALESCE(base_domain, ''), COALESCE(gemini_api_key, ''), \
          COALESCE(openai_api_key, ''), COALESCE(lm_studio_endpoint, ''), COALESCE(ollama_endpoint, ''), \
          COALESCE(anthropic_api_key, ''), COALESCE(anthropic_endpoint, ''), \
-         COALESCE(local_provider, ''), COALESCE(local_model, '') FROM settings WHERE id = 1",
+         COALESCE(local_provider, ''), COALESCE(local_model, ''), COALESCE(ai_provider, ''), \
+         COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), \
+         COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini') FROM settings WHERE id = 1",
         [],
         |r| {
             let base_domain: String = r.get(7)?;
@@ -236,6 +323,11 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
                 anthropic_endpoint: r.get(13)?,
                 local_provider: r.get(14)?,
                 local_model: r.get(15)?,
+                ai_provider: Some(r.get(16)?),
+                claude_cli_enabled: Some(r.get(17)?),
+                codex_cli_enabled: Some(r.get(18)?),
+                gemini_acp_enabled: Some(r.get(19)?),
+                gemini_acp_agent: Some(r.get(20)?),
             })
         },
     );
@@ -301,6 +393,30 @@ pub(super) async fn update_settings(
             "INVALID_AI_SETTINGS",
             "Use a local runtime and an installed model identifier, not a provider alias",
         );
+    }
+    if let Some(provider) = req.ai_provider.as_mut() {
+        *provider = provider.trim().to_owned();
+        if !provider.is_empty() && ai_models::provider_info(provider).is_none() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_AI_PROVIDER",
+                "Unknown AI provider",
+            );
+        }
+    }
+    if let Some(agent) = req.gemini_acp_agent.as_mut() {
+        *agent = agent.trim().to_owned();
+        match agent.as_str() {
+            "" => *agent = "gemini".to_owned(),
+            "gemini" | "antigravity" => {}
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_AI_SETTINGS",
+                    "geminiAcpAgent must be 'gemini' or 'antigravity'",
+                )
+            }
+        }
     }
     for endpoint in [
         &mut req.lm_studio_endpoint,
@@ -415,6 +531,33 @@ pub(super) async fn update_settings(
             );
         }
     };
+    let stored_ai = match conn.query_row(
+        "SELECT COALESCE(ai_provider, ''), COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini') FROM settings WHERE id = 1",
+        [],
+        |r| {
+            Ok(StoredAiSettings {
+                ai_provider: r.get(0)?,
+                claude_cli_enabled: r.get(1)?,
+                codex_cli_enabled: r.get(2)?,
+                gemini_acp_enabled: r.get(3)?,
+                gemini_acp_agent: r.get(4)?,
+            })
+        },
+    ) {
+        Ok(values) => values,
+        Err(rusqlite::Error::QueryReturnedNoRows) => StoredAiSettings::default(),
+        Err(error) => {
+            tracing::warn!(%error, "Could not inspect current AI provider settings");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SETTINGS_SAVE_FAILED",
+                "Settings could not be saved",
+            );
+        }
+    };
+    if let Err(response) = merge_ai_provider_settings(&mut req, stored_ai) {
+        return *response;
+    }
     let db_prev_base_domain = af_db::normalize_base_domain(&prev_base_domain_raw);
     let pending_sync = match af_db::get_pending_base_domain_sync(&conn) {
         Ok(pending) => pending,
@@ -587,6 +730,11 @@ pub(super) fn persist_settings_in_tx(
          update_channel = ?5, default_dashboard = ?6, setup_completed = ?7, base_domain = ?8, \
          lm_studio_endpoint = ?9, ollama_endpoint = ?10, anthropic_endpoint = ?11, \
          local_provider = ?12, local_model = ?13, \
+         ai_provider = COALESCE(?14, ai_provider), \
+         claude_cli_enabled = COALESCE(?15, claude_cli_enabled), \
+         codex_cli_enabled = COALESCE(?16, codex_cli_enabled), \
+         gemini_acp_enabled = COALESCE(?17, gemini_acp_enabled), \
+         gemini_acp_agent = COALESCE(?18, gemini_acp_agent), \
          updated_at = CURRENT_TIMESTAMP WHERE id = 1",
         params![
             req.ai_model,
@@ -602,6 +750,11 @@ pub(super) fn persist_settings_in_tx(
             req.anthropic_endpoint,
             req.local_provider,
             req.local_model,
+            req.ai_provider,
+            req.claude_cli_enabled,
+            req.codex_cli_enabled,
+            req.gemini_acp_enabled,
+            req.gemini_acp_agent,
         ],
     )?;
     anyhow::ensure!(updated == 1, "Settings row is missing");
@@ -1302,6 +1455,149 @@ pub(super) async fn synchronize_base_domain_update(
 #[cfg(test)]
 mod settings_payload_debug_tests {
     use super::SettingsPayload;
+
+    async fn put(changes: serde_json::Value) -> (u16, serde_json::Value) {
+        let mut body = serde_json::json!({
+            "aiModel": "gemini-4-argon", "systemPrompt": "", "language": "en",
+            "timezone": "UTC", "updateChannel": "stable", "defaultDashboard": "overview",
+            "setupCompleted": true, "baseDomain": "", "geminiApiKey": "", "openaiApiKey": "",
+            "lmStudioEndpoint": "", "ollamaEndpoint": "", "anthropicApiKey": "",
+            "anthropicEndpoint": "",
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let admin = crate::auth::AuthUser {
+            user_id: 1,
+            username: "admin".into(),
+            role: "admin".into(),
+            jti: String::new(),
+            plugin_id: None,
+            plugin_scopes: Vec::new(),
+        };
+        let payload = serde_json::from_value(body).unwrap();
+        let response =
+            super::update_settings(axum::Extension(admin), None, axum::response::Json(payload))
+                .await;
+        read(response).await
+    }
+
+    async fn read(response: axum::response::Response) -> (u16, serde_json::Value) {
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn get(role: &str) -> serde_json::Value {
+        let (status, data) = read(super::get_settings_for_role(role)).await;
+        assert_eq!(status, 200, "{data}");
+        data
+    }
+
+    fn assert_ai(data: &serde_json::Value, provider: &str, enabled: [bool; 3], agent: &str) {
+        assert_eq!(data["aiProvider"], provider, "{data}");
+        assert_eq!(data["claudeCliEnabled"], enabled[0], "{data}");
+        assert_eq!(data["codexCliEnabled"], enabled[1], "{data}");
+        assert_eq!(data["geminiAcpEnabled"], enabled[2], "{data}");
+        assert_eq!(data["geminiAcpAgent"], agent, "{data}");
+    }
+
+    #[tokio::test]
+    async fn flowai_provider_settings_default_validate_and_keep_omitted_values() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        crate::plugins::tests::ensure_shared_test_db();
+        std::env::remove_var("AF_AI_ALLOW_USER_CLOUD_PROVIDERS");
+        std::env::set_var("AF_CLAUDE_CLI", "/bin/true");
+        std::env::set_var("AF_CODEX_CLI", "/bin/true");
+
+        // A migrated database, and an older client that sends none of the fields.
+        assert_ai(&get("admin").await, "", [false; 3], "gemini");
+        let (status, saved) = put(serde_json::json!({})).await;
+        assert_eq!(status, 200, "{saved}");
+        assert_ai(&saved["data"], "", [false; 3], "gemini");
+        assert_ai(&get("admin").await, "", [false; 3], "gemini");
+
+        for (changes, status, code) in [
+            (
+                serde_json::json!({ "aiProvider": "mystery" }),
+                400,
+                "INVALID_AI_PROVIDER",
+            ),
+            (
+                serde_json::json!({ "aiProvider": "claude-cli", "aiModel": "opus" }),
+                409,
+                "AI_PROVIDER_DISABLED",
+            ),
+            (
+                serde_json::json!({ "aiProvider": "openai" }),
+                400,
+                "AI_MODEL_PROVIDER_MISMATCH",
+            ),
+            (
+                serde_json::json!({
+                    "aiProvider": "codex-cli", "codexCliEnabled": true, "aiModel": "opus",
+                }),
+                400,
+                "AI_MODEL_PROVIDER_MISMATCH",
+            ),
+            (
+                serde_json::json!({ "geminiAcpAgent": "/usr/bin/evil" }),
+                400,
+                "INVALID_AI_SETTINGS",
+            ),
+        ] {
+            let (got, body) = put(changes.clone()).await;
+            assert_eq!(got, status, "{changes}: {body}");
+            assert!(body.to_string().contains(code), "{changes}: {body}");
+        }
+        assert_ai(&get("admin").await, "", [false; 3], "gemini");
+
+        let (status, saved) = put(serde_json::json!({
+            "aiProvider": "claude-cli", "aiModel": "opus", "claudeCliEnabled": true,
+            "geminiAcpEnabled": true, "geminiAcpAgent": "antigravity",
+        }))
+        .await;
+        assert_eq!(status, 200, "{saved}");
+        let stored = get("admin").await;
+        assert_ai(&stored, "claude-cli", [true, false, true], "antigravity");
+        let configured = stored["configuredAiProviders"].to_string();
+        assert!(configured.contains("claude-cli"), "{configured}");
+        // Installed but not enabled.
+        assert!(!configured.contains("codex-cli"), "{configured}");
+
+        // Omitted fields keep what is stored.
+        let (status, saved) = put(serde_json::json!({ "aiModel": "opus" })).await;
+        assert_eq!(status, 200, "{saved}");
+        assert_ai(
+            &get("admin").await,
+            "claude-cli",
+            [true, false, true],
+            "antigravity",
+        );
+        let (status, body) = put(serde_json::json!({
+            "aiModel": "opus", "claudeCliEnabled": false,
+        }))
+        .await;
+        assert_eq!(status, 409, "{body}");
+
+        // An older client picking another vendor's model returns to inference.
+        let (status, saved) = put(serde_json::json!({})).await;
+        assert_eq!(status, 200, "{saved}");
+        assert_ai(&get("admin").await, "", [true, false, true], "antigravity");
+
+        let member = get("user").await;
+        assert_ai(&member, "", [true, false, true], "antigravity");
+        assert!(!member["permittedAiProviders"].to_string().contains("-cli"));
+        std::env::set_var("AF_AI_ALLOW_USER_CLOUD_PROVIDERS", "true");
+        let permitted = get("user").await["permittedAiProviders"].to_string();
+        for id in ["claude-cli", "codex-cli", "gemini-acp"] {
+            assert!(permitted.contains(id), "{permitted}");
+        }
+    }
 
     #[tokio::test]
     async fn flowai_settings_report_configuration_to_admins_and_only_permissions_to_members() {

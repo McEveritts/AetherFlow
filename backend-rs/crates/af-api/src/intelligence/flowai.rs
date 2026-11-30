@@ -1,15 +1,19 @@
 use super::ai_providers::{
-    ai_endpoint_origin_tuple, allowed_cloud_model, call_anthropic_api, call_gemini_api,
-    call_openai_compatible_api, infer_local_runtime, is_forbidden_model_alias,
-    is_loopback_ai_endpoint, is_self_target_ai_endpoint, is_valid_gemini_model_id,
-    is_valid_local_model_id, member_may_use_provider, resolve_provider, resolve_provider_settings,
+    ai_endpoint_origin_tuple, allowed_cloud_model, call_anthropic_api, call_cli_provider,
+    call_gemini_api, call_openai_compatible_api, default_provider_accepts, infer_local_runtime,
+    is_forbidden_model_alias, is_local_provider_id, is_loopback_ai_endpoint,
+    is_self_target_ai_endpoint, is_valid_gemini_model_id, is_valid_local_model_id,
+    member_may_use_provider, model_for_provider, resolve_provider, resolve_provider_settings,
     sanitize_chat_history, split_runtime_prefixed_model, ChatMessage, ProposedAction,
     DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
 };
+use super::cli_agents::{AcpAgent, CliError, CliProvider};
 use super::telemetry::{get_system_metrics_context, AUDIT_LOG_FALLBACK_SQL};
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::ws::extract_client_ip;
-use af_models::ai_models::{DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
+use af_models::ai_models::{
+    is_valid_model_id, model_matches_provider, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI,
+};
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -220,7 +224,15 @@ pub(super) async fn run_chat_session(
         provider_hint.trim()
     } else if let Some(rt) = override_rt {
         rt
-    } else if !ps.local_provider.is_empty() && trimmed_override.is_empty() {
+    } else if !ps.ai_provider.is_empty()
+        && (trimmed_override.is_empty()
+            || default_provider_accepts(&ps.ai_provider, clean_override))
+    {
+        ps.ai_provider.as_str()
+    } else if ps.ai_provider.is_empty()
+        && !ps.local_provider.is_empty()
+        && trimmed_override.is_empty()
+    {
         ps.local_provider.as_str()
     } else {
         ""
@@ -235,8 +247,11 @@ pub(super) async fn run_chat_session(
         )
     {
         ps.local_model.clone()
-    } else {
+    } else if is_local_provider_id(effective_hint) {
         ps.default_model.clone()
+    } else {
+        // A requested provider may differ from the stored one.
+        model_for_provider(effective_hint, &ps.default_model).to_string()
     };
 
     if is_forbidden_model_alias(&ai_model) {
@@ -256,7 +271,14 @@ pub(super) async fn run_chat_session(
                 "Invalid AI model. Check settings for available models.",
             );
         }
-    } else if !allowed_cloud_model(ai_model.as_str()) {
+    } else if !model_matches_provider(provider_type, &ai_model)
+        || if CliProvider::from_id(provider_type).is_some() {
+            // CLI model lists are discovered, so there is no fixed allowlist.
+            !is_valid_model_id(&ai_model)
+        } else {
+            !allowed_cloud_model(ai_model.as_str())
+        }
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
@@ -292,6 +314,12 @@ pub(super) async fn run_chat_session(
     };
 
     let result = match provider_type {
+        "claude-cli" | "codex-cli" | "gemini-acp" => match CliProvider::from_id(provider_type) {
+            Some(cli) => call_cli_provider(&ps, cli, &ai_model, &prompt, &history, &message)
+                .await
+                .map_err(anyhow::Error::new),
+            None => Err(anyhow::anyhow!("Unknown CLI provider")),
+        },
         "openai" => {
             if ps.openai_api_key.is_empty() {
                 Err(anyhow::anyhow!(
@@ -398,6 +426,9 @@ pub(super) async fn run_chat_session(
                 model = %ai_model,
                 "FlowAI chat generation failed"
             );
+            if let Some(cli_error) = e.downcast_ref::<CliError>() {
+                return cli_error.response(is_admin);
+            }
             let msg = if is_admin {
                 format!(
                     "Generation error: {}",
@@ -765,17 +796,75 @@ pub async fn ai_support(req: Request) -> Response {
     .await
 }
 
-fn is_openai_model_id(model: &str) -> bool {
-    let m = model.trim();
-    m == "chat-latest"
-        || m.starts_with("gpt-")
-        || m == "o3"
-        || m.starts_with("o3-")
-        || m.starts_with("o4-")
+/// A boolean draft override, accepted in snake_case or camelCase.
+fn draft_flag(req: &serde_json::Value, snake: &str, camel: &str) -> bool {
+    [snake, camel]
+        .iter()
+        .any(|key| req.get(key).and_then(|v| v.as_bool()) == Some(true))
 }
 
-fn is_anthropic_model_id(model: &str) -> bool {
-    model.trim().starts_with("claude-")
+/// Run one real turn on a CLI provider enabled in the draft or stored settings.
+async fn test_cli_connection(
+    mut ps: super::ai_providers::ProviderSettings,
+    provider: CliProvider,
+    req: &serde_json::Value,
+) -> Response {
+    ps.claude_cli_enabled |= draft_flag(req, "claude_cli_enabled", "claudeCliEnabled");
+    ps.codex_cli_enabled |= draft_flag(req, "codex_cli_enabled", "codexCliEnabled");
+    ps.gemini_acp_enabled |= draft_flag(req, "gemini_acp_enabled", "geminiAcpEnabled");
+    if let Some(agent) = ["gemini_acp_agent", "geminiAcpAgent"]
+        .iter()
+        .find_map(|key| req.get(key).and_then(|v| v.as_str()))
+        .filter(|s| !s.trim().is_empty())
+    {
+        if AcpAgent::parse(agent).is_none() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "gemini_acp_agent must be 'gemini' or 'antigravity'",
+            );
+        }
+        ps.gemini_acp_agent = agent.trim().to_string();
+    }
+    let requested = req
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = match requested {
+        Some(model) if !model_matches_provider(provider.id(), model) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                format!(
+                    "Model '{model}' is not compatible with provider '{}'",
+                    provider.id()
+                ),
+            );
+        }
+        Some(model) => model,
+        None => model_for_provider(provider.id(), &ps.default_model),
+    };
+    if !is_valid_model_id(model) {
+        return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
+    }
+    match call_cli_provider(
+        &ps,
+        provider,
+        model,
+        "",
+        &[],
+        "Reply with the exact word: SUCCESS",
+    )
+    .await
+    {
+        Ok(reply) if !reply.trim().is_empty() => Json(serde_json::json!({
+            "message": format!("{} connection successful", provider.id()),
+        }))
+        .into_response(),
+        Ok(_) => CliError::failed("The CLI returned an empty reply").response(true),
+        Err(error) => error.response(true),
+    }
 }
 
 pub async fn test_ai_connection(
@@ -800,6 +889,10 @@ pub async fn test_ai_connection(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("gemini");
+
+    if let Some(cli) = CliProvider::from_id(provider_type) {
+        return test_cli_connection(ps, cli, &req).await;
+    }
 
     if let Some(k) = req
         .get("gemini_api_key")
@@ -1012,7 +1105,7 @@ pub async fn test_ai_connection(
     let res = match provider_type {
         "openai" => {
             if let Some(m) = requested_model {
-                if !is_openai_model_id(m) {
+                if !model_matches_provider("openai", m) {
                     return api_error(
                         StatusCode::BAD_REQUEST,
                         "BAD_REQUEST",
@@ -1022,14 +1115,14 @@ pub async fn test_ai_connection(
             }
             let model = requested_model.unwrap_or_else(|| {
                 if allowed_cloud_model(ps.default_model.as_str())
-                    && is_openai_model_id(&ps.default_model)
+                    && model_matches_provider("openai", &ps.default_model)
                 {
                     ps.default_model.as_str()
                 } else {
                     DEFAULT_OPENAI
                 }
             });
-            if !allowed_cloud_model(model) || !is_openai_model_id(model) {
+            if !allowed_cloud_model(model) || !model_matches_provider("openai", model) {
                 return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
             }
             call_openai_compatible_api(
@@ -1044,7 +1137,7 @@ pub async fn test_ai_connection(
         }
         "anthropic" => {
             if let Some(m) = requested_model {
-                if !is_anthropic_model_id(m) {
+                if !model_matches_provider("anthropic", m) {
                     return api_error(
                         StatusCode::BAD_REQUEST,
                         "BAD_REQUEST",
@@ -1054,14 +1147,14 @@ pub async fn test_ai_connection(
             }
             let model = requested_model.unwrap_or_else(|| {
                 if allowed_cloud_model(ps.default_model.as_str())
-                    && is_anthropic_model_id(&ps.default_model)
+                    && model_matches_provider("anthropic", &ps.default_model)
                 {
                     ps.default_model.as_str()
                 } else {
                     DEFAULT_CLAUDE
                 }
             });
-            if !allowed_cloud_model(model) || !is_anthropic_model_id(model) {
+            if !allowed_cloud_model(model) || !model_matches_provider("anthropic", model) {
                 return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
             }
             if !ps.anthropic_endpoint.trim().is_empty()

@@ -1,5 +1,6 @@
 mod ai_providers;
 mod bandwidth;
+mod catalog;
 mod cli_agents;
 mod flowai;
 mod mediaflow;
@@ -12,16 +13,20 @@ mod audit_tests;
 #[cfg(test)]
 mod bandwidth_tests;
 #[cfg(test)]
+mod cli_provider_tests;
+#[cfg(test)]
 mod flowai_tests;
 #[cfg(test)]
 mod media_cluster_tests;
 
 pub(crate) use ai_providers::{
-    call_configured_ai, clean_json_fence, is_forbidden_model_alias, is_loopback_ai_endpoint,
-    is_self_target_ai_endpoint, is_valid_local_model_id, member_may_use_provider,
+    call_configured_ai, clean_json_fence, is_forbidden_model_alias, is_self_target_ai_endpoint,
+    is_valid_local_model_id, member_may_use_provider,
 };
 pub use ai_providers::{resolve_provider_settings, ChatMessage, ProposedAction, ProviderSettings};
 pub use bandwidth::{bandwidth_analyze, bandwidth_apply};
+pub(crate) use catalog::{configured_ai_providers, ProviderConfig};
+pub use catalog::{get_ai_catalog, get_ai_providers_status};
 pub use flowai::{ai_chat, ai_support, test_ai_connection};
 pub use mediaflow::{
     approve_mediaflow_item, decline_mediaflow_item, get_mediaflow_queue, trigger_mediaflow_scan,
