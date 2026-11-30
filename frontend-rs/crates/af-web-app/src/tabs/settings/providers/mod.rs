@@ -55,6 +55,8 @@ struct TestOutcome {
 /// and server resources.
 #[derive(Clone, Copy)]
 struct Panel {
+    /// Captured at mount: click handlers have no reactive owner to look it up in.
+    context: crate::state::AppContext,
     draft: JsonDraft,
     status: ApiResource,
     catalog: ApiResource,
@@ -187,7 +189,7 @@ impl Panel {
 
     /// Run one real turn against a provider with the values on the page.
     fn test(self, provider: &'static str) {
-        let context = app();
+        let context = self.context;
         if self.testing.get_untracked().is_some()
             || !context.is_admin_untracked()
             || !context.can_write_area_untracked(PeerArea::Settings)
@@ -307,6 +309,7 @@ fn AdminProviders(
     let context = app();
     let can_read = Signal::derive(move || context.can_read_area(PeerArea::Settings));
     let panel = Panel {
+        context,
         draft,
         status: use_api_when(can_read, Signal::derive(|| STATUS_PATH.to_string())),
         catalog: use_api_when(

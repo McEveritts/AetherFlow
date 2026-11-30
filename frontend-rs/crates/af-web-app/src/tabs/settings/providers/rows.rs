@@ -40,7 +40,7 @@ fn copy_to_clipboard(context: crate::state::AppContext, value: String) {
 }
 
 fn row_hint(panel: Panel, provider: &'static str) -> String {
-    let context = app();
+    let context = panel.context;
     let value = draft_value(panel.draft);
     match provider_info(provider).map(|info| info.kind) {
         Some(ProviderKind::Cloud) => panel.key_status(provider).describe(context),
@@ -120,6 +120,7 @@ pub(super) fn ProviderRow(panel: Panel, provider: &'static str) -> impl IntoView
                             panel.testing.get().is_some()
                                 || !context.can_write_area(PeerArea::Settings)
                         }
+                        title=move || context.area_block_reason(PeerArea::Settings, true)
                         on:click=move |_| panel.test(provider)
                     >
                         {move || tt(
@@ -401,7 +402,7 @@ fn LocalFields(panel: Panel, provider: &'static str) -> impl IntoView {
                 kind="url"
             />
             <p class="text-xs text-[var(--af-fg-muted)]">
-                {move || tt(app(), "FlowAISettings.sharedEndpointHint")}
+                {move || tt(panel.context, "FlowAISettings.sharedEndpointHint")}
             </p>
             <EndpointGuard panel />
         }
