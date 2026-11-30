@@ -1,4 +1,5 @@
 use super::*;
+use crate::tabs::l10n::EmptyState;
 use af_web_core::api::api_url_for_server;
 use af_web_ui::ActionMenu;
 
