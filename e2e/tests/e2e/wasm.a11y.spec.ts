@@ -5,7 +5,7 @@ import { installAetherFlowMocks } from './support/mockAetherFlow';
 const tabs = [
   'overview', 'inbox', 'services', 'marketplace', 'mcbrowser', 'fileshare',
   'streaming', 'mediaflow', 'ai', 'network', 'cluster', 'users', 'audit',
-  'settings', 'notifications', 'quotas',
+  'settings', 'quotas',
 ];
 
 test('empty and populated Network and Fileshare expose valid table semantics', async ({ page }, testInfo) => {

@@ -30,5 +30,6 @@ test('navigates between overview, services, marketplace, and settings', async ({
   await expect(expandLogo).toHaveAttribute('aria-expanded', 'false');
 
   await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('tab', { name: 'Updates', exact: true }).click();
   await expect(page.getByText('System updates')).toBeVisible();
 });

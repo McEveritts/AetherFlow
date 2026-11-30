@@ -7,8 +7,11 @@ import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const TABS = [
   'overview', 'inbox', 'services', 'marketplace', 'mcbrowser', 'fileshare', 'streaming', 'mediaflow',
-  'ai', 'network', 'cluster', 'users', 'audit', 'settings', 'notifications', 'quotas',
+  'ai', 'network', 'cluster', 'users', 'audit', 'settings', 'quotas',
 ];
+
+// Settings pages that mount only when their subtab is open (General is the default).
+const SETTINGS_SUBTABS = ['Appearance & device', 'Notifications', 'Updates'];
 
 // Surfaces that are allowed to keep an edge or a tint on the page itself.
 const ALLOWED_BOXES = ['.af-topology-frame', '.af-code', '.af-thumb', '.af-editor', '.af-input'];
@@ -94,7 +97,7 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
 test.describe('one-surface layout', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'The computed-style audit runs once, in Chromium.');
 
-  test('keeps all sixteen dashboard pages inside the main pane across foldable widths', async ({ page }) => {
+  test('keeps all fifteen dashboard pages inside the main pane across foldable widths', async ({ page }) => {
     await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
     await installAetherFlowMocks(page, { preserveStorage: true });
     await page.addInitScript(() => {
@@ -135,12 +138,21 @@ test.describe('one-surface layout', () => {
           await nav.click();
           await expect(nav).toHaveAttribute('aria-current', 'page');
           await page.waitForLoadState('networkidle');
-          const result = await page.evaluate(auditPaintedSurfaces, {
-            scope: '#main-content .af-tab-content',
-            allowed: ALLOWED_BOXES,
-          });
-          for (const [kind, list] of Object.entries(result)) {
-            findings.push(...list.map(finding => ({ tab, kind, ...finding })));
+          const audit = async (name: string) => {
+            const result = await page.evaluate(auditPaintedSurfaces, {
+              scope: '#main-content .af-tab-content',
+              allowed: ALLOWED_BOXES,
+            });
+            for (const [kind, list] of Object.entries(result)) {
+              findings.push(...list.map(finding => ({ tab: name, kind, ...finding })));
+            }
+          };
+          await audit(tab);
+          if (tab !== 'settings') return;
+          for (const subtab of SETTINGS_SUBTABS) {
+            await page.getByRole('tab', { name: subtab, exact: true }).click();
+            await page.waitForLoadState('networkidle');
+            await audit(`${tab}: ${subtab}`);
           }
         });
       }

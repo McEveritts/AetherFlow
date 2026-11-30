@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settings';
 
 test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
   test('wires active display and touch controls to CSP-safe root selectors and computed CSS, retires atmosphere attributes, and persists across reload', async ({ page }) => {
@@ -12,7 +13,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     await page.goto('/login');
     await page.evaluate(() => window.localStorage.clear());
 
-    await page.goto('/?tab=settings');
+    await openSettings(page, APPEARANCE);
     const html = page.locator('html');
 
     // Default state uses CSP-safe root data-* selectors only (zero inline style, zero retired atmosphere attributes).
@@ -152,6 +153,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
 
     // Reload and confirm full state + computed CSS round-trip.
     await page.reload();
+    await selectSettingsSubtab(page, APPEARANCE);
     await expect(refreshSelect).toHaveValue('120hz');
     await expect(touchSelect).toHaveValue('on');
     await expect(immersiveToggle).toBeChecked();
@@ -233,7 +235,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       preserveStorage: true,
     });
 
-    await page.goto('/?tab=settings');
+    await openSettings(page, APPEARANCE);
     const html = page.locator('html');
 
     // Surviving preferences hydrate cleanly while retired keys emit no root attributes or inline styles.
@@ -288,7 +290,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     });
     await page.goto('/login');
     await page.evaluate(() => window.localStorage.clear());
-    await page.goto('/?tab=settings');
+    await openSettings(page, APPEARANCE);
 
     const html = page.locator('html');
     await page.getByLabel('High refresh cadence').selectOption('120hz');
@@ -316,7 +318,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
 
   test('renders translated display preference labels across all six locales without raw keys', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
-    await page.goto('/?tab=settings');
+    await openSettings(page, APPEARANCE);
 
     const expectedByLocale: Array<{ code: string; cadenceLabel: string; touchLabel: string }> = [
       { code: 'de', cadenceLabel: 'Hohe Bildwiederholrate', touchLabel: 'Touch-Modus' },
@@ -327,11 +329,11 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       { code: 'en', cadenceLabel: 'High refresh cadence', touchLabel: 'Touch mode' },
     ];
 
-    const localeSelect = page.locator('header.af-header .af-locale-select');
+    const localeSelect = page.locator('#settings-device-language');
     for (const { code, cadenceLabel, touchLabel } of expectedByLocale) {
       await localeSelect.selectOption(code);
-      await expect(page.locator('label[for="settings-high-refresh-mode"]')).toHaveText(cadenceLabel);
-      await expect(page.locator('label[for="settings-touch-mode"]')).toHaveText(touchLabel);
+      await expect(page.locator('#settings-high-refresh-mode-label')).toHaveText(cadenceLabel);
+      await expect(page.locator('#settings-touch-mode-label')).toHaveText(touchLabel);
       const mainText = (await page.locator('#main-content').textContent()) ?? '';
       expect(mainText).not.toContain('Settings.');
     }
@@ -465,7 +467,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     ).toBe('#07090e');
 
     // 4. Touch Mode on mobile viewport keeps >= 44px controls, zero blur on .af-mobile-dock, and header <= 104px.
-    await page.goto('/?tab=settings');
+    await openSettings(page, APPEARANCE);
     await page.getByLabel('Touch mode').selectOption('on');
     await expect(html).toHaveAttribute('data-touch-mode', 'true');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -485,7 +487,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       page.locator('.af-tab').first(),
       header.getByRole('button', { name: 'Toggle theme', exact: true }),
       header.getByRole('button', { name: 'Account menu', exact: true }),
-      header.getByRole('combobox', { name: 'Locale', exact: true }),
+      page.locator('#settings-touch-mode'),
     ]) {
       const bounds = await control.boundingBox();
       expect(bounds).not.toBeNull();

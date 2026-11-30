@@ -356,7 +356,8 @@ test.describe('foldable touch layouts', () => {
       const account = page.getByTestId('header-account-menu-trigger');
       await account.tap();
       await page.getByRole('menuitem', { name: 'Configure Display & Preferences' }).tap();
-      await header.locator('.af-locale-select').selectOption('de');
+      await page.locator('#settings-device-language').selectOption('de');
+      await page.getByRole('tab', { name: 'Allgemein', exact: true }).click();
       const timezone = page.getByLabel('Zeitzone', { exact: true });
       await expect(timezone).toHaveValue('UTC');
       await timezone.fill('Europe/Berlin');
@@ -446,13 +447,12 @@ test.describe('foldable touch layouts', () => {
       await page.keyboard.press('Escape');
 
       await page.setViewportSize({ width: 820, height: 820 });
-      const fieldColumns = () => timezone.evaluate(input => {
-        const labels = input.closest('fieldset')!.querySelectorAll('label');
-        return new Set(Array.from(labels, label => Math.round(label.getBoundingClientRect().left))).size;
-      });
-      await expect.poll(fieldColumns).toBe(1);
+      const rowWidth = () => timezone.evaluate(input =>
+        Math.round(input.closest('.af-setting-row')!.getBoundingClientRect().width));
+      const pinnedWidth = await rowWidth();
       await rail.locator('.af-logo-button').tap();
-      await expect.poll(fieldColumns).toBe(2);
+      await expect.poll(rowWidth).toBeGreaterThan(pinnedWidth);
+      expect(await main.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
       await expect(timezone).toHaveValue('Europe/Berlin');
     } finally {
       upload.resolve();
@@ -741,7 +741,7 @@ test('enforces read-only, multi-area, local-only security, OIDC read-only, and u
   await expect(page.getByLabel(/New password/i)).toHaveCount(0);
 
   // Settings -> OIDC is read-only remotely.
-  await page.getByRole('tab', { name: /OIDC/i }).click();
+  await page.getByRole('tab', { name: 'Single sign-on', exact: true }).click();
   await expect(page.getByTestId('oidc-remote-readonly-note')).toBeVisible();
   await expect(page.getByRole('button', { name: /Register OIDC Client/i })).toBeDisabled();
 
@@ -2289,8 +2289,10 @@ test('gates secondary reads across MediaFlow, Marketplace plugins, Streaming Adm
   await page.getByRole('tab', { name: /History administration/i }).click();
   await expect.poll(() => partialPaths.includes('/api/v1/peers/peer-partial/admin/streaming/policies')).toBe(true);
 
-  // 4. Settings -> General (Updates:None & Network:None skip update/check, update/status, network/status) & Metadata (Files:None disables Browse directories and skips /auth/fs).
+  // 4. Settings -> Updates (Updates:None & Network:None skip update/check, update/status, network/status) & Metadata (Files:None disables Browse directories and skips /auth/fs).
   await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
+  await page.getByRole('tab', { name: 'Updates', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'System updates', exact: true })).toBeVisible();
   await page.getByRole('tab', { name: /Metadata/i }).click();
   await expect.poll(() => partialPaths.includes('/api/v1/peers/peer-partial/admin/ai/metadata/status')).toBe(true);
   await expect(page.getByRole('button', { name: /Browse directories/i })).toBeDisabled();
@@ -2983,7 +2985,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   // --- 5. Settings ProviderSettings Test API: Settings Write -> Read -> Write ---
   await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
-  await page.getByRole('tab', { name: /FlowAI providers/i }).click();
+  await page.getByRole('tab', { name: 'FlowAI', exact: true }).click();
   const testApiBtn = page.getByRole('button', { name: 'Test API', exact: true });
   await expect(testApiBtn).toBeEnabled();
   await testApiBtn.click();
@@ -3089,7 +3091,6 @@ test('P6 ingress certificate sync fences its second request on Network downgrade
   await page.getByRole('button', { name: 'Network', exact: true }).first().click();
   await expect(page.getByRole('heading', { name: 'sonarr', exact: true })).toBeVisible();
   const sync = page.getByRole('button', { name: /Sync Let's Encrypt SANs/ });
-  const domain = page.getByLabel('Server base domain');
   holdNextRead = true;
   await sync.click();
   await waiting.promise;
@@ -3097,7 +3098,6 @@ test('P6 ingress certificate sync fences its second request on Network downgrade
 
   settings = 'read';
   await page.clock.fastForward('00:16');
-  await expect(domain).toBeDisabled();
   await expect(sync).toBeDisabled();
 
   network = 'read';
