@@ -11,7 +11,7 @@ All privileged Marketplace lifecycle operations (`install`, `update`, `reinstall
 - **`POST /v1/package`** over `/run/aetherflow/runner.sock` (`handle_package` in [`backend-rs/crates/af-runner/src/systemctl_handlers.rs`](../backend-rs/crates/af-runner/src/systemctl_handlers.rs), which dispatches via `package_lifecycle::execute_coordinated_package_stream`; target-policy validation `validate_package_target_policy` — checking whether a package permits `--target-version` overrides — runs inside `execute_package_request_stream` in `stream_dispatch.rs`, emitting `__RUNNER_EXIT_ERROR__:<reason>` on the HTTP `200` stream on rejection), or
 - **`af_runner::execute_package_local`** / **`af_runner::execute_package_request_stream`** for internal runner execution and test harnesses (all `af package` CLI mutations route exclusively over `/run/aetherflow/runner.sock` via `POST /v1/package`).
 
-The 78-app Marketplace uses two package execution paths in `af-runner`:
+The 79-app Marketplace uses two package execution paths in `af-runner`:
 
 1. **`PackageEngineMode::DeclarativeRust` (Opt-In via `AETHERFLOW_ENABLE_RUST_PACKAGES=1`)**:
    - Disabled by default (`AETHERFLOW_ENABLE_RUST_PACKAGES` defaults to `false`). To enable it on a host, set `AETHERFLOW_ENABLE_RUST_PACKAGES=1` in `/etc/aetherflow/aetherflow.env` (or a systemd drop-in for `aetherflow-runner.service`) and restart `aetherflow-runner.service`.

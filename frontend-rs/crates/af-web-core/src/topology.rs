@@ -420,6 +420,7 @@ fn classify_icon(id: &str, service_id: &str, tier: TopologyTier) -> TopologyIcon
             || norm.starts_with("overseerr")
             || norm.starts_with("jellyseerr")
             || norm.starts_with("navidrome")
+            || norm.starts_with("mopidy")
             || norm.starts_with("audiobookshelf")
             || norm.starts_with("immich")
             || norm.starts_with("calibre")

@@ -1149,7 +1149,7 @@ fn test_catalog_require_download_sha256_and_blueprint_metadata_parity() {
             .is_network_app
     );
     let catalog = get_package_catalog().expect("load package catalog");
-    assert_eq!(catalog.len(), 78, "expected all 78 catalog packages");
+    assert_eq!(catalog.len(), 79, "expected all 79 catalog packages");
     for pkg in &catalog {
         assert!(
             pkg.require_download_sha256,

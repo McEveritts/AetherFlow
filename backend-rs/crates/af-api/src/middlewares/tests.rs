@@ -27,7 +27,7 @@ use tokio::net::TcpListener;
 
 #[test]
 fn external_auth_covers_newly_protected_apps() {
-    for app in ["unmanic", "netdata", "autoscan"] {
+    for app in ["unmanic", "netdata", "autoscan", "mopidy"] {
         assert!(external_proxy_requires_auth(app));
     }
 }

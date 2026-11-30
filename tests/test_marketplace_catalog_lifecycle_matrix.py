@@ -38,7 +38,7 @@ CATALOG_APPS = (
     "kavita", "calibreweb", "librespeed", "thelounge", "znc", "scrutiny", "paperless-ngx",
     "n8n", "palate", "gitea", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
-    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn",
+    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy",
 )
 CATALOG = {entry["name"]: entry for entry in json.loads((ROOT / "config/packages.json").read_text())}
 PORT_CONFIG_EXPECTATIONS = {
@@ -58,6 +58,11 @@ PORT_CONFIG_EXPECTATIONS = {
     "jackett": (("var/lib/jackett/Jackett/ServerConfig.json", r"\"Port\"\s*:\s*{port}\b"),),
     "flaresolverr": (("etc/systemd/system/flaresolverr.service", r"(?m)^Environment=PORT={port}$"),),
     "navidrome": (("var/lib/navidrome/navidrome.toml", r"(?m)^Port\s*=\s*{port}\s*$"),),
+    "mopidy": (
+        ("etc/mopidy/mopidy.conf", r"(?ms)^\[http\]\n(?:(?!^\[).)*^port = {port}$"),
+        ("etc/mopidy/mopidy.conf", r"(?ms)^\[http\]\n(?:(?!^\[).)*^hostname = 127\.0\.0\.1$"),
+        ("etc/mopidy/mopidy.conf", r"(?ms)^\[mpd\]\n(?:(?!^\[).)*^hostname = 127\.0\.0\.1$"),
+    ),
     "threadfin": (
         ("etc/systemd/system/threadfin.service", r"-port={port}\b"),
         ("etc/systemd/system/threadfin.service", r"-bind=(?:0\.0\.0\.0|127\.0\.0\.1)\b"),
@@ -146,6 +151,7 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "ombi": ("opt/Ombi/.af-version",), "maintainerr": ("opt/maintainerr/.af-version",),
     "tautulli": ("opt/Tautulli/.af-version",), "jackett": ("opt/Jackett/.af-version",),
     "flaresolverr": ("opt/flaresolverr/.af-version",), "navidrome": ("opt/navidrome/.af-version",),
+    "mopidy": ("etc/mopidy/.af-version",),
     "threadfin": ("var/lib/threadfin/.af-version",), "qbittorrent": ("var/lib/qbittorrent/.af-version",),
     "deluge": ("var/lib/deluge/.af-version",), "transmission": ("var/lib/transmission-daemon/.af-version",),
     "sabnzbd": ("opt/SABnzbd/.af-version",), "nzbget": ("opt/nzbget/.af-version",),
@@ -205,6 +211,7 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
     "jackett": ("var/lib/jackett/operator-data.sentinel",),
     "flaresolverr": ("var/lib/flaresolverr/operator-data.sentinel",),
     "navidrome": ("var/lib/navidrome/operator-data.sentinel",),
+    "mopidy": ("var/lib/mopidy/operator-data.sentinel", "etc/mopidy/operator-data.sentinel"),
     "threadfin": ("var/lib/threadfin/operator-data.sentinel",),
     "qbittorrent": ("var/lib/qbittorrent/operator-data.sentinel",),
     "deluge": ("var/lib/deluge/operator-data.sentinel",),
@@ -2099,7 +2106,7 @@ if command == 'sudo' and 'maintenance:install' in arguments and os.environ.get('
                 self.assertTrue(observed.stdout.strip())
 
     def test_catalog_has_exactly_the_explicit_78_apps(self):
-        self.assertEqual(len(CATALOG_APPS), 78)
+        self.assertEqual(len(CATALOG_APPS), 79)
         self.assertEqual(set(CATALOG_APPS), set(CATALOG))
         self.assertEqual(set(CANONICAL_APP_STATE_SENTINELS), set(CATALOG_APPS))
         self.assertEqual(set(PORT_CONFIG_EXPECTATIONS), set(CATALOG_APPS))
@@ -2274,7 +2281,7 @@ ensure_node {major}
                         self.assertIn(f"[BOOTSTRAP-PROVENANCE] url={expected_url} sha256={fixture_nodesource_digest}", log_text)
 
     def test_all_78_remove_scripts_purge_canonical_state_sentinels(self):
-        self.assertEqual(len(CATALOG_APPS), 78)
+        self.assertEqual(len(CATALOG_APPS), 79)
         sentinel_coverage_gaps = []
         for app in CATALOG_APPS:
             source = (ROOT / f"packages/package/remove/removepackage-{app}").read_text()
@@ -4307,6 +4314,7 @@ class R15SharedInstallerRegressions(unittest.TestCase):
             "https://apt.grafana.com/gpg.key",
             "https://advplyr.github.io/audiobookshelf-ppa/KEY.gpg",
             "https://syncthing.net/release-key.gpg",
+            "https://apt.mopidy.com/mopidy-archive-keyring.gpg",
             "https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg",
         )
         for source in urls:

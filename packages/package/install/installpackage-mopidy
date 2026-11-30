@@ -1,0 +1,314 @@
+#!/bin/bash
+# AetherFlow Package Installer: Mopidy
+# Port: 6680 (HTTP / JSON-RPC / WebSocket). Mopidy-MPD listens on loopback 6600 by default.
+#
+# Debian 12/13 hosts use the signed upstream archive at apt.mopidy.com (Mopidy 4.x on
+# trixie, 3.x on bookworm). Ubuntu and other Debian releases use the distribution archive.
+# Optional overrides (direct root invocation only; runner jobs pass AF_APP_PORT):
+#   AF_BIND_ADDRESS               HTTP listener address (default: retained value or 127.0.0.1)
+#   AF_MOPIDY_MPD_BIND_ADDRESS    MPD listener address (default: retained value or 127.0.0.1)
+#   AF_MOPIDY_MPD_PORT            MPD port (default: retained value or first free port from 6600)
+#   AF_MOPIDY_MEDIA_DIR           Local library root (default: retained value or /srv/music)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mopidy"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-6680}}"
+export AF_APP_PORT="$APP_PORT"
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1 and 65535."
+    exit 1
+fi
+
+MOPIDY_CONFIG="/etc/mopidy/mopidy.conf"
+MOPIDY_RECEIPT="/etc/mopidy/.af-version"
+MOPIDY_KEYRING="/etc/apt/keyrings/mopidy-archive-keyring.gpg"
+MOPIDY_SOURCES="/etc/apt/sources.list.d/mopidy.sources"
+MOPIDY_LEGACY_LIST="/etc/apt/sources.list.d/mopidy.list"
+MOPIDY_DROPIN_DIR="/etc/systemd/system/mopidy.service.d"
+MOPIDY_DROPIN="${MOPIDY_DROPIN_DIR}/20-aetherflow.conf"
+MOPIDY_SCAN_SERVICE="/etc/systemd/system/af-mopidy-scan.service"
+MOPIDY_SCAN_TIMER="/etc/systemd/system/af-mopidy-scan.timer"
+validate_config_paths "$MOPIDY_CONFIG" "$MOPIDY_RECEIPT" "$MOPIDY_KEYRING" "$MOPIDY_SOURCES" \
+    "$MOPIDY_LEGACY_LIST" "$MOPIDY_DROPIN" "$MOPIDY_SCAN_SERVICE" "$MOPIDY_SCAN_TIMER"
+
+DISTRO_ID="debian"
+CODENAME=""
+if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    DISTRO_ID="${ID:-debian}"
+    CODENAME="${VERSION_CODENAME:-}"
+fi
+MOPIDY_REPOSITORY="distribution"
+if [[ "$DISTRO_ID" == debian && "$CODENAME" =~ ^(bookworm|trixie)$ ]]; then
+    MOPIDY_REPOSITORY="upstream"
+fi
+
+begin_state_transaction "af-mopidy-scan.timer af-mopidy-scan.service mopidy.service" "$APP_PORT" "/mopidy/" \
+    "/etc/mopidy" "/var/lib/mopidy/local" "/var/lib/mopidy/m3u" "$MOPIDY_SOURCES" "$MOPIDY_LEGACY_LIST" \
+    "$MOPIDY_KEYRING" "$MOPIDY_DROPIN_DIR" "$MOPIDY_SCAN_SERVICE" "$MOPIDY_SCAN_TIMER"
+
+prepare_apt_package_transaction "$MOPIDY_RECEIPT" mopidy mopidy-mpd mopidy-local
+log_info "Starting installation for ${PACKAGE_NAME} (${DISTRO_ID} ${CODENAME:-unknown}, ${MOPIDY_REPOSITORY} archive)..."
+report_progress 10 "Installing prerequisites for Mopidy..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq ca-certificates curl gnupg
+
+if [[ "$MOPIDY_REPOSITORY" == upstream ]]; then
+    report_progress 25 "Configuring the official Mopidy APT repository (${CODENAME})..."
+    install -m 0755 -d /etc/apt/keyrings
+    af_logged install_apt_signing_key https://apt.mopidy.com/mopidy-archive-keyring.gpg "$MOPIDY_KEYRING"
+    chmod 0644 "$MOPIDY_KEYRING"
+    write_config_file "$MOPIDY_SOURCES" 0644 <<EOF
+Types: deb
+URIs: https://apt.mopidy.com
+Suites: ${CODENAME}
+Components: main contrib non-free
+Signed-By: ${MOPIDY_KEYRING}
+EOF
+    rm -f -- "$MOPIDY_LEGACY_LIST"
+else
+    report_progress 25 "Using the ${DISTRO_ID} ${CODENAME:-release} archive for Mopidy..."
+fi
+
+report_progress 45 "Installing Mopidy, Mopidy-MPD, and Mopidy-Local..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq mopidy mopidy-mpd mopidy-local; then
+    if [[ "$MOPIDY_REPOSITORY" == distribution ]]; then
+        print_error "Mopidy packages are unavailable from the ${DISTRO_ID} ${CODENAME:-release} archive. On Ubuntu, enable the universe component and retry."
+    else
+        print_error "Mopidy packages could not be installed from apt.mopidy.com; see ${LOGFILE}."
+    fi
+    exit 1
+fi
+verify_deb_installed mopidy
+verify_deb_installed mopidy-mpd
+verify_deb_installed mopidy-local
+
+report_progress 65 "Configuring Mopidy HTTP on port ${APP_PORT}..."
+MOPIDY_SETTINGS="$(AF_HTTP_BIND="${AF_BIND_ADDRESS:-}" AF_MPD_BIND="${AF_MOPIDY_MPD_BIND_ADDRESS:-}" \
+    AF_MPD_PORT="${AF_MOPIDY_MPD_PORT:-}" AF_MEDIA_DIR="${AF_MOPIDY_MEDIA_DIR:-}" \
+    safe_config_python "$MOPIDY_CONFIG" "$APP_PORT" <<'PYEOF'
+import os, re, socket, sys
+
+path, http_port = sys.argv[1], int(sys.argv[2])
+HOST = re.compile(r'[A-Za-z0-9_.:\[\]-]{1,253}')
+SECTION = re.compile(r'^\[([^\]]+)\]\s*$')
+KEY = re.compile(r'^([A-Za-z0-9_.-]+)\s*[=:]')
+
+
+def require_host(value, label):
+    if not HOST.fullmatch(value):
+        raise ValueError(f'Invalid {label} listener address')
+    return value
+
+
+def require_port(value, label):
+    if not re.fullmatch(r'[0-9]{1,5}', value) or not 1 <= int(value) <= 65535:
+        raise ValueError(f'Invalid {label} port')
+    return int(value)
+
+
+class MopidyConfig:
+    """Minimal INI editor that keeps operator comments, ordering, and extension sections."""
+
+    def __init__(self, text):
+        self.lines = text.splitlines()
+
+    def _section_bounds(self, section):
+        start = None
+        for index, line in enumerate(self.lines):
+            match = SECTION.match(line.strip())
+            if match is None:
+                continue
+            if start is not None:
+                return start, index
+            if match.group(1).strip().lower() == section:
+                start = index + 1
+        return (start, len(self.lines)) if start is not None else None
+
+    def _key_span(self, section, key):
+        bounds = self._section_bounds(section)
+        if bounds is None:
+            return None
+        index = bounds[0]
+        while index < bounds[1]:
+            line = self.lines[index]
+            match = KEY.match(line)
+            if match and match.group(1).lower() == key:
+                end = index + 1
+                while end < bounds[1] and self.lines[end][:1] in (' ', '\t') and self.lines[end].strip() and not self.lines[end].lstrip().startswith(('#', ';')):
+                    end += 1
+                return index, end
+            index += 1
+        return None
+
+    def get(self, section, key):
+        span = self._key_span(section, key)
+        if span is None:
+            return None
+        first = self.lines[span[0]].split('=', 1)[1] if '=' in self.lines[span[0]] else self.lines[span[0]].split(':', 1)[1]
+        return '\n'.join([first.strip(), *(line.strip() for line in self.lines[span[0] + 1:span[1]])]).strip()
+
+    def set(self, section, key, value):
+        rendered = [f'{key} = {value}'.rstrip()] if '\n' not in value else [f'{key} ='] + ['  ' + line for line in value.splitlines()]
+        span = self._key_span(section, key)
+        if span is not None:
+            self.lines[span[0]:span[1]] = rendered
+            return
+        bounds = self._section_bounds(section)
+        if bounds is None:
+            if self.lines and self.lines[-1].strip():
+                self.lines.append('')
+            self.lines.extend([f'[{section}]', *rendered])
+            return
+        insert = bounds[1]
+        while insert > bounds[0] and not self.lines[insert - 1].strip():
+            insert -= 1
+        self.lines[insert:insert] = rendered
+
+    def setdefault(self, section, key, value):
+        if self.get(section, key) is None:
+            self.set(section, key, value)
+
+    def render(self):
+        return '\n'.join(self.lines).rstrip('\n') + '\n'
+
+
+def port_is_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(('127.0.0.1', port))
+        except OSError:
+            return False
+    return True
+
+
+with ManagedConfig(path) as managed:
+    config = MopidyConfig(managed.read_text() if managed.metadata is not None else '')
+
+    http_host = os.environ.get('AF_HTTP_BIND') or config.get('http', 'hostname') or '127.0.0.1'
+    config.set('http', 'hostname', require_host(http_host, 'HTTP'))
+    config.set('http', 'port', str(http_port))
+    config.setdefault('http', 'zeroconf', '')
+
+    mpd_host = os.environ.get('AF_MPD_BIND') or config.get('mpd', 'hostname') or '127.0.0.1'
+    config.set('mpd', 'hostname', require_host(mpd_host, 'MPD'))
+    requested_mpd = os.environ.get('AF_MPD_PORT') or config.get('mpd', 'port') or ''
+    if requested_mpd:
+        mpd_port = require_port(requested_mpd, 'MPD')
+    else:
+        mpd_port = next((port for port in range(6600, 6700) if port != http_port and port_is_free(port)), 0)
+        if not mpd_port:
+            raise RuntimeError('No free loopback port between 6600 and 6699 for Mopidy-MPD')
+    if mpd_port == http_port:
+        raise ValueError('Mopidy-MPD and the Mopidy HTTP listener cannot share a port')
+    config.set('mpd', 'port', str(mpd_port))
+    config.setdefault('mpd', 'zeroconf', '')
+
+    previous_media_dir = config.get('local', 'media_dir')
+    media_dir = os.environ.get('AF_MEDIA_DIR') or previous_media_dir or '/srv/music'
+    if not media_dir.startswith('/') or any(character in media_dir for character in '\r\n|\0'):
+        raise ValueError('Mopidy media directory must be an absolute path')
+    config.set('local', 'media_dir', media_dir)
+    # Follow a media directory change only while [file] still holds the installer-managed value.
+    file_media_dirs = config.get('file', 'media_dirs')
+    if file_media_dirs is None or (previous_media_dir and file_media_dirs == previous_media_dir + '|Music'):
+        config.set('file', 'media_dirs', media_dir + '|Music')
+
+    managed.write_text(config.render(), 0o640)
+    print(mpd_port)
+    print(media_dir)
+PYEOF
+)"
+MOPIDY_MPD_PORT="${MOPIDY_SETTINGS%%$'\n'*}"
+MOPIDY_MEDIA_DIR="${MOPIDY_SETTINGS#*$'\n'}"
+if [[ "$MOPIDY_MEDIA_DIR" == /srv/music && ! -e "$MOPIDY_MEDIA_DIR" && ! -L "$MOPIDY_MEDIA_DIR" ]]; then
+    mkdir -p -m 0755 "$MOPIDY_MEDIA_DIR"
+fi
+if [[ ! -d "$MOPIDY_MEDIA_DIR" ]]; then
+    log_warn "Mopidy media directory ${MOPIDY_MEDIA_DIR} does not exist yet; library scans stay empty until it is created."
+fi
+chown -h mopidy:root "$MOPIDY_CONFIG"
+chmod 0640 "$MOPIDY_CONFIG"
+
+report_progress 75 "Installing Mopidy service policy and the daily library scan timer..."
+mkdir -p -m 0755 "$MOPIDY_DROPIN_DIR"
+write_config_file "$MOPIDY_DROPIN" 0644 <<'EOF'
+# Managed by AetherFlow: restart Mopidy after crashes.
+[Service]
+Restart=on-failure
+RestartSec=5
+EOF
+write_config_file "$MOPIDY_SCAN_SERVICE" 0644 <<'EOF'
+[Unit]
+Description=Mopidy local library scan (AetherFlow Managed)
+Documentation=https://mopidy.com/ext/local/
+After=mopidy.service
+
+[Service]
+Type=oneshot
+User=mopidy
+ExecStart=/usr/bin/mopidy --config /usr/share/mopidy/conf.d:/etc/mopidy/mopidy.conf local scan
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h
+EOF
+write_config_file "$MOPIDY_SCAN_TIMER" 0644 <<'EOF'
+[Unit]
+Description=Daily Mopidy local library scan (AetherFlow Managed)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+report_progress 85 "Starting mopidy.service on port ${APP_PORT}..."
+af_logged systemctl daemon-reload
+af_logged systemctl enable mopidy.service
+af_logged systemctl restart mopidy.service
+verify_systemd_service_active mopidy.service
+wait_for_service_ready mopidy.service "$APP_PORT" "/mopidy/" 60
+af_logged systemctl enable --now af-mopidy-scan.timer
+
+MOPIDY_VERSION="$(resolve_installed_apt_package_version mopidy)"
+queue_app_version "$MOPIDY_RECEIPT" "$MOPIDY_VERSION"
+commit_app_versions
+write_lock "${PACKAGE_NAME}"
+# Index the library in the background; the daily timer keeps it current afterwards.
+af_logged systemctl start --no-block af-mopidy-scan.service || log_warn "Initial Mopidy library scan could not be queued; it will run with the daily timer."
+report_progress 100 "Mopidy ${MOPIDY_VERSION} installed on port ${APP_PORT} (MPD on loopback port ${MOPIDY_MPD_PORT}, library ${MOPIDY_MEDIA_DIR})."
+log_info "${PACKAGE_NAME} installed successfully"

@@ -549,12 +549,12 @@ seed_jellyfin_master_user() {{ :; }}
 
 
 class AptExactVersionTests(unittest.TestCase):
-    def test_all_18_apt_entries_match_package_automation_and_use_shared_helpers(self):
+    def test_all_19_apt_entries_match_package_automation_and_use_shared_helpers(self):
         automation = json.loads(APT_AUTOMATION_PATH.read_text())
         apt_entries = {
             name: cfg for name, cfg in automation.items() if cfg.get("update_source") == "apt"
         }
-        self.assertEqual(len(apt_entries), 18, f"Expected 18 apt entries, found {sorted(apt_entries)}")
+        self.assertEqual(len(apt_entries), 19, f"Expected 19 apt entries, found {sorted(apt_entries)}")
 
         prep_re = re.compile(
             r"^\s*prepare_apt_package_transaction\s+((?:--(?:local-deb|lockstep)\s+)*)(\S+)\s+(.+?)\s*$",

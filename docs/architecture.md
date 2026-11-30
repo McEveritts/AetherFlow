@@ -20,10 +20,10 @@ graph TD
     API --> AI["FlowAI Multi-Provider Engine (Gemini / OpenAI / Anthropic / Ollama / LM Studio)"]
     API --> Runner["Privileged Unix Socket Daemon (aetherflow-runner.service / af-runner)"]
     Runner --> Sys["Systemd Units / Package Executor / Plugins / Quota & Network Helpers"]
-    Sys --> Apps["77 Bare-Metal Marketplace Applications"]
+    Sys --> Apps["79 Bare-Metal Marketplace Applications"]
 ```
 
-Apache2 terminates public HTTPS/WSS traffic for the control plane and `<app>.<baseDomain>` virtual hosts, forwarding HTTP/WS requests over loopback to `aetherflow-api` (`127.0.0.1:8080` when configured by `setup/AetherFlow-Setup`). For all **10** gateway-protected applications (**McVNC**, **Scrutiny**, **Prometheus**, **FlareSolverr**, **Threadfin**, **ruTorrent**, **Unmanic**, **Netdata**, **Autoscan**, and **Jackett**), `af-api` validates live administrator sessions (`aetherflow_session`, `__Host-aetherflow_app` on HTTPS, or `aetherflow_local_app` on HTTP `*.aether.local`) or rate-limited live-DB Basic auth (`role == "admin"`, `totp_enabled == 0`) and reverse-proxies requests to the app's loopback port (injecting `X-Aetherflow-Rutorrent-Token` for local `rutorrent`).
+Apache2 terminates public HTTPS/WSS traffic for the control plane and `<app>.<baseDomain>` virtual hosts, forwarding HTTP/WS requests over loopback to `aetherflow-api` (`127.0.0.1:8080` when configured by `setup/AetherFlow-Setup`). For all **11** gateway-protected applications (**McVNC**, **Scrutiny**, **Prometheus**, **FlareSolverr**, **Threadfin**, **ruTorrent**, **Unmanic**, **Netdata**, **Autoscan**, **Jackett**, and **Mopidy**), `af-api` validates live administrator sessions (`aetherflow_session`, `__Host-aetherflow_app` on HTTPS, or `aetherflow_local_app` on HTTP `*.aether.local`) or rate-limited live-DB Basic auth (`role == "admin"`, `totp_enabled == 0`) and reverse-proxies requests to the app's loopback port (injecting `X-Aetherflow-Rutorrent-Token` for local `rutorrent`).
 
 Internal `<app>.aether.local` routing allows authenticated loopback, RFC 1918 LAN, link-local, ULA, and Tailscale (`100.64.0.0/10`) clients without enabling per-app external ingress (`external_access_enabled = 1`). Unauthenticated LAN access on `*.aether.local` is disabled by default (`AF_ALLOW_UNAUTH_LOCAL_LAN=1` opts in strictly for RFC 1918, link-local, and IPv6 ULA — never `100.64.0.0/10` or loopback; see [Security Guide](./security.md) and [Threat Model](./threat_model.md)).
 
@@ -78,7 +78,7 @@ Twelve workspace crates in `backend-rs` compile into `aetherflow-api` (serving t
 
 ### 6. `af-services` (`backend-rs/crates/af-services`) — Catalog, Mutators & Background Workers
 
-- **Catalog & Blueprints**: Loads canonical `config/packages.json` (78 bare-metal apps) and `config/package_automation.json`, resolves dependency graphs, and checks runtime systemd/process states.
+- **Catalog & Blueprints**: Loads canonical `config/packages.json` (79 bare-metal apps) and `config/package_automation.json`, resolves dependency graphs, and checks runtime systemd/process states.
 - **Native Config Mutators**: Pure-Rust mutators in `af-runner::blueprint` (selectively re-exported by `af-services::mutators`) for XML (`mutate_xml_element`), INI (`mutate_ini_key`), JSON (`mutate_json_key`), TOML (`mutate_pihole_toml`), YAML (`mutate_yaml_section_key`), systemd (`mutate_systemd_aspnetcore_urls`), and Dispatcharr (optional IPTV proxy app) ports (`mutate_dispatcharr_port`), alongside SQLite (`mutate_sqlite_setting`) in `af-services::mutators` and Apache vhost sync (`sync_apache_app_vhost` via `/v1/ingress/vhost`).
 - **Background Workers**: Runs the periodic metrics recorder, `af-heal` health watchdog (`workers.rs`, 10-second self-healing loop queuing restarts in the dashboard **Approval Inbox** [`/?tab=inbox`, `pending_actions`; see [FlowAI](./flowai.md#the-action-approval-gate)] by default), smart backup scheduler (wired to [af-host](./rust-host-management.md) using default `SnapshotMethod::VacuumInto` + `.manifest.json` + `.sha256`), upstream release watcher, and MediaFlow scan/approval queue poller (`workers.rs`).
 

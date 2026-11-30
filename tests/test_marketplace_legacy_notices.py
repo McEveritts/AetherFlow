@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class LegacyNoticesTests(unittest.TestCase):
     def test_legacy_notices_preserve_catalog_identity_and_lifecycle_access(self):
         packages = json.loads((ROOT / 'config/packages.json').read_text())
-        self.assertEqual(len(packages), 78)
+        self.assertEqual(len(packages), 79)
         for name, notice in [('readarr', 'retired'), ('overseerr', 'superseded'), ('autoscan', 'feature frozen')]:
             with self.subTest(package=name):
                 package, = [package for package in packages if package['name'] == name]

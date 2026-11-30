@@ -58,7 +58,7 @@ Handles initial admin bootstrap, CSRF token issuance, login, TOTP 2FA verificati
 > - **Payload & Status**: `GET /health/ready` returns `{ status, version, uptime, database, redis, runner }`, whereas `GET /api/v1/auth/ready` returns `{ service: "aetherflow-api", status, database, runner }` (`runner` is `"ok"`, `"unreachable"`, or `"disabled"`). Failing any required check returns HTTP `503` (`"status": "not_ready"`) while keeping `"database": "ok"` if only the runner is unreachable.
 > - **Runner Probing**: When `PRIVILEGED_RUNNER_ENABLED` is a trimmed, case-insensitive `1`, `true`, `yes`, or `on`, SQLite and `/v1/health` on the runner socket are probed concurrently with 2-second budgets; otherwise `"runner"` reports `"disabled"` and SQLite alone determines readiness.
 > - **Headers & Release Gate**: `GET /api/v1/auth/ready` sets `Cache-Control: no-store` on both `200` and `503`, and neither route leaks diagnostic addresses or runner error bodies. Release managers default `HEALTH_ENDPOINT` to `http://127.0.0.1:8080/health/ready`; explicit overrides must report full application readiness.
-> - **Subdomain Gateway Authentication**: All 10 gateway-protected applications (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**; including `rutorrent`) require an active admin session (`aetherflow_session`, `__Host-aetherflow_app` on HTTPS, or `aetherflow_local_app` on HTTP `*.aether.local`) or rate-limited live-DB Basic authentication (`role == "admin"`, `totp_enabled == 0`, never falling back to `/var/lib/aetherflow/.master.creds`) on `<app>.<baseDomain>` and `<app>.aether.local`.
+> - **Subdomain Gateway Authentication**: All 11 gateway-protected applications (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Mopidy**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**; including `rutorrent`) require an active admin session (`aetherflow_session`, `__Host-aetherflow_app` on HTTPS, or `aetherflow_local_app` on HTTP `*.aether.local`) or rate-limited live-DB Basic authentication (`role == "admin"`, `totp_enabled == 0`, never falling back to `/var/lib/aetherflow/.master.creds`) on `<app>.<baseDomain>` and `<app>.aether.local`.
 > - **LAN Access Opt-In**: Unauthenticated `*.aether.local` routing applies only when `AF_ALLOW_UNAUTH_LOCAL_LAN=1` is set for RFC 1918/ULA/link-local LAN clients (see [Security & Hardening](./security.md)). Legacy custom Apache vhosts and apps with native logins retain their respective policies.
 
 ### 2. System, Services & Self-Update (`/api/v1/auth`, `/api/v1/admin`)
@@ -84,18 +84,18 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 
 ### 3. AetherMarketplace (`/api/v1/public/marketplace`, `/api/v1/admin/packages`)
 
-Controls the lifecycle of the **78 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
+Controls the lifecycle of the **79 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/public/marketplace` | Lists all 78 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
+| `GET` | `/api/v1/public/marketplace` | Lists all 79 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
 | `GET` | `/api/v1/auth/packages/{id}/progress` | Returns progress or the terminal lifecycle receipt. Pass `?job_id=<id>` to follow a specific operation across later jobs on the same package. |
 | `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`). |
 | `POST` | `/api/v1/admin/packages/{id}/update` | Performs an in-place package update with service stop/restart and staged backup/rollback support where implemented by the installer or recipe. Over the peer proxy, `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages). |
 | `POST` | `/api/v1/admin/packages/{id}/reinstall` | Repairs or reinstalls an installed package while preserving its service configuration. |
 | `POST` | `/api/v1/admin/packages/{id}/uninstall` | Uninstalls a package (preserving application data unless `?purge=true`). |
 | `POST` | `/api/v1/admin/packages/updates/check` | Checks upstream versions across installed Marketplace packages. |
-| `POST` | `/api/v1/admin/apps/launch` | Starts the dashboard session exchange for all 10 gateway-protected Marketplace apps (including `rutorrent`) on managed public HTTPS routes (`__Host-aetherflow_app`) and internal HTTP `*.aether.local` routes (`aetherflow_local_app`). |
+| `POST` | `/api/v1/admin/apps/launch` | Starts the dashboard session exchange for all 11 gateway-protected Marketplace apps (including `rutorrent`) on managed public HTTPS routes (`__Host-aetherflow_app`) and internal HTTP `*.aether.local` routes (`aetherflow_local_app`). |
 
 ### 4. Native McBrowser (`af-files` + `af-api::mcbrowser` — `/api/v1/auth/mcbrowser`)
 

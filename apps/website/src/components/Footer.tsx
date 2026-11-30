@@ -111,7 +111,7 @@ export function Footer() {
             AetherFlow Contributors · Distributed under the GNU General Public License v3.0 (GPL-3.0).
           </p>
           <p className="font-mono text-[11px] text-slate-400">
-            12-crate backend-rs · 4-crate frontend-rs · 77 native packages
+            12-crate backend-rs · 4-crate frontend-rs · 79 native packages
           </p>
         </div>
       </div>

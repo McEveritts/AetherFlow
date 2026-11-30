@@ -649,6 +649,10 @@ async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed(
         "var/lib/tautulli/config.ini",
         "[General]\nhttp_port = 18181\nhttp_root = \"/tautulli\"\n",
     );
+    write_rel(
+        "etc/mopidy/mopidy.conf",
+        "# vendor comments\n[mpd]\nhostname = 127.0.0.1\nport = 6600\n\n[http]\nhostname = 127.0.0.1\nport = 16680 ; managed\n[local]\nmedia_dir = /srv/music\n",
+    );
 
     env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
 
@@ -660,6 +664,7 @@ async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed(
         ("bazarr", 16767, "/subs/bazarr"),
         ("sabnzbd", 18085, "/sabnzbd"),
         ("tautulli", 18181, "/tautulli"),
+        ("mopidy", 16680, ""),
     ] {
         let (code, Json(resp)) = handle_app_meta(Json(AppMetaRunnerRequest {
             app_name: app.to_string(),

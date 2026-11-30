@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **78 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **79 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,13 +11,13 @@ AetherMarketplace manages a catalog of **78 native Linux applications** for medi
 
 ---
 
-## Managed Application Library (78 Packages)
+## Managed Application Library (79 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
 | Marketplace category | Applications |
 | :--- | :--- |
-| Media | Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Threadfin, Jellyseerr (Seerr), Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
+| Media | Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
 | Downloaders | qBittorrent, Deluge, Transmission, SABnzbd, NZBGet, Flood, Autobrr, Qui, rTorrent, ruTorrent, pyLoad, SeedCross |
 | Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati |
 | Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
@@ -81,6 +81,15 @@ Piped and Invidious are experimental and have [additional installation requireme
 - Autoscan's **Open app** link opens its health endpoint. Configure media targets and webhook senders (such as Sonarr or Radarr Connect) after installation.
 - Optional mount-anchor files (regular files checked by Autoscan to verify storage mounts before scanning) must be regular files. If a retained host configuration specifies a custom port, either reuse that port during reinstall or update the configuration before assigning a different port.
 
+### Mopidy
+
+- Installs `mopidy`, `mopidy-mpd`, and `mopidy-local` from the official [apt.mopidy.com](https://apt.mopidy.com) repository on Debian 12 and 13 (Mopidy 4 on trixie). The signing key `/etc/apt/keyrings/mopidy-archive-keyring.gpg` is SHA-256 pinned. Ubuntu and other Debian derivatives use the distribution archive (Ubuntu needs `universe`). The receipt in `/etc/mopidy/.af-version` records the installed `mopidy` version.
+- Runs as the vendor `mopidy.service` (user `mopidy`, group `audio`). AetherFlow adds a `Restart=on-failure` drop-in. The HTTP/JSON-RPC API listens on `127.0.0.1:6680` (or the allocated port) and **Open app** lands on `/mopidy/`. Mopidy has no login, so it is routed through the Rust Subdomain Gateway and needs an administrator session.
+- Mopidy-MPD listens on `127.0.0.1:6600` (or the first free port in `6600`–`6699`). Point an MPD client (ncmpcpp, M.A.L.P., Cantata) at it over SSH or a VPN. To expose MPD on the LAN, set `[mpd] hostname` and a `password` in `/etc/mopidy/mopidy.conf` and restart `mopidy.service`.
+- Music is read from `/srv/music` by default (`[local] media_dir`, also the `[file] media_dirs` browse root). The directory must be readable by the `mopidy` user. `af-mopidy-scan.timer` rescans the library daily, and the installer starts one scan after install. Run `sudo systemctl start af-mopidy-scan.service` after adding music.
+- No web client is bundled, because the popular Iris client does not support Mopidy 4 yet. Control playback from an MPD client, or install a Mopidy 4 compatible web extension yourself. Mopidy starts without an audio device; local playback needs ALSA or PulseAudio access (the sandbox keeps `/dev/snd` reachable). Set `[audio] output` for streaming outputs such as Icecast or Snapcast.
+- AetherFlow keeps your edits to `/etc/mopidy/mopidy.conf` across updates and reinstalls, and rewrites only the HTTP port and bind address. Other managed keys are set only when missing. Ordinary uninstall keeps the configuration, library database, and playlists in `/var/lib/mopidy`. Explicit purge removes `/etc/mopidy`, `/var/lib/mopidy`, `/var/cache/mopidy`, and the `mopidy` account. Music in the media directory is never deleted.
+
 ### Mesh VPN & Subnet Routing
 
 - **Tailscale** installs the upstream `tailscale` package and `tailscaled.service` from `pkgs.tailscale.com` (verified via `/etc/apt/keyrings/tailscale-archive-keyring.gpg`) and enables IPv4/IPv6 forwarding (`/etc/sysctl.d/99-tailscale.conf`). Authenticate after install via **Network → Tailscale Mesh VPN → Up / interactive login** or `sudo tailscale login --auth-key=file:<0600-key-file>`.
@@ -127,7 +136,7 @@ By default, clients need **28442/TCP and UDP**. Allow **28441/TCP** from the des
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 78-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 79-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 
@@ -168,7 +177,7 @@ AetherFlow serializes package installations, service mutations, and platform sel
 ## System Integration
 
 - **API & Port Allocation**: Marketplace install, reinstall, update, and uninstall call the [package API](./API.md) with the canonical package ID. The API allocates or reuses the application port, dispatches the job to `aetherflow-runner.service`, surfaces live progress in **Deployment Status**, and writes install/remove logs to `/var/log/aetherflow/{install,remove}-<app>.log`. See also [Marketplace Developer Guide](./marketplace-developer-guide.md), [Marketplace Lifecycle Hardening & Repair](./marketplace-repair.md), [Marketplace Lifecycle Log Retention](./marketplace-log-retention.md), and [Jellyseerr / Seerr Upgrades](./seerr-upgrades.md).
-- **Single-Sign-On Launch Tickets & Gateway Modes**: Clicking **Open app** opens the app's configured URL. For the **10** gateway-protected apps (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**), Apache2 terminates public TLS and routes to the Rust Subdomain Gateway (or sets the `aetherflow_local_app` cookie over HTTP `*.aether.local`; see [Security & Hardening](./security.md)).
+- **Single-Sign-On Launch Tickets & Gateway Modes**: Clicking **Open app** opens the app's configured URL. For the **11** gateway-protected apps (**Autoscan**, **FlareSolverr**, **Jackett**, **McVNC**, **Mopidy**, **Netdata**, **Prometheus**, **ruTorrent**, **Scrutiny**, **Threadfin**, and **Unmanic**), Apache2 terminates public TLS and routes to the Rust Subdomain Gateway (or sets the `aetherflow_local_app` cookie over HTTP `*.aether.local`; see [Security & Hardening](./security.md)).
   - An administrator's session mints a one-time launch ticket exchanged for a host-scoped cookie (non-admin users never receive gateway launch tickets); on external `rutorrent` traffic, the Rust gateway injects `X-Aetherflow-Rutorrent-Token` and `X-Aetherflow-User`.
   - **`v4.0.3` ingress caveat**: When inherited custom Apache vhost blocks exist on disk or AetherFlow API's `BIND_ADDR` is non-loopback (as opposed to per-app `AF_BIND_ADDRESS`), vhost rendering falls back to legacy Apache `htpasswd` — **rejecting** TOTP-enrolled admins rather than bypassing 2FA — and updates to an existing gateway-managed vhost preserve its proxy header-auth rules until you toggle **External access** off and back on to regenerate it.
 - **First-Launch Setup Caution**: Per-app external HTTPS access is **off by default** (`external_access_enabled=0`) even after `baseDomain` is configured. If an application prompts you to create an admin account on first launch, reach its loopback listener first via an SSH tunnel (`ssh -L <port>:127.0.0.1:<port> <host>`) or `http://<app>.aether.local` (when host-local/LAN DNS is synced via `af hosts`; see [Unified Rust Admin CLI](./rust-admin-cli.md)) to complete initial setup, then enable external HTTPS for that app in **Network → Automatic subdomain ingress & TLS** (checkbox **Enable external access**, or via Marketplace's **External access** button).

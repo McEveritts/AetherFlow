@@ -1,0 +1,58 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Mopidy
+# Ordinary removal keeps /etc/mopidy, the library database, and playlists in /var/lib/mopidy.
+# DELETE_DATA=true purges them and the mopidy service account. Music in the media directory
+# (default /srv/music) is never deleted.
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mopidy"
+export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+APT_REMOVE_ACTION=remove
+if [[ "${DELETE_DATA:-false}" == true ]]; then APT_REMOVE_ACTION=purge; fi
+log_info "Starting removal for ${PACKAGE_NAME}..."
+
+report_progress 20 "Stopping the Mopidy library scan timer and mopidy.service..."
+# Also removes the AetherFlow drop-ins in /etc/systemd/system/mopidy.service.d.
+purge_systemd_unit "af-mopidy-scan.timer" "af-mopidy-scan" "mopidy"
+
+report_progress 50 "Removing Mopidy APT packages and repository..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq mopidy mopidy-mpd mopidy-local
+rm -f -- /etc/apt/sources.list.d/mopidy.sources /etc/apt/sources.list.d/mopidy.list /etc/apt/keyrings/mopidy-archive-keyring.gpg
+rm -f -- /etc/mopidy/.af-version
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging Mopidy configuration, library database, playlists, and service account..."
+    safe_rm_rf /var/lib/mopidy /var/cache/mopidy /etc/mopidy
+    purge_system_user "mopidy"
+fi
+af_logged systemctl daemon-reload
+
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "Mopidy removed; configuration and library data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

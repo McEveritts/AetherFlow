@@ -163,6 +163,16 @@
         "default_port": 4533
     },
     {
+        "name": "mopidy",
+        "label": "Mopidy",
+        "description": "Extensible music server with MPD and HTTP/JSON-RPC control for local files and streams.",
+        "lock_file": "/install/.mopidy.lock",
+        "category": "Media",
+        "service_type": "systemd",
+        "service_name": "mopidy",
+        "default_port": 6680
+    },
+    {
         "name": "threadfin",
         "label": "Threadfin",
         "description": "M3U and HDHomeRun IPTV proxy for Plex, Jellyfin, and Emby Live TV.",

@@ -467,7 +467,7 @@ function buildFixtures() {
     });
   }
 
-  // Load real 77-package catalog from config/packages.json
+  // Load real 79-package catalog from config/packages.json
   const rawCatalog = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, 'config', 'packages.json'), 'utf8'),
   );

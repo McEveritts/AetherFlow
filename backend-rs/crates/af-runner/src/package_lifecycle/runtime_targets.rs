@@ -298,6 +298,10 @@ pub(super) fn candidate_runtime_targets(
             "af-invidious-companion.service".into(),
         ]),
         "kasmvnc" => all_units.push("af-kasmvnc.service".into()),
+        "mopidy" => all_units.extend([
+            "af-mopidy-scan.service".into(),
+            "af-mopidy-scan.timer".into(),
+        ]),
         "librespeed" => all_units.push("librespeed.socket".into()),
         "maintainerr" => all_units.push("af-maintainerr.service".into()),
         "mcvnc" => all_units.push("af-mcvnc.service".into()),
@@ -437,6 +441,11 @@ pub(super) fn candidate_runtime_targets(
         ]),
         "librespeed" => file_candidates.push("/etc/aetherflow/librespeed-proxy-token.conf".into()),
         "maintainerr" => file_candidates.push("/usr/local/bin/af-systemd-sandbox".into()),
+        "mopidy" => file_candidates.extend([
+            "/usr/bin/mopidy".into(),
+            "/usr/sbin/mopidyctl".into(),
+            "/etc/systemd/system/mopidy.service.d/20-aetherflow.conf".into(),
+        ]),
         "netdata" => {
             file_candidates.extend(["/usr/sbin/netdata".into(), "/usr/local/sbin/netdata".into()])
         }

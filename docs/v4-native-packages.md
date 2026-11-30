@@ -2,7 +2,7 @@
 
 ## Overview
 
-The [package executor](../backend-rs/crates/af-runner/src/package_executor.rs) supports 9 [built-in Rust recipes](../backend-rs/crates/af-runner/src/package_executor/declarative_recipes.rs) for `fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, and `rclone`. Set `AETHERFLOW_ENABLE_RUST_PACKAGES=1` in `/etc/aetherflow/aetherflow.env` (or an `aetherflow-runner.service` drop-in) and restart `aetherflow-runner.service` to opt in. Bash is the default for all 78 packages, and `AETHERFLOW_FORCE_BASH_PACKAGES=1` takes precedence over the opt-in.
+The [package executor](../backend-rs/crates/af-runner/src/package_executor.rs) supports 9 [built-in Rust recipes](../backend-rs/crates/af-runner/src/package_executor/declarative_recipes.rs) for `fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, and `rclone`. Set `AETHERFLOW_ENABLE_RUST_PACKAGES=1` in `/etc/aetherflow/aetherflow.env` (or an `aetherflow-runner.service` drop-in) and restart `aetherflow-runner.service` to opt in. Bash is the default for all 79 packages, and `AETHERFLOW_FORCE_BASH_PACKAGES=1` takes precedence over the opt-in.
 
 All declarative operations execute typed, validated `DeclarativeStep` variants (`af-runner` `PackageRunnerRequest`, `req`) via direct `execve` without shell pipelines (including shell-free fail-closed `DeclarativeStep::UnmountPaths { paths, only_if_delete_data }` for `mergerfs` and `rclone`), paired with:
 

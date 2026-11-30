@@ -767,7 +767,7 @@ async fn listenarr_prerelease_channel_discovery_and_unsupported_arch_fail_early(
     let _restore = Restore(prev_auto, prev_pkgs);
 
     let catalog = crate::get_package_catalog().unwrap();
-    assert_eq!(catalog.len(), 78);
+    assert_eq!(catalog.len(), 79);
     let prerelease_pkgs: Vec<&str> = catalog
         .iter()
         .filter(|p| p.update_channel.eq_ignore_ascii_case("prerelease"))

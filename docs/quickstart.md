@@ -100,14 +100,14 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
 ## 4. Install Your First Marketplace Application
 
-1. Open the **Marketplace** tab, use the **search bar (1)** or the **Category filter (2)** to locate any of the **78 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
+1. Open the **Marketplace** tab, use the **search bar (1)** or the **Category filter (2)** to locate any of the **79 bare-metal applications** (for example **Jellyfin**, **qBittorrent**, **Qui**, **Sonarr**, **Palate**, or **Tailscale**), and click **Install (3)** (or run `sudo af package install qbittorrent`).
 
    ![Step 1 — Use Marketplace search (1) or the Category filter (2) to find an app, then click Install (3)](assets/guides/quickstart/03-marketplace-install.png)
 
 2. Follow live progress in the **Deployment status** drawer (logs persist at `/var/log/aetherflow/install-<app>.log`).
 3. Once installed, check the app's allocated loopback `<port>` in **Services** and complete any first-run app setup before exposing it externally:
    - Access the app over an SSH tunnel (`ssh -L <port>:127.0.0.1:<port> <user>@<host>`) or over plain HTTP at `http://<app>.aether.local` after syncing server `/etc/hosts` (`sudo af hosts update 127.0.0.1 aetherflow.aether.local <app>.aether.local`, or `reconcile` — omitting domains clears managed entries) **and** pointing those hostnames to the server's LAN or Tailscale IP in your browser host's DNS or `/etc/hosts` (see [Unified Rust Admin CLI](./rust-admin-cli.md)).
-   - For the 10 [gateway-protected](./security.md#authentication--perimeter-sso) `.aether.local` apps (lacking native auth), non-TOTP admins can sign in at the browser `401` Basic Auth prompt. TOTP-enrolled admins sign in at `http://aetherflow.aether.local` first and open the app from **Services** (`aetherflow_local_app` omits `Secure` on plain HTTP, whereas `COOKIE_SECURE=true` sets `Secure` on the prerequisite `aetherflow_session` login cookie — use an SSH tunnel, HTTPS, or `COOKIE_SECURE=false` on trusted LANs).
+   - For the 11 [gateway-protected](./security.md#authentication--perimeter-sso) `.aether.local` apps (lacking native auth), non-TOTP admins can sign in at the browser `401` Basic Auth prompt. TOTP-enrolled admins sign in at `http://aetherflow.aether.local` first and open the app from **Services** (`aetherflow_local_app` omits `Secure` on plain HTTP, whereas `COOKIE_SECURE=true` sets `Secure` on the prerequisite `aetherflow_session` login cookie — use an SSH tunnel, HTTPS, or `COOKIE_SECURE=false` on trusted LANs).
    - Once first-run setup is complete, enable external HTTPS (`<app>.<baseDomain>`) per app in **Network → Automatic subdomain ingress & TLS → Enable external access**. Non-HTTP packages such as Tailscale, WireGuard, Fail2ban, and XRDP do not use an HTTP subdomain route.
 
 ---

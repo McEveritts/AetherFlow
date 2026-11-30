@@ -174,7 +174,7 @@ profile_block() {
     local protect_home="read-only"
 
     case "${unit}" in
-        jellyfin*|plex*|emby*|tdarr*|threadfin*|scrutiny*|dispatcharr*|unmanic*)
+        jellyfin*|plex*|emby*|tdarr*|threadfin*|scrutiny*|dispatcharr*|unmanic*|mopidy.service)
             private_devices="no"
             ;;
         flaresolverr*)
