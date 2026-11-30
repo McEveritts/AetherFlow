@@ -189,8 +189,9 @@ Unless noted, every new route needs the `settings:read` peer scope, and it is ad
 *   Cloud models come from `af_models::ai_models` (the single source).
 *   Local models are discovered live: Ollama `GET /api/tags`, and LM Studio and
     Anthropic-compatible `GET /v1/models`. Each probe has a 2 s timeout and its result
-    is cached for 60 s. If a probe fails, the provider has an empty list and still
-    returns no error.
+    is cached for 60 s. Concurrent requests share one probe per endpoint, and an
+    expired result (up to 10 minutes old) is served while it refreshes. If a probe
+    fails, the provider has an empty list and still returns no error.
 *   CLI models come from the last status probe. Codex uses `model/list`, ACP uses
     `configOptions`, and Claude uses the static Claude list. The CLI default comes first.
 *   `defaultProvider` and `defaultModel` are the effective resolved defaults.
@@ -207,16 +208,21 @@ unless `refresh=1`)
     {
       "id": "claude-cli", "kind": "cli", "enabled": true,
       "installed": true, "binary": "/usr/local/bin/claude", "version": "2.1.332",
-      "auth": { "state": "logged_in", "method": "claude.ai", "account": null },
+      "auth": { "state": "logged_in", "method": "subscription", "account": null },
       "loginCommand": "sudo -u aetherflow env HOME=/var/lib/aetherflow/ai-cli claude auth login",
       "models": ["claude-sonnet-5-5"],
-      "error": null, "checkedAt": "2026-11-30T12:00:00Z"
+      "error": null, "sandbox": "enforced", "checkedAt": "2026-11-30T12:00:00Z"
     }
   ]
 }
 ```
 
 *   `auth.state` is `logged_in`, `logged_out`, or `unknown`.
+*   `auth.method` is `subscription`, `api_key` (billed to an API account), or `null`.
+*   `sandbox` is `enforced`, `partial`, `unavailable`, or `off`. See
+    [OS sandbox](../flowai.md#os-sandbox).
+*   `detail` is optional. It is present when the probe was skipped because every CLI
+    slot was busy and no earlier result existed.
 *   The auth probes are `claude auth status` (JSON), Codex `account/read`, and, for ACP,
     whether `session/new` returns "Authentication required".
 *   Every probe has a 10 s timeout.
