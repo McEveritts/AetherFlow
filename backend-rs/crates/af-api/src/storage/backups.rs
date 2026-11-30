@@ -820,6 +820,27 @@ pub(super) fn backup_maintenance_lock_path(backup_dir: &StdPath) -> PathBuf {
     )
 }
 
+pub(super) fn unique_backup_timestamp_slug(backup_dir: &StdPath, base_slug: &str) -> String {
+    let collides = |slug: &str| {
+        ["", ".sha256", ".manifest.json", ".manifest.json.sha256"]
+            .into_iter()
+            .any(|suffix| {
+                fs::symlink_metadata(backup_dir.join(format!("aetherflow_{slug}.sqlite{suffix}")))
+                    .is_ok()
+            })
+    };
+    if !collides(base_slug) {
+        return base_slug.to_string();
+    }
+    for n in 1u32..=9999 {
+        let candidate = format!("{base_slug}_{n}");
+        if !collides(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base_slug}_{}", uuid::Uuid::new_v4().simple())
+}
+
 pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
     let active_db_path = get_active_db_path();
     let backup_dir = af_models::resolve_active_backup_dir_from_env(
@@ -851,7 +872,8 @@ pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
         ..Default::default()
     };
 
-    let ts_slug = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+    let base_slug = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+    let ts_slug = unique_backup_timestamp_slug(&backup_dir, &base_slug);
     let receipt = af_runner::af_host::create_sqlite_snapshot_backup(&cfg, Some(&ts_slug))
         .map_err(|e| anyhow::anyhow!("af-host backup failed: {}", e))?;
 

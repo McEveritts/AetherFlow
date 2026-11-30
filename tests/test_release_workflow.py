@@ -373,6 +373,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "release-routing",
                 "node-installers",
                 "palate-installer",
+                "outlinevpn-installer",
                 "jellyseerr-installer",
                 "release-lifecycle-smoke",
                 "website",
@@ -433,6 +434,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         skipped_on_nightly = (
             "node-installers",
             "palate-installer",
+            "outlinevpn-installer",
             "jellyseerr-installer",
             "frontend-rs-checks",
             "backend-rs-checks",
@@ -467,9 +469,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         rel_max = max_weighted_antichain(rel["jobs"])
         pages_max = max_weighted_antichain(pages["jobs"])
 
-        self.assertEqual((ci_pr_or_main_max, ci_nightly_max, sec_max, rel_max, pages_max), (12, 8, 2, 7, 1))
-        self.assertLessEqual(ci_pr_or_main_max + sec_max, 18)  # PR: 14
-        self.assertLessEqual(ci_pr_or_main_max + sec_max + pages_max, 18)  # main + pages: 15
+        self.assertEqual((ci_pr_or_main_max, ci_nightly_max, sec_max, rel_max, pages_max), (13, 8, 2, 7, 1))
+        self.assertLessEqual(ci_pr_or_main_max + sec_max, 18)  # PR: 15
+        self.assertLessEqual(ci_pr_or_main_max + sec_max + pages_max, 18)  # main + pages: 16
         self.assertLessEqual(ci_nightly_max + rel_max + sec_max, 18)  # nightly + release + Monday cron: 17
         self.assertLessEqual(rel_max + sec_max, 18)  # v* tag + Monday cron: 9
 

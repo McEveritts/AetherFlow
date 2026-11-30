@@ -4,8 +4,8 @@ use super::backups::{
     backup_restore_guidance, build_backup_overview, compute_file_sha256, delete_backup_in_dir,
     get_optimal_backup_window, is_valid_backup_filename, list_verified_backups_in_dir,
     percent_decode_header_utf8, query_optimal_backup_window_conn, read_verified_backup_checksum,
-    remove_backup_generation, safe_backup_path, scan_backup_inventory, verify_backup_password,
-    BackupDeleteError, BACKUP_REAUTH,
+    remove_backup_generation, safe_backup_path, scan_backup_inventory,
+    unique_backup_timestamp_slug, verify_backup_password, BackupDeleteError, BACKUP_REAUTH,
 };
 use crate::auth::AuthUser;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -1084,4 +1084,25 @@ fn imported_backups_hide_source_metadata_and_are_never_the_latest_backup() {
     assert!(dir.manifest("local.sqlite").imported_at.is_some());
     let overview = build_backup_overview(&manual_schedule_conn(), &dir.0).unwrap();
     assert!(overview["latest"].is_null(), "{overview}");
+}
+
+#[test]
+fn unique_backup_timestamp_slug_disambiguates_same_second_collisions() {
+    let dir = BackupDir::new();
+    let base = "20261130_213544";
+    assert_eq!(unique_backup_timestamp_slug(&dir.0, base), base);
+
+    dir.add(&format!("aetherflow_{base}.sqlite"), "2026-11-30T21:35:44Z");
+    let second = unique_backup_timestamp_slug(&dir.0, base);
+    assert_eq!(second, format!("{base}_1"));
+    assert!(is_valid_backup_filename(&format!(
+        "aetherflow_{second}.sqlite"
+    )));
+
+    dir.add(
+        &format!("aetherflow_{second}.sqlite"),
+        "2026-11-30T21:35:44Z",
+    );
+    let third = unique_backup_timestamp_slug(&dir.0, base);
+    assert_eq!(third, format!("{base}_2"));
 }
