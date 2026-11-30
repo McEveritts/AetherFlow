@@ -3,7 +3,7 @@ use crate::state::{
     ActivePeerHealth, AppContext, PeerArea, TabId,
 };
 use af_web_core::{
-    api::{storage_get, storage_set, ApiClient},
+    api::ApiClient,
     worker::{SearchItem, SearchMatch, WorkerRequest, WorkerResponse},
     worker_pool::WorkerPool,
     ws::{BrowserConnection, ConnectionState, TransportEvent},
@@ -222,11 +222,10 @@ fn AuthenticatedShell() -> impl IntoView {
     });
     let history = StoredValue::new_local(web_sys::window().map(|window| {
         EventListener::new(&window, "popstate", move |_| {
-            context.tab.set(
-                query_param("tab")
-                    .map(|key| TabId::from_key(&key))
-                    .unwrap_or_default(),
-            );
+            let target = query_param("tab")
+                .map(|key| TabId::from_key(&key))
+                .unwrap_or_default();
+            context.tab.set(context.resolve_tab(target));
             context.mobile_open.set(false);
         })
     }));
@@ -337,36 +336,23 @@ fn AuthenticatedShell() -> impl IntoView {
                         if !context.finish_settings_request(settings_request, settings.clone()) {
                             return;
                         }
-                        if !is_remote && server_epoch == initial_server_epoch {
-                            if !initial_tab_explicit
-                                && context.tab.get_untracked() == TabId::Overview
-                            {
-                                if let Some(default_tab) = settings["defaultDashboard"]
-                                    .as_str()
-                                    .filter(|tab| !tab.is_empty())
-                                {
-                                    let target = TabId::from_key(default_tab);
-                                    if clamp_tab_for_role(target, context.is_admin_untracked())
-                                        == target
-                                    {
-                                        context.tab.set(target);
-                                        if target != TabId::Overview {
-                                            context.replace_tab_url(target);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(locale) = settings["language"]
+                        if !is_remote
+                            && server_epoch == initial_server_epoch
+                            && !initial_tab_explicit
+                            && context.tab.get_untracked() == TabId::Overview
+                        {
+                            if let Some(default_tab) = settings["defaultDashboard"]
                                 .as_str()
-                                .filter(|s| af_web_core::i18n::LOCALES.contains(s))
+                                .filter(|tab| !tab.is_empty())
                             {
-                                if storage_get("aetherflow-language")
-                                    .filter(|locale| {
-                                        af_web_core::i18n::LOCALES.contains(&locale.as_str())
-                                    })
-                                    .is_none()
+                                let target = TabId::from_key(default_tab);
+                                if clamp_tab_for_role(target, context.is_admin_untracked())
+                                    == target
                                 {
-                                    context.set_locale(locale);
+                                    context.tab.set(context.resolve_tab(target));
+                                    if target != TabId::Overview {
+                                        context.replace_tab_url(target);
+                                    }
                                 }
                             }
                         }
@@ -442,14 +428,7 @@ fn AuthenticatedShell() -> impl IntoView {
 #[component]
 pub fn Sidebar() -> impl IntoView {
     let context = app();
-    let pinned =
-        RwSignal::new(storage_get("aetherflow-sidebar-pinned").is_some_and(|s| s == "true"));
-    let preferences = StoredValue::new_local(web_sys::window().map(|window| {
-        EventListener::new(&window, "af:preferences-changed", move |_| {
-            pinned.set(storage_get("aetherflow-sidebar-pinned").is_some_and(|s| s == "true"));
-        })
-    }));
-    on_cleanup(move || preferences.set_value(None));
+    let pinned = context.sidebar_pinned;
     Effect::new(move |_| {
         context.tab.track();
         pinned.track();
@@ -491,8 +470,7 @@ pub fn Sidebar() -> impl IntoView {
                 aria-expanded=move || pinned.get().to_string()
                 on:click=move |_| {
                     context.haptic(8);
-                    pinned.update(|pinned| *pinned = !*pinned);
-                    storage_set("aetherflow-sidebar-pinned", if pinned.get_untracked() { "true" } else { "false" });
+                    context.set_sidebar_pinned(!pinned.get_untracked());
                 }
             >
                 <span class="obs-brand-logo af-sidebar-logo">
@@ -504,7 +482,7 @@ pub fn Sidebar() -> impl IntoView {
                 aria-label=move || context.t("Shell.mainNavigation")
                 class="flex flex-col gap-1 flex-1 min-h-0 overflow-y-auto py-3"
             >
-                {move || TabId::ALL.into_iter().filter(|tab| !tab.is_admin_only() || context.is_admin()).map(|tab| view! {
+                {move || TabId::listed(context.is_admin()).map(|tab| view! {
                     <button
                         type="button"
                         class=format!("af-nav-button af-nav-{}", tab.key())
@@ -582,7 +560,7 @@ fn MobileNavigation() -> impl IntoView {
         </nav>
         <Drawer open=context.mobile_open title=Signal::derive(move || context.t("Shell.navigation"))>
             <nav aria-label=move || context.t("Shell.mobileNavigation") class="af-mobile-nav flex flex-col">
-                {move || TabId::ALL.into_iter().filter(|tab| !tab.is_admin_only() || context.is_admin()).map(|tab| view! {
+                {move || TabId::listed(context.is_admin()).map(|tab| view! {
                     <button
                         type="button"
                         class=format!("af-mobile-nav-button af-nav-button af-nav-{}", tab.key())
@@ -750,7 +728,7 @@ fn dispatch_palette_selection(context: AppContext, id: &str) {
         "action:toggle-theme" => context.toggle_theme(),
         "action:notifications" => context.notifications_open.set(true),
         "action:settings-profile" => context.navigate_to_subtab(TabId::Settings, "profile"),
-        "action:settings-display" => context.navigate_to_subtab(TabId::Settings, "general"),
+        "action:settings-display" => context.navigate_to_subtab(TabId::Settings, "appearance"),
         "action:services-attention" => context.navigate_to_subtab(TabId::Services, "attention"),
         "action:mcbrowser-policy" if context.is_admin() => {
             context.navigate_to_subtab(TabId::McBrowser, "policy");
@@ -1030,15 +1008,6 @@ pub fn Header() -> impl IntoView {
                     <span class="af-command-label">{move || context.t("Shell.search")}</span>
                     <kbd class="text-xs text-slate-400">{shortcut}</kbd>
                 </button>
-                <select
-                    aria-label=move || context.t("Shell.locale")
-                    class="af-locale-select af-input text-sm"
-                    prop:value=move || context.locale.get()
-                    on:change=move |event| context.set_locale(&event_target_value(&event))
-                >
-                    {[("en", "English"), ("de", "Deutsch"), ("dk", "Dansk"), ("es", "Español"), ("fr", "Français"), ("zh", "中文")]
-                        .into_iter().map(|(value, label)| view! { <option value=value>{label}</option> }).collect_view()}
-                </select>
                 <button
                     class="af-btn af-theme-toggle px-3"
                     aria-label=move || context.t("Shell.toggleTheme")
@@ -1258,7 +1227,7 @@ pub fn Header() -> impl IntoView {
                                 class="w-full text-left text-sm px-3 py-2 rounded-sm hover:bg-[var(--af-control-bg-hover)]"
                                 on:click=move |_| {
                                     close_account();
-                                    context.navigate_to_subtab(TabId::Settings, "general");
+                                    context.navigate_to_subtab(TabId::Settings, "appearance");
                                 }
                             >
                                 {move || context.t("Configure Display & Preferences")}
@@ -1759,6 +1728,21 @@ mod tests {
             assert_eq!(
                 context.take_pending_subtab(TabId::Settings).as_deref(),
                 Some("profile")
+            );
+
+            dispatch_palette_selection(context, "action:settings-display");
+            assert_eq!(context.tab.get_untracked(), TabId::Settings);
+            assert_eq!(
+                context.take_pending_subtab(TabId::Settings).as_deref(),
+                Some("appearance")
+            );
+
+            // The retired Notifications destination opens its Settings subtab.
+            dispatch_palette_selection(context, "notifications");
+            assert_eq!(context.tab.get_untracked(), TabId::Settings);
+            assert_eq!(
+                context.take_pending_subtab(TabId::Settings).as_deref(),
+                Some("notifications")
             );
 
             context

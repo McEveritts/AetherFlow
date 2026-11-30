@@ -134,6 +134,26 @@ impl TabId {
             .find(|t| t.key() == key)
             .unwrap_or_default()
     }
+    /// Retired destinations that now live inside another tab: the tab that hosts
+    /// them and the subtab to open there. The variant and its `?tab=` key stay so
+    /// old links keep working.
+    pub fn moved_to(self) -> Option<(Self, &'static str)> {
+        match self {
+            Self::Notifications => Some((Self::Settings, "notifications")),
+            _ => None,
+        }
+    }
+    /// Whether the sidebar, mobile drawer and default-dashboard choices offer
+    /// this tab. The command palette still finds retired destinations by name.
+    pub fn is_listed(self) -> bool {
+        self.moved_to().is_none()
+    }
+    /// The tabs a viewer can navigate to, in sidebar order.
+    pub fn listed(is_admin: bool) -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(move |tab| tab.is_listed() && (is_admin || !tab.is_admin_only()))
+    }
 }
 pub fn stroke_icon(path: &'static str) -> AnyView {
     view! {<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=path/></svg>}.into_any()

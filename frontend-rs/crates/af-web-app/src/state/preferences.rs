@@ -98,6 +98,7 @@ pub(crate) struct HydratedPreferences {
     pub haptic_feedback: bool,
     pub high_refresh_mode: String,
     pub touch_mode: String,
+    pub sidebar_pinned: bool,
 }
 
 pub(crate) fn hydrate_preferences_with<F>(get: F) -> HydratedPreferences
@@ -193,6 +194,11 @@ where
         .map(|v| normalize_touch_mode(&v).to_string())
         .unwrap_or_else(|| "auto".into());
 
+    let sidebar_pinned = get("aetherflow-sidebar-pinned")
+        .as_deref()
+        .and_then(parse_bool_str)
+        .unwrap_or(false);
+
     HydratedPreferences {
         locale,
         theme,
@@ -203,6 +209,7 @@ where
         haptic_feedback,
         high_refresh_mode,
         touch_mode,
+        sidebar_pinned,
     }
 }
 
@@ -339,6 +346,29 @@ pub(super) fn initial_preference(key: &str) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = key;
+        None
+    }
+}
+
+/// The language of a device without its own choice: the server's default when it
+/// is a supported catalog, otherwise the browser's language.
+pub(crate) fn fallback_locale(server_default: Option<&str>, browser: Option<&str>) -> &'static str {
+    server_default
+        .and_then(|locale| {
+            af_web_core::i18n::LOCALES
+                .into_iter()
+                .find(|supported| *supported == locale)
+        })
+        .unwrap_or_else(|| detect_browser_locale(browser))
+}
+
+pub(super) fn browser_language() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window().and_then(|window| window.navigator().language())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
         None
     }
 }

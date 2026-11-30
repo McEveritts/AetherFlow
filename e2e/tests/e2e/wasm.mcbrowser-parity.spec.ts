@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { chooseDeviceLanguage } from './support/settings';
 
 const json = (route: Route, value: unknown, status = 200) =>
   route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
@@ -132,7 +133,7 @@ test('deep-links Settings to McBrowser policy, renders lazy grid thumbnails, and
 
   // 1. Settings -> McBrowser policy deep-link opens the Policy admin subtab directly.
   await page.goto('/?tab=settings');
-  await page.getByRole('button', { name: 'McBrowser policy', exact: true }).click();
+  await page.getByRole('button', { name: 'Open policy', exact: true }).click();
   await expect(page.getByRole('tab', { name: 'Storage policy', exact: true })).toHaveAttribute('aria-selected', 'true');
 
   // 2. Switch to Workspace, toggle Grid view -> persists preference preserving unrelated fields & renders lazy image thumbnail.
@@ -586,7 +587,7 @@ test('phone workspace shows a real file above the dock and keeps selection separ
   await expect(entry).toBeVisible();
   await expect(panel.getByRole('searchbox', { name: 'Search this folder' })).toBeVisible();
 
-  await page.locator('header select.af-locale-select').selectOption('de');
+  await chooseDeviceLanguage(page, 'de');
   const german = page.getByRole('button', { name: 'Datei report.txt', exact: true });
   await expect(german).toBeVisible();
   const main = page.locator('#main-content');

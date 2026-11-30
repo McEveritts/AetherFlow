@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { basename, dirname, join } from 'node:path';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { clickAction } from './support/menus';
+import { chooseDeviceLanguage } from './support/settings';
 
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.E2E_ADMIN_PASS || 'AetherFlowE2E!2026';
@@ -972,8 +973,9 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
 
     await sidebar.hover();
     await sidebar.getByRole('button', { name: /Settings/i }).click();
-    await expect(page.getByRole('heading', { name: 'Device preferences', exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Server settings', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Server', exact: true })).toBeVisible();
+    await page.getByRole('tab', { name: 'Appearance & device', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Theme & language', exact: true })).toBeVisible();
 
     seedFreshTelemetryHistory();
     await sidebar.hover();
@@ -1124,8 +1126,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       // Both events run in one browser task. The edit is guaranteed to precede any
       // network response, while the real Save handler has already captured its draft.
       await save.evaluate((button, original) => {
-        const input = Array.from(document.querySelectorAll<HTMLInputElement>('input'))
-          .find((candidate) => candidate.closest('label')?.textContent?.trim() === 'Timezone');
+        const input = document.querySelector<HTMLInputElement>('#settings-timezone');
         if (!input) throw new Error('Timezone input is unavailable');
         (button as HTMLButtonElement).click();
         input.value = original;
@@ -1412,7 +1413,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         await expect(french).not.toHaveURL(/\/login/);
         // The account's server default is English. Select French explicitly
         // for the authenticated navigation's Label-in-Name verification.
-        await french.locator('header select.af-locale-select').selectOption('fr');
+        await chooseDeviceLanguage(french, 'fr');
         await expect(french.locator('html')).toHaveAttribute('lang', 'fr');
         const settings = french.locator('#desktop-sidebar-navigation').getByRole('button', { name: 'Paramètres', exact: true });
         await expect(settings).toBeVisible();
@@ -1836,7 +1837,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       }
       await page.goto('/?tab=streaming');
       await expect(page.getByRole('heading', { name: 'Streaming intelligence', exact: true })).toBeVisible();
-      await page.locator('header select.af-locale-select').selectOption('fr');
+      await chooseDeviceLanguage(page, 'fr');
       const main = page.locator('main');
       await main.locator('summary').filter({ hasText: 'Connexions aux fournisseurs' }).click();
       await expect(main.getByRole('heading', { name: 'Jellyfin', exact: true })).toBeVisible();

@@ -1,5 +1,5 @@
 use super::{
-    clamp_tab_for_role, confirmed_session_identity, detect_browser_locale,
+    clamp_tab_for_role, confirmed_session_identity, detect_browser_locale, fallback_locale,
     hydrate_preferences_with, is_spa_fallback_path, normalize_high_refresh_mode, normalize_theme,
     normalize_touch_mode, quantize_refresh_rate, resolve_high_refresh_active,
     resolve_touch_mode_active, run_resource_read, same_authenticated_identity, ApiResource,
@@ -1592,4 +1592,101 @@ fn peer_area_access_signals_deduplicate_unchanged_polls_and_separate_read_vs_wri
             prev_epoch + 1
         );
     });
+}
+
+#[test]
+fn notifications_navigation_lands_on_its_settings_subtab() {
+    Owner::new().with(|| {
+        let context = AppContext::new();
+        for admin in [false, true] {
+            context.user.set(Some(json!({
+                "id": 1,
+                "username": "operator",
+                "role": if admin { "admin" } else { "user" }
+            })));
+            context.tab.set(TabId::Overview);
+            context.select_tab(TabId::from_key("notifications"));
+            assert_eq!(context.tab.get_untracked(), TabId::Settings);
+            assert_eq!(
+                context.take_pending_subtab(TabId::Settings).as_deref(),
+                Some("notifications")
+            );
+        }
+        assert_eq!(context.resolve_tab(TabId::Services), TabId::Services);
+        assert_eq!(context.pending_subtab.get_untracked(), None);
+    });
+}
+
+#[test]
+fn listed_tabs_omit_retired_and_restricted_destinations() {
+    let member = TabId::listed(false).collect::<Vec<_>>();
+    let admin = TabId::listed(true).collect::<Vec<_>>();
+    assert!(!admin.contains(&TabId::Notifications));
+    assert!(!member.contains(&TabId::Notifications));
+    assert!(member.contains(&TabId::Settings));
+    assert!(member.iter().all(|tab| !tab.is_admin_only()));
+    assert_eq!(admin.len(), TabId::ALL.len() - 1);
+    assert_eq!(
+        TabId::Notifications.moved_to(),
+        Some((TabId::Settings, "notifications"))
+    );
+}
+
+#[test]
+fn the_server_language_applies_only_without_a_device_choice() {
+    Owner::new().with(|| {
+        let context = AppContext::new();
+        context
+            .user
+            .set(Some(json!({"id": 1, "username": "admin", "role": "admin"})));
+        context.device_locale.set(None);
+        let read = |language: &str| {
+            let request = context.begin_settings_request();
+            assert!(context.finish_settings_request(request, json!({"language": language})));
+        };
+        read("de");
+        assert_eq!(context.locale.get_untracked(), "de");
+        assert_eq!(context.device_locale.get_untracked(), None);
+        assert_eq!(
+            context.server_default_locale.get_untracked().as_deref(),
+            Some("de")
+        );
+
+        // A language chosen on this device wins over every later server value.
+        context.device_locale.set(Some("fr".into()));
+        context.locale.set("fr".into());
+        assert!(context.publish_settings_save(json!({"language": "es"})));
+        assert_eq!(context.locale.get_untracked(), "fr");
+        assert_eq!(
+            context.server_default_locale.get_untracked().as_deref(),
+            Some("es")
+        );
+
+        context.device_locale.set(None);
+        read("es");
+        assert_eq!(context.locale.get_untracked(), "es");
+
+        // An unsupported value leaves the last supported default in place.
+        read("tlh");
+        assert_eq!(context.locale.get_untracked(), "es");
+    });
+}
+
+#[test]
+fn language_fallback_prefers_a_supported_server_default() {
+    assert_eq!(fallback_locale(Some("zh"), Some("fr-FR")), "zh");
+    assert_eq!(fallback_locale(Some("xx"), Some("fr-FR")), "fr");
+    assert_eq!(fallback_locale(None, Some("da-DK")), "dk");
+    assert_eq!(fallback_locale(None, None), "en");
+}
+
+#[test]
+fn sidebar_pin_hydrates_from_its_stored_flag() {
+    assert!(!hydrate_preferences_with(|_| None).sidebar_pinned);
+    for (stored, expected) in [("true", true), ("false", false), ("unexpected", false)] {
+        let hydrated = hydrate_preferences_with(|key| {
+            (key == "aetherflow-sidebar-pinned").then(|| stored.to_string())
+        });
+        assert_eq!(hydrated.sidebar_pinned, expected, "{stored}");
+    }
 }

@@ -388,6 +388,37 @@ pub fn SettingSwitch(
     }
 }
 
+/// A `SettingRow` whose control is a `<select>` (`children` are its options).
+/// The select takes `id`; the row title (`{id}-label`) names it and the hint
+/// (`{id}-desc`) describes it.
+#[component]
+pub fn SelectRow(
+    title: &'static str,
+    #[prop(optional)] hint: &'static str,
+    id: &'static str,
+    #[prop(into)] value: Signal<String>,
+    on_change: Callback<String>,
+    children: Children,
+) -> impl IntoView {
+    let title_id = format!("{id}-label");
+    let hint_id = format!("{id}-desc");
+    let describedby = (!hint.is_empty()).then(|| hint_id.clone());
+    view! {
+        <SettingRow title hint title_id=title_id.clone() hint_id=hint_id>
+            <select
+                id=id
+                class="af-input"
+                aria-labelledby=title_id
+                aria-describedby=describedby
+                prop:value=move || value.get()
+                on:change=move |event| on_change.run(event_target_value(&event))
+            >
+                {children()}
+            </select>
+        </SettingRow>
+    }
+}
+
 /// A `SettingRow` whose control is a `SettingSwitch` bound to `checked` /
 /// `on_toggle`. The switch's accessible name is the row title and its description
 /// is the hint, so `getByLabel(<title>)` finds it. `input_id` sets the switch's DOM

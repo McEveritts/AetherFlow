@@ -1,4 +1,36 @@
 use super::*;
+use crate::tabs::l10n::{fmt_or_dash, fmt_time};
+
+/// The channels the updater distinguishes, as `(value, label, description)`.
+const RELEASE_CHANNELS: [(&str, &str, &str); 2] = [
+    (
+        "stable",
+        "SettingsUpdates.stable",
+        "SettingsUpdates.stableDescription",
+    ),
+    (
+        "nightly",
+        "SettingsUpdates.nightly",
+        "SettingsUpdates.nightlyDescription",
+    ),
+];
+
+/// The channel the server follows for a stored value. It runs every
+/// non-stable value, including the older `experimental`, as nightly.
+fn release_channel(stored: &str) -> &'static str {
+    match stored.trim().to_ascii_lowercase().as_str() {
+        "nightly" | "experimental" => "nightly",
+        _ => "stable",
+    }
+}
+
+fn channel_label_key(stored: &str) -> &'static str {
+    if release_channel(stored) == "nightly" {
+        "SettingsUpdates.nightly"
+    } else {
+        "SettingsUpdates.stable"
+    }
+}
 
 fn update_status_auto_allowed(
     runner_available: Option<bool>,
@@ -107,7 +139,11 @@ pub(super) async fn api_is_ready_for_server(is_remote: bool) -> bool {
     }
 }
 #[component]
-pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> impl IntoView {
+pub(super) fn SystemUpdates(
+    draft: JsonDraft,
+    settings_busy: RwSignal<bool>,
+    on_save: Callback<()>,
+) -> impl IntoView {
     let context = app();
     let can_read_updates = Signal::derive(move || context.can_read_area(PeerArea::Updates));
     let check = use_api_when(
@@ -491,11 +527,49 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
             status.refresh();
         });
     });
+    // The check reports releases for the saved channel, so saving a different
+    // one makes the shown result stale.
+    let accepted_channel = Memo::new(move |_| {
+        context
+            .settings
+            .with(|value| value["updateChannel"].as_str().map(str::to_string))
+    });
+    Effect::new(move |previous: Option<Option<String>>| {
+        let current = accepted_channel.get();
+        if matches!((&previous, &current), (Some(Some(before)), Some(now)) if before != now)
+            && can_read_updates.get_untracked()
+        {
+            check.refresh();
+        }
+        current
+    });
+    let check_failed = Signal::derive(move || {
+        check
+            .data
+            .with(|value| !value["error"].as_str().unwrap_or_default().is_empty())
+    });
+    let saved_channel = Signal::derive(move || {
+        draft.with(|draft| {
+            channel_label_key(
+                draft.baseline()["updateChannel"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+        })
+    });
+    let draft_channel = move || {
+        draft_value(draft)["updateChannel"]
+            .as_str()
+            .map(release_channel)
+            .unwrap_or("stable")
+    };
+    let channel_locked = move || {
+        !context.is_admin()
+            || !context.can_read_area(PeerArea::Settings)
+            || !context.can_write_area(PeerArea::Settings)
+    };
     view! {
-        <Section>
-            <h2 class="af-section-title">
-                {move || tt(context, "Settings.systemUpdates")}
-            </h2>
+        <Section title=Signal::derive(move || tt(context, "Settings.systemUpdates"))>
             <Show when=move || !can_read_updates.get()>
                 <p role="status" class="af-notice af-notice-warn text-xs mb-4">
                     {move || {
@@ -505,128 +579,156 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                     }}
                 </p>
             </Show>
-            <div class="grid sm:grid-cols-2 gap-x-10 gap-y-6">
-                <div class="space-y-2 text-sm min-w-0">
-                    <p>
+            <SummaryStrip>
+                <SummaryTile
+                    label="SettingsUpdates.currentVersion"
+                    value=Signal::derive(move || {
+                        check.data.with(|v| fmt_or_dash(&text(v, "currentVersion")))
+                    })
+                    hint=move || {
+                        check
+                            .data
+                            .with(|v| {
+                                v["currentCommit"]
+                                    .as_str()
+                                    .or_else(|| v["commit"].as_str())
+                                    .filter(|commit| !commit.is_empty())
+                                    .map(|commit| {
+                                        tt_with(context, "Commit: {commit}", &[("commit", commit)])
+                                    })
+                                    .unwrap_or_default()
+                            })
+                    }
+                />
+                <SummaryTile
+                    label="SettingsUpdates.latestOnChannel"
+                    value=Signal::derive(move || {
+                        if check_failed.get() {
+                            tt(context, "SettingsUpdates.unavailable")
+                        } else {
+                            check.data.with(|v| fmt_or_dash(&text(v, "latestVersion")))
+                        }
+                    })
+                />
+                <SummaryTile
+                    label="SettingsUpdates.channel"
+                    value=Signal::derive(move || tt(context, saved_channel.get()))
+                />
+                <SummaryTile
+                    label="SettingsUpdates.lastChecked"
+                    value=Signal::derive(move || {
+                        let checked = last_check.get();
+                        if checked > 0.0 {
+                            af_web_core::format::format_timestamp_ms(
+                                checked,
+                                &crate::tabs::l10n::locale(context),
+                            )
+                        } else {
+                            tt(context, "SettingsUpdates.notChecked")
+                        }
+                    })
+                />
+            </SummaryStrip>
+            <div class="mt-4 space-y-3 text-sm min-w-0">
+                <Show when=move || {
+                    !check.loading.get() && check.error.get().is_none() && !check_failed.get()
+                        && check.data.with(|v| v["updateAvailable"] == true)
+                }>
+                    <p role="status" class="af-status af-status-warn">
+                        {move || tt(context, "Settings.updateAvailable")}
+                    </p>
+                </Show>
+                <Show when=move || {
+                    !check.loading.get() && check.error.get().is_none() && !check_failed.get()
+                        && check.data.with(|v| v["updateAvailable"] == false)
+                }>
+                    <p role="status" class="af-status af-status-ok">
+                        {move || tt(context, "Settings.upToDate")}
+                    </p>
+                </Show>
+                <Show when=move || check_failed.get()>
+                    <div role="status" class="af-notice af-notice-warn">
+                        <p class="whitespace-pre-wrap break-words">
+                            {move || check.data.with(|v| text(v, "message"))}
+                        </p>
                         {move || {
-                            check
-                                .data
-                                .with(|v| {
-                                    tt_with(context, "Current version: {current} · Latest: {latest}", &[("current", &(text(v, "currentVersion")).to_string()), ("latest", &(text(v, "latestVersion")).to_string())])
+                            let retry = check.data.with(|v| text(v, "retryAt"));
+                            (!retry.is_empty())
+                                .then(|| {
+                                    view! {
+                                        <p>
+                                            {tt_with(
+                                                context,
+                                                "SettingsUpdates.retryAt",
+                                                &[("time", &fmt_time(context, &retry))],
+                                            )}
+                                        </p>
+                                    }
                                 })
                         }}
-                    </p>
-                    <p class="text-slate-400">
-                        {move || {
-                            check
-                                .data
-                                .with(|v| {
-                                    tt_with(context, "Commit: {commit}", &[("commit", &(v["currentCommit"]
-                                            .as_str()
-                                            .or_else(|| v["commit"].as_str())
-                                            .map(|value| value.to_string()).unwrap_or_else(|| tt(context, "Not reported"))).to_string())])
-                                })
-                        }}
-                    </p>
-                    <p class="text-slate-400 break-all">
-                        {move || {
-                            status_value
-                                .with(|v| {
-                                    tt_with(context, "State: {state} · Phase: {phase} · Receipt: {receipt}", &[("state", &(tt(context, &(text(v, "state")).to_string())).to_string()), ("phase", &(tt(context, &(text(v, "phase")).to_string())).to_string()), ("receipt", &(text(v, "operationId")).to_string())])
-                                })
-                        }}
-                    </p>
-                    <Show when=move || {
-                        status_value.with(|v| v["state"] == "running") || launching.get()
-                            || uncertain.get()
-                    }>
-                        <p role="status" class="af-notice af-notice-info">
-                            {move || tt(
-                                context,
-                                "Update in progress. Reconnecting automatically while aetherflow-api restarts.",
-                            )}
-                        </p>
-                    </Show>
-                    <Show when=move || {
-                        uncertain.get() && clock.get() - launch_at.get() > 180_000.0
-                    }>
-                        <p role="alert" class="af-notice af-notice-warn">
-                            {move || tt(
-                                context,
-                                "The launch outcome remains unverified. Inspect updater logs before retrying.",
-                            )}
-                        </p>
-                    </Show>
-                    <p role="status" class="text-slate-400 whitespace-pre-wrap">
-                        {move || check.data.with(|v| text(v, "message"))}
-                    </p>
-                    {move || check.data.with(|v| {
-                        let url = text(v, "url");
-                        url.starts_with("https://github.com/McEveritts/AetherFlow/").then(|| view! {
-                            <a class="af-btn af-flush-start inline-flex items-center" data-tone="accent" href=url target="_blank" rel="noopener noreferrer">{move || tt(context, "View release on GitHub")}</a>
-                        })
-                    })}
-                    <Show when=move || {
-                        !check.loading.get() && check.error.get().is_none()
-                            && check.data.with(|v| v["updateAvailable"] == true)
-                    }>
-                        <p role="status" class="af-status af-status-warn">
-                            {move || tt(context, "Settings.updateAvailable")}
-                        </p>
-                    </Show>
-                    <Show when=move || {
-                        !check.loading.get() && check.error.get().is_none()
-                            && check.data.with(|v| v["updateAvailable"] == false)
-                    }>
-                        <p role="status" class="af-tag">
-                            {move || tt(context, "Settings.upToDate")}
-                        </p>
-                    </Show>
-                    <p role="alert" class="text-rose-300">
-                        {move || status_value.with(|v| text(v, "error"))}
-                    </p>
-                </div>
-                <div class="space-y-4 min-w-0">
-                    <DraftSelect
-                        draft
-                        field="updateChannel"
-                        label="Release channel"
-                        options=vec![("stable", "Stable"), ("nightly", "Nightly")]
-                    />
-                    <p class="text-xs text-slate-400">
+                    </div>
+                </Show>
+                <p class="text-[var(--af-fg-muted)] break-all">
+                    {move || {
+                        status_value
+                            .with(|v| {
+                                tt_with(context, "State: {state} · Phase: {phase} · Receipt: {receipt}", &[("state", &(tt(context, &(text(v, "state")).to_string())).to_string()), ("phase", &(tt(context, &(text(v, "phase")).to_string())).to_string()), ("receipt", &(text(v, "operationId")).to_string())])
+                            })
+                    }}
+                </p>
+                <Show when=move || {
+                    status_value.with(|v| v["state"] == "running") || launching.get()
+                        || uncertain.get()
+                }>
+                    <p role="status" class="af-notice af-notice-info">
                         {move || tt(
                             context,
-                            "Save the release channel in Settings before checking or applying an update.",
+                            "Update in progress. Reconnecting automatically while aetherflow-api restarts.",
                         )}
                     </p>
-                    <div class="af-actions">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            disabled=move || {
-                                check.loading.get()
-                                    || !context.can_read_area(crate::state::PeerArea::Updates)
+                </Show>
+                <Show when=move || {
+                    uncertain.get() && clock.get() - launch_at.get() > 180_000.0
+                }>
+                    <p role="alert" class="af-notice af-notice-warn">
+                        {move || tt(
+                            context,
+                            "The launch outcome remains unverified. Inspect updater logs before retrying.",
+                        )}
+                    </p>
+                </Show>
+                <p role="alert" class="text-[var(--af-status-bad)]">
+                    {move || status_value.with(|v| text(v, "error"))}
+                </p>
+                <div class="af-actions">
+                    <button
+                        type="button"
+                        class="af-btn"
+                        disabled=move || {
+                            check.loading.get()
+                                || !context.can_read_area(crate::state::PeerArea::Updates)
+                        }
+                        title=move || {
+                            context
+                                .area_block_reason(crate::state::PeerArea::Updates, false)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| {
+                            if context.can_read_area_untracked(PeerArea::Updates) {
+                                check.refresh();
+                                status.refresh();
                             }
-                            title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Updates, false)
-                                    .unwrap_or_default()
+                        }
+                    >
+                        {move || {
+                            if check.loading.get() {
+                                tt(context, "Settings.checkingUpdates")
+                            } else {
+                                tt(context, "SettingsUpdates.check")
                             }
-                            on:click=move |_| {
-                                if context.can_read_area_untracked(PeerArea::Updates) {
-                                    check.refresh();
-                                    status.refresh();
-                                }
-                            }
-                        >
-                            {move || {
-                                if check.loading.get() {
-                                    tt(context, "Settings.checkingUpdates")
-                                } else {
-                                    tt(context, "Check for Updates")
-                                }
-                            }}
-                        </button>
+                        }}
+                    </button>
+                    <Show when=move || check.data.with(|v| v["updateAvailable"] == true)>
                         <button
                             type="button"
                             class="af-btn-primary"
@@ -638,26 +740,43 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                             }
                             on:click=move |_| confirm.set(true)
                         >
-                            {move || tt(context, "Apply Self-Update")}
+                            {move || tt(context, "SettingsUpdates.install")}
                         </button>
-                    </div>
-                    <p class="text-xs text-slate-400">
-                        {move || tt(
-                            context,
-                            "Rollback is managed by the host updater; this server does not expose a rollback API.",
-                        )}
-                    </p>
+                    </Show>
+                    {move || check.data.with(|v| {
+                        let url = text(v, "url");
+                        url.starts_with("https://github.com/McEveritts/AetherFlow/").then(|| view! {
+                            <a class="af-btn inline-flex items-center" data-tone="accent" href=url target="_blank" rel="noopener noreferrer">{move || tt(context, "View release on GitHub")}</a>
+                        })
+                    })}
                 </div>
-            </div>
-            <Show when=move || {
-                runner_available.get() == Some(false)
-                    || check.error.get().is_some_and(|error| error.status == 503)
-                    || status.error.get().is_some_and(|error| error.status == 503)
-            }>
-                <p role="status" class="text-sm text-slate-400 mt-3">
-                    {move || tt(context, "Runner daemon offline / idle")}
+                <Show when=move || {
+                    !check_failed.get()
+                        && check.data.with(|v| !text(v, "message").trim().is_empty())
+                }>
+                    <details class="af-disclosure">
+                        <summary>{move || tt(context, "SettingsUpdates.releaseNotes")}</summary>
+                        <p class="text-[var(--af-fg-secondary)] whitespace-pre-wrap break-words mt-2">
+                            {move || check.data.with(|v| text(v, "message"))}
+                        </p>
+                    </details>
+                </Show>
+                <Show when=move || {
+                    runner_available.get() == Some(false)
+                        || check.error.get().is_some_and(|error| error.status == 503)
+                        || status.error.get().is_some_and(|error| error.status == 503)
+                }>
+                    <p role="status" class="text-[var(--af-fg-muted)]">
+                        {move || tt(context, "Runner daemon offline / idle")}
+                    </p>
+                </Show>
+                <p class="text-xs text-[var(--af-fg-muted)]">
+                    {move || tt(
+                        context,
+                        "Rollback is managed by the host updater; this server does not expose a rollback API.",
+                    )}
                 </p>
-            </Show>
+            </div>
             <Show when=move || !check.error.get().is_some_and(|error| error.status == 503)>
                 <ResourceFeedback resource=check />
             </Show>
@@ -672,12 +791,83 @@ pub(super) fn SystemUpdates(draft: JsonDraft, settings_busy: RwSignal<bool>) -> 
                 on_confirm=launch
             />
         </Section>
+        <Section title=Signal::derive(move || tt(context, "SettingsUpdates.releaseChannel"))>
+            <fieldset class="min-w-0" disabled=channel_locked>
+                <legend class="sr-only">
+                    {move || tt(context, "SettingsUpdates.releaseChannel")}
+                </legend>
+                <div class="grid @min-[40rem]/dashboard:grid-cols-2 gap-3">
+                    {RELEASE_CHANNELS
+                        .into_iter()
+                        .map(|(value, label, description)| {
+                            let title_id = format!("update-channel-{value}-label");
+                            let description_id = format!("update-channel-{value}-desc");
+                            view! {
+                                <label class="af-option flex items-start gap-3 p-3">
+                                    <input
+                                        type="radio"
+                                        name="update-channel"
+                                        value=value
+                                        class="mt-1"
+                                        aria-labelledby=title_id.clone()
+                                        aria-describedby=description_id.clone()
+                                        prop:checked=move || draft_channel() == value
+                                        on:change=move |_| edit(draft, "updateChannel", json!(value))
+                                    />
+                                    <span class="min-w-0">
+                                        <span class="af-item-title block" id=title_id>
+                                            {move || tt(context, label)}
+                                        </span>
+                                        <span
+                                            class="block text-xs text-[var(--af-fg-muted)] break-words"
+                                            id=description_id
+                                        >
+                                            {move || tt(context, description)}
+                                        </span>
+                                    </span>
+                                </label>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+            </fieldset>
+            <p class="text-xs text-[var(--af-fg-muted)] mt-3">
+                {move || tt(context, "SettingsUpdates.saveBeforeInstall")}
+            </p>
+            <Show when=move || context.is_admin()>
+                <DraftButtons
+                    draft
+                    busy=settings_busy
+                    on_save
+                    label="SettingsUpdates.saveChannel"
+                    quiet=true
+                    disabled=Signal::derive(channel_locked)
+                    title=Signal::derive(move || {
+                        context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()
+                    })
+                />
+            </Show>
+        </Section>
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_channels_collapse_to_the_two_the_updater_runs() {
+        for (stored, expected) in [
+            ("stable", "stable"),
+            ("", "stable"),
+            ("nightly", "nightly"),
+            (" Nightly ", "nightly"),
+            ("experimental", "nightly"),
+            ("unknown", "stable"),
+        ] {
+            assert_eq!(release_channel(stored), expected, "{stored:?}");
+        }
+    }
 
     #[test]
     fn update_status_only_runs_for_capability_receipts_or_explicit_checks() {

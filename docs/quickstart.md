@@ -90,7 +90,7 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
    ![Step 2 — Overview workspace tour: sidebar (1), server switcher (2), API status indicator (3), search (4), and theme toggle (5)](assets/guides/quickstart/02-overview-tour.png)
 
-3. **Configure Base Domain**: In the Onboarding Wizard (`baseDomain` runtime UI setting, seeded if `--domain` / `AETHERFLOW_BASE_DOMAIN` is set) or **Settings → General & localization**, set `baseDomain` (for example `example.com`) so enabled HTTP apps resolve at `<app>.example.com`.
+3. **Configure Base Domain**: In the Onboarding Wizard (`baseDomain` runtime UI setting, seeded if `--domain` / `AETHERFLOW_BASE_DOMAIN` is set) or **Settings → General**, set `baseDomain` (for example `example.com`) so enabled HTTP apps resolve at `<app>.example.com`.
 4. **Enroll TOTP 2FA (Recommended)**: In **Settings → Security & 2FA**, scan the QR code with an authenticator app and verify a 6-digit code.
 
 > [!IMPORTANT]

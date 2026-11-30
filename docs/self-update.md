@@ -4,9 +4,9 @@ When triggered from the dashboard (`POST /api/v1/admin/system/update/run`) or vi
 
 ## Triggering an Update from the Dashboard
 
-1. Open **Settings → General & localization → System updates**, select the target **channel (1)** (`stable` or `nightly`), click **Check for updates (2)**, and click **Apply self-update (3)** to launch the isolated transient self-update unit.
+1. Open **Settings → Updates**, select the target **channel (1)** (`stable` or `nightly`) and choose **Save channel** if you changed it, click **Check for updates (2)**, and click **Install update (3)** to launch the isolated transient self-update unit.
 
-   ![Step 1 — In Settings → General & localization → System updates, select the release channel (1), check for updates (2), and click Apply self-update (3)](assets/guides/self-update/01-system-updates.png)
+   ![Step 1 — In Settings → Updates, select the release channel (1), check for updates (2), and click Install update (3)](assets/guides/self-update/01-system-updates.png)
 
 2. Monitor the restart-surviving update progress and durable receipt (`operationId`, `state`, `status`, and verification outcome) until `aetherflow-api` reconnects on the new release.
 

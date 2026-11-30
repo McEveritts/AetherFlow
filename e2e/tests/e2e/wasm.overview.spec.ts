@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { APPEARANCE, openSettings } from './support/settings';
 
 test('applies the displayed bandwidth recommendation explicitly and reports daemon failures', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
@@ -151,7 +152,7 @@ test('draws each returned service link and preserves an isolated service', async
 
 test('persists dashboard density and widget visibility across a reload', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
-  await page.goto('/?tab=settings');
+  await openSettings(page, APPEARANCE);
   await page.getByLabel('Immersive dashboard layout').check();
   await page.getByLabel('Show GPU telemetry').uncheck();
   await page.getByLabel('Show transfer history').uncheck();
@@ -159,7 +160,7 @@ test('persists dashboard density and widget visibility across a reload', async (
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: /GPU Accelerators/i })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: /Data usage history/i })).toHaveCount(0);
-  await page.goto('/?tab=settings');
+  await openSettings(page, APPEARANCE);
   await expect(page.getByLabel('Immersive dashboard layout')).toBeChecked();
   await expect(page.getByLabel('Show GPU telemetry')).not.toBeChecked();
   await expect(page.getByLabel('Show transfer history')).not.toBeChecked();
@@ -304,8 +305,8 @@ test('filters storage partitions with pool summary, triages service exceptions, 
 
   await page.goto('/?tab=overview');
   await page.getByTestId('overview-configure-button').click();
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
-  await expect(page.getByRole('tab', { name: 'General & localization', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 2 })).toBeVisible();
+  await expect(page.getByRole('tab', { name: APPEARANCE, exact: true })).toHaveAttribute('aria-selected', 'true');
 
   await page.getByTestId('header-account-menu-trigger').click();
   const menu = page.getByTestId('header-account-menu');

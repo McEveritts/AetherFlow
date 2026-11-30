@@ -168,7 +168,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             </Modal>
             <ResourceFeedback resource=status />
             <ResourceFeedback resource=results />
-            <p role="status" class="text-sm text-slate-400 my-4">
+            <p role="status" class="text-sm text-[var(--af-fg-muted)] my-4">
                 {move || {
                     status
                         .data

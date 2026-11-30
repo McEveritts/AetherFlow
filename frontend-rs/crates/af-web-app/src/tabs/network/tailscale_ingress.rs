@@ -90,9 +90,6 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
     poll_resource_when(services, 15_000, move || {
         context.can_read_area_untracked(PeerArea::Services)
     });
-    let draft = RwSignal::new(FormDraft::new(json!({"baseDomain":""})));
-    let busy = RwSignal::new(false);
-    let save_ticket = RwSignal::new(0u64);
     let sync = IngressWrite::new(context);
     let focused_app = RwSignal::new(
         context
@@ -105,117 +102,16 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
             focused_app.set(normalize_ingress_target(target));
         }
     });
-    Effect::new(move |_| {
-        context.session_epoch.track();
-        context.server_epoch.track();
-        context.area_revocation_epoch(PeerArea::Settings);
-        can_read_settings.track();
-        save_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        draft.set(FormDraft::new(json!({"baseDomain":""})));
-        busy.set(false);
-    });
-    Effect::new(move |_| {
-        if !context.can_write_area(PeerArea::Settings) {
-            save_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-            busy.set(false);
-        }
-    });
-    Effect::new(move |_| {
+    // Settings → General is the only editor; this view just reports the value.
+    let base_domain = Memo::new(move |_| {
         if !can_read_settings.get() {
-            return;
+            return None;
         }
-        let value = settings.data.get();
-        if value.is_object() {
-            draft.update(|d| {
-                d.apply_server_refresh(json!({"baseDomain":text(&value,"baseDomain")}))
-            });
-        }
-    });
-    let save = Callback::new(move |()| {
-        if busy.get_untracked()
-            || sync.busy.get_untracked()
-            || !context.can_write_area_untracked(PeerArea::Settings)
-        {
-            return;
-        }
-        let sent = draft_value(draft);
-        let domain = text(&sent, "baseDomain")
-            .trim()
-            .trim_start_matches("*.")
-            .to_lowercase();
-        if !domain.is_empty() && !valid_domain(&domain) {
-            context.toast(
-                tt(
-                    context,
-                    "Enter a base domain without a scheme, port or path",
-                ),
-                true,
-            );
-            return;
-        }
-        let session_epoch = context.session_epoch.get_untracked();
-        let server_epoch = context.server_epoch.get_untracked();
-        let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
-        save_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        let ticket = save_ticket.get_untracked();
-        busy.set(true);
-        let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, save_ticket, ticket);
-        spawn_local(async move {
-            let result = async {
-                let mut payload = ApiClient.get("/api/v1/auth/settings").await?;
-                if save_ticket.try_get_untracked() != Some(ticket)
-                    || context.session_epoch.try_get_untracked() != Some(session_epoch)
-                    || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                    || context.area_revocation_epoch_untracked(PeerArea::Settings) != settings_grant
-                    || !context.can_write_area_untracked(PeerArea::Settings)
-                {
-                    return Err(af_web_core::api::ApiError {
-                        status: 0,
-                        code: Some("SERVER_CHANGED".into()),
-                        message: "Server changed; request cancelled".into(),
-                    });
-                }
-                payload["baseDomain"] = json!(domain);
-                ApiClient
-                    .put("/api/v1/admin/settings", Some(&payload))
-                    .await?;
-                ApiClient.get("/api/v1/auth/settings").await
-            }
-            .await;
-            if save_ticket.try_get_untracked() != Some(ticket)
-                || busy.try_get_untracked().is_none()
-                || context.session_epoch.try_get_untracked() != Some(session_epoch)
-                || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                || context.area_revocation_epoch_untracked(PeerArea::Settings) != settings_grant
-                || !context.can_read_area_untracked(PeerArea::Settings)
-                || !context.can_write_area_untracked(PeerArea::Settings)
-            {
-                return;
-            }
-            match result {
-                Ok(value) => {
-                    draft.update(|d| {
-                        let _ =
-                            d.acknowledge_saved(&sent, json!({"baseDomain":value["baseDomain"]}));
-                    });
-                    context.publish_settings_save(value.clone());
-                    settings.commit(value);
-                    if context.can_read_area_untracked(PeerArea::Network) {
-                        configs.refresh();
-                    }
-                    context.toast(
-                        tt(
-                            context,
-                            "Base domain saved; gateway and DNS synchronization requested",
-                        ),
-                        false,
-                    );
-                }
-                Err(error) => context.toast(tt(context, &error.message), true),
-            }
-            busy_guard.release();
-        });
+        settings.data.with(|value| {
+            value
+                .is_object()
+                .then(|| text(value, "baseDomain").trim().to_string())
+        })
     });
     let service_state = move |name: &str| {
         json_rows(&services.data.get())
@@ -232,18 +128,20 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
     view! {
         <Section title="Automatic subdomain ingress & TLS">
             <div class="grid lg:grid-cols-2 gap-x-10 gap-y-6">
-                <div>
-                    <DraftInput
-                        draft
-                        field="baseDomain"
-                        label="Server base domain"
-                        placeholder="example.com"
-                        disabled=Signal::derive(move || {
-                            !context.can_write_area(PeerArea::Settings)
-                        })
-                    />
+                <div class="space-y-3 min-w-0">
+                    <div class="min-w-0">
+                        <p class="af-caps">{move || tt(context, "Server base domain")}</p>
+                        <p class="text-sm font-mono break-all mt-1" data-testid="ingress-base-domain">
+                            {move || {
+                                base_domain
+                                    .get()
+                                    .filter(|domain| !domain.is_empty())
+                                    .unwrap_or_else(|| "—".into())
+                            }}
+                        </p>
+                    </div>
                     <Show when=move || !can_read_settings.get()>
-                        <p role="status" class="text-xs text-amber-300 mt-2">
+                        <p role="status" class="af-notice af-notice-warn text-xs">
                             {move || {
                                 context
                                     .area_block_reason(PeerArea::Settings, false)
@@ -251,26 +149,32 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                             }}
                         </p>
                     </Show>
-                    <p class="text-sm text-slate-400 mt-3">
-                        {move || {
-                            tt_with(context, "Public routing: <app>.{domain} · LAN routing: <app>.aether.local", &[("domain", &(text(&draft_value(draft), "baseDomain")).to_string())])
-                        }}
-                    </p>
-                    <DraftButtons
-                        draft
-                        busy
-                        on_save=save
-                        label="Save base domain"
-                        quiet=true
-                        disabled=Signal::derive(move || {
-                            sync.busy.get() || !context.can_write_area(PeerArea::Settings)
-                        })
-                        title=Signal::derive(move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Settings, true)
-                                .unwrap_or_default()
-                        })
-                    />
+                    <Show when=move || base_domain.get().is_some_and(|domain| domain.is_empty())>
+                        <p role="status" class="af-notice af-notice-warn text-sm">
+                            {move || tt(context, "Settings.ingressNoBaseDomain")}
+                        </p>
+                    </Show>
+                    <Show when=move || base_domain.get().is_some_and(|domain| !domain.is_empty())>
+                        <p class="text-sm text-[var(--af-fg-muted)] break-words">
+                            {move || {
+                                tt_with(
+                                    context,
+                                    "Public routing: <app>.{domain} · LAN routing: <app>.aether.local",
+                                    &[("domain", &base_domain.get().unwrap_or_default())],
+                                )
+                            }}
+                        </p>
+                    </Show>
+                    <button
+                        type="button"
+                        class="af-btn af-flush-start"
+                        data-tone="accent"
+                        on:click=move |_| {
+                            context.navigate_to_subtab(crate::state::TabId::Settings, "general")
+                        }
+                    >
+                        {move || tt(context, "Settings.changeInSettings")}
+                    </button>
                 </div>
                 <div class="text-sm space-y-3">
                     <p>
@@ -297,7 +201,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                         type="button"
                         class="af-btn af-flush-start"
                         disabled=move || {
-                            busy.get() || sync.busy.get() || !context.can_write_area(PeerArea::Network)
+                            sync.busy.get() || !context.can_write_area(PeerArea::Network)
                         }
                         title=move || {
                             context
@@ -305,8 +209,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                                 .unwrap_or_default()
                         }
                         on:click=move |_| {
-                            if busy.get_untracked()
-                                || sync.busy.get_untracked()
+                            if sync.busy.get_untracked()
                                 || !context.can_write_area_untracked(PeerArea::Network)
                             {
                                 return;

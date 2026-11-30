@@ -514,7 +514,13 @@ fn QuotasAdminContent() -> impl IntoView {
                     </Show>
                     <nav class="flex flex-wrap justify-between items-center gap-3 mt-5 text-sm" aria-label=move || tt(context, "Tabs.quotasHeading")>
                         <p role="status" class="text-slate-400">
-                            {move || tt_with(context, "Page {page} of {pages}", &[("page", &(current_page.get() + 1).to_string()), ("pages", &page_count.get().to_string())])}
+                            // `current_page` derives from `page_count`: read the count first, or a
+                            // change that leaves the page number alone never re-renders this.
+                            {move || {
+                                let pages = page_count.get().to_string();
+                                let page = (current_page.get() + 1).to_string();
+                                tt_with(context, "Page {page} of {pages}", &[("page", &page), ("pages", &pages)])
+                            }}
                             " · "
                             {move || tt_with(context, "{count} matching records", &[("count", &matching.with(Vec::len).to_string())])}
                         </p>
@@ -530,7 +536,10 @@ fn QuotasAdminContent() -> impl IntoView {
                             <button
                                 type="button"
                                 class="af-btn"
-                                disabled=move || { current_page.get() + 1 >= page_count.get() }
+                                disabled=move || {
+                                    let pages = page_count.get();
+                                    current_page.get() + 1 >= pages
+                                }
                                 on:click=move |_| page.set((current_page.get_untracked() + 1).min(page_count.get_untracked() - 1))
                             >
                                 {move || tt(context, "Next")}

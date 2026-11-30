@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { aiCatalog, installAetherFlowMocks } from './support/mockAetherFlow';
+import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settings';
 
 function deferred() {
   let resolve!: () => void;
@@ -15,25 +16,172 @@ test('Discard restores server fields while device changes apply immediately and 
     return route.fulfill({ json: { success: true } });
   });
   await page.goto('/?tab=settings');
-  const server = page.locator('section.af-section').filter({ has: page.getByRole('heading', { name: 'Server settings', exact: true }) });
-  const device = page.locator('section.af-section').filter({ has: page.getByRole('heading', { name: 'Device preferences', exact: true }) });
+  const section = (name: string) =>
+    page.locator('section.af-section').filter({ has: page.getByRole('heading', { name, exact: true }) });
+  const server = section('Server');
   const timezone = server.getByLabel('Timezone', { exact: true });
   await expect(timezone).toHaveValue('UTC');
-  await expect(device.getByRole('button', { name: /Save|Discard/ })).toHaveCount(0);
-  await device.getByLabel('Display theme').selectOption('light');
   await expect(server.getByRole('button', { name: 'Save settings' })).toBeDisabled();
   await timezone.fill('Europe/Berlin');
-  await server.getByLabel('Default server language').selectOption('de');
+  await server.getByLabel('Default language', { exact: true }).selectOption('de');
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(server.getByRole('button', { name: 'Save settings' })).toBeEnabled();
   await server.getByRole('button', { name: 'Discard changes' }).click();
   await expect(timezone).toHaveValue('UTC');
-  await expect(server.getByLabel('Default server language')).toHaveValue('en');
+  await expect(server.getByLabel('Default language', { exact: true })).toHaveValue('en');
+
+  await selectSettingsSubtab(page, APPEARANCE);
+  const device = section('Theme & language');
+  await expect(page.getByRole('button', { name: /Save|Discard/ })).toHaveCount(0);
+  await device.getByLabel('Display theme').selectOption('light');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await page.reload();
   await expect(timezone).toHaveValue('UTC');
+  await selectSettingsSubtab(page, APPEARANCE);
   await expect(device.getByLabel('Display theme')).toHaveValue('light');
   expect(writes).toEqual([]);
+});
+
+test('General rejects an unknown time zone or base domain and stores the normalized domain', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  let server: Record<string, unknown> = { timezone: 'UTC', language: 'en', baseDomain: '', setupCompleted: true };
+  const writes: Record<string, unknown>[] = [];
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: server }));
+  await page.route('**/api/v1/admin/settings', route => {
+    const payload = route.request().postDataJSON() as Record<string, unknown>;
+    writes.push(payload);
+    server = { ...server, ...payload };
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.goto('/?tab=settings');
+  const timezone = page.getByLabel('Timezone', { exact: true });
+  // The hidden onboarding dialog has its own "Base domain" field.
+  const domain = page.locator('#main-content').getByLabel('Base domain', { exact: true });
+  const save = page.getByRole('button', { name: 'Save settings', exact: true });
+  await timezone.fill('Mars/Olympus');
+  await expect(page.getByText('Not a recognised time zone.')).toBeVisible();
+  await expect(timezone).toHaveAttribute('aria-invalid', 'true');
+  await save.click();
+  await expect(page.getByText('Enter a time zone such as Europe/Berlin')).toBeVisible();
+  await timezone.fill('Europe/Berlin');
+  await expect(page.getByText('Not a recognised time zone.')).toHaveCount(0);
+  await domain.fill('https://example.com/path');
+  await save.click();
+  await expect(page.getByText('Enter a base domain without a scheme, port or path')).toBeVisible();
+  expect(writes).toEqual([]);
+  await domain.fill(' *.Media.Example.COM ');
+  await save.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({ baseDomain: 'media.example.com', timezone: 'Europe/Berlin' });
+  await expect(domain).toHaveValue('media.example.com');
+  await expect(save).toBeDisabled();
+});
+
+test('members see only their subtabs and hidden deep links fall back to Appearance', async ({ page }) => {
+  await installAetherFlowMocks(page, { userRole: 'user' });
+  await page.goto('/?tab=settings');
+  const tabs = page.getByRole('tablist').getByRole('tab');
+  await expect(tabs).toHaveText(['General', APPEARANCE, 'FlowAI', 'Notifications', 'Security & 2FA']);
+  await expect(page.getByRole('tab', { name: APPEARANCE, exact: true })).toHaveAttribute('aria-selected', 'true');
+  await selectSettingsSubtab(page, 'General');
+  await expect(page.getByText('An administrator can change the server settings.')).toBeVisible();
+  await expect(page.getByLabel('Timezone', { exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save settings' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Open policy' })).toHaveCount(0);
+  await selectSettingsSubtab(page, 'Notifications');
+  await expect(page.getByRole('heading', { name: 'Recent notifications', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add channel' })).toHaveCount(0);
+});
+
+test('Notifications lives in Settings and old links still open it', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.goto('/?tab=notifications');
+  const subtab = page.getByRole('tab', { name: 'Notifications', exact: true });
+  await expect(subtab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('button', { name: 'Add channel', exact: true })).toBeVisible();
+  await expect(page.getByTestId('nav-notifications')).toHaveCount(0);
+  await expect(page.getByTestId('nav-settings')).toHaveAttribute('aria-current', 'page');
+  await selectSettingsSubtab(page, 'General');
+  await expect(page.getByRole('tab', { name: 'General', exact: true })).toHaveAttribute('aria-selected', 'true');
+});
+
+test('the device language overrides the server default until it is cleared', async ({ page }) => {
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: { language: 'de', setupCompleted: true } }));
+  await page.goto('/login');
+  await page.evaluate(() => localStorage.clear());
+  await openSettings(page, 'Darstellung & Gerät');
+  const html = page.locator('html');
+  const language = page.locator('#settings-device-language');
+  await expect(html).toHaveAttribute('lang', 'de');
+  await expect(language).toHaveValue('');
+  await expect(language.locator('option').first()).toHaveText('Servervorgabe (Deutsch)');
+  expect(await page.evaluate(() => localStorage.getItem('aetherflow-language'))).toBeFalsy();
+  await language.selectOption('fr');
+  await expect(html).toHaveAttribute('lang', 'fr');
+  await expect(language).toHaveValue('fr');
+  expect(await page.evaluate(() => localStorage.getItem('aetherflow-language'))).toBe('fr');
+  await expect(page.locator('header.af-header').getByRole('combobox')).toHaveCount(0);
+  await language.selectOption('');
+  await expect(html).toHaveAttribute('lang', 'de');
+  await page.reload();
+  await expect(html).toHaveAttribute('lang', 'de');
+});
+
+test('the sidebar pin stays in step between its Settings switch and the logo button', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await openSettings(page, APPEARANCE);
+  const pin = page.getByRole('switch', { name: 'Pin the desktop sidebar' });
+  const logo = page.getByRole('button', { name: /^AetherFlow: / });
+  await expect(pin).toHaveAttribute('aria-checked', 'false');
+  // The switch holds no text, so its drawn track is all there is to see.
+  expect(await pin.evaluate(el => getComputedStyle(el).display)).toContain('flex');
+  await pin.click();
+  await expect(logo).toHaveAttribute('aria-expanded', 'true');
+  await logo.click();
+  await expect(pin).toHaveAttribute('aria-checked', 'false');
+});
+
+test('Updates saves the channel, rechecks and offers one install action', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  let server: Record<string, unknown> = { updateChannel: 'stable', language: 'en', setupCompleted: true };
+  let checks = 0;
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: server }));
+  await page.route('**/api/v1/admin/settings', route => {
+    server = { ...server, ...(route.request().postDataJSON() as Record<string, unknown>) };
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.route('**/api/v1/auth/system/update/check', route => {
+    checks++;
+    return route.fulfill({ json: {
+      currentVersion: '4.0.3', latestVersion: '4.1.0', updateAvailable: true,
+      message: 'Fixes the queue worker.', url: '',
+    } });
+  });
+  await page.route('**/api/v1/auth/system/update/status*', route => route.fulfill({ json: { state: 'idle' } }));
+  // The updater is only polled, and an install offered, once the runner answers.
+  await page.route('**/api/v1/admin/network/status', route => route.fulfill({
+    json: { platform: 'linux', runner_available: true },
+  }));
+  await openSettings(page, 'Updates');
+  await expect(page.getByRole('heading', { name: 'System updates', exact: true })).toBeVisible();
+  await expect(page.getByText('4.1.0', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Check for updates', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Install update', exact: true })).toBeEnabled();
+  // The closed confirmation dialog keeps its own primary action in the DOM.
+  await expect(page.locator('#main-content .af-btn-primary').filter({ visible: true })).toHaveText(['Install update']);
+  await expect(page.getByText('Fixes the queue worker.')).toBeHidden();
+  await page.getByText('Release notes', { exact: true }).click();
+  await expect(page.getByText('Fixes the queue worker.')).toBeVisible();
+  await expect(page.getByRole('radio')).toHaveCount(2);
+  await expect(page.getByRole('radio', { name: 'Stable', exact: true })).toBeChecked();
+  const before = checks;
+  await page.getByRole('radio', { name: 'Nightly', exact: true }).check();
+  await expect(page.getByRole('button', { name: 'Install update', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Save channel', exact: true }).click();
+  await expect.poll(() => server.updateChannel).toBe('nightly');
+  await expect.poll(() => checks).toBeGreaterThan(before);
+  await expect(page.getByRole('button', { name: 'Install update', exact: true })).toBeEnabled();
 });
 
 test('FlowAI distinguishes configured providers and opens the requested setup field', async ({ page }) => {
@@ -56,7 +204,7 @@ test('FlowAI distinguishes configured providers and opens the requested setup fi
   const setup = page.getByRole('button', { name: 'AI settings', exact: true });
   await setup.focus();
   await page.keyboard.press('Enter');
-  const selected = page.getByRole('tab', { name: /FlowAI/ });
+  const selected = page.getByRole('tab', { name: 'FlowAI', exact: true });
   await expect(selected).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('OpenAI API key', { exact: true })).toBeFocused();
   await page.getByTestId('nav-ai').click();
@@ -77,7 +225,7 @@ test('FlowAI shows a single setup action before the first provider is configured
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
   await expect(page.getByText('Diagnostic prompts', { exact: true })).toBeHidden();
   await setup.click();
-  await expect(page.getByRole('tab', { name: /FlowAI/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'FlowAI', exact: true })).toHaveAttribute('aria-selected', 'true');
 });
 
 test('FlowAI settings report key state truthfully and test the values on the page', async ({ page }) => {
@@ -120,7 +268,7 @@ test('FlowAI settings report key state truthfully and test the values on the pag
   const claude = page.getByTestId('provider-row-claude-cli');
   await claude.getByRole('button', { name: 'Test Claude Code CLI' }).click();
   await expect(claude.getByRole('alert')).toContainText('AI_PROVIDER_DISABLED');
-  expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', enabled: false });
+  expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', claude_cli_enabled: false });
   await claude.getByRole('button', { name: 'More actions for Claude Code CLI' }).click();
   await claude.getByRole('button', { name: 'Edit settings' }).click();
   await expect(claude.getByTestId('flowai-login-command')).toContainText('claude auth login');
@@ -128,7 +276,7 @@ test('FlowAI settings report key state truthfully and test the values on the pag
   await expect(claude.getByRole('alert')).toHaveCount(0);
   await claude.getByRole('button', { name: 'Test Claude Code CLI' }).click();
   await expect(claude.getByRole('status')).toHaveText('Claude Code CLI answered the test.');
-  expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', enabled: true });
+  expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', claude_cli_enabled: true });
 });
 
 test('FlowAI settings block a mismatched default model and a keyed endpoint move', async ({ page }) => {

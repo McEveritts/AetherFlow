@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { chooseDeviceLanguage } from './support/settings';
 
 type Identity = 'alice' | 'bob';
 type AuthSignal = 'storage' | 'broadcast';
@@ -99,7 +100,7 @@ for (const kind of ['storage', 'broadcast'] as const) {
 
     await page.goto('/?tab=mcbrowser');
     await page.getByRole('button', { name: 'Toggle theme' }).click();
-    await page.locator('select.af-locale-select').selectOption('dk');
+    await chooseDeviceLanguage(page, 'dk');
     await expect(page.locator('html')).toHaveAttribute('lang', 'da');
     const theme = await page.locator('html').getAttribute('data-theme');
     const savedTheme = await page.evaluate(() => localStorage.getItem('aetherflow-theme'));

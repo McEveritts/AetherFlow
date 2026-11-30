@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { chooseDeviceLanguage } from './support/settings';
 
 async function seedThemeBeforeWasm(page: Page, theme: 'light' | 'system') {
   // The shared mocks clear storage in an init script. Seed after those scripts
@@ -328,7 +329,7 @@ test.describe('Rust WASM appliance parity', () => {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
 
-    await page.getByRole('combobox', { name: 'Locale', exact: true }).selectOption('dk');
+    await chooseDeviceLanguage(page, 'dk');
 
     await expect(page.locator('html')).toHaveAttribute('lang', 'da');
     await expect(page.locator('html')).not.toHaveAttribute('lang', 'dk');
@@ -350,15 +351,14 @@ test.describe('Rust WASM appliance parity', () => {
     expect(original).not.toBeNull();
     expect(localeRequests).toEqual([]);
 
-    const locale = page.locator('select.af-locale-select');
-    await locale.selectOption('fr');
+    await chooseDeviceLanguage(page, 'fr');
     await expect(page.getByRole('searchbox', { name: 'Rechercher des services', exact: true })).toHaveValue('grafana');
     expect(await original!.evaluate((input) => input.isConnected)).toBe(true);
     expect(localeRequests).toEqual(['/locales/fr.json']);
 
-    await locale.selectOption('en');
+    await chooseDeviceLanguage(page, 'en');
     await expect(search).toHaveValue('grafana');
-    await locale.selectOption('fr');
+    await chooseDeviceLanguage(page, 'fr');
     await expect(page.getByRole('searchbox', { name: 'Rechercher des services', exact: true })).toHaveValue('grafana');
     expect(await original!.evaluate((input) => input.isConnected)).toBe(true);
     expect(localeRequests).toEqual(['/locales/fr.json']);
@@ -382,7 +382,7 @@ test.describe('Rust WASM appliance parity', () => {
       try {
         await page.goto('/?tab=notifications');
         await page.getByRole('button', { name: 'Add channel', exact: true }).waitFor();
-        await page.locator('header select.af-locale-select').selectOption('fr');
+        await chooseDeviceLanguage(page, 'fr');
         await catalogStarted;
         await page.getByRole('button', { name: 'Add channel', exact: true }).click();
         const dialog = page.getByRole('dialog', { name: 'Configure delivery channel', exact: true });
@@ -474,7 +474,7 @@ test.describe('Rust WASM appliance parity', () => {
     expect(adminSettingsWrites).toEqual([]);
   });
 
-  test('fits all sixteen sidebar tabs and logout inside a 1024x768 viewport', async ({ page }) => {
+  test('fits all fifteen sidebar tabs and logout inside a 1024x768 viewport', async ({ page }) => {
     await page.setViewportSize({ width: 1024, height: 768 });
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
     await page.goto('/');
@@ -482,7 +482,7 @@ test.describe('Rust WASM appliance parity', () => {
 
     const sidebar = page.locator('#desktop-sidebar-navigation');
     const tabs = sidebar.locator('nav .af-nav-button');
-    await expect(tabs).toHaveCount(16);
+    await expect(tabs).toHaveCount(15);
     await expect(sidebar.getByRole('button', { name: 'Quotas', exact: true })).toBeVisible();
     for (const button of await sidebar.getByRole('button').all()) {
       const bounds = await button.boundingBox();
@@ -511,7 +511,7 @@ test.describe('Rust WASM appliance parity', () => {
     for (const name of ['Open navigation', 'Open command palette', 'Toggle theme', 'Notifications', 'Account menu']) {
       await expect(header.getByRole('button', { name, exact: true })).toBeVisible();
     }
-    await expect(header.getByRole('combobox', { name: 'Locale', exact: true })).toBeVisible();
+    await expect(header.getByRole('combobox', { name: 'Locale', exact: true })).toHaveCount(0);
     const actions = await header.locator('.af-header-actions > *').evaluateAll((elements) =>
       elements.map((element) => {
         const rect = element.getBoundingClientRect();

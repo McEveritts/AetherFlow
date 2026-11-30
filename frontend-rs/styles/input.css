@@ -786,6 +786,16 @@ html[data-theme="light"] {
     outline-offset: -2px;
   }
 
+  /* An option wrapping a native radio takes the same bar from its input. */
+  .af-option:has(> input:checked) {
+    box-shadow: inset 2px 0 0 var(--af-selection);
+    color: var(--af-fg-primary);
+  }
+
+  fieldset:disabled .af-option {
+    cursor: default;
+  }
+
   /* Code, log and payload blocks are the one inline surface that keeps a tint. */
   .af-code {
     min-width: 0;
@@ -798,7 +808,11 @@ html[data-theme="light"] {
 
   /* A switch is a text action with a small track before its label. The track
      turns green when the switch is on; nothing is filled. */
+  /* Flex, so the track keeps its size when the button holds no text. */
   .af-btn[role="switch"] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     gap: 0.5rem;
   }
 
@@ -1281,10 +1295,10 @@ html[data-theme="light"] {
     overflow-y: auto;
   }
 
-  /* The header's two switchers read as text with a chevron; their outline
-     appears when they are pointed at or focused, so nothing in the top bar is
-     boxed at rest. */
-  .af-header :is(.af-server-select, .af-locale-select),
+  /* The server switcher and the public language picker read as text with a
+     chevron; their outline appears when they are pointed at or focused, so
+     nothing in the top bar is boxed at rest. */
+  .af-header .af-server-select,
   .af-public-toolbar .af-locale-select {
     border-color: transparent;
   }
@@ -1539,6 +1553,12 @@ html[data-theme="light"] {
     border-color: var(--af-control-disabled-border);
     opacity: 1;
     cursor: not-allowed;
+  }
+
+  /* Fields in a setting row share one width so their edges line up. */
+  .af-setting-control > .af-input {
+    width: 18rem;
+    max-width: 100%;
   }
 
   /* Tabs and segmented controls: words in a row, the current one underlined.
@@ -3121,10 +3141,6 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
     width: 100%;
     justify-content: space-between;
     column-gap: 0;
-  }
-  .af-header .af-locale-select {
-    max-width: 5.25rem;
-    padding-inline: 0.375rem;
   }
   .af-header-popover-anchor {
     position: static;

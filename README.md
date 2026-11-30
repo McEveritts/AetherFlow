@@ -330,7 +330,7 @@ Explicit `af provision run build_modern` tightens an existing `/etc/aetherflow/a
 
 </details>
 
-**Already running AetherFlow?** Switch channels and update in place from **Settings → General & localization → System updates**, or follow [Upgrading & Rollbacks](./docs/upgrading.md) and [Self-Update Lifecycle](./docs/self-update.md). The updater swaps the API binaries and the matching `web/dist` dashboard together and rolls back automatically if readiness checks fail.
+**Already running AetherFlow?** Switch channels and update in place from **Settings → Updates**, or follow [Upgrading & Rollbacks](./docs/upgrading.md) and [Self-Update Lifecycle](./docs/self-update.md). The updater swaps the API binaries and the matching `web/dist` dashboard together and rolls back automatically if readiness checks fail.
 
 ---
 

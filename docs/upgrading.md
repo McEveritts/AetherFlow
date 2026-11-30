@@ -4,7 +4,7 @@ This guide covers the release channels, atomic upgrade pipeline (`af-release`, t
 
 ## Upgrade Channels
 
-AetherFlow supports two release channels managed from **Settings → General & localization → System updates** or via the unified `af` CLI (`sudo af release deploy --channel <channel>`):
+AetherFlow supports two release channels managed from **Settings → Updates** or via the unified `af` CLI (`sudo af release deploy --channel <channel>`):
 
 | Channel | Source | Stability | Use Case |
 | :--- | :--- | :--- | :--- |
@@ -13,22 +13,22 @@ AetherFlow supports two release channels managed from **Settings → General & l
 
 The experimental release track is retired. Existing `experimental` channel settings and CLI arguments alias to `nightly`; historical tags and releases remain available.
 
-Changing the update channel in **Settings → General & localization → System updates** does not deploy an update automatically until you click **Apply self-update** or run `af release deploy`.
+Changing the update channel in **Settings → Updates** does not deploy an update automatically until you click **Install update** or run `af release deploy`.
 
 Nightly pre-releases use unique immutable tags such as `v4.0.3-nightly.85.1`, with the workflow run and attempt identifying the exact build and commit.
 
 ### Updating from the Dashboard
 
-1. Open **Settings → General & localization → System updates**, choose the release **channel (1)** (`stable` or `nightly`), click **Check for updates (2)**, and click **Apply self-update (3)**.
+1. Open **Settings → Updates**, choose the release **channel (1)** (`stable` or `nightly`) and select **Save channel** if you changed it, click **Check for updates (2)**, and click **Install update (3)**.
 
-   ![Step 1 — In Settings → General & localization → System updates, select the release channel (1), check for updates (2), and click Apply self-update (3)](assets/guides/self-update/01-system-updates.png)
+   ![Step 1 — In Settings → Updates, select the release channel (1), check for updates (2), and click Install update (3)](assets/guides/self-update/01-system-updates.png)
 
 2. Monitor the restart-surviving update status and durable receipt (`operationId`, `state`, `status`) until `aetherflow-api` reconnects on the target version.
 
    ![Step 2 — Track self-update progress and inspect the durable update receipt](assets/guides/self-update/02-progress.png)
 
 > [!WARNING]
-> **`v4.0.3` Nightly Comparison Caveat**: Update checks strip `-nightly.<run>.<attempt>` when comparing base versions, so any different tag sharing `v4.0.3` (including older nightlies) can appear available. Verify `<run>.<attempt>` is newer than your installed version before clicking **Apply self-update**.
+> **`v4.0.3` Nightly Comparison Caveat**: Update checks strip `-nightly.<run>.<attempt>` when comparing base versions, so any different tag sharing `v4.0.3` (including older nightlies) can appear available. Verify `<run>.<attempt>` is newer than your installed version before clicking **Install update**.
 
 ---
 

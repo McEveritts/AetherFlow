@@ -2729,7 +2729,7 @@ const SHOTS = [
     name: 'settings',
     url: '/?tab=settings',
     ready: async (page) => {
-      await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor({ timeout: 20_000 });
+      await page.getByRole('heading', { name: 'Settings', exact: true, level: 2 }).waitFor({ timeout: 20_000 });
       await page
         .getByRole('tab', { name: /General/i })
         .first()
@@ -2764,7 +2764,7 @@ const SHOTS = [
     name: 'security',
     url: '/?tab=settings',
     ready: async (page) => {
-      await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor({ timeout: 20_000 });
+      await page.getByRole('heading', { name: 'Settings', exact: true, level: 2 }).waitFor({ timeout: 20_000 });
       await page.getByRole('tab', { name: /Security/i }).click();
       await page.getByText('TOTP enabled').waitFor({ timeout: 15_000 });
       await page.getByText('sess-fam-9a41f0c2').first().waitFor({ timeout: 15_000 });

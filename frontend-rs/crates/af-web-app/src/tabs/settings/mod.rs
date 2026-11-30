@@ -2,7 +2,8 @@ use crate::state::{
     app, json_rows, run_resource_read, use_api_when, ApiResource, PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, Section, TabPanel, TabsBar};
+use crate::tabs::l10n::{ConfirmDialog, DataGrid, Modal, Section, TabPanel, TabsBar};
+use crate::tabs::notifications::NotificationsSettings;
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{
     api::{storage_get, storage_set, ApiClient},
@@ -18,6 +19,10 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod forms;
 pub use forms::*;
+mod general;
+use general::*;
+mod appearance;
+use appearance::*;
 mod updates;
 use updates::*;
 mod providers;
@@ -40,12 +45,67 @@ const LANGUAGES: [(&str, &str); 6] = [
     ("zh", "中文"),
 ];
 
+/// The Settings subtabs in display order: the id (the deep-link contract of
+/// `navigate_to_subtab`), the label key and whether only administrators see it.
+const SUBTABS: [(&str, &str, bool); 9] = [
+    ("general", "Settings.general", false),
+    ("appearance", "SettingsAppearance.tab", false),
+    ("providers", "FlowAI", false),
+    ("notifications", "Navigation.notifications", false),
+    ("updates", "SettingsUpdates.tab", true),
+    ("backups", "Settings.backupsRestore", true),
+    ("oidc", "Settings.singleSignOn", true),
+    ("profile", "Settings.security2fa", false),
+    ("metadata", "Settings.metadata", true),
+];
+
+fn visible_subtabs(is_admin: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    SUBTABS
+        .into_iter()
+        .filter(move |(_, _, admin_only)| is_admin || !admin_only)
+        .map(|(id, label, _)| (id, label))
+}
+
+fn default_subtab(is_admin: bool) -> &'static str {
+    if is_admin {
+        "general"
+    } else {
+        "appearance"
+    }
+}
+
+/// The subtab to show for `requested`; unknown and hidden ids fall back to the
+/// viewer's default.
+fn resolve_subtab(requested: &str, is_admin: bool) -> &'static str {
+    visible_subtabs(is_admin)
+        .map(|(id, _)| id)
+        .find(|id| *id == requested)
+        .unwrap_or_else(|| default_subtab(is_admin))
+}
+
+/// A deep link as `(subtab, provider to focus)`. `providers/<id>` opens the
+/// FlowAI subtab on that provider.
+fn route_subtab(target: &str, is_admin: bool) -> (&'static str, Option<&'static str>) {
+    match target.strip_prefix("providers/") {
+        Some(provider) => (
+            resolve_subtab("providers", is_admin),
+            crate::tabs::ai_chat::PROVIDERS
+                .iter()
+                .find(|(id, _, _)| *id == provider)
+                .map(|(id, _, _)| *id),
+        ),
+        None => (resolve_subtab(target, is_admin), None),
+    }
+}
+
 fn settings_value(server: Value) -> Value {
     let mut value = json!({
         "aiModel":"", "localProvider":"", "localModel":"", "systemPrompt":"",
         "language":"en", "timezone":"UTC", "updateChannel":"stable", "defaultDashboard":"overview",
         "setupCompleted":false, "baseDomain":"", "geminiApiKey":"", "openaiApiKey":"",
-        "lmStudioEndpoint":"", "ollamaEndpoint":"", "anthropicApiKey":"", "anthropicEndpoint":""
+        "lmStudioEndpoint":"", "ollamaEndpoint":"", "anthropicApiKey":"", "anthropicEndpoint":"",
+        "aiProvider":"", "claudeCliEnabled":false, "codexCliEnabled":false,
+        "geminiAcpEnabled":false, "geminiAcpAgent":"gemini"
     });
     if let Some(fields) = server.as_object() {
         for (key, field) in fields {
@@ -159,21 +219,12 @@ pub fn SettingsTab() -> impl IntoView {
     )));
     let busy = RwSignal::new(false);
     let save_ticket = RwSignal::new(0u64);
-    let active = RwSignal::new("general".to_string());
+    let active = RwSignal::new(default_subtab(context.is_admin_untracked()).to_string());
     let focus_provider = RwSignal::new(None::<&'static str>);
     let open_subtab = move |target: String| {
-        if let Some(id) = target.strip_prefix("providers/") {
-            focus_provider.set(
-                crate::tabs::ai_chat::PROVIDERS
-                    .iter()
-                    .find(|(provider, _, _)| *provider == id)
-                    .map(|(id, _, _)| *id),
-            );
-            active.set("providers".into());
-        } else {
-            focus_provider.set(None);
-            active.set(target);
-        }
+        let (subtab, provider) = route_subtab(&target, context.is_admin_untracked());
+        focus_provider.set(provider);
+        active.set(subtab.into());
     };
     if let Some(target) = context.take_pending_subtab(TabId::Settings) {
         open_subtab(target);
@@ -184,14 +235,15 @@ pub fn SettingsTab() -> impl IntoView {
             open_subtab(target);
         }
     });
-    let sidebar_pinned =
-        RwSignal::new(storage_get("aetherflow-sidebar-pinned").as_deref() == Some("true"));
-    let pin_listener = StoredValue::new_local(web_sys::window().map(|window| {
-        gloo_events::EventListener::new(&window, "af:preferences-changed", move |_| {
-            sidebar_pinned.set(storage_get("aetherflow-sidebar-pinned").as_deref() == Some("true"));
-        })
-    }));
-    on_cleanup(move || pin_listener.set_value(None));
+    // A role change can hide the open subtab.
+    Effect::new(move |_| {
+        let admin = context.is_admin();
+        let current = active.get_untracked();
+        let allowed = resolve_subtab(&current, admin);
+        if current != allowed {
+            active.set(allowed.into());
+        }
+    });
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -237,6 +289,28 @@ pub fn SettingsTab() -> impl IntoView {
             context.toast(tt(context, "Enter a model identifier"), true);
             return;
         }
+        if fields.iter().any(|field| field == "/timezone")
+            && !valid_time_zone(&text(&sent, "timezone"))
+        {
+            context.toast(tt(context, "Settings.timezoneInvalid"), true);
+            return;
+        }
+        // The server stores the normalized domain; `sent` stays as typed so
+        // newer edits are still detected when the save is acknowledged.
+        let mut submitted = sent.clone();
+        if fields.iter().any(|field| field == "/baseDomain") {
+            let Some(domain) = normalize_base_domain(&text(&sent, "baseDomain")) else {
+                context.toast(
+                    tt(
+                        context,
+                        "Enter a base domain without a scheme, port or path",
+                    ),
+                    true,
+                );
+                return;
+            };
+            submitted["baseDomain"] = json!(domain);
+        }
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
@@ -265,7 +339,7 @@ pub fn SettingsTab() -> impl IntoView {
                 }
                 for field in fields {
                     if let (Some(target), Some(value)) =
-                        (payload.pointer_mut(&field), sent.pointer(&field))
+                        (payload.pointer_mut(&field), submitted.pointer(&field))
                     {
                         *target = value.clone();
                     }
@@ -302,47 +376,27 @@ pub fn SettingsTab() -> impl IntoView {
             busy_guard.release();
         });
     });
+    let ready = Signal::derive(move || {
+        can_read_settings.get()
+            && (settings.data.with(Value::is_object) || context.settings.with(Value::is_object))
+    });
+    // One subtab is mounted at a time; admin-only ones also require the role.
+    let shows = move |subtab: &'static str| active.with(|active| active == subtab);
     view! {
         <section class="af-page">
-            <header class="af-page-intro af-page-intro-plain">
+            <header class="af-page-intro">
                 <div class="min-w-0">
                     <h2 class="af-page-title">{move || tt(context, "Settings.title")}</h2>
+                    <p class="af-page-lede">{move || tt(context, "Settings.lede")}</p>
                 </div>
-                <nav aria-label=move || tt(context, "Related settings") class="af-actions">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        on:click=move |_| context.select_tab(TabId::Notifications)
-                    >
-                        {move || tt(context, "Navigation.notifications")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn"
-                        on:click=move |_| {
-                            if context.is_admin() {
-                                context.navigate_to_subtab(TabId::McBrowser, "policy");
-                            } else {
-                                context.select_tab(TabId::McBrowser);
-                            }
-                        }
-                    >
-                        {move || tt(context, "Settings.mcbrowserPolicy")}
-                    </button>
-                </nav>
             </header>
             <TabsBar
                 id_prefix="settings"
                 active
                 tabs=Signal::derive(move || {
-                    vec![
-                        ("general".into(), tt(context, "Settings.generalLocalization")),
-                        ("providers".into(), tt(context, "Settings.flowAIProviders")),
-                        ("profile".into(), tt(context, "Settings.security2fa")),
-                        ("backups".into(), tt(context, "Settings.backupsRestore")),
-                        ("oidc".into(), tt(context, "Settings.oidcClients")),
-                        ("metadata".into(), tt(context, "Settings.metadata")),
-                    ]
+                    visible_subtabs(context.is_admin())
+                        .map(|(id, label)| (id.to_string(), tt(context, label)))
+                        .collect::<Vec<_>>()
                 })
             />
             <Show when=move || !can_read_settings.get()>
@@ -360,374 +414,55 @@ pub fn SettingsTab() -> impl IntoView {
             <ResourceFeedback resource=settings />
             <TabPanel id_prefix="settings" id=Signal::derive(move || active.get())>
                 <div class="space-y-6">
-                    <Show when=move || active.get() == "general">
-                        <Show when=move || can_read_settings.get()
-                            && (settings.data.with(Value::is_object) || context.settings.with(Value::is_object))>
-                        <Section title=Signal::derive(move || tt(
-                            context,
-                            "Settings.serverSettings",
-                        ))>
-                            <fieldset disabled=move || !context.is_admin() || !context.can_write_area(PeerArea::Settings)
-                                class="grid min-w-0 @min-[40rem]/dashboard:grid-cols-2 gap-x-5 gap-y-4">
-                                <DraftSelect
-                                    draft field="language" label=move || tt(context, "Settings.serverLanguage")
-                                    options=LANGUAGES.to_vec()
-                                />
-                                <DraftInput
-                                    draft
-                                    field="timezone"
-                                    label=move || tt(context, "Settings.timezone")
-                                    placeholder="Europe/Berlin"
-                                />
-                                <DraftSelect
-                                    draft
-                                    field="defaultDashboard"
-                                    label=move || tt(context, "Settings.defaultDashboard")
-                                    options=TabId::ALL
-                                        .into_iter()
-                                        .filter(|tab| !tab.is_admin_only() || context.is_admin())
-                                        .map(|tab| (tab.key(), tab.label()))
-                                        .collect()
-                                />
-                                <DraftInput
-                                    draft
-                                    field="baseDomain"
-                                    label=move || tt(context, "Settings.baseDomain")
-                                    placeholder="example.com"
-                                />
-                            </fieldset>
-                            <Show when=move || !context.is_admin()>
-                                <p class="text-sm text-slate-400 mt-4">
-                                    {move || tt(context, "Settings.nonAdminSettings")}
-                                </p>
-                            </Show>
-                            <Show when=move || context.is_admin() && !context.can_write_area(PeerArea::Settings)>
-                                <p class="text-sm text-slate-400 mt-4">{move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}</p>
-                            </Show>
-                            <Show when=move || context.is_admin()>
-                                <DraftButtons
-                                    draft
-                                    busy
-                                    on_save=save
-                                    label=move || tt(context, "Settings.saveSettings")
-                                    disabled=Signal::derive(move || {
-                                        !context.can_write_area(crate::state::PeerArea::Settings)
-                                    })
-                                    title=Signal::derive(move || {
-                                        context
-                                            .area_block_reason(
-                                                crate::state::PeerArea::Settings,
-                                                true,
-                                            )
-                                            .unwrap_or_default()
-                                    })
-                                />
-                            </Show>
-                        </Section>
-                        </Show>
-                        <Section>
-                            <div class="af-section-head">
-                                <h2>
-                                    {move || tt(context, "Settings.devicePreferences")}
-                                </h2>
-                                <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-                                    <span
-                                        data-testid="settings-display-status"
-                                        class=move || {
-                                            if context.is_high_refresh_active() {
-                                                "af-tag af-tag-accent tabular-nums"
-                                            } else {
-                                                "af-tag tabular-nums"
-                                            }
-                                        }
-                                    >
-                                        {move || {
-                                            let hz = context.detected_refresh_rate.get().to_string();
-                                            if context.is_high_refresh_active() {
-                                                tt_with(
-                                                    context,
-                                                    "Settings.displayStatusActive120",
-                                                    &[("hz", &hz)],
-                                                )
-                                            } else {
-                                                tt_with(
-                                                    context,
-                                                    "Settings.displayStatusStandard",
-                                                    &[("hz", &hz)],
-                                                )
-                                            }
-                                        }}
-                                    </span>
-                                    <span
-                                        data-testid="settings-input-status"
-                                        class=move || {
-                                            if context.is_touch_mode_active() {
-                                                "af-tag af-tag-accent tabular-nums"
-                                            } else {
-                                                "af-tag tabular-nums"
-                                            }
-                                        }
-                                    >
-                                        {move || {
-                                            if context.is_touch_mode_active() {
-                                                tt(context, "Settings.inputStatusTouch")
-                                            } else {
-                                                tt(context, "Settings.inputStatusFine")
-                                            }
-                                        }}
-                                    </span>
-                                </div>
-                            </div>
-
-                            <p class="text-sm text-slate-400 mb-4">{move || tt(context, "Settings.deviceImmediate")}</p>
-                            <div class="grid @min-[40rem]/dashboard:grid-cols-2 gap-x-5 gap-y-4 pb-5">
-                                <label class="block min-w-0">
-                                    <span class="block text-xs text-slate-400 mb-1.5">
-                                        {move || tt(context, "Settings.displayTheme")}
-                                    </span>
-                                    <select
-                                        class="af-input w-full min-w-0"
-                                        prop:value=move || context.theme.get()
-                                        on:change=move |event| {
-                                            context.set_theme(&event_target_value(&event));
-                                        }
-                                    >
-                                        <option value="system">
-                                            {move || tt(context, "Settings.themeSystem")}
-                                        </option>
-                                        <option value="dark">
-                                            {move || tt(context, "Settings.themeDark")}
-                                        </option>
-                                        <option value="light">
-                                            {move || tt(context, "Settings.themeLight")}
-                                        </option>
-                                    </select>
-                                </label>
-                                <label class="block min-w-0">
-                                    <span class="block text-xs text-slate-400 mb-1.5">
-                                        {move || tt(context, "Settings.language")}
-                                    </span>
-                                    <select
-                                        class="af-input w-full min-w-0"
-                                        prop:value=move || context.locale.get()
-                                        on:change=move |event| {
-                                            context.set_locale(&event_target_value(&event));
-                                        }
-                                    >
-                                        {LANGUAGES.into_iter().map(|(id, name)| view! {
-                                        <option value=id>{name}</option>
-                                    }).collect_view()}
-                                    </select>
-                                </label>
-                            </div>
-                            <div class="space-y-4 pb-5">
-                                <h3 class="af-caps">
-                                    {move || tt(context, "Settings.displayEngineTitle")}
-                                </h3>
-                                <div class="grid @min-[40rem]/dashboard:grid-cols-2 gap-x-5 gap-y-4 items-start">
-                                    <div class="min-w-0">
-                                        <label
-                                            for="settings-high-refresh-mode"
-                                            class="block text-xs text-slate-400 mb-1.5"
-                                        >
-                                            {move || tt(context, "Settings.highRefreshCadence")}
-                                        </label>
-                                        <select
-                                            id="settings-high-refresh-mode"
-                                            aria-describedby="settings-high-refresh-desc"
-                                            class="af-input w-full min-w-0"
-                                            prop:value=move || context.high_refresh_mode.get()
-                                            on:change=move |event| {
-                                                context.set_high_refresh_mode(&event_target_value(&event));
-                                                context.haptic(6);
-                                            }
-                                        >
-                                            <option value="auto">
-                                                {move || {
-                                                    let hz = context
-                                                        .detected_refresh_rate
-                                                        .get()
-                                                        .to_string();
-                                                    tt_with(
-                                                        context,
-                                                        "Settings.highRefreshAuto",
-                                                        &[("hz", &hz)],
-                                                    )
-                                                }}
-                                            </option>
-                                            <option value="standard">
-                                                {move || tt(context, "Settings.highRefresh60")}
-                                            </option>
-                                            <option value="120hz">
-                                                {move || tt(context, "Settings.highRefresh120")}
-                                            </option>
-                                        </select>
-                                        <p
-                                            id="settings-high-refresh-desc"
-                                            class="text-xs text-slate-400 mt-1.5"
-                                        >
-                                            {move || tt(context, "Settings.highRefreshDescription")}
-                                        </p>
-                                    </div>
-
-                                    <div class="min-w-0">
-                                        <label
-                                            for="settings-touch-mode"
-                                            class="block text-xs text-slate-400 mb-1.5"
-                                        >
-                                            {move || tt(context, "Settings.touchMode")}
-                                        </label>
-                                        <select
-                                            id="settings-touch-mode"
-                                            aria-describedby="settings-touch-mode-desc"
-                                            class="af-input w-full min-w-0"
-                                            prop:value=move || context.touch_mode.get()
-                                            on:change=move |event| {
-                                                context.set_touch_mode(&event_target_value(&event));
-                                                context.haptic(6);
-                                            }
-                                        >
-                                            <option value="auto">
-                                                {move || {
-                                                    if context.detected_touch_device.get() {
-                                                        tt(context, "Settings.touchModeAutoTouch")
-                                                    } else {
-                                                        tt(context, "Settings.touchModeAutoFine")
-                                                    }
-                                                }}
-                                            </option>
-                                            <option value="on">
-                                                {move || tt(context, "Settings.touchModeOn")}
-                                            </option>
-                                            <option value="off">
-                                                {move || tt(context, "Settings.touchModeOff")}
-                                            </option>
-                                        </select>
-                                        <p
-                                            id="settings-touch-mode-desc"
-                                            class="text-xs text-slate-400 mt-1.5"
-                                        >
-                                            {move || tt(context, "Settings.touchModeDescription")}
-                                        </p>
-                                    </div>
-                                </div>
-                                <Show when=move || context.effective_reduced_motion()>
-                                    <p
-                                        role="status"
-                                        data-testid="settings-reduced-motion-hint"
-                                        class="af-notice af-notice-warn text-xs"
-                                    >
-                                        {move || tt(context, "Settings.reducedMotionActiveHint")}
-                                    </p>
-                                </Show>
-                            </div>
-
-                            <div>
-                                <label class="flex items-center gap-3 text-sm py-2">
-                                    <input type="checkbox"
-                                        prop:checked=move || sidebar_pinned.get()
-                                        on:change=move |event| {
-                                            storage_set("aetherflow-sidebar-pinned", if event_target_checked(&event) { "true" } else { "false" });
-                                        }
-                                    />
-                                    <span>{move || tt(context, "Settings.pinSidebar")}</span>
-                                </label>
-                                <label class="flex items-center gap-3 text-sm py-2">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || context.haptic_feedback.get()
-                                        on:change=move |event| {
-                                            context.set_haptic_feedback(event_target_checked(&event))
-                                        }
-                                    />
-                                    <span>{move || tt(context, "Settings.hapticFeedback")}</span>
-                                </label>
-                                <label class="flex items-center gap-3 text-sm py-2">
-                                    <input
-                                        id="settings-reduced-motion"
-                                        type="checkbox"
-                                        prop:checked=move || context.reduced_motion.get()
-                                        on:change=move |event| {
-                                            context.set_reduced_motion(event_target_checked(&event))
-                                        }
-                                    />
-                                    <span>{move || tt(context, "Settings.reducedMotion")}</span>
-                                </label>
-                                <label class="flex items-center gap-3 text-sm py-2">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || context.immersive_overview.get()
-                                        on:change=move |event| context.set_immersive_overview(event_target_checked(&event))
-                                    />
-                                    <span>{move || tt(context, "Immersive dashboard layout")}</span>
-                                </label>
-                                <label class="flex items-center gap-3 text-sm py-2">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || context.show_gpu.get()
-                                        on:change=move |event| context.set_show_gpu(event_target_checked(&event))
-                                    />
-                                    <span>{move || tt(context, "Show GPU telemetry")}</span>
-                                </label>
-                                <label class="flex items-center gap-3 text-sm py-2">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || context.show_transfer_history.get()
-                                        on:change=move |event| context.set_show_transfer_history(event_target_checked(&event))
-                                    />
-                                    <span>{move || tt(context, "Show transfer history")}</span>
-                                </label>
-                            </div>
-                        </Section>
+                    <Show when=move || shows("general")>
+                        <GeneralSettings draft busy on_save=save ready />
                     </Show>
-                    <Show when=move || active.get() == "providers" && can_read_settings.get() && context.is_admin()>
+                    <Show when=move || shows("appearance")>
+                        <AppearanceSettings />
+                    </Show>
+                    <Show when=move || shows("providers") && can_read_settings.get() && context.is_admin()>
                         <ProviderSettings draft busy on_save=save focus_provider />
                     </Show>
-                    <Show when=move || active.get() == "providers" && !context.is_admin()>
+                    <Show when=move || shows("providers") && !context.is_admin()>
                         <Section title=Signal::derive(move || tt(context, "Settings.flowAIProviders"))>
-                            <p class="text-sm text-slate-400">{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
+                            <p class="text-sm text-[var(--af-fg-muted)]">{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
                             <button type="button" class="af-btn mt-3" data-tone="accent" on:click=move |_| context.select_tab(TabId::AiChat)>
                                 {move || tt(context, "FlowAI")}
                             </button>
                         </Section>
                     </Show>
-                    <Show when=move || active.get() == "general" && context.is_admin()>
+                    <Show when=move || shows("notifications")>
+                        <NotificationsSettings />
+                    </Show>
+                    <Show when=move || shows("updates") && context.is_admin()>
                         <GrantInvalidationBoundary areas=&[PeerArea::Updates]>
-                            <SystemUpdates draft settings_busy=busy />
+                            <SystemUpdates draft settings_busy=busy on_save=save />
                         </GrantInvalidationBoundary>
                     </Show>
-                    <Show when=move || active.get() == "profile">
+                    <Show when=move || shows("profile")>
                         <ProfileSecurity />
                     </Show>
-                    <Show when=move || active.get() == "backups" && context.is_admin()>
+                    <Show when=move || shows("backups") && context.is_admin()>
                         <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
                             <BackupsSettings />
                         </GrantInvalidationBoundary>
                     </Show>
-                    <Show when=move || active.get() == "oidc" && context.is_admin()>
+                    <Show when=move || shows("oidc") && context.is_admin()>
                         <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
                             <OidcSettings />
                         </GrantInvalidationBoundary>
                     </Show>
-                    <Show when=move || active.get() == "metadata" && context.is_admin()>
+                    <Show when=move || shows("metadata") && context.is_admin()>
                         <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
                             <MetadataSettings />
                         </GrantInvalidationBoundary>
-                    </Show>
-                    <Show when=move || {
-                        !context.is_admin()
-                            && matches!(
-                                active.get().as_str(),
-                                "backups" | "oidc" | "metadata"
-                            )
-                    }>
-                        <EmptyState title="Common.adminRequired" />
                     </Show>
                 </div>
             </TabPanel>
         </section>
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,6 +501,68 @@ mod tests {
         assert_eq!(update_status(&value)["state"], "interrupted");
         let legacy = json!({"state":"running","operationId":"legacy-job","extra":true});
         assert_eq!(update_status(&legacy), legacy);
+    }
+
+    #[test]
+    fn subtabs_follow_the_documented_order_and_hide_admin_pages_from_members() {
+        let ids = |admin| visible_subtabs(admin).map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(true),
+            [
+                "general",
+                "appearance",
+                "providers",
+                "notifications",
+                "updates",
+                "backups",
+                "oidc",
+                "profile",
+                "metadata"
+            ]
+        );
+        assert_eq!(
+            ids(false),
+            [
+                "general",
+                "appearance",
+                "providers",
+                "notifications",
+                "profile"
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_and_hidden_deep_links_fall_back_by_role() {
+        for id in ["updates", "backups", "oidc", "metadata"] {
+            assert_eq!(resolve_subtab(id, true), id);
+            assert_eq!(resolve_subtab(id, false), "appearance");
+        }
+        assert_eq!(resolve_subtab("nowhere", true), "general");
+        assert_eq!(resolve_subtab("nowhere", false), "appearance");
+        assert_eq!(resolve_subtab("general", false), "general");
+        assert_eq!(resolve_subtab("notifications", false), "notifications");
+    }
+
+    #[test]
+    fn provider_deep_links_focus_a_known_provider() {
+        assert_eq!(
+            route_subtab("providers/ollama", true),
+            ("providers", Some("ollama"))
+        );
+        assert_eq!(route_subtab("providers/unknown", true), ("providers", None));
+        assert_eq!(route_subtab("providers", false), ("providers", None));
+        assert_eq!(route_subtab("appearance", true), ("appearance", None));
+    }
+
+    #[test]
+    fn settings_defaults_cover_the_cli_provider_fields() {
+        let value = settings_value(Value::Null);
+        assert_eq!(value["aiProvider"], "");
+        assert_eq!(value["claudeCliEnabled"], false);
+        assert_eq!(value["codexCliEnabled"], false);
+        assert_eq!(value["geminiAcpEnabled"], false);
+        assert_eq!(value["geminiAcpAgent"], "gemini");
     }
 
     #[test]
