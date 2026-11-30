@@ -57,7 +57,7 @@ A multi-provider assistant integrated into the control plane (Gemini, Anthropic 
 
 ### 4. AetherMarketplace (77 Bare-Metal Apps) & Plugin Platform
 
-A managed catalog of **77 native Linux applications** including Plex, Jellyfin, the `*Arr` stack, Palate, Maintainerr, Dispatcharr, Threadfin, qBittorrent, Qui, Autobrr, McVNC, KasmVNC, Tailscale, and WireGuard ([AetherMarketplace](./marketplace.md)):
+A managed catalog of **78 native Linux applications** including Plex, Jellyfin, the `*Arr` stack, Palate, Maintainerr, Dispatcharr, Threadfin, qBittorrent, Qui, Autobrr, McVNC, KasmVNC, Tailscale, and WireGuard ([AetherMarketplace](./marketplace.md)):
 
 - **Managed Lifecycles**: Installation, in-place update, reinstall, and data-preserving removal workflows backed by locked Bash installers by default and 9 opt-in declarative Rust recipes (`AETHERFLOW_ENABLE_RUST_PACKAGES=1`).
 - **Automatic Subdomain Ingress**: Provisions `<app>.<baseDomain>` for HTTP-capable applications through Apache2, the reverse-proxy [Subdomain Gateway](./security.md#authentication--perimeter-sso), and `af-certbot-sync` (the root Let's Encrypt certificate synchronization helper).

@@ -267,9 +267,9 @@ write_lock() { mkdir -p "$TEST_ROOT/install"; touch "$TEST_ROOT/install/.$1.lock
         path = self.root / "commands.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def test_all_77_removers_have_safe_shell_and_completion_contracts(self):
+    def test_all_78_removers_have_safe_shell_and_completion_contracts(self):
         scripts = sorted(REMOVE_DIR.glob("removepackage-*"))
-        self.assertEqual(len(scripts), 77)
+        self.assertEqual(len(scripts), 78)
         for script in scripts:
             with self.subTest(app=script.name):
                 self.assertIn("set -euo pipefail", script.read_text())

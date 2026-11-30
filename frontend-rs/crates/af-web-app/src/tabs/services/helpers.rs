@@ -763,6 +763,7 @@ mod tests {
             "fail2ban",
             "wireguard",
             "tailscale",
+            "outlinevpn",
             "aetherflow-runner",
             "aetherflow-api",
         ] {

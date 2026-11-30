@@ -143,6 +143,7 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "af-palate" => "palate".to_string(),
         "af-kasmvnc" => "kasmvnc".to_string(),
         "af-mcvnc" => "mcvnc".to_string(),
+        "af-outlinevpn" => "outlinevpn".to_string(),
         "deluged" | "deluge-web" => "deluge".to_string(),
         "paperless" | "paperless-webserver" | "paperless-worker" | "paperless-scheduler" => {
             "paperless-ngx".to_string()
@@ -524,6 +525,7 @@ pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Packag
         "palate" => vec!["af-palate".to_string()],
         "wireguard" => vec!["wg-quick@wg0".to_string()],
         "tailscale" => vec!["tailscaled".to_string()],
+        "outlinevpn" | "af-outlinevpn" => vec!["af-outlinevpn".to_string()],
         "mysql" | "mariadb" => vec!["mariadb".to_string()],
         "nfs" | "nfs-server" | "nfs-kernel-server" => vec!["nfs-kernel-server".to_string()],
         "samba" | "smbd" => vec!["smbd".to_string()],

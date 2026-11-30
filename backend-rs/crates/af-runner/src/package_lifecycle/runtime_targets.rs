@@ -302,6 +302,7 @@ pub(super) fn candidate_runtime_targets(
         "maintainerr" => all_units.push("af-maintainerr.service".into()),
         "mcvnc" => all_units.push("af-mcvnc.service".into()),
         "novnc" => all_units.extend(["novnc-xvnc.service".into(), "novnc-session.service".into()]),
+        "outlinevpn" => all_units.push("af-outlinevpn.service".into()),
         "palate" => all_units.push("af-palate.service".into()),
         "paperless-ngx" => all_units.extend([
             "paperless-webserver.service".into(),

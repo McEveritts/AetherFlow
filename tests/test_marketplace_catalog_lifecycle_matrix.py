@@ -38,7 +38,7 @@ CATALOG_APPS = (
     "kavita", "calibreweb", "librespeed", "thelounge", "znc", "scrutiny", "paperless-ngx",
     "n8n", "palate", "gitea", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
-    "unmanic", "xrdp", "x2go", "piped", "invidious",
+    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn",
 )
 CATALOG = {entry["name"]: entry for entry in json.loads((ROOT / "config/packages.json").read_text())}
 PORT_CONFIG_EXPECTATIONS = {
@@ -131,6 +131,10 @@ PORT_CONFIG_EXPECTATIONS = {
     "x2go": (("commands.jsonl", r"\"systemctl\", \"enable\", \"--now\", \"x2goserver\.service\""),),
     "piped": (("etc/piped/httpd.conf", r"(?m)^Listen 127\.0\.0\.1:{port}$"),),
     "invidious": (("etc/invidious/config.yml", r"(?m)^port:\s*{port}\s*$"),),
+    "outlinevpn": (
+        ("etc/outlinevpn/outlinevpn.env", r"(?m)^SB_API_PORT=28441$"),
+        ("var/lib/outlinevpn/shadowbox_server_config.json", r"\"portForNewAccessKeys\": 28442\b"),
+    ),
 }
 
 VERSION_RECEIPT_EXPECTATIONS = {
@@ -172,7 +176,7 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "requestrr": ("opt/requestrr/.af-version",), "seedcross": ("opt/seedcross/.af-version",),
     "unmanic": ("opt/unmanic/.af-version",), "xrdp": ("var/lib/xrdp/.af-version",),
     "x2go": ("var/lib/x2go/.af-version",), "piped": ("opt/piped/.af-version",),
-    "invidious": ("opt/invidious/.af-version",),
+    "invidious": ("opt/invidious/.af-version",), "outlinevpn": ("opt/outlinevpn/.af-version",),
 }
 
 CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
@@ -314,6 +318,7 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
         "opt/invidious/operator-data.sentinel",
         "etc/invidious/operator-data.sentinel",
     ),
+    "outlinevpn": ("var/lib/outlinevpn/operator-data.sentinel", "etc/outlinevpn/operator-data.sentinel"),
 }
 
 
@@ -583,6 +588,32 @@ elif command in ('curl', 'wget'):
             pathlib.Path(target).write_bytes(config + (b' ' if failure == 'oci-config-checksum' else b''))
         elif resource == 'blobs/' + layer_digest:
             pathlib.Path(target).write_bytes(b'corrupt release' if failure == 'archive' else release)
+        else:
+            sys.exit(22)
+    elif app == 'outlinevpn' and url.startswith('https://quay.io/v2/outline/shadowbox/'):
+        resource = url.removeprefix('https://quay.io/v2/outline/shadowbox/')
+        base_layer = (root / 'release.tar.gz').read_bytes()
+        outline_layer = (root / 'outline-layer.tar.gz').read_bytes()
+        layer_digests = ['sha256:' + hashlib.sha256(item).hexdigest() for item in (base_layer, outline_layer)]
+        if failure == 'oci-layer-checksum':
+            layer_digests[1] = 'sha256:' + '0' * 64
+        image_config = json.dumps({
+            'architecture': 'arm64' if failure == 'oci-arch' else 'amd64', 'os': 'linux',
+            'config': {'Labels': {'shadowbox.github.release': '9.9.9' if failure == 'oci-version' else version}},
+        }).encode()
+        config_digest = 'sha256:' + hashlib.sha256(image_config).hexdigest()
+        manifest = json.dumps({'schemaVersion': 2, 'config': {'digest': config_digest},
+                               'layers': [{'digest': digest} for digest in layer_digests]}).encode()
+        if failure == 'download' or not target:
+            sys.exit(22)
+        if resource == 'manifests/v' + version:
+            pathlib.Path(target).write_bytes(manifest)
+        elif resource == 'blobs/' + config_digest:
+            pathlib.Path(target).write_bytes(image_config)
+        elif resource == 'blobs/' + layer_digests[0]:
+            pathlib.Path(target).write_bytes(base_layer)
+        elif resource == 'blobs/' + layer_digests[1]:
+            pathlib.Path(target).write_bytes(b'corrupt layer' if failure == 'archive' else outline_layer)
         else:
             sys.exit(22)
     elif target and target != '/dev/null':
@@ -902,7 +933,11 @@ elif command == 'userdel':
     if arguments[-1] == 'af-maintainerr-build': (root / 'builder-user').unlink(missing_ok=True)
 elif command == 'openssl':
     for option in ('-keyout', '-out'):
-        if option in arguments: write_file(arguments[arguments.index(option) + 1], 'fixture-certificate\n')
+        if option in arguments:
+            content = 'fixture-certificate\n'
+            if app == 'outlinevpn' and option == '-out':
+                content = '-----BEGIN CERTIFICATE-----\n' + base64.b64encode(b'fixture-outline-certificate').decode() + '\n-----END CERTIFICATE-----\n'
+            write_file(arguments[arguments.index(option) + 1], content)
     if 'rand' in arguments: print('ab' * int(arguments[-1]))
 elif command == 'gpg':
     sys.stdin.read()
@@ -1206,6 +1241,24 @@ youtube_private_port() {
             entry = tarfile.TarInfo("speedtest-go-2.1.0/speedtest-backend")
             entry.size, entry.mode = len(binary), 0o755
             output.addfile(entry, io.BytesIO(binary))
+        if self.app == "outlinevpn":
+            outline_files = {
+                "opt/outline-server/app/main.js": ("const O=yield t.reserveFirstFreePort(9090);\n", 0o640),
+                "opt/outline-server/package.json": ('{"name":"outline-server"}\n', 0o640),
+                "opt/outline-server/bin/outline-ss-server": (executable, 0o750),
+                "opt/outline-server/bin/prometheus": (executable, 0o750),
+                "cmd.sh": ("#!/bin/sh\nnode app/main.js\n", 0o750),
+            }
+            with tarfile.open(self.root / "outline-layer.tar.gz", "w:gz") as output:
+                for name in ("opt", "opt/outline-server", "opt/outline-server/app", "opt/outline-server/bin"):
+                    entry = tarfile.TarInfo(name)
+                    entry.type, entry.mode = tarfile.DIRTYPE, 0o750
+                    output.addfile(entry)
+                for name, (content, mode) in outline_files.items():
+                    payload = content.encode()
+                    entry = tarfile.TarInfo(name)
+                    entry.size, entry.mode = len(payload), mode
+                    output.addfile(entry, io.BytesIO(payload))
         for filename, directory, names in (
             ("prometheus.tar.gz", "prometheus-2.1.0.linux-amd64", ("prometheus", "promtool")),
             ("node-exporter.tar.gz", "node_exporter-1.8.2.linux-amd64", ("node_exporter",)),
@@ -2005,8 +2058,8 @@ if command == 'sudo' and 'maintenance:install' in arguments and os.environ.get('
                 self.assertEqual(observed.returncode, 0, observed.stderr)
                 self.assertTrue(observed.stdout.strip())
 
-    def test_catalog_has_exactly_the_explicit_77_apps(self):
-        self.assertEqual(len(CATALOG_APPS), 77)
+    def test_catalog_has_exactly_the_explicit_78_apps(self):
+        self.assertEqual(len(CATALOG_APPS), 78)
         self.assertEqual(set(CATALOG_APPS), set(CATALOG))
         self.assertEqual(set(CANONICAL_APP_STATE_SENTINELS), set(CATALOG_APPS))
         self.assertEqual(set(PORT_CONFIG_EXPECTATIONS), set(CATALOG_APPS))
@@ -2180,8 +2233,8 @@ ensure_node {major}
                         self.assertTrue(any("nodejs" in command for command in commands))
                         self.assertIn(f"[BOOTSTRAP-PROVENANCE] url={expected_url} sha256={fixture_nodesource_digest}", log_text)
 
-    def test_all_77_remove_scripts_purge_canonical_state_sentinels(self):
-        self.assertEqual(len(CATALOG_APPS), 77)
+    def test_all_78_remove_scripts_purge_canonical_state_sentinels(self):
+        self.assertEqual(len(CATALOG_APPS), 78)
         sentinel_coverage_gaps = []
         for app in CATALOG_APPS:
             source = (ROOT / f"packages/package/remove/removepackage-{app}").read_text()

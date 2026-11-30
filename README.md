@@ -110,7 +110,7 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 </td>
 <td width="50%" valign="top">
 
-<img src="./docs/assets/feature-icons/marketplace.svg" width="28" align="left">&nbsp;**77-app native Marketplace**<br>
+<img src="./docs/assets/feature-icons/marketplace.svg" width="28" align="left">&nbsp;**78-app native Marketplace**<br>
 One-click bare-metal installs, in-place updates with certified version receipts, live install progress, automatic `<app>.<baseDomain>` ingress, and `*Arr` API-key discovery, all serialized behind a single package lock.
 
 </td>

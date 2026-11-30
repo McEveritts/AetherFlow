@@ -87,7 +87,7 @@ Controls the lifecycle of the **77 bare-metal applications** (see [AetherMarketp
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/public/marketplace` | Lists all 77 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
+| `GET` | `/api/v1/public/marketplace` | Lists all 78 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
 | `GET` | `/api/v1/auth/packages/{id}/progress` | Returns progress or the terminal lifecycle receipt. Pass `?job_id=<id>` to follow a specific operation across later jobs on the same package. |
 | `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`). |
 | `POST` | `/api/v1/admin/packages/{id}/update` | Performs an in-place package update with service stop/restart and staged backup/rollback support where implemented by the installer or recipe. Over the peer proxy, `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages). |

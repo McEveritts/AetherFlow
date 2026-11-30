@@ -1,3 +1,11 @@
+## Nightly Patch Notes — November 30, 2026 — Outline VPN Marketplace Package
+
+- **Outline VPN (`outlinevpn`, Network):** Adds Jigsaw's Outline Shadowsocks server as the 78th native Marketplace package. `installpackage-outlinevpn` reads the official `quay.io/outline/shadowbox` image anonymously, verifies the manifest, configuration and each layer against their SHA-256 digests, checks the release label, and extracts only `/opt/outline-server`. It then runs Outline natively as the unprivileged `af-outlinevpn.service`, without Docker.
+- **Outline Manager handoff:** Generates the management API secret and self-signed certificate, writes the Manager `{"apiUrl","certSha256"}` string to `/etc/outlinevpn/manager-config.json` (`0600 root`), creates the first access key, and keeps the API secret out of process arguments and readiness records. The management API uses TCP 28441 and access keys use TCP+UDP 28442. The bundled Prometheus moves to `127.0.0.1:28450+` so it no longer collides with the Prometheus or Transmission packages.
+- **Lifecycle:** Updates track `Jigsaw-Code/outline-server` releases with archive rollback. Ordinary uninstall keeps access keys and Manager credentials; `DELETE_DATA=true` purges them. Coverage: `tests/test_outlinevpn_installer.py`, the catalog lifecycle matrix, and a dedicated CI job.
+
+---
+
 ## Nightly Patch Notes — November 30, 2026 — Settings overhaul
 
 Settings now has nine tabs: General, Appearance & device, FlowAI, Notifications, Updates, Backups & restore, Single sign-on, Security & 2FA, and Metadata. Settings that lived on other tabs moved here, duplicate toggles were removed, and every tab uses the one-surface layout.

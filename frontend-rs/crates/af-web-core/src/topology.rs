@@ -232,6 +232,7 @@ pub fn format_service_name(slug: &str) -> String {
         "homeassistant" => "Home Assistant".into(),
         "vaultwarden" => "Vaultwarden".into(),
         "wireguard" => "WireGuard".into(),
+        "outlinevpn" | "af-outlinevpn" => "Outline VPN".into(),
         "paperless" => "Paperless-ngx".into(),
         _ => slug
             .split(['-', '_'])

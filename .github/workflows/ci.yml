@@ -95,6 +95,23 @@ jobs:
       - name: Test Palate Lifecycle
         run: python3 -m unittest discover -s tests -p 'test_palate_installer.py' -v
 
+  outlinevpn-installer:
+    name: Outline VPN Installer Regression Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check Installer and Remover Syntax
+        run: |
+          bash -n packages/package/install/installpackage-outlinevpn
+          bash -n packages/package/remove/removepackage-outlinevpn
+
+      - name: Test Outline VPN OCI Provenance and Lifecycle
+        run: python3 -m unittest discover -s tests -p 'test_outlinevpn_installer.py' -v
+
   jellyseerr-installer:
     name: Jellyseerr / Seerr Installer Regression Tests
     if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}

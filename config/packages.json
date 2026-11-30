@@ -306,6 +306,16 @@
         "default_port": 0
     },
     {
+        "name": "outlinevpn",
+        "label": "Outline VPN",
+        "description": "Jigsaw's Outline Shadowsocks VPN server. Manage access keys from the Outline Manager app.",
+        "lock_file": "/install/.outlinevpn.lock",
+        "category": "Network",
+        "service_type": "systemd",
+        "service_name": "af-outlinevpn",
+        "default_port": 0
+    },
+    {
         "name": "pihole",
         "label": "Pi-hole",
         "description": "Network-wide ad blocking via your own DNS sinkhole.",

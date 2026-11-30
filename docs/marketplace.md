@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **77 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **78 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,7 +11,7 @@ AetherMarketplace manages a catalog of **77 native Linux applications** for medi
 
 ---
 
-## Managed Application Library (77 Packages)
+## Managed Application Library (78 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
@@ -20,7 +20,7 @@ AetherFlow manages the following packages. The [catalog](../config/packages.json
 | Media | Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Threadfin, Jellyseerr (Seerr), Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
 | Downloaders | qBittorrent, Deluge, Transmission, SABnzbd, NZBGet, Flood, Autobrr, Qui, rTorrent, ruTorrent, pyLoad, SeedCross |
 | Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati |
-| Network | WireGuard, Tailscale, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
+| Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
 | Security | Fail2ban, Vaultwarden |
 | Monitoring | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny |
 | Automation | Home Assistant, n8n |
@@ -86,6 +86,13 @@ Piped and Invidious are experimental and have [additional installation requireme
 - **Tailscale** installs the upstream `tailscale` package and `tailscaled.service` from `pkgs.tailscale.com` (verified via `/etc/apt/keyrings/tailscale-archive-keyring.gpg`) and enables IPv4/IPv6 forwarding (`/etc/sysctl.d/99-tailscale.conf`). Authenticate after install via **Network → Tailscale Mesh VPN → Up / interactive login** or `sudo tailscale login --auth-key=file:<0600-key-file>`.
   - `AF_TAILSCALE_AUTHKEY` / `TAILSCALE_AUTHKEY` applies only when configured on `aetherflow-runner.service` (remove one-time auth keys from the unit environment afterward) or passed directly as root (`sudo env AF_TAILSCALE_AUTHKEY=<key> bash /opt/AetherFlow/current/packages/package/install/installpackage-tailscale`, which bypasses `af-runner` locks/quiescence/`app_ingress_configs`; `af package install` omits `AF_TAILSCALE_AUTHKEY` and arbitrary caller env vars — only `AF_TARGET_VERSION` and, for `rclone`, `RCLONE_API_PORT` are forwarded). See [Network: WireGuard & Tailscale](./network-vpn.md).
 
+### Outline VPN
+
+- **Outline VPN** runs Jigsaw's Outline Shadowsocks server natively as `af-outlinevpn.service` (Node.js plus the bundled `outline-ss-server` and `prometheus`, as the unprivileged `outlinevpn` user). Outline publishes the server only as the `quay.io/outline/shadowbox` image, so the installer reads the image manifest anonymously from quay.io, verifies the manifest, configuration and every layer against their SHA-256 digests, checks the `shadowbox.github.release` label against the requested release, and extracts only `/opt/outline-server` (regular files only) into `/opt/outlinevpn`. Docker is not used. Images are published for Linux `amd64` only; other architectures fail closed. Updates track [`Jigsaw-Code/outline-server`](https://github.com/Jigsaw-Code/outline-server) releases.
+- **Ports**: the management API listens on TCP **28441** (HTTPS with a self-signed certificate and a random secret path) and access keys use TCP+UDP **28442**. Open both in your firewall or cloud security group. The internal Prometheus binds `127.0.0.1:28450-28452` instead of upstream's `9090+`, so it does not collide with the Prometheus or Transmission packages. Override at install time (running the installer directly as root) with `AF_OUTLINEVPN_API_PORT`, `AF_OUTLINEVPN_KEYS_PORT`, and `AF_OUTLINEVPN_HOSTNAME` (default: the detected public IPv4 address).
+- **Connect Outline Manager**: after installation, run `sudo cat /etc/outlinevpn/manager-config.json` and paste the `{"apiUrl":…,"certSha256":…}` line into [Outline Manager](https://getoutline.org/get-started/) (**Set up Outline anywhere**). The installer creates the first access key; create and share more keys from Manager. The file grants full control of the server, so keep it private (`0600 root`).
+- **Data**: access keys and server settings live in `/var/lib/outlinevpn`; the API secret, certificate and private key live in `/etc/outlinevpn`. Updates and ordinary uninstall retain both, so Manager stays connected. `DELETE_DATA=true` removes them, and Manager has to be reconnected afterwards.
+
 ### Remote Desktop Access
 
 - **KasmVNC** installs an XFCE desktop under the dedicated `af-kasmvnc` service account. Log in using KasmVNC's own internal credentials (username `admin`; retrieve its generated password with `sudo cat /etc/kasmvnc/aetherflow-password` — KasmVNC is not gated by the 10-app AetherFlow SSO Gateway). The backend serves HTTPS on `127.0.0.1:6081` (or the allocated fallback port), `/usr/local/bin/af-kasmvnc-start` claims `:20`..`:59`, and existing credentials survive reinstall/updates (use an SSH tunnel trusting the KasmVNC cert directly).
@@ -105,7 +112,7 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 77-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 78-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 

@@ -1129,7 +1129,7 @@ fn test_stopped_aetherflow_frontend_not_fabricated_as_running() {
 #[test]
 fn test_catalog_require_download_sha256_and_blueprint_metadata_parity() {
     let catalog = get_package_catalog().expect("load package catalog");
-    assert_eq!(catalog.len(), 77, "expected all 77 catalog packages");
+    assert_eq!(catalog.len(), 78, "expected all 78 catalog packages");
     for pkg in &catalog {
         assert!(
             pkg.require_download_sha256,

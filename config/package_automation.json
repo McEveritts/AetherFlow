@@ -639,6 +639,23 @@
       "tailscaled.service"
     ]
   },
+  "outlinevpn": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "Jigsaw-Code/outline-server",
+    "version_command": [
+      "cat",
+      "/opt/outlinevpn/.af-version"
+    ],
+    "sandbox_profile": "node",
+    "sandbox_rw_paths": [
+      "/var/lib/outlinevpn",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-outlinevpn.service"
+    ]
+  },
   "pihole": {
     "update_source": "vendor",
     "require_download_sha256": true,

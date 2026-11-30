@@ -183,7 +183,7 @@ pub fn get_blueprint(app_name: &str) -> Option<AppBlueprint> {
         internal_domain: resolve_app_internal_domain(&p.name),
         is_network_app: matches!(
             p.name.as_str(),
-            "pihole" | "adguardhome" | "wireguard" | "tailscale"
+            "pihole" | "adguardhome" | "wireguard" | "tailscale" | "outlinevpn"
         ),
         dependencies: if p.name == "palate" {
             vec!["jellyfin".to_string()]

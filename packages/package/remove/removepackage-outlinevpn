@@ -1,0 +1,50 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Outline VPN Server
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="outlinevpn"
+export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 25 "Stopping and removing af-outlinevpn.service..."
+
+purge_systemd_unit "af-outlinevpn"
+
+report_progress 65 "Removing the Outline server runtime..."
+safe_rm_rf /opt/outlinevpn
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/outlinevpn"
+    # Access keys, the management API secret and its certificate live here.
+    safe_rm_rf /var/lib/outlinevpn /etc/outlinevpn
+    purge_system_user "outlinevpn"
+fi
+af_logged systemctl daemon-reload
+
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "Outline VPN removed; access keys and management credentials retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

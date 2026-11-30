@@ -70,6 +70,8 @@ pub(super) fn extract_service_target(message: &str) -> &'static str {
         ("jackett", "jackett"),
         ("wireguard", "wireguard"),
         ("tailscale", "tailscale"),
+        ("outlinevpn", "outlinevpn"),
+        ("outline vpn", "outlinevpn"),
         ("traefik", "traefik"),
         ("duplicati", "duplicati"),
         ("filebot", "filebot"),

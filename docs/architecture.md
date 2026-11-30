@@ -78,7 +78,7 @@ Twelve workspace crates in `backend-rs` compile into `aetherflow-api` (serving t
 
 ### 6. `af-services` (`backend-rs/crates/af-services`) — Catalog, Mutators & Background Workers
 
-- **Catalog & Blueprints**: Loads canonical `config/packages.json` (77 bare-metal apps) and `config/package_automation.json`, resolves dependency graphs, and checks runtime systemd/process states.
+- **Catalog & Blueprints**: Loads canonical `config/packages.json` (78 bare-metal apps) and `config/package_automation.json`, resolves dependency graphs, and checks runtime systemd/process states.
 - **Native Config Mutators**: Pure-Rust mutators in `af-runner::blueprint` (selectively re-exported by `af-services::mutators`) for XML (`mutate_xml_element`), INI (`mutate_ini_key`), JSON (`mutate_json_key`), TOML (`mutate_pihole_toml`), YAML (`mutate_yaml_section_key`), systemd (`mutate_systemd_aspnetcore_urls`), and Dispatcharr (optional IPTV proxy app) ports (`mutate_dispatcharr_port`), alongside SQLite (`mutate_sqlite_setting`) in `af-services::mutators` and Apache vhost sync (`sync_apache_app_vhost` via `/v1/ingress/vhost`).
 - **Background Workers**: Runs the periodic metrics recorder, `af-heal` health watchdog (`workers.rs`, 10-second self-healing loop queuing restarts in the dashboard **Approval Inbox** [`/?tab=inbox`, `pending_actions`; see [FlowAI](./flowai.md#the-action-approval-gate)] by default), smart backup scheduler (wired to [af-host](./rust-host-management.md) using default `SnapshotMethod::VacuumInto` + `.manifest.json` + `.sha256`), upstream release watcher, and MediaFlow scan/approval queue poller (`workers.rs`).
 
