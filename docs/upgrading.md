@@ -155,6 +155,18 @@ To deploy a custom or source-built release onto a target host (`af release deplo
 
 Note that `10-aetherflow-hardening.conf` omits `ProtectSystem=strict`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `SystemCallFilter=@system-service`, `DevicePolicy=closed`, `EnvironmentFile=-/etc/aetherflow/aetherflow.env`, and `ReadWritePaths` — those remain in base `/etc/systemd/system/aetherflow-{api,runner}.service`. Diff `.service` files periodically against `/opt/AetherFlow/current/deploy/systemd/`, and see [Jellyseerr / Seerr Upgrades](./seerr-upgrades.md).
 
+**Q: FlowAI says a subscription CLI was refused because of the systemd system call filter. What changed?**  
+**A:** FlowAI confines Claude Code, Codex and ACP agents with Landlock and seccomp. Before systemd 257, `SystemCallFilter=@system-service` does not include those calls, and a filtered call kills the process. Upgrades keep your existing `/etc/systemd/system/aetherflow-api.service`, so add the packaged allow line after the existing `SystemCallFilter=@system-service` line, then reload and restart:
+
+```bash
+sudo systemctl edit --full aetherflow-api.service
+# add, after SystemCallFilter=@system-service:
+# SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp
+sudo systemctl daemon-reload && sudo systemctl restart aetherflow-api.service
+```
+
+The API itself keeps running without the line: it probes the sandbox in a separate child process and refuses CLI providers with an error that names the missing line. See [FlowAI: OS sandbox](./flowai.md#os-sandbox).
+
 **Q: Do I need to re-enroll 2FA or re-enter AI API keys after upgrading to v4.0.3?**  
 **A:** TOTP secrets, user accounts, and `AES-256-GCM` encrypted credentials in SQLite persist across `v3.2.x` -> `v4.0.3` upgrades while `AES_MASTER_KEY` and `JWT_SECRET` (`>= 32` trimmed bytes, no ASCII control chars) stay unchanged. Legacy unsalted 64-hex SHA-256 recovery codes from early v3 builds are rejected fail-closed (`$2b$`/`$2*` bcrypt and `sha256:v1:<salt>:<hash>` remain accepted): sign in with your authenticator app and regenerate codes via **Settings → Security & 2FA → Regenerate recovery codes** (`POST /api/v1/auth/user/2fa/recovery/regenerate`).
 
