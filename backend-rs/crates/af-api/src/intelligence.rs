@@ -1,5 +1,6 @@
 mod ai_providers;
 mod bandwidth;
+mod cli_agents;
 mod flowai;
 mod mediaflow;
 mod metadata;

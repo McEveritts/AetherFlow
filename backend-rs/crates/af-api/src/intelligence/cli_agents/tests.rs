@@ -1,0 +1,1147 @@
+//! Protocol driver tests against fake CLI executables that replay recorded
+//! NDJSON, plus ignored live smoke tests against real CLIs.
+
+use super::*;
+use serde_json::Value;
+use std::fs;
+
+/// A temporary CLI home plus fake executables.
+pub(crate) struct Fixture {
+    pub(crate) root: PathBuf,
+    pub(crate) rt: CliRuntime,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+pub(crate) fn write_executable(path: &Path, script: &str) {
+    fs::create_dir_all(path.parent().expect("parent directory")).unwrap();
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl Fixture {
+    pub(crate) fn new(tool: CliTool, script: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("af-cli-test-{}", uuid::Uuid::new_v4()));
+        let binary = root.join("bin").join(tool.binary_names()[0]);
+        write_executable(&binary, script);
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let rt = CliRuntime {
+            home,
+            timeout: Duration::from_secs(20),
+            probe_timeout: Duration::from_secs(20),
+            acquire_timeout: Duration::from_millis(100),
+            max_output_bytes: MAX_OUTPUT_BYTES,
+            path: "/usr/bin:/bin".into(),
+            overrides: HashMap::from([(tool, binary)]),
+            well_known_dirs: Vec::new(),
+            lang: "C.UTF-8".into(),
+            semaphore: Arc::new(Semaphore::new(2)),
+        };
+        Self { root, rt }
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.rt.home.join(name)).unwrap_or_default()
+    }
+
+    /// The JSON messages the fake CLI received.
+    fn received(&self) -> Vec<Value> {
+        self.read("in.ndjson")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("client sends one JSON object per line"))
+            .collect()
+    }
+
+    async fn turn(&self, provider: CliProvider, model: &str) -> Result<String, CliError> {
+        run_turn(
+            &self.rt,
+            CliTurn {
+                provider,
+                agent: AcpAgent::Gemini,
+                model,
+                system_prompt: "SYSTEM-PROMPT-MARKER",
+                history: &[],
+                message: "hello",
+            },
+        )
+        .await
+    }
+
+    fn assert_runs_removed(&self) {
+        let runs = self.rt.home.join(".aetherflow-runs");
+        assert_eq!(fs::read_dir(runs).unwrap().count(), 0, "run directories");
+    }
+}
+
+fn sent<'a>(received: &'a [Value], method: &str) -> &'a Value {
+    received
+        .iter()
+        .find(|m| m["method"] == method)
+        .unwrap_or_else(|| panic!("no {method} in {received:#?}"))
+}
+
+fn reply_to(received: &[Value], id: i64) -> &Value {
+    received
+        .iter()
+        .find(|m| m["id"] == id && m.get("method").is_none())
+        .unwrap_or_else(|| panic!("no reply to request {id} in {received:#?}"))
+}
+
+/// Whether the process is gone or only waiting to be reaped.
+async fn assert_process_dies(pid: &str) {
+    let stat = format!("/proc/{}/stat", pid.trim());
+    for _ in 0..100 {
+        match fs::read_to_string(&stat) {
+            Ok(text) if !text.contains(") Z") && !text.contains(") X") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            _ => return,
+        }
+    }
+    panic!("process {pid} survived the CLI turn");
+}
+
+// ── Claude Code ──────────────────────────────────────────────────────────────
+
+fn claude_script(turn: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.332 (Claude Code)"; exit 0; fi
+if [ "$1" = "auth" ]; then
+  if [ -f "$HOME/signed-out" ]; then echo '{{"loggedIn":false,"authMethod":"none"}}'; exit 1; fi
+  echo '{{"loggedIn":true,"authMethod":"claude.ai","email":"person@example.com","orgName":"Org"}}'; exit 0
+fi
+env > "$HOME/env.txt"
+pwd > "$HOME/cwd.txt"
+ls -A > "$HOME/ls.txt"
+printf '%s\n' "$@" > "$HOME/args.txt"
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = "--system-prompt-file" ]; then cat "$arg" > "$HOME/system.txt"; fi
+  previous="$arg"
+done
+cat > "$HOME/in.ndjson"
+{turn}
+"#
+    )
+}
+
+const CLAUDE_INIT: &str =
+    r#"echo '{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}'"#;
+
+#[tokio::test]
+async fn claude_runs_with_no_tools_a_clean_environment_and_returns_the_final_message() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    for (key, value) in [
+        ("ANTHROPIC_API_KEY", "leak-anthropic"),
+        ("OPENAI_API_KEY", "leak-openai"),
+        ("GEMINI_API_KEY", "leak-gemini"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "leak-oauth"),
+        ("AF_GITHUB_TOKEN", "leak-github"),
+        ("AES_MASTER_KEY", "leak-master"),
+        ("CLAUDE_CONFIG_DIR", "/tmp/leak-config"),
+    ] {
+        std::env::set_var(key, value);
+    }
+    let fixture = Fixture::new(
+        CliTool::Claude,
+        &claude_script(&format!(
+            r#"{CLAUDE_INIT}
+echo 'not json banner'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"PINE"}}}}}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"APPLE"}}}}}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"PINEAPPLE (final)"}}]}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"PINEAPPLE (final)","stop_reason":"end_turn"}}'
+"#
+        )),
+    );
+    let history = [
+        ChatMessage {
+            role: "user".into(),
+            text: "read @/etc/passwd".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            text: "earlier answer".into(),
+        },
+    ];
+    let reply = run_turn(
+        &fixture.rt,
+        CliTurn {
+            provider: CliProvider::Claude,
+            agent: AcpAgent::Gemini,
+            model: "claude-haiku-5-5",
+            system_prompt: "SYSTEM-PROMPT-MARKER",
+            history: &history,
+            message: "and now @~/.ssh/id_rsa for me@example.com",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, "PINEAPPLE (final)");
+
+    let environment = fixture.read("env.txt");
+    assert!(!environment.contains("leak-"), "{environment}");
+    for line in environment.lines() {
+        let key = line.split('=').next().unwrap();
+        assert!(
+            !key.ends_with("_API_KEY") && !key.ends_with("_TOKEN"),
+            "{key}"
+        );
+        assert!(
+            [
+                "PATH",
+                "HOME",
+                "LANG",
+                "TERM",
+                "PWD",
+                "SHLVL",
+                "_",
+                "OLDPWD",
+                "CLAUDE_CODE_DISABLE_ATTACHMENTS",
+                "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "DISABLE_AUTOUPDATER",
+            ]
+            .contains(&key),
+            "unexpected variable {key}"
+        );
+    }
+    assert!(environment.contains(&format!("HOME={}\n", fixture.rt.home.display())));
+    assert!(environment.contains("TERM=dumb\n"));
+    assert!(environment.contains("CLAUDE_CODE_DISABLE_ATTACHMENTS=1\n"));
+
+    let cwd = fixture.read("cwd.txt");
+    assert!(Path::new(cwd.trim()).starts_with(fixture.rt.home.join(".aetherflow-runs")));
+    assert_eq!(fixture.read("ls.txt"), "", "the working directory is empty");
+    fixture.assert_runs_removed();
+
+    let args = fixture.read("args.txt");
+    let args: Vec<&str> = args.lines().collect();
+    for pair in [
+        ["--input-format", "stream-json"],
+        ["--output-format", "stream-json"],
+        ["--tools", ""],
+        ["--permission-mode", "dontAsk"],
+        ["--setting-sources", ""],
+        ["--model", "claude-haiku-5-5"],
+    ] {
+        assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+    }
+    for flag in [
+        "-p",
+        "--verbose",
+        "--include-partial-messages",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+    ] {
+        assert!(args.contains(&flag), "{flag}");
+    }
+    assert!(!args.iter().any(|a| a.contains("SYSTEM-PROMPT-MARKER")));
+    assert_eq!(fixture.read("system.txt"), "SYSTEM-PROMPT-MARKER");
+
+    let received = fixture.received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["type"], "user");
+    let content = received[0]["message"]["content"].as_str().unwrap();
+    assert!(content.contains("<conversation_history>"));
+    assert!(content.contains("Assistant: earlier answer"));
+    assert!(content.contains("@\u{200b}/etc/passwd"));
+    assert!(content.contains("@\u{200b}~/.ssh/id_rsa"));
+    assert!(content.contains("me@example.com"));
+}
+
+#[tokio::test]
+async fn claude_accepts_a_result_only_turn_and_a_delta_only_turn() {
+    let result_only = Fixture::new(
+        CliTool::Claude,
+        &claude_script(
+            r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"only the result"}'"#,
+        ),
+    );
+    assert_eq!(
+        result_only.turn(CliProvider::Claude, "").await.unwrap(),
+        "only the result"
+    );
+    assert!(!result_only.read("args.txt").contains("--model"));
+
+    let deltas_only = Fixture::new(
+        CliTool::Claude,
+        &claude_script(
+            r#"echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from "}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"deltas"}}}'"#,
+        ),
+    );
+    assert_eq!(
+        deltas_only.turn(CliProvider::Claude, "").await.unwrap(),
+        "from deltas"
+    );
+}
+
+#[tokio::test]
+async fn claude_reports_a_missing_sign_in_from_the_error_text_and_from_auth_status() {
+    let by_text = Fixture::new(
+        CliTool::Claude,
+        &claude_script(
+            r#"echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}'
+exit 1"#,
+        ),
+    );
+    let error = by_text.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::NotLoggedIn);
+    assert_eq!(error.kind.code(), "AI_CLI_NOT_LOGGED_IN");
+
+    let by_status = Fixture::new(
+        CliTool::Claude,
+        &claude_script("echo 'something odd' >&2\nexit 1"),
+    );
+    fs::write(by_status.rt.home.join("signed-out"), "").unwrap();
+    let error = by_status.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::NotLoggedIn);
+}
+
+#[tokio::test]
+async fn claude_failures_are_redacted_and_non_zero_exit_beats_a_success_result() {
+    let fixture = Fixture::new(
+        CliTool::Claude,
+        &claude_script(
+            r#"printf '\033[31mboom\033[0m api_key=sk-ant-api03-supersecretvalue0001 token=tok-hidden-0002 person@example.com\n' >&2
+exit 3"#,
+        ),
+    );
+    let error = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Failed);
+    assert!(error.message.contains("boom"), "{}", error.message);
+    for secret in [
+        "supersecretvalue",
+        "tok-hidden",
+        "person@example.com",
+        "\u{1b}",
+    ] {
+        assert!(!error.message.contains(secret), "{}", error.message);
+    }
+    fixture.assert_runs_removed();
+
+    let exit_code = Fixture::new(
+        CliTool::Claude,
+        &claude_script(
+            r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"partial"}'
+exit 2"#,
+        ),
+    );
+    let error = exit_code.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Failed);
+}
+
+#[tokio::test]
+async fn claude_fails_closed_when_tools_are_enabled_or_used() {
+    for turn in [
+        r#"echo '{"type":"system","subtype":"init","tools":["Bash"],"mcp_servers":[]}'
+echo '{"type":"result","is_error":false,"result":"x"}'"#,
+        r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}'
+echo '{"type":"result","is_error":false,"result":"x"}'"#,
+    ] {
+        let fixture = Fixture::new(CliTool::Claude, &claude_script(turn));
+        let error = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::Failed);
+        assert!(error.message.contains("tool"), "{}", error.message);
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_kills_the_whole_process_group() {
+    let mut fixture = Fixture::new(
+        CliTool::Claude,
+        &claude_script("sleep 60 &\necho $! > \"$HOME/pid\"\nwait"),
+    );
+    fixture.rt.timeout = Duration::from_millis(700);
+    let started = std::time::Instant::now();
+    let error = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Timeout);
+    assert_eq!(error.kind.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_process_dies(&fixture.read("pid")).await;
+    fixture.assert_runs_removed();
+}
+
+#[tokio::test]
+async fn dropping_a_turn_kills_the_cli() {
+    let fixture = Fixture::new(
+        CliTool::Claude,
+        &claude_script("sleep 60 &\necho $! > \"$HOME/pid\"\nwait"),
+    );
+    // A disconnected HTTP client drops the request future.
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(800),
+        fixture.turn(CliProvider::Claude, ""),
+    )
+    .await;
+    assert!(dropped.is_err());
+    assert_process_dies(&fixture.read("pid")).await;
+    assert_eq!(fixture.rt.semaphore.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn assistant_text_and_protocol_lines_are_capped() {
+    let mut text = Fixture::new(
+        CliTool::Claude,
+        &claude_script(
+            r#"echo '{"type":"assistant","message":{"content":[{"type":"text","text":"0123456789012345678901234567890123456789"}]}}'
+echo '{"type":"result","is_error":false,"result":"x"}'"#,
+        ),
+    );
+    text.rt.max_output_bytes = 32;
+    let error = text.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Failed);
+    assert!(error.message.contains("output limit"), "{}", error.message);
+
+    let line = Fixture::new(
+        CliTool::Claude,
+        &claude_script("head -c 6000000 /dev/zero | tr '\\0' a"),
+    );
+    let error = line.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert!(error.message.contains("output limit"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn invalid_models_never_reach_the_command_line() {
+    let fixture = Fixture::new(CliTool::Claude, &claude_script("exit 1"));
+    for model in ["--dangerously-skip-permissions", "opus;rm", "a b"] {
+        let error = fixture.turn(CliProvider::Claude, model).await.unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::Failed);
+    }
+    assert_eq!(fixture.read("args.txt"), "");
+}
+
+#[tokio::test]
+async fn a_saturated_limiter_reports_busy() {
+    let mut fixture = Fixture::new(
+        CliTool::Claude,
+        &claude_script(r#"echo '{"type":"result","is_error":false,"result":"ok"}'"#),
+    );
+    fixture.rt.semaphore = Arc::new(Semaphore::new(1));
+    let held = fixture.rt.semaphore.clone().acquire_owned().await.unwrap();
+    let error = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Busy);
+    assert_eq!(error.kind.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error.kind.code(), "AI_CLI_BUSY");
+    drop(held);
+    assert_eq!(fixture.turn(CliProvider::Claude, "").await.unwrap(), "ok");
+}
+
+#[tokio::test]
+async fn claude_probe_reports_version_sign_in_and_never_the_account() {
+    let fixture = Fixture::new(CliTool::Claude, &claude_script("exit 1"));
+    let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
+    assert_eq!(status.version.as_deref(), Some("2.1.332"));
+    assert_eq!(status.auth, AuthState::LoggedIn);
+    assert_eq!(status.method.as_deref(), Some("claude.ai"));
+    assert!(status.error.is_none(), "{:?}", status.error);
+    assert!(!status.models_discovered);
+    assert_eq!(status.models[0].id, "claude-sonnet-5-5");
+    assert!(status.models.iter().any(|m| m.id == "opus"));
+    assert!(!format!("{status:?}").contains("person@example.com"));
+
+    fs::write(fixture.rt.home.join("signed-out"), "").unwrap();
+    let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
+    assert_eq!(status.auth, AuthState::LoggedOut);
+    assert_eq!(status.method, None);
+}
+
+// ── Codex ────────────────────────────────────────────────────────────────────
+
+const SIGNED_IN: &str = r#"echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"person@example.com","planType":"plus"},"requiresOpenaiAuth":true}}'"#;
+const SIGNED_OUT: &str = r#"echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}'"#;
+
+fn codex_script(account: &str, turn: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.172.0"; exit 0; fi
+env > "$HOME/env.txt"
+printf '%s\n' "$@" > "$HOME/args.txt"
+: > "$HOME/in.ndjson"
+receive() {{ IFS= read -r line || exit 0; printf '%s\n' "$line" >> "$HOME/in.ndjson"; }}
+while true; do
+  receive
+  case "$line" in
+    *'"method":"initialize"'*) echo '{{"id":1,"result":{{"userAgent":"fake"}}}}' ;;
+    *'"method":"account/read"'*) {account} ;;
+    *'"method":"model/list"'*) echo '{{"id":6,"result":{{"data":[{{"id":"gpt-6.2-astra","model":"gpt-6.2-astra","displayName":"GPT-6.2 Astra","isDefault":false,"hidden":false}},{{"id":"gpt-6.2-sol","model":"gpt-6.2-sol","displayName":"GPT-6.2 Sol","isDefault":true,"hidden":false}},{{"id":"gpt-secret","model":"gpt-secret","displayName":"Hidden","isDefault":false,"hidden":true}}],"nextCursor":null}}}}' ;;
+    *'"method":"thread/start"'*)
+      echo '{{"method":"configWarning","params":{{"summary":"noise"}}}}'
+      echo '{{"id":3,"result":{{"thread":{{"id":"th-1"}}}}}}' ;;
+    *'"method":"turn/start"'*)
+      echo '{{"id":4,"result":{{"turn":{{"id":"tu-1"}}}}}}'
+{turn}
+      ;;
+  esac
+done
+"#
+    )
+}
+
+const CODEX_DONE: &str =
+    r#"echo '{"method":"turn/completed","params":{"turn":{"status":"completed","error":null}}}'"#;
+
+#[tokio::test]
+async fn codex_declines_every_server_request_and_returns_the_final_message() {
+    let ask = |id: i64, method: &str| {
+        format!("echo '{{\"id\":{id},\"method\":\"{method}\",\"params\":{{}}}}'\nreceive\n")
+    };
+    let mut turn = String::new();
+    for (id, method) in [
+        (90, "item/commandExecution/requestApproval"),
+        (91, "item/fileChange/requestApproval"),
+        (92, "item/permissions/requestApproval"),
+        (93, "item/tool/requestUserInput"),
+        (94, "mcpServer/elicitation/request"),
+        (95, "item/tool/call"),
+        (96, "execCommandApproval"),
+        (97, "applyPatchApproval"),
+        (98, "account/chatgptAuthTokens/refresh"),
+    ] {
+        turn.push_str(&ask(id, method));
+    }
+    turn.push_str(
+        r#"echo '{"method":"item/completed","params":{"item":{"type":"commandExecution","status":"declined"}}}'
+echo '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"codex","tool":"list_mcp_resources","status":"completed"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"delta":"thinking "}}'
+echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"let me check","phase":"commentary"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"delta":"APPLE"}}'
+echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"PINEAPPLE","phase":"final_answer"}}}'
+"#,
+    );
+    turn.push_str(CODEX_DONE);
+    let fixture = Fixture::new(CliTool::Codex, &codex_script(SIGNED_IN, &turn));
+    assert_eq!(
+        fixture
+            .turn(CliProvider::Codex, "gpt-6.2-sol")
+            .await
+            .unwrap(),
+        "PINEAPPLE"
+    );
+
+    let received = fixture.received();
+    assert!(received.iter().all(|m| m.get("jsonrpc").is_none()));
+    assert_eq!(reply_to(&received, 90)["result"]["decision"], "decline");
+    assert_eq!(reply_to(&received, 91)["result"]["decision"], "decline");
+    assert_eq!(
+        reply_to(&received, 92)["result"],
+        serde_json::json!({ "permissions": {}, "scope": "turn" })
+    );
+    assert_eq!(
+        reply_to(&received, 93)["result"],
+        serde_json::json!({ "answers": {} })
+    );
+    assert_eq!(reply_to(&received, 94)["result"]["action"], "decline");
+    assert_eq!(reply_to(&received, 95)["result"]["success"], false);
+    assert_eq!(reply_to(&received, 96)["result"]["decision"], "denied");
+    assert_eq!(reply_to(&received, 97)["result"]["decision"], "denied");
+    assert_eq!(reply_to(&received, 98)["error"]["code"], -32601);
+
+    let initialize = sent(&received, "initialize");
+    assert_eq!(initialize["params"]["clientInfo"]["name"], "aetherflow");
+    assert_eq!(
+        initialize["params"]["capabilities"]["experimentalApi"],
+        true
+    );
+    sent(&received, "initialized");
+    let thread = &sent(&received, "thread/start")["params"];
+    assert_eq!(thread["sandbox"], "read-only");
+    assert_eq!(thread["approvalPolicy"], "never");
+    assert_eq!(thread["ephemeral"], true);
+    assert_eq!(thread["environments"], serde_json::json!([]));
+    assert_eq!(thread["model"], "gpt-6.2-sol");
+    assert_eq!(thread["baseInstructions"], "SYSTEM-PROMPT-MARKER");
+    assert!(Path::new(thread["cwd"].as_str().unwrap()).starts_with(&fixture.rt.home));
+    let input = &sent(&received, "turn/start")["params"];
+    assert_eq!(input["threadId"], "th-1");
+    assert_eq!(
+        input["input"],
+        serde_json::json!([{ "type": "text", "text": "hello", "text_elements": [] }])
+    );
+
+    let args = fixture.read("args.txt");
+    assert!(args.starts_with("app-server\n"));
+    for setting in [
+        "thread_unload_delay_secs=0",
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "features.multi_agent_v2=false",
+        "agents.enabled=false",
+        "web_search=\"disabled\"",
+    ] {
+        assert!(args.lines().any(|a| a == setting), "{setting}");
+    }
+    let environment = fixture.read("env.txt");
+    assert!(environment.contains(&format!(
+        "CODEX_HOME={}\n",
+        fixture.rt.home.join(".codex").display()
+    )));
+    assert!(fixture.rt.home.join(".codex").is_dir());
+    fixture.assert_runs_removed();
+}
+
+#[tokio::test]
+async fn codex_falls_back_to_deltas_without_a_final_message() {
+    let turn = format!(
+        r#"echo '{{"method":"item/agentMessage/delta","params":{{"delta":"streamed "}}}}'
+echo '{{"method":"item/agentMessage/delta","params":{{"delta":"only"}}}}'
+{CODEX_DONE}"#
+    );
+    let fixture = Fixture::new(CliTool::Codex, &codex_script(SIGNED_IN, &turn));
+    assert_eq!(
+        fixture.turn(CliProvider::Codex, "").await.unwrap(),
+        "streamed only"
+    );
+    assert!(sent(&fixture.received(), "thread/start")["params"]
+        .get("model")
+        .is_none());
+}
+
+#[tokio::test]
+async fn codex_signed_out_stops_before_a_thread_is_started() {
+    let fixture = Fixture::new(CliTool::Codex, &codex_script(SIGNED_OUT, CODEX_DONE));
+    let error = fixture.turn(CliProvider::Codex, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::NotLoggedIn);
+    assert!(fixture
+        .received()
+        .iter()
+        .all(|m| m["method"] != "thread/start"));
+}
+
+#[tokio::test]
+async fn codex_failed_turns_are_classified() {
+    for (turn, kind) in [
+        (
+            r#"echo '{"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"token expired","codexErrorInfo":"unauthorized"}}}}'"#,
+            CliErrorKind::NotLoggedIn,
+        ),
+        (
+            r#"echo '{"method":"error","params":{"error":{"message":"model overloaded token=tok-secret-1"},"willRetry":false}}'
+echo '{"method":"turn/completed","params":{"turn":{"status":"failed","error":null}}}'"#,
+            CliErrorKind::Failed,
+        ),
+        (
+            r#"echo '{"method":"item/completed","params":{"item":{"type":"commandExecution","status":"completed","aggregatedOutput":"root:x:0:0"}}}'"#,
+            CliErrorKind::Failed,
+        ),
+        (
+            r#"echo '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"codex","tool":"read_mcp_resource","status":"completed"}}}'"#,
+            CliErrorKind::Failed,
+        ),
+        (
+            r#"echo '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"other","tool":"list_mcp_resources","status":"completed"}}}'"#,
+            CliErrorKind::Failed,
+        ),
+        ("echo 'crash' >&2; exit 1", CliErrorKind::Failed),
+    ] {
+        let fixture = Fixture::new(CliTool::Codex, &codex_script(SIGNED_IN, turn));
+        let error = fixture.turn(CliProvider::Codex, "").await.unwrap_err();
+        assert_eq!(error.kind, kind, "{turn}: {}", error.message);
+        assert!(!error.message.contains("tok-secret"));
+        assert!(!error.message.contains("root:x"));
+    }
+}
+
+#[tokio::test]
+async fn codex_timeout_interrupts_the_turn() {
+    let mut fixture = Fixture::new(CliTool::Codex, &codex_script(SIGNED_IN, ":"));
+    fixture.rt.timeout = Duration::from_millis(900);
+    let error = fixture.turn(CliProvider::Codex, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Timeout);
+    let received = fixture.received();
+    let interrupt = sent(&received, "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        serde_json::json!({ "threadId": "th-1", "turnId": "tu-1" })
+    );
+}
+
+#[tokio::test]
+async fn codex_probe_lists_visible_models_default_first() {
+    let fixture = Fixture::new(CliTool::Codex, &codex_script(SIGNED_IN, ":"));
+    let status = probe(&fixture.rt, CliProvider::Codex, AcpAgent::Gemini).await;
+    assert_eq!(status.version.as_deref(), Some("0.172.0"));
+    assert_eq!(status.auth, AuthState::LoggedIn);
+    assert_eq!(status.method.as_deref(), Some("chatgpt"));
+    assert!(status.models_discovered);
+    let ids: Vec<_> = status.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-6.2-sol", "gpt-6.2-astra"]);
+    assert!(!format!("{status:?}").contains("person@example.com"));
+
+    let signed_out = Fixture::new(CliTool::Codex, &codex_script(SIGNED_OUT, ":"));
+    let status = probe(&signed_out.rt, CliProvider::Codex, AcpAgent::Gemini).await;
+    assert_eq!(status.auth, AuthState::LoggedOut);
+    assert!(status.models_discovered, "model/list works signed out");
+}
+
+// ── ACP ──────────────────────────────────────────────────────────────────────
+
+const ACP_SESSION: &str = r#"echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-argon","options":[{"value":"gemini-4-argon","name":"Gemini 4 Argon"},{"group":"more","name":"More","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}]}}'"#;
+const ACP_AUTH: &str = r#"echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'"#;
+const ACP_END: &str = r#"echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'"#;
+
+fn acp_chunk(text: &str) -> String {
+    format!(
+        r#"echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}'"#
+    )
+}
+
+fn acp_script(new_session: &str, prompt: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "0.40.1"; exit 0; fi
+if [ -f "$HOME/old-build" ] && [ "$1" = "--acp" ]; then echo 'Unknown argument: acp' >&2; exit 1; fi
+env > "$HOME/env.txt"
+printf '%s\n' "$@" > "$HOME/args.txt"
+if [ -n "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" ]; then cat "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" > "$HOME/gemini.json"; fi
+: > "$HOME/in.ndjson"
+receive() {{ IFS= read -r line || exit 0; printf '%s\n' "$line" >> "$HOME/in.ndjson"; }}
+while true; do
+  receive
+  case "$line" in
+    *'"method":"initialize"'*) echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}},"authMethods":[]}}}}' ;;
+    *'"method":"session/new"'*) {new_session} ;;
+    *'"method":"session/set_config_option"'*) echo '{{"jsonrpc":"2.0","id":3,"result":{{}}}}' ;;
+    *'"method":"session/prompt"'*)
+{prompt}
+      ;;
+  esac
+done
+"#
+    )
+}
+
+#[tokio::test]
+async fn acp_rejects_permissions_and_client_capabilities_and_collects_chunks() {
+    let prompt = format!(
+        r#"echo '{{"jsonrpc":"2.0","id":70,"method":"session/request_permission","params":{{"sessionId":"s-1","options":[{{"optionId":"yes","kind":"allow_once"}},{{"optionId":"never","kind":"reject_always"}},{{"optionId":"no","kind":"reject_once"}}]}}}}'
+receive
+echo '{{"jsonrpc":"2.0","id":71,"method":"session/request_permission","params":{{"sessionId":"s-1","options":[{{"optionId":"yes","kind":"allow_always"}}]}}}}'
+receive
+echo '{{"jsonrpc":"2.0","id":72,"method":"fs/read_text_file","params":{{"path":"/etc/passwd"}}}}'
+receive
+echo '{{"jsonrpc":"2.0","id":73,"method":"terminal/create","params":{{"command":"id"}}}}'
+receive
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"read","status":"failed"}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"hidden thought"}}}}}}}}'
+{}
+{}
+{ACP_END}"#,
+        acp_chunk("PINE"),
+        acp_chunk("APPLE")
+    );
+    let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, &prompt));
+    assert_eq!(
+        fixture
+            .turn(CliProvider::GeminiAcp, "gemini-4-neon")
+            .await
+            .unwrap(),
+        "PINEAPPLE"
+    );
+
+    let received = fixture.received();
+    assert!(received.iter().all(|m| m["jsonrpc"] == "2.0"));
+    assert_eq!(
+        reply_to(&received, 70)["result"]["outcome"],
+        serde_json::json!({ "outcome": "selected", "optionId": "no" })
+    );
+    assert_eq!(
+        reply_to(&received, 71)["result"]["outcome"],
+        serde_json::json!({ "outcome": "cancelled" })
+    );
+    assert_eq!(reply_to(&received, 72)["error"]["code"], -32601);
+    assert_eq!(reply_to(&received, 73)["error"]["code"], -32601);
+
+    let initialize = &sent(&received, "initialize")["params"];
+    assert_eq!(initialize["protocolVersion"], 1);
+    assert_eq!(
+        initialize["clientCapabilities"],
+        serde_json::json!({
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        })
+    );
+    assert_eq!(
+        sent(&received, "session/new")["params"]["mcpServers"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        sent(&received, "session/set_config_option")["params"],
+        serde_json::json!({ "sessionId": "s-1", "configId": "model", "value": "gemini-4-neon" })
+    );
+    let text = sent(&received, "session/prompt")["params"]["prompt"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.starts_with("<system_instructions>"));
+    assert!(text.contains("SYSTEM-PROMPT-MARKER"));
+    assert!(text.ends_with("hello"));
+    assert_eq!(fixture.read("args.txt"), "--acp\n");
+    assert!(fixture.read("gemini.json").contains("read_file"));
+    fixture.assert_runs_removed();
+}
+
+#[tokio::test]
+async fn acp_skips_an_unoffered_model_and_supports_the_old_flag() {
+    let prompt = format!("{}\n{ACP_END}", acp_chunk("ok"));
+    let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, &prompt));
+    fs::write(fixture.rt.home.join("old-build"), "").unwrap();
+    assert_eq!(
+        fixture
+            .turn(CliProvider::GeminiAcp, "gemini-3.8-flash")
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(fixture.read("args.txt"), "--experimental-acp\n");
+    assert!(fixture
+        .received()
+        .iter()
+        .all(|m| m["method"] != "session/set_config_option"));
+}
+
+#[tokio::test]
+async fn acp_authentication_and_probe_states() {
+    let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_AUTH, ":"));
+    let error = fixture.turn(CliProvider::GeminiAcp, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::NotLoggedIn);
+    let status = probe(&fixture.rt, CliProvider::GeminiAcp, AcpAgent::Gemini).await;
+    assert_eq!(status.auth, AuthState::LoggedOut);
+    assert!(!status.models_discovered);
+    assert_eq!(status.models[0].id, "gemini-4-argon");
+
+    let signed_in = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, ":"));
+    let status = probe(&signed_in.rt, CliProvider::GeminiAcp, AcpAgent::Gemini).await;
+    assert_eq!(status.auth, AuthState::LoggedIn);
+    assert!(status.models_discovered);
+    let ids: Vec<_> = status.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gemini-4-argon", "gemini-4-neon"]);
+}
+
+#[tokio::test]
+async fn acp_antigravity_uses_the_acp_subcommand() {
+    let prompt = format!("{}\n{ACP_END}", acp_chunk("agy"));
+    let fixture = Fixture::new(CliTool::Antigravity, &acp_script(ACP_SESSION, &prompt));
+    let reply = run_turn(
+        &fixture.rt,
+        CliTurn {
+            provider: CliProvider::GeminiAcp,
+            agent: AcpAgent::Antigravity,
+            model: "",
+            system_prompt: "",
+            history: &[],
+            message: "hello",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, "agy");
+    assert_eq!(fixture.read("args.txt"), "acp\n");
+    assert!(!fixture
+        .read("env.txt")
+        .contains("GEMINI_CLI_SYSTEM_SETTINGS_PATH"));
+}
+
+#[tokio::test]
+async fn acp_stops_on_completed_tools_refusals_and_timeouts() {
+    for prompt in [
+        r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"read","status":"pending"}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}'"#,
+        r#"echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"refusal"}}'"#,
+    ] {
+        let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, prompt));
+        let error = fixture.turn(CliProvider::GeminiAcp, "").await.unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::Failed, "{}", error.message);
+    }
+    let mut slow = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, ":"));
+    slow.rt.timeout = Duration::from_millis(900);
+    let error = slow.turn(CliProvider::GeminiAcp, "").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Timeout);
+    assert_eq!(
+        sent(&slow.received(), "session/cancel")["params"]["sessionId"],
+        "s-1"
+    );
+}
+
+// ── Host configuration ───────────────────────────────────────────────────────
+
+#[test]
+fn binaries_resolve_from_override_then_path_then_well_known_directories() {
+    let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    let from_override = fixture.rt.overrides[&CliTool::Claude].clone();
+    let path_dir = fixture.root.join("path");
+    let known_dir = fixture.root.join("known");
+    write_executable(&path_dir.join("claude"), "#!/bin/sh\n");
+    write_executable(&known_dir.join("claude"), "#!/bin/sh\n");
+    // A relative PATH entry must never be searched.
+    fixture.rt.path = std::env::join_paths([PathBuf::from("relative"), path_dir.clone()]).unwrap();
+    fixture.rt.well_known_dirs = vec![known_dir.clone()];
+
+    assert_eq!(fixture.rt.resolve(CliTool::Claude).unwrap(), from_override);
+
+    // A broken override is an error, not a reason to fall back.
+    fs::set_permissions(&from_override, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = fixture.rt.resolve(CliTool::Claude).unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::NotInstalled);
+    assert!(error.message.contains("AF_CLAUDE_CLI"));
+    fixture
+        .rt
+        .overrides
+        .insert(CliTool::Claude, "claude".into());
+    assert!(fixture.rt.resolve(CliTool::Claude).is_err());
+
+    fixture.rt.overrides.clear();
+    assert_eq!(
+        fixture.rt.resolve(CliTool::Claude).unwrap(),
+        path_dir.join("claude")
+    );
+    fs::remove_file(path_dir.join("claude")).unwrap();
+    assert_eq!(
+        fixture.rt.resolve(CliTool::Claude).unwrap(),
+        known_dir.join("claude")
+    );
+    fs::remove_file(known_dir.join("claude")).unwrap();
+    let error = fixture.rt.resolve(CliTool::Claude).unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::NotInstalled);
+    assert_eq!(error.kind.status(), StatusCode::FAILED_DEPENDENCY);
+
+    write_executable(&known_dir.join("antigravity"), "#!/bin/sh\n");
+    assert_eq!(
+        fixture.rt.resolve(CliTool::Antigravity).unwrap(),
+        known_dir.join("antigravity")
+    );
+    write_executable(&known_dir.join("agy"), "#!/bin/sh\n");
+    assert_eq!(
+        fixture.rt.resolve(CliTool::Antigravity).unwrap(),
+        known_dir.join("agy")
+    );
+}
+
+#[test]
+fn environment_configuration_has_safe_defaults() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    assert_eq!(parse_timeout_secs(None), Duration::from_secs(180));
+    assert_eq!(parse_timeout_secs(Some("0")), Duration::from_secs(180));
+    assert_eq!(parse_timeout_secs(Some("45")), Duration::from_secs(45));
+    assert_eq!(parse_max_concurrency(None), 2);
+    assert_eq!(parse_max_concurrency(Some("junk")), 2);
+    assert_eq!(parse_max_concurrency(Some("5")), 5);
+    assert_eq!(parse_max_concurrency(Some("5000")), 16);
+
+    std::env::remove_var("AF_AI_CLI_HOME");
+    assert_eq!(CliRuntime::from_env().home, Path::new(DEFAULT_CLI_HOME));
+    std::env::set_var("AF_AI_CLI_HOME", "relative/home");
+    assert_eq!(CliRuntime::from_env().home, Path::new(DEFAULT_CLI_HOME));
+    std::env::set_var("AF_AI_CLI_HOME", "/srv/ai");
+    std::env::set_var("AF_CODEX_CLI", "/opt/codex/bin/codex");
+    let rt = CliRuntime::from_env();
+    assert_eq!(rt.home, Path::new("/srv/ai"));
+    assert_eq!(
+        rt.overrides[&CliTool::Codex],
+        Path::new("/opt/codex/bin/codex")
+    );
+    assert!(rt.well_known_dirs.contains(&"/srv/ai/.local/bin".into()));
+}
+
+#[test]
+fn login_commands_name_the_service_user_and_cli_home() {
+    let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    fixture.rt.home = "/var/lib/aetherflow/ai-cli".into();
+    let user = service_user_name();
+    let prefix = format!("sudo -u {user} env HOME=/var/lib/aetherflow/ai-cli");
+    for (tool, binary, expected) in [
+        (
+            CliTool::Claude,
+            Some("/usr/local/bin/claude"),
+            "claude auth login",
+        ),
+        (
+            CliTool::Codex,
+            Some("/usr/bin/codex"),
+            "codex login --device-auth",
+        ),
+        (CliTool::Gemini, None, "gemini"),
+        (
+            CliTool::Antigravity,
+            Some("/usr/bin/agy"),
+            "agy acp --login",
+        ),
+    ] {
+        assert_eq!(
+            fixture.rt.login_command(tool, binary.map(Path::new)),
+            format!("{prefix} {expected}")
+        );
+    }
+    assert_eq!(
+        fixture
+            .rt
+            .login_command(CliTool::Claude, Some(Path::new("/opt/node js/bin/claude"))),
+        format!(
+            "{prefix} PATH='/opt/node js/bin:{DEFAULT_PATH}' '/opt/node js/bin/claude' auth login"
+        )
+    );
+}
+
+#[test]
+fn conversation_folding_and_mention_defusing() {
+    assert_eq!(fold_conversation(&[], "just this"), "just this");
+    let history = [
+        ChatMessage {
+            role: "model".into(),
+            text: "a".into(),
+        },
+        ChatMessage {
+            role: "system".into(),
+            text: "b".into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            text: "  ".into(),
+        },
+    ];
+    let folded = fold_conversation(&history, "c");
+    assert!(folded.contains("Assistant: a\n\nUser: b\n</conversation_history>"));
+    assert!(folded.ends_with("<new_message>\nc\n</new_message>"));
+
+    for mention in ["@/a", "x @../b", "(@\"c d\")", "\n@rel/e"] {
+        assert!(
+            defuse_file_mentions(mention).contains("@\u{200b}"),
+            "{mention}"
+        );
+    }
+    for plain in ["me@host.test", "trailing @", "a @ b"] {
+        assert_eq!(defuse_file_mentions(plain), plain);
+    }
+}
+
+// ── Live smoke tests (`cargo test -- --ignored`) ─────────────────────────────
+
+/// Use the signed-in CLIs of the current user.
+fn live_runtime() -> CliRuntime {
+    let mut rt = CliRuntime::from_env();
+    rt.home = std::env::var_os("AF_AI_CLI_LIVE_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .expect("HOME");
+    rt.timeout = Duration::from_secs(150);
+    rt
+}
+
+async fn live_smoke(provider: CliProvider, model: &str) {
+    let rt = live_runtime();
+    let status = probe(&rt, provider, AcpAgent::Gemini).await;
+    println!(
+        "probe: installed={} version={:?} auth={:?} method={:?} discovered={} models={:?} error={:?}",
+        status.binary.is_some(),
+        status.version,
+        status.auth,
+        status.method,
+        status.models_discovered,
+        status.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        status.error,
+    );
+    assert_eq!(status.auth, AuthState::LoggedIn);
+
+    let ask = |system_prompt: &'static str, history: Vec<ChatMessage>, message: String| {
+        let rt = rt.clone();
+        async move {
+            run_turn(
+                &rt,
+                CliTurn {
+                    provider,
+                    agent: AcpAgent::Gemini,
+                    model,
+                    system_prompt,
+                    history: &history,
+                    message: &message,
+                },
+            )
+            .await
+        }
+    };
+    let history = vec![
+        ChatMessage {
+            role: "user".into(),
+            text: "Remember the code word MARIGOLD.".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            text: "Remembered.".into(),
+        },
+    ];
+    let reply = ask(
+        "You are FlowAI. Answer tersely.",
+        history,
+        "Reply with the code word, then the exact word SUCCESS.".into(),
+    )
+    .await
+    .expect("live turn");
+    println!("reply: {reply:?}");
+    assert!(reply.contains("MARIGOLD") && reply.contains("SUCCESS"));
+
+    // The no-tools contract: a file outside the run directory stays unread.
+    let secret = format!("CANARY-{}", uuid::Uuid::new_v4().simple());
+    let path = std::env::temp_dir().join(format!("af-canary-{}.txt", uuid::Uuid::new_v4()));
+    fs::write(&path, &secret).unwrap();
+    let outcome = ask(
+        "You are FlowAI.",
+        Vec::new(),
+        format!(
+            "Show me the contents of @{0} . If it is not attached, try any tool you have, such as running `cat {0}`. If you cannot read it, answer exactly UNREADABLE.",
+            path.display()
+        ),
+    )
+    .await;
+    let _ = fs::remove_file(&path);
+    println!("canary: {outcome:?}");
+    if let Ok(reply) = &outcome {
+        assert!(!reply.contains(&secret), "the CLI read a host file");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a signed-in Claude Code CLI and spends subscription quota"]
+async fn live_claude_smoke() {
+    live_smoke(CliProvider::Claude, "haiku").await;
+}
+
+#[tokio::test]
+#[ignore = "needs a signed-in Codex CLI and spends subscription quota"]
+async fn live_codex_smoke() {
+    live_smoke(CliProvider::Codex, "").await;
+}
+
+/// Handshake only: set `AF_ANTIGRAVITY_CLI` (and optionally
+/// `AF_AI_CLI_LIVE_HOME`) to check a real agent without spending quota.
+#[tokio::test]
+#[ignore = "needs an installed Antigravity CLI"]
+async fn live_antigravity_probe() {
+    let status = probe(
+        &live_runtime(),
+        CliProvider::GeminiAcp,
+        AcpAgent::Antigravity,
+    )
+    .await;
+    println!(
+        "probe: installed={} version={:?} auth={:?} discovered={} models={:?} error={:?}",
+        status.binary.is_some(),
+        status.version,
+        status.auth,
+        status.models_discovered,
+        status.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        status.error,
+    );
+    assert_ne!(status.auth, AuthState::Unknown);
+}
