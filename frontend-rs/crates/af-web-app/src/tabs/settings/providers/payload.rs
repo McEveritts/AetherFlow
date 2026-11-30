@@ -204,6 +204,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_endpoint_is_sent_as_an_empty_string() {
+        // The server reads "" as "use the default address", and a missing field
+        // as "use the saved address", so a cleared field must not be dropped.
+        for (provider, field, specific) in [
+            ("ollama", "ollamaEndpoint", "ollama_endpoint"),
+            ("lm-studio", "lmStudioEndpoint", "lm_studio_endpoint"),
+            ("anthropic-local", "anthropicEndpoint", "anthropic_endpoint"),
+        ] {
+            let mut settings = base_settings(DEFAULT_GEMINI);
+            settings[field] = json!("");
+            let payload = build_test_ai_payload(provider, &settings);
+            assert_eq!(payload.get("endpoint"), Some(&json!("")), "{provider}");
+            assert_eq!(payload.get(specific), Some(&json!("")), "{provider}");
+
+            // Settings that hold no value for the field name no address.
+            let unset = build_test_ai_payload(provider, &json!({}));
+            assert!(unset["endpoint"].is_null(), "{provider}");
+            assert!(unset[specific].is_null(), "{provider}");
+        }
+        let mut settings = base_settings(DEFAULT_CLAUDE);
+        settings["anthropicEndpoint"] = json!("");
+        let cloud = build_test_ai_payload("anthropic", &settings);
+        assert_eq!(cloud.get("anthropic_endpoint"), Some(&json!("")));
+    }
+
+    #[test]
     fn cli_tests_send_the_draft_enable_flag_and_agent() {
         let settings = json!({
             "aiModel": "opus", "claudeCliEnabled": true, "codexCliEnabled": false,
