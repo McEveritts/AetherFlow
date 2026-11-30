@@ -21,11 +21,12 @@ test.describe('WASM restored workflows', () => {
     const writes: string[] = [];
     await page.route('**/api/v1/admin/backup/list', route => json(route, [{
       filename: 'snapshot.sqlite', size: 100, checksum: 'abc', timestamp: '2026-11-17T00:00:00Z',
+      app_version: '4.0.3', kind: 'sqlite-snapshot', verified: true,
     }]));
     await page.route('**/api/v1/admin/ai/backup/optimal-window', route => {
       reads++;
       return json(route, { mode, running: mode === 'smart',
-        optimal_window: { hour: 4, day_of_week: 'Sunday', duration_mins: 90, confidence: 0.8, reason: 'Quiet hours' },
+        optimal_window: { hour: 4, optimal_hour: 4, confidence: 0.8, source: 'metrics_history', sample_count: 200, reason: 'Quiet hours' },
         next_backup_at: mode === 'smart' ? '2026-11-18T04:00:00Z' : '' });
     });
     await page.route('**/api/v1/admin/ai/backup/schedule', async route => {
@@ -36,14 +37,18 @@ test.describe('WASM restored workflows', () => {
     });
     await settings(page, 'Backups & restore');
     const schedule = page.getByRole('region', { name: 'Automatic backup schedule' });
-    await expect(schedule).toContainText('Schedule mode: Smart');
-    await expect(schedule).toContainText('Sunday 04:00 UTC');
-    await expect(schedule).toContainText('Window duration: 90 minutes');
+    const manual = schedule.getByRole('radio', { name: 'Manual', exact: true });
+    const smart = schedule.getByRole('radio', { name: 'Smart', exact: true });
+    await expect(smart).toBeChecked();
+    await expect(schedule).toContainText('Quietest hour: 04:00 UTC');
     await expect(schedule).toContainText('Confidence: 80%');
+    await expect(schedule).toContainText('Load samples: 200');
     // The next run is shown in the viewer's language and time zone, never as a raw timestamp.
-    await expect(schedule).toContainText(/Next backup: Nov 1[78](, 2026)?, \d{1,2}:\d{2}\s[AP]M/);
-    await expect(schedule).not.toContainText('2026-11-18T04:00:00Z');
-    await page.getByRole('grid', { name: 'Verified backup manifests' }).getByText('snapshot.sqlite').click();
+    const summary = page.getByTestId('backup-summary');
+    await expect(summary).toContainText(/Nov 1[78](, 2026)?, \d{1,2}:\d{2}\s[AP]M/);
+    await expect(summary).not.toContainText('2026-11-18T04:00:00Z');
+    await page.getByRole('table', { name: 'Backup list' })
+      .getByRole('button', { name: 'Download snapshot.sqlite', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Download verified backup' });
     const password = dialog.getByLabel('Current password');
     await password.fill('unfinished-draft');
@@ -55,26 +60,27 @@ test.describe('WASM restored workflows', () => {
     await expect(closeDialog).toBeEnabled();
     await closeDialog.press('Enter');
     await expect(dialog).toBeHidden();
-    const disableSchedule = schedule.getByRole('button', { name: 'Disable automatic backups' });
-    await expect(disableSchedule).toBeEnabled();
+    await expect(manual).toBeEnabled();
     const readsBeforeDisable = reads;
-    await disableSchedule.press('Enter');
-    await expect(schedule).toContainText('Schedule mode: Manual');
+    // Arrow keys move the selection, as in any radio group.
+    await smart.press('ArrowUp');
+    await expect(manual).toBeChecked();
+    await expect(manual).toBeFocused();
     await expect.poll(() => reads).toBeGreaterThan(readsBeforeDisable);
-    await expect(schedule.getByRole('button', { name: 'Enable automatic backups' })).toBeEnabled();
+    await expect(summary).toContainText('Not scheduled');
+    await expect(smart).toBeEnabled();
     await page.reload({ waitUntil: 'domcontentloaded' });
     const backupsTab = page.getByRole('tab', { name: 'Backups & restore', exact: true });
     await expect(backupsTab).toBeVisible();
     await backupsTab.press('Enter');
     await expect(backupsTab).toHaveAttribute('aria-selected', 'true');
-    await expect(schedule).toContainText('Schedule mode: Manual');
-    const enableSchedule = schedule.getByRole('button', { name: 'Enable automatic backups' });
-    await expect(enableSchedule).toBeEnabled();
+    await expect(manual).toBeChecked();
+    await expect(smart).toBeEnabled();
     const readsBeforeEnable = reads;
-    await enableSchedule.press('Enter');
-    await expect(schedule).toContainText('Schedule mode: Smart');
+    await smart.press('Enter');
+    await expect(smart).toBeChecked();
     await expect.poll(() => reads).toBeGreaterThan(readsBeforeEnable);
-    await expect(schedule.getByRole('button', { name: 'Disable automatic backups' })).toBeEnabled();
+    await expect(manual).toBeEnabled();
     expect(writes).toEqual(['manual', 'smart']);
   });
 

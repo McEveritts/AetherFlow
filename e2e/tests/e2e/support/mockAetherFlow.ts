@@ -416,6 +416,48 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     await json(route, { status: 'idle', progress: 0 });
   });
 
+  // Settings → Backups & restore and Single sign-on read these as they mount.
+  // Writes fall through so a spec has to say what each one returns.
+  const settingsReads: Array<[RegExp, unknown]> = [
+    [/\/api\/v1\/admin\/backup\/list(?:\?.*)?$/, []],
+    [/\/api\/v1\/admin\/backup\/overview(?:\?.*)?$/, {
+      directory: '/var/lib/aetherflow/backups',
+      retention: { maxBackups: 10, maxAgeDays: 7 },
+      schedule: { mode: 'manual', optimalWindow: null, nextRunAt: null, lastRunAt: null, running: false },
+      totals: { count: 0, bytes: 0 },
+      latest: null,
+      skipped: 0,
+      restore: { steps: [], command: '' },
+    }],
+    [/\/api\/v1\/admin\/ai\/backup\/optimal-window(?:\?.*)?$/, { mode: 'manual', running: false }],
+    [/\/api\/v1\/admin\/oidc\/clients(?:\?.*)?$/, { clients: [] }],
+    [/\/api\/v1\/admin\/oidc\/provider(?:\?.*)?$/, {
+      issuer: 'https://aetherflow.example.com',
+      discoveryUrl: 'https://aetherflow.example.com/.well-known/openid-configuration',
+      authorizationEndpoint: 'https://aetherflow.example.com/oauth/authorize',
+      tokenEndpoint: 'https://aetherflow.example.com/oauth/token',
+      userinfoEndpoint: 'https://aetherflow.example.com/oauth/userinfo',
+      jwksUri: 'https://aetherflow.example.com/oauth/jwks',
+      revocationEndpoint: 'https://aetherflow.example.com/oauth/revoke',
+      introspectionEndpoint: 'https://aetherflow.example.com/oauth/introspect',
+      deviceAuthorizationEndpoint: 'https://aetherflow.example.com/oauth/device/code',
+      scopes: ['openid', 'profile', 'email'],
+      grantTypes: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+      pkce: ['S256'],
+      signingAlg: 'RS256',
+      googleLogin: { configured: false, redirectUri: null },
+    }],
+  ];
+  for (const [pattern, payload] of settingsReads) {
+    await page.route(pattern, async (route: Route) => {
+      if (route.request().method() !== 'GET') {
+        await route.fallback();
+        return;
+      }
+      await json(route, payload);
+    });
+  }
+
   let mcbrowserPrefs = {
     view: 'list',
     sort: 'name',

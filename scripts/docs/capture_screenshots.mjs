@@ -2168,6 +2168,9 @@ function buildFixtures() {
         size: 48_234_496,
         checksum: 'c4e91f8b2a7d604e3f91b5c8a2d4e7f01a8b3c5d6e7f8a9b0c1d2e3f4a5b6c7d',
         timestamp: isoAgo(6 * 3600_000),
+        app_version: '4.0.3',
+        kind: 'sqlite-snapshot',
+        verified: true,
       },
       {
         id: 'bkp-20261124-0300',
@@ -2175,6 +2178,9 @@ function buildFixtures() {
         size: 47_812_096,
         checksum: 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0',
         timestamp: isoAgo(30 * 3600_000),
+        app_version: '4.0.3',
+        kind: 'sqlite-snapshot',
+        verified: true,
       },
       {
         id: 'bkp-20261123-0300',
@@ -2182,17 +2188,18 @@ function buildFixtures() {
         size: 47_104_512,
         checksum: '7f8e9d0c1b2a39485766554433221100ffeeddccbbaa99887766554433221100',
         timestamp: isoAgo(54 * 3600_000),
+        app_version: '4.0.3',
+        kind: 'sqlite-snapshot',
+        verified: true,
       },
     ],
     backupWindow: {
       mode: 'smart',
       optimal_window: {
         optimal_hour: 3,
-        day_of_week: 'Daily',
-        timezone: 'UTC',
-        duration_mins: 18,
-        confidence: 0.96,
-        reasoning: 'Lowest 30-day streaming concurrency (0 active streams) and minimal ZFS scrub I/O between 03:00 and 04:00 UTC.',
+        confidence: 0.95,
+        sample_count: 720,
+        reason: 'Lowest observed CPU (4.2%) + memory (31.0%) load at 03:00 UTC across 720 sample(s) covering 24/24 UTC hour(s)',
       },
       next_backup_at: new Date(nowMs + 18 * 3600_000).toISOString(),
     },
@@ -2419,6 +2426,31 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api(\/v1)?\/admin\/ai\/backup\/optimal-window(?:\?.*)?$/, (route) =>
     json(route, fixtures.backupWindow),
   );
+  await page.route(/\/api(\/v1)?\/admin\/backup\/overview(?:\?.*)?$/, (route) => {
+    const [latest] = fixtures.backups;
+    const restore = 'sudo af backup restore <backup-filename>';
+    json(route, {
+      directory: '/var/lib/aetherflow/backups',
+      retention: { maxBackups: 10, maxAgeDays: 7 },
+      schedule: {
+        mode: fixtures.backupWindow.mode,
+        optimalWindow: fixtures.backupWindow.optimal_window,
+        nextRunAt: fixtures.backupWindow.next_backup_at,
+        lastRunAt: latest.timestamp,
+        running: true,
+      },
+      totals: { count: fixtures.backups.length, bytes: fixtures.backups.reduce((sum, item) => sum + item.size, 0) },
+      latest: { filename: latest.filename, timestamp: latest.timestamp, size: latest.size },
+      skipped: 0,
+      restore: {
+        command: `${restore} --apply`,
+        steps: [
+          { id: 'preflight', description: 'Preview the restore.', command: restore },
+          { id: 'restore', description: 'Restore the database.', command: `${restore} --apply` },
+        ],
+      },
+    });
+  });
 
   // Peer clustering + Distributed Transcoding
   await page.route(/\/api\/v1\/admin\/peers\/transcode(?:\?.*)?$/, (route) =>

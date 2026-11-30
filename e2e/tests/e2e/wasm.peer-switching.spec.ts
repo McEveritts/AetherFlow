@@ -297,6 +297,14 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       await json(route, []);
       return;
     }
+    if (pathname === `${prefix}/admin/backup/overview`) {
+      await json(route, { totals: { count: 0, bytes: 0 }, latest: null, skipped: 0, restore: { steps: [] } });
+      return;
+    }
+    if (pathname === `${prefix}/admin/oidc/provider`) {
+      await json(route, { issuer: 'https://peer.example.com', googleLogin: { configured: false, redirectUri: null } });
+      return;
+    }
     if (pathname === `${prefix}/admin/ai/backup/optimal-window`) {
       await json(route, { mode: 'manual' });
       return;
@@ -741,9 +749,9 @@ test('enforces read-only, multi-area, local-only security, OIDC read-only, and u
   await expect(page.getByLabel(/New password/i)).toHaveCount(0);
 
   // Settings -> OIDC is read-only remotely.
-  await page.getByRole('tab', { name: /OIDC/i }).click();
+  await page.getByRole('tab', { name: /Single sign-on|OIDC/i }).click();
   await expect(page.getByTestId('oidc-remote-readonly-note')).toBeVisible();
-  await expect(page.getByRole('button', { name: /Register OIDC Client/i })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Add app', exact: true })).toBeDisabled();
 
   // McBrowser -> Policy requires Files + Users (missing Users shows access note).
   await page.getByRole('button', { name: 'McBrowser', exact: true }).first().click();
@@ -878,7 +886,7 @@ test('validates peer tus upload Location prefix and performs passwordless remote
   await page.goto('/?tab=settings');
   await page.getByTestId('server-switcher').selectOption('peer-beta');
   await page.getByRole('tab', { name: /Backups/i }).click();
-  await page.getByText('beta-snap-2026.sqlite').click();
+  await page.getByRole('button', { name: 'Download beta-snap-2026.sqlite', exact: true }).click();
 
   const backupModal = page.getByRole('dialog');
   await expect(backupModal).toBeVisible();

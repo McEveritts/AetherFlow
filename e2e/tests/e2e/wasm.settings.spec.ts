@@ -360,3 +360,173 @@ test('a saved FlowAI thread keeps its Markdown on the phone canvas in both theme
     expect(firstTurn!.y + firstTurn!.height).toBeLessThan(844);
   }
 });
+
+test('backups show retention facts, restore guidance and delete behind a confirmation', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  const newest = {
+    filename: 'aetherflow_backup_20261120_040000.sqlite', size: 2048, checksum: 'a'.repeat(64),
+    timestamp: '2026-11-20T04:00:00Z', app_version: '4.0.3', kind: 'sqlite-snapshot', verified: true,
+  };
+  const oldest = { ...newest, filename: 'aetherflow_backup_20261119_040000.sqlite', checksum: 'b'.repeat(64),
+    timestamp: '2026-11-19T04:00:00Z', app_version: null };
+  let backups = [newest, oldest];
+  const deletes: Array<{ name: string; csrf: string | undefined }> = [];
+  await page.route('**/api/v1/admin/backup/list', route => route.fulfill({ json: backups }));
+  await page.route('**/api/v1/admin/backup/overview', route => route.fulfill({ json: {
+    directory: '/var/lib/aetherflow/backups',
+    retention: { maxBackups: 10, maxAgeDays: 7 },
+    schedule: { mode: 'manual', optimalWindow: null, nextRunAt: null, lastRunAt: null, running: false },
+    totals: { count: backups.length, bytes: backups.length * 2048 },
+    latest: { filename: newest.filename, timestamp: newest.timestamp, size: newest.size },
+    skipped: 1,
+    restore: {
+      command: 'sudo af backup restore <backup-filename> --apply',
+      steps: [
+        { id: 'preflight', description: 'Preview the restore.', command: 'sudo af backup restore <backup-filename>' },
+        { id: 'restore', description: 'Restore the database.', command: 'sudo af backup restore <backup-filename> --apply' },
+      ],
+    },
+  } }));
+  await page.route('**/api/v1/admin/backup/aetherflow_backup_*', route => {
+    expect(route.request().method()).toBe('DELETE');
+    const name = new URL(route.request().url()).pathname.split('/').pop()!;
+    deletes.push({ name, csrf: route.request().headers()['x-csrf-token'] });
+    backups = backups.filter(item => item.filename !== name);
+    return route.fulfill({ json: { message: 'Backup deleted', filename: name } });
+  });
+  await page.goto('/?tab=settings');
+  await page.getByRole('tab', { name: /Backups/ }).click();
+
+  const summary = page.getByTestId('backup-summary');
+  await expect(summary).toContainText('2 of 10');
+  await expect(summary).toContainText('Failed verification: 1');
+  await expect(summary).toContainText('Not scheduled');
+  await expect(page.locator('.af-btn-primary:visible')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Run backup now', exact: true })).toBeEnabled();
+
+  const table = page.getByRole('table', { name: 'Backup list' });
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await expect(table.locator('tbody tr').first()).toContainText(newest.filename);
+  await expect(table.locator('tbody tr').first()).toContainText('4.0.3');
+  await expect(table.locator('tbody tr').first()).toContainText('aaaaaaaaaaaa…');
+  await expect(table.locator('tbody tr').first()).toContainText('Verified');
+
+  await expect(page.getByTestId('backup-restore-steps')).toContainText('sudo af backup restore <backup-filename> --apply');
+  await expect(page.getByTestId('backup-retention')).toContainText('10 newest backups');
+  await expect(page.getByTestId('backup-directory')).toContainText('/var/lib/aetherflow/backups');
+
+  await table.getByRole('button', { name: `More actions for ${oldest.filename}` }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  const confirm = page.getByRole('dialog', { name: /Delete this backup/ });
+  await expect(confirm).toContainText(oldest.filename);
+  expect(deletes).toHaveLength(0);
+  await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect.poll(() => deletes.map(item => item.name)).toEqual([oldest.filename]);
+  expect(deletes[0].csrf).toBeTruthy();
+  await expect(table.locator('tbody tr')).toHaveCount(1);
+  await expect(summary).toContainText('1 of 10');
+  // The server refuses to delete the only backup, so the action is unavailable.
+  await table.getByRole('button', { name: `More actions for ${newest.filename}` }).click();
+  await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
+});
+
+test('single sign-on adds an app from a preset, shows its secret once, then edits and rotates it', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    baseDomain: 'home.example.com', language: 'en', timezone: 'UTC', setupCompleted: true,
+  } }));
+  type Client = { id: string; name: string; redirect_uris: string[]; created_at: string; public: boolean; token_endpoint_auth_method: string };
+  let clients: Client[] = [];
+  const writes: Array<{ method: string; path: string; body: unknown }> = [];
+  await page.route('**/api/v1/admin/oidc/clients**', route => {
+    const method = route.request().method();
+    const path = new URL(route.request().url()).pathname.replace('/api/v1/admin/oidc/clients', '');
+    if (method === 'GET') return route.fulfill({ json: { clients } });
+    const body = method === 'DELETE' || path.endsWith('/rotate-secret') ? null : route.request().postDataJSON();
+    writes.push({ method, path, body });
+    if (path.endsWith('/rotate-secret')) {
+      return route.fulfill({ json: { client_id: 'client-1', client_secret: 'second-secret' } });
+    }
+    if (method === 'POST') {
+      clients = [{ id: 'client-1', name: body.name, redirect_uris: body.redirect_uris,
+        created_at: '2026-11-20 09:30:00', public: false, token_endpoint_auth_method: 'client_secret_basic' }];
+      return route.fulfill({ status: 201, json: { client_id: 'client-1', client_secret: 'first-secret', ...body } });
+    }
+    if (method === 'PATCH') {
+      clients = clients.map(client => ({ ...client, ...body }));
+      return route.fulfill({ json: clients[0] });
+    }
+    clients = [];
+    return route.fulfill({ json: { message: 'OIDC client removed' } });
+  });
+  await page.goto('/?tab=settings');
+  await page.getByRole('tab', { name: /Single sign-on|OIDC/ }).click();
+
+  await expect(page.getByTestId('oidc-issuer')).toContainText('https://aetherflow.example.com');
+  await expect(page.getByTestId('oidc-discovery-url')).toContainText('/.well-known/openid-configuration');
+  await expect(page.getByTestId('oidc-google')).toContainText('Not configured');
+  await expect(page.getByText('No connected apps')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Add app', exact: true }).click();
+  const wizard = page.getByRole('dialog');
+  await wizard.locator('[data-preset="grafana"]').click();
+  await expect(wizard.getByTestId('oidc-preset-hint')).toContainText('use_pkce');
+  const redirects = wizard.getByLabel('Redirect URIs (one per line)');
+  await expect(wizard.getByLabel('App name')).toHaveValue('Grafana');
+  await expect(redirects).toHaveValue('https://grafana.home.example.com/login/generic_oauth');
+  const create = wizard.getByRole('button', { name: 'Create app', exact: true });
+  await redirects.fill('https://grafana.home.example.com/login/generic_oauth\nhttp://grafana.home.example.com/cb');
+  await expect(wizard.getByTestId('oidc-redirect-errors')).toContainText('Line 2: Use https.');
+  await expect(create).toBeDisabled();
+  await redirects.fill('https://grafana.home.example.com/login/generic_oauth');
+  await expect(wizard.getByTestId('oidc-redirect-errors')).toBeEmpty();
+  await create.click();
+  await expect(wizard.getByTestId('oidc-client-secret')).toContainText('first-secret');
+  // The secret is rendered once, not also inside a dialog that is closed.
+  await expect(page.getByTestId('oidc-credentials')).toHaveCount(1);
+  const block = wizard.getByTestId('oidc-config-block');
+  await expect(block).toContainText('OIDC_ISSUER=https://aetherflow.example.com');
+  await expect(block).toContainText('OIDC_CLIENT_ID=client-1');
+  await expect(block).toContainText('OIDC_SCOPES=openid profile email');
+  await wizard.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(page.getByText('first-secret')).toHaveCount(0);
+  expect(writes[0]).toEqual({ method: 'POST', path: '', body: {
+    name: 'Grafana', redirect_uris: ['https://grafana.home.example.com/login/generic_oauth'], public: false,
+  } });
+
+  const row = page.getByTestId('oidc-client-row');
+  await expect(row).toContainText('Confidential');
+  await expect(row).toContainText('Redirect URIs: 1');
+  const menu = row.getByRole('button', { name: 'More actions for Grafana' });
+  await menu.click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit app' });
+  await expect(editor.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+  await editor.getByLabel('App name').fill('Grafana lab');
+  await editor.getByRole('button', { name: 'Save changes' }).click();
+  await expect(row).toContainText('Grafana lab');
+  expect(writes[1]).toEqual({ method: 'PATCH', path: '/client-1', body: {
+    name: 'Grafana lab', redirect_uris: ['https://grafana.home.example.com/login/generic_oauth'],
+  } });
+
+  await row.getByRole('button', { name: 'More actions for Grafana lab' }).click();
+  await page.getByRole('button', { name: 'Rotate secret', exact: true }).click();
+  const rotate = page.getByRole('dialog', { name: /Rotate this client secret/ });
+  await expect(rotate).toContainText('Tokens already issued are not revoked.');
+  await rotate.getByRole('button', { name: 'Rotate secret', exact: true }).click();
+  const revealed = page.getByRole('dialog', { name: 'New client secret' });
+  await expect(revealed.getByTestId('oidc-client-secret')).toContainText('second-secret');
+  await expect(page.getByTestId('oidc-credentials')).toHaveCount(1);
+  await revealed.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(page.getByText('second-secret')).toHaveCount(0);
+
+  await row.getByRole('button', { name: 'More actions for Grafana lab' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  const remove = page.getByRole('dialog', { name: /Delete OIDC client/ });
+  await expect(remove).toContainText('refresh tokens');
+  await remove.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(row).toHaveCount(0);
+  expect(writes.map(write => `${write.method} ${write.path}`)).toEqual([
+    'POST ', 'PATCH /client-1', 'POST /client-1/rotate-secret', 'DELETE /client-1',
+  ]);
+});
