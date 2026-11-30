@@ -22,7 +22,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,6 +30,8 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(60);
 const STATUS_TTL: Duration = Duration::from_secs(30);
 /// A forced refresh this soon after a probe reuses it, bounding process spawns.
 const STATUS_REFRESH_FLOOR: Duration = Duration::from_secs(2);
+/// How long an expired discovery result may still be served while it refreshes.
+const DISCOVERY_STALE_LIMIT: Duration = Duration::from_secs(600);
 const MAX_DISCOVERED_MODELS: usize = 200;
 
 /// The settings that decide which providers are usable. Keys and endpoints are
@@ -240,9 +242,18 @@ fn local_endpoint(id: &str, ps: &ProviderSettings) -> String {
     }
 }
 
-type DiscoveryCache = HashMap<(String, String), (Instant, Option<Vec<String>>)>;
+type DiscoveryKey = (String, String);
 
-static DISCOVERY_CACHE: Lazy<Mutex<DiscoveryCache>> = Lazy::new(Mutex::default);
+/// What is known about one provider endpoint.
+#[derive(Default)]
+struct Discovery {
+    /// When it was fetched, and the models; `None` models: unreachable.
+    value: Option<(Instant, Option<Vec<String>>)>,
+    /// Held while a fetch runs, so only one runs at a time.
+    flight: Arc<tokio::sync::Mutex<()>>,
+}
+
+static DISCOVERY_CACHE: Lazy<Mutex<HashMap<DiscoveryKey, Discovery>>> = Lazy::new(Mutex::default);
 
 fn parse_discovered(id: &str, body: &serde_json::Value) -> Option<Vec<String>> {
     let (list, keys): (&str, &[&str]) = if id == PROVIDER_OLLAMA {
@@ -298,22 +309,58 @@ async fn fetch_local_models(id: &str, endpoint: &str) -> Option<Vec<String>> {
     parse_discovered(id, &serde_json::from_slice(&bytes).ok()?)
 }
 
+/// Fetch and cache one endpoint. The caller holds its flight lock.
+async fn refresh_discovery(key: &DiscoveryKey) -> Option<Vec<String>> {
+    let models = fetch_local_models(&key.0, &key.1).await;
+    let mut cache = DISCOVERY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entry(key.clone()).or_default().value = Some((Instant::now(), models.clone()));
+    models
+}
+
 /// The models of a local runtime, or `None` when it cannot be reached.
+///
+/// Concurrent callers share one fetch per endpoint. An expired result is served
+/// while it refreshes in the background; a zero `max_age` waits for a new one.
 async fn discover_local_models(id: &str, endpoint: &str, max_age: Duration) -> Option<Vec<String>> {
+    let requested = Instant::now();
     let key = (id.to_string(), endpoint.to_string());
+    let (cached, flight) = {
+        let mut cache = DISCOVERY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, entry| {
+            Arc::strong_count(&entry.flight) > 1
+                || entry
+                    .value
+                    .as_ref()
+                    .is_some_and(|(at, _)| at.elapsed() < DISCOVERY_STALE_LIMIT)
+        });
+        let entry = cache.entry(key.clone()).or_default();
+        (entry.value.clone(), entry.flight.clone())
+    };
+    if let Some((at, models)) = cached {
+        if at.elapsed() < max_age {
+            return models;
+        }
+        if !max_age.is_zero() && at.elapsed() < DISCOVERY_STALE_LIMIT {
+            if let Ok(guard) = flight.try_lock_owned() {
+                tokio::spawn(async move {
+                    refresh_discovery(&key).await;
+                    drop(guard);
+                });
+            }
+            return models;
+        }
+    }
+    let _flight = flight.lock().await;
     {
+        // Another caller may have fetched while this one waited.
         let cache = DISCOVERY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, models)) = cache.get(&key) {
-            if at.elapsed() < max_age {
+        if let Some((at, models)) = cache.get(&key).and_then(|entry| entry.value.as_ref()) {
+            if *at >= requested {
                 return models.clone();
             }
         }
     }
-    let models = fetch_local_models(id, endpoint).await;
-    let mut cache = DISCOVERY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|_, (at, _)| at.elapsed() < DISCOVERY_TTL);
-    cache.insert(key, (Instant::now(), models.clone()));
-    models
+    refresh_discovery(&key).await
 }
 
 /// Discover the configured local runtimes among `ids` concurrently.
@@ -712,6 +759,56 @@ pub async fn get_ai_providers_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn discovery_runs_once_per_endpoint_and_serves_stale_while_refreshing() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        const DELAY: Duration = Duration::from_millis(400);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counter = fetches.clone();
+        let app = axum::Router::new().route(
+            "/api/tags",
+            axum::routing::get(move || {
+                let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    tokio::time::sleep(DELAY).await;
+                    Json(serde_json::json!({ "models": [{ "name": format!("model:{number}") }] }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let discover = |max_age| discover_local_models(PROVIDER_OLLAMA, &endpoint, max_age);
+        let all = |max_age| futures::future::join_all((0..8).map(move |_| discover(max_age)));
+        let named = |n: usize| Some(vec![format!("model:{n}")]);
+        let hour = Duration::from_secs(3600);
+
+        // Concurrent first callers share one fetch.
+        assert!(all(hour).await.iter().all(|found| *found == named(1)));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Expired results are served at once while one refresh runs.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        let stale = all(Duration::from_millis(10)).await;
+        assert!(started.elapsed() < DELAY, "{:?}", started.elapsed());
+        assert!(stale.iter().all(|found| *found == named(1)));
+        tokio::time::sleep(DELAY * 2).await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(discover(hour).await, named(2));
+
+        // A forced refresh waits for new results, shared between callers.
+        let forced = all(Duration::ZERO).await;
+        assert!(forced.iter().all(|found| *found == named(3)), "{forced:?}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
 
     #[test]
     fn discovered_models_are_parsed_per_runtime_and_filtered() {
