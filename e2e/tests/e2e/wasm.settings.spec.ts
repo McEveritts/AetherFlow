@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { aiCatalog, installAetherFlowMocks } from './support/mockAetherFlow';
 
 function deferred() {
   let resolve!: () => void;
@@ -56,7 +56,7 @@ test('FlowAI distinguishes configured providers and opens the requested setup fi
   const setup = page.getByRole('button', { name: 'AI settings', exact: true });
   await setup.focus();
   await page.keyboard.press('Enter');
-  const selected = page.getByRole('tab', { name: 'FlowAI providers' });
+  const selected = page.getByRole('tab', { name: /FlowAI/ });
   await expect(selected).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('OpenAI API key', { exact: true })).toBeFocused();
   await page.getByTestId('nav-ai').click();
@@ -77,7 +77,137 @@ test('FlowAI shows a single setup action before the first provider is configured
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
   await expect(page.getByText('Diagnostic prompts', { exact: true })).toBeHidden();
   await setup.click();
-  await expect(page.getByRole('tab', { name: 'FlowAI providers' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: /FlowAI/ })).toHaveAttribute('aria-selected', 'true');
+});
+
+test('FlowAI settings report key state truthfully and test the values on the page', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    aiProvider: '', aiModel: 'gemini-4-argon', geminiApiKey: '****1234', openaiApiKey: '',
+    anthropicApiKey: '****9f2a', anthropicEndpoint: '', ollamaEndpoint: '', lmStudioEndpoint: '',
+    configuredAiProviders: ['gemini', 'anthropic'], claudeCliEnabled: false, codexCliEnabled: false,
+    geminiAcpEnabled: false, geminiAcpAgent: 'gemini', setupCompleted: true,
+  } }));
+  const tests: Record<string, unknown>[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/v1/admin/settings/test-ai') tests.push(request.postDataJSON());
+  });
+  await page.goto('/?tab=settings');
+  await page.getByRole('tab', { name: /FlowAI/ }).click();
+  for (const group of ['Subscription CLIs', 'Cloud APIs', 'Local runtimes']) {
+    await expect(page.getByRole('heading', { name: group, exact: true })).toBeVisible();
+  }
+  await expect(page.locator('[data-testid^="provider-row-"]')).toHaveCount(9);
+  const gemini = page.getByTestId('provider-row-gemini');
+  await expect(gemini.getByText('Saved (••••1234)')).toBeVisible();
+  const openai = page.getByTestId('provider-row-openai');
+  await expect(openai.getByText('Not configured').first()).toBeVisible();
+  await expect(page.getByLabel('OpenAI API key', { exact: true })).toHaveCount(0);
+
+  await openai.getByRole('button', { name: 'More actions for OpenAI' }).click();
+  await openai.getByRole('button', { name: 'Edit settings' }).click();
+  await page.getByLabel('OpenAI API key', { exact: true }).fill('sk-typed-not-saved');
+  await expect(openai.getByTestId('key-status-openai')).toHaveText('New key, not saved yet');
+  await openai.getByRole('button', { name: 'Test OpenAI' }).click();
+  await expect(openai.getByRole('status')).toHaveText('OpenAI answered the test.');
+  expect(tests.at(-1)).toMatchObject({ provider: 'openai', openai_api_key: 'sk-typed-not-saved' });
+  expect(tests.at(-1)).not.toHaveProperty('gemini_api_key');
+
+  await gemini.getByRole('button', { name: 'More actions for Google Gemini' }).click();
+  await gemini.getByRole('button', { name: 'Clear saved key' }).click();
+  await expect(gemini.getByText('Will be cleared on save')).toBeVisible();
+
+  const claude = page.getByTestId('provider-row-claude-cli');
+  await claude.getByRole('button', { name: 'Test Claude Code CLI' }).click();
+  await expect(claude.getByRole('alert')).toContainText('AI_PROVIDER_DISABLED');
+  expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', enabled: false });
+  await claude.getByRole('button', { name: 'More actions for Claude Code CLI' }).click();
+  await claude.getByRole('button', { name: 'Edit settings' }).click();
+  await expect(claude.getByTestId('flowai-login-command')).toContainText('claude auth login');
+  await claude.getByLabel('Use Claude Code CLI').check();
+  await expect(claude.getByRole('alert')).toHaveCount(0);
+  await claude.getByRole('button', { name: 'Test Claude Code CLI' }).click();
+  await expect(claude.getByRole('status')).toHaveText('Claude Code CLI answered the test.');
+  expect(tests.at(-1)).toMatchObject({ provider: 'claude-cli', enabled: true });
+});
+
+test('FlowAI settings block a mismatched default model and a keyed endpoint move', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    aiProvider: 'gemini', aiModel: 'gemini-4-argon', geminiApiKey: '****', anthropicApiKey: '****',
+    anthropicEndpoint: '', configuredAiProviders: ['gemini', 'anthropic'], setupCompleted: true,
+  } }));
+  await page.goto('/?tab=settings');
+  await page.getByRole('tab', { name: /FlowAI/ }).click();
+  const save = page.getByRole('button', { name: 'Save Configuration' });
+  const model = page.getByLabel('Default model');
+  await model.fill('gpt-6.2-sol');
+  await expect(model).toHaveAttribute('aria-invalid', 'true');
+  await expect(save).toBeDisabled();
+  await model.fill('gemini-3.8-flash');
+  await expect(save).toBeEnabled();
+
+  const row = page.getByTestId('provider-row-anthropic-local');
+  await row.getByRole('button', { name: 'More actions for Anthropic-compatible' }).click();
+  await row.getByRole('button', { name: 'Edit settings' }).click();
+  await row.getByLabel('Anthropic-compatible endpoint').fill('http://127.0.0.1:8089');
+  await expect(page.getByTestId('anthropic-endpoint-guard').first()).toBeVisible();
+  await expect(save).toBeDisabled();
+});
+
+for (const [id, field] of [
+  ['gemini', '#geminiApiKey'], ['openai', '#openaiApiKey'], ['anthropic', '#anthropicApiKey'],
+  ['ollama', '#ollamaEndpoint'], ['lm-studio', '#lmStudioEndpoint'], ['anthropic-local', '#anthropicEndpoint'],
+  ['claude-cli', '#claudeCliEnabled'], ['codex-cli', '#codexCliEnabled'], ['gemini-acp', '#geminiAcpEnabled'],
+] as const) {
+  test(`the ${id} setup link expands and focuses its provider row`, async ({ page }) => {
+    await installAetherFlowMocks(page);
+    await page.route('**/api/v1/auth/ai/catalog', route => route.fulfill({
+      json: aiCatalog([{ id, kind: 'cloud', models: ['fixture-model'] }]),
+    }));
+    await page.route('**/api/v1/auth/ai/chat', route => route.fulfill({
+      status: 409, json: { code: 'AI_PROVIDER_DISABLED', message: 'The provider is disabled' },
+    }));
+    await page.route('**/api/v1/auth/ai/support', route => route.fulfill({
+      status: 409, json: { code: 'AI_PROVIDER_DISABLED', message: 'The provider is disabled' },
+    }));
+    await page.goto('/?tab=ai');
+    await expect(page.getByRole('combobox', { name: 'Provider', exact: true })).toHaveValue(id);
+    await page.getByLabel('Message FlowAI').fill('Hello');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(page.getByRole('alert')).toContainText('is turned off');
+    await page.getByRole('alert').locator('..').getByRole('button', { name: /^Configure / }).click();
+    await expect(page.getByRole('tab', { name: /FlowAI/ })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator(field)).toBeFocused();
+  });
+}
+
+test('FlowAI chat takes providers and models from the catalog', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/ai/catalog', route => route.fulfill({ json: aiCatalog([
+    { id: 'claude-cli', kind: 'cli', models: ['sonnet', 'opus'] },
+    { id: 'ollama', kind: 'local', models: ['qwen3-coder'] },
+    { id: 'openai', kind: 'cloud', models: ['gpt-6.2-sol'], selectable: false },
+  ]) }));
+  const bodies: Record<string, unknown>[] = [];
+  await page.route(/\/api\/v1\/auth\/ai\/(chat|support)$/, route => {
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({ status: 424, json: { code: 'AI_CLI_NOT_LOGGED_IN', message: 'The CLI is signed out' } });
+  });
+  await page.goto('/?tab=ai');
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  await expect(provider).toHaveValue('claude-cli');
+  await expect(provider.locator('option[value="openai"]')).toHaveCount(0);
+  await expect(page.getByLabel('Inference model ID')).toHaveValue('sonnet');
+  await provider.selectOption('ollama');
+  await expect(page.getByLabel('Inference model ID')).toHaveValue('qwen3-coder');
+  await provider.selectOption('claude-cli');
+  await page.getByLabel('Message FlowAI').fill('Hello');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText("isn't signed in");
+  expect(bodies.at(-1)).toMatchObject({ provider: 'claude-cli', model: 'sonnet' });
+  await page.getByRole('button', { name: 'Configure Claude Code CLI' }).click();
+  await expect(page.locator('#claudeCliEnabled')).toBeFocused();
 });
 
 test('member chat offers only permitted providers and sends chat without telemetry', async ({ page }) => {
@@ -87,6 +217,10 @@ test('member chat offers only permitted providers and sends chat without telemet
   } }));
   const requests: string[] = [];
   await page.route('**/api/v1/auth/ai/*', async route => {
+    if (route.request().method() === 'GET') {
+      await route.fallback();
+      return;
+    }
     requests.push(new URL(route.request().url()).pathname);
     const body = route.request().postDataJSON();
     expect(body.provider).toBe('ollama');

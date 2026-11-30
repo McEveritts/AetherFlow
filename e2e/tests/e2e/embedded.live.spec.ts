@@ -1470,7 +1470,9 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         const aiRequests: string[] = [];
         member.on('request', (request) => {
           const path = new URL(request.url()).pathname;
-          if (path.startsWith('/api/v1/auth/ai/')) aiRequests.push(path);
+          // The pickers read the provider catalog; only inference calls count here.
+          const catalogRead = request.method() === 'GET' && path === '/api/v1/auth/ai/catalog';
+          if (path.startsWith('/api/v1/auth/ai/') && !catalogRead) aiRequests.push(path);
         });
         await member.goto('/?tab=ai', { waitUntil: 'domcontentloaded' });
         const prompt = 'Reply with a brief greeting for the ordinary-user live route test.';

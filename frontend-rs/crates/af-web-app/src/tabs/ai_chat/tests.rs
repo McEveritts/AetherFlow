@@ -1,4 +1,5 @@
 use super::*;
+use af_models::ai_models::{DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
 
 #[test]
 fn chat_selection_uses_configuration_for_admins_and_permissions_for_members() {
@@ -153,6 +154,56 @@ fn provider_selection_respects_explicit_local_and_cloud_models() {
     }
     assert!(!valid_model(" local-test "));
     assert!(valid_model("llama3.2:latest"));
+    for rejected in ["", "claude-cli", "CODEX-CLI", "gemini-acp", "two words"] {
+        assert!(!valid_model(rejected), "{rejected:?}");
+    }
+}
+
+#[test]
+fn an_explicit_default_provider_wins_and_local_defaults_are_never_cloud_ids() {
+    assert_eq!(
+        configured_selection(&json!({"aiProvider":"claude-cli","aiModel":"opus"})),
+        ("claude-cli".into(), "opus".into())
+    );
+    assert_eq!(
+        configured_selection(&json!({"aiProvider":"codex-cli","aiModel":DEFAULT_GEMINI})),
+        ("codex-cli".into(), DEFAULT_OPENAI.into())
+    );
+    assert_eq!(
+        configured_selection(&json!({"aiProvider":"anthropic-local","aiModel":"anthropic-local"})),
+        ("anthropic-local".into(), "".into())
+    );
+    assert_eq!(default_model(&json!({}), "anthropic-local"), "");
+    assert_eq!(
+        default_model(
+            &json!({"localProvider":"anthropic-local","localModel":"served"}),
+            "anthropic-local"
+        ),
+        "served"
+    );
+    assert_eq!(default_model(&json!({}), "claude-cli"), DEFAULT_CLAUDE);
+    assert_eq!(default_model(&json!({}), "ollama"), "llama3.2:latest");
+}
+
+#[test]
+fn deep_link_targets_cover_every_catalog_provider() {
+    let ids = PROVIDERS.map(|(id, _, _)| id);
+    assert_eq!(ids.len(), af_models::ai_models::PROVIDERS.len());
+    for info in af_models::ai_models::PROVIDERS {
+        assert!(ids.contains(&info.id), "{}", info.id);
+    }
+}
+
+#[test]
+fn cli_providers_need_a_server_that_reports_them() {
+    assert!(!provider_selectable(&json!({}), "claude-cli", true));
+    assert!(!provider_selectable(&json!({}), "claude-cli", false));
+    let admin = json!({"configuredAiProviders":["codex-cli"]});
+    assert!(provider_selectable(&admin, "codex-cli", true));
+    assert_eq!(
+        member_chat_help(&json!({"permittedAiProviders":["ollama","claude-cli"]})),
+        "AiChat.memberCloud"
+    );
 }
 
 #[test]

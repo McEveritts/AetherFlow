@@ -2,49 +2,44 @@
 use crate::state::{app, use_api_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, EmptyState};
-use af_models::ai_models::{CLOUD_PRESETS, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
-use af_web_core::api::ApiClient;
+use af_models::ai_models::{self as ai, ProviderKind};
+use af_web_core::api::{ApiClient, ApiError};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
-pub(super) fn model_presets() -> impl Iterator<Item = &'static str> {
-    CLOUD_PRESETS
-        .iter()
-        .copied()
-        .chain(["llama3.2:latest", "qwen2.5-coder-7b-instruct"])
-}
+pub(crate) mod catalog;
+pub(crate) mod errors;
+use catalog::{kind_label_key, provider_label, Catalog};
 
-fn cloud_provider_for_model(model: &str) -> Option<&'static str> {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("gemini-") {
-        Some("gemini")
-    } else if lower == "chat-latest"
-        || lower.starts_with("gpt-")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        Some("openai")
-    } else if lower.starts_with("claude-") {
-        Some("anthropic")
-    } else {
-        None
-    }
-}
-
-pub(super) const PROVIDERS: [(&str, &str, &str); 6] = [
-    ("gemini", "Google Gemini", "geminiApiKey"),
-    ("anthropic", "Anthropic Claude", "anthropicApiKey"),
-    ("openai", "OpenAI", "openaiApiKey"),
-    ("ollama", "Ollama", "ollamaEndpoint"),
-    ("lm-studio", "LM Studio", "lmStudioEndpoint"),
+/// `(provider id, label, settings field a `providers/<id>` deep link focuses)`.
+pub(super) const PROVIDERS: [(&str, &str, &str); 9] = [
+    (ai::PROVIDER_GEMINI, "Google Gemini", "geminiApiKey"),
     (
-        "anthropic-local",
-        "Local Anthropic endpoint",
+        ai::PROVIDER_ANTHROPIC,
+        "Anthropic Claude",
+        "anthropicApiKey",
+    ),
+    (ai::PROVIDER_OPENAI, "OpenAI", "openaiApiKey"),
+    (ai::PROVIDER_OLLAMA, "Ollama", "ollamaEndpoint"),
+    (ai::PROVIDER_LM_STUDIO, "LM Studio", "lmStudioEndpoint"),
+    (
+        ai::PROVIDER_ANTHROPIC_LOCAL,
+        "Anthropic-compatible",
         "anthropicEndpoint",
     ),
+    (
+        ai::PROVIDER_CLAUDE_CLI,
+        "Claude Code CLI",
+        "claudeCliEnabled",
+    ),
+    (ai::PROVIDER_CODEX_CLI, "Codex CLI", "codexCliEnabled"),
+    (ai::PROVIDER_GEMINI_ACP, "Gemini (ACP)", "geminiAcpEnabled"),
 ];
+
+fn is_local_provider(provider: &str) -> bool {
+    ai::provider_info(provider).is_some_and(|info| info.kind == ProviderKind::Local)
+}
 
 fn provider_selectable(settings: &Value, provider: &str, admin: bool) -> bool {
     let Some((_, _, field)) = PROVIDERS.iter().find(|(id, _, _)| *id == provider) else {
@@ -62,20 +57,24 @@ fn provider_selectable(settings: &Value, provider: &str, admin: bool) -> bool {
     {
         return ids.iter().any(|id| id == provider);
     }
-    // Older peers do not report capabilities. Their member settings are
-    // redacted, so only the chat endpoint can decide access on those peers.
+    // Older peers do not report capabilities and have no CLI providers. Their
+    // member settings are redacted, so only the chat endpoint can decide access
+    // on those peers.
+    if ai::provider_info(provider).is_some_and(|info| info.kind == ProviderKind::Cli) {
+        return false;
+    }
     if !admin {
         return true;
     }
     let value = settings[*field].as_str().unwrap_or_default().trim();
     if !value.is_empty()
-        && (provider != "anthropic-local"
+        && (provider != ai::PROVIDER_ANTHROPIC_LOCAL
             || value.trim_end_matches('/') != "https://api.anthropic.com")
     {
         return true;
     }
     // A selected local runtime can use its built-in loopback endpoint.
-    if matches!(provider, "ollama" | "lm-studio" | "anthropic-local") {
+    if is_local_provider(provider) {
         let configured_model = settings["aiModel"].as_str().unwrap_or_default().trim();
         return settings["localProvider"] == provider
             || settings["localRuntime"] == provider
@@ -87,9 +86,11 @@ fn provider_selectable(settings: &Value, provider: &str, admin: bool) -> bool {
 pub(super) fn member_chat_help(settings: &Value) -> &'static str {
     match settings["permittedAiProviders"].as_array() {
         Some(providers)
-            if providers
-                .iter()
-                .any(|id| matches!(id.as_str(), Some("gemini" | "openai" | "anthropic"))) =>
+            if providers.iter().any(|id| {
+                id.as_str()
+                    .and_then(ai::provider_info)
+                    .is_some_and(|info| info.kind != ProviderKind::Local)
+            }) =>
         {
             "AiChat.memberCloud"
         }
@@ -100,33 +101,47 @@ pub(super) fn member_chat_help(settings: &Value) -> &'static str {
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
+/// Whether `model` can be sent or saved: the model-id charset, and not a
+/// provider id or locality alias.
 pub(super) fn valid_model(model: &str) -> bool {
-    !matches!(
-        model.trim().to_ascii_lowercase().as_str(),
-        "" | "gemini"
-            | "anthropic"
-            | "openai"
-            | "localai"
-            | "local-test"
-            | "local"
-            | "lm-studio"
-            | "ollama"
-            | "anthropic-local"
-    )
+    let model = model.trim();
+    ai::is_valid_model_id(model) && !ai::is_provider_alias(model)
 }
-fn default_model(provider: &str) -> &'static str {
-    match provider {
-        "openai" => DEFAULT_OPENAI,
-        "anthropic" => DEFAULT_CLAUDE,
-        "ollama" => "llama3.2:latest",
-        "lm-studio" => "qwen2.5-coder-7b-instruct",
-        "anthropic-local" => "claude-sonnet-5-5",
-        _ => DEFAULT_GEMINI,
+/// The model to assume when settings name a provider without a usable model.
+fn default_model(settings: &Value, provider: &str) -> String {
+    if let Some(model) = ai::default_model_for(provider) {
+        return model.into();
     }
+    catalog::configured_local_model(settings, provider).unwrap_or_else(|| {
+        match provider {
+            ai::PROVIDER_OLLAMA => "llama3.2:latest",
+            ai::PROVIDER_LM_STUDIO => "qwen2.5-coder-7b-instruct",
+            // An Anthropic-compatible server has no conventional model.
+            _ => "",
+        }
+        .into()
+    })
 }
+/// The effective provider and model according to the settings alone.
 fn configured_selection(settings: &Value) -> (String, String) {
     let raw = text(settings, "aiModel").trim().to_string();
     let local = text(settings, "localModel").trim().to_string();
+    let explicit = text(settings, "aiProvider");
+    if ai::provider_info(&explicit).is_some() {
+        let model = if is_local_provider(&explicit) {
+            catalog::configured_local_model(settings, &explicit)
+        } else {
+            None
+        };
+        let model = model.unwrap_or_else(|| {
+            if valid_model(&raw) && ai::model_matches_provider(&explicit, &raw) {
+                raw.clone()
+            } else {
+                default_model(settings, &explicit)
+            }
+        });
+        return (explicit, model);
+    }
     let runtime = text(settings, "localProvider");
     let runtime = if runtime.is_empty() {
         text(settings, "localRuntime")
@@ -143,19 +158,19 @@ fn configured_selection(settings: &Value) -> (String, String) {
                 } else if valid_model(model) {
                     model.to_string()
                 } else {
-                    default_model(runtime).to_string()
+                    default_model(settings, runtime)
                 },
             );
         }
     }
     let cloud = if !valid_model(&raw) {
-        Some("gemini")
+        Some(ai::PROVIDER_GEMINI)
     } else {
-        cloud_provider_for_model(&raw)
+        ai::cloud_provider_for_model(&raw)
     };
     let provider = if let Some(provider) = cloud {
         provider
-    } else if matches!(runtime.as_str(), "ollama" | "lm-studio" | "anthropic-local") {
+    } else if is_local_provider(&runtime) {
         &runtime
     } else if !text(settings, "anthropicEndpoint").is_empty()
         && text(settings, "anthropicEndpoint") != "https://api.anthropic.com"
@@ -175,7 +190,7 @@ fn configured_selection(settings: &Value) -> (String, String) {
     } else if valid_model(&raw) {
         raw
     } else {
-        default_model(provider).to_string()
+        default_model(settings, provider)
     };
     (provider.to_string(), selected_model)
 }
@@ -189,6 +204,13 @@ fn resolve_ai_chat_endpoint(attach_telemetry: bool, is_admin: bool) -> (&'static
     } else {
         ("/api/v1/auth/ai/chat", false)
     }
+}
+
+/// A failed send, kept with the provider it was addressed to.
+#[derive(Clone)]
+struct Failure {
+    error: ApiError,
+    provider: String,
 }
 
 /// Only one send can be pending. Its origin and append position identify the
@@ -295,6 +317,23 @@ pub fn AiChatTab() -> impl IntoView {
         Signal::derive(move || context.can_read_area(PeerArea::Settings)),
         Signal::derive(|| "/api/v1/auth/settings".to_string()),
     );
+    let catalog_resource = use_api_when(
+        Signal::derive(move || context.can_read_area(PeerArea::Settings)),
+        Signal::derive(|| "/api/v1/auth/ai/catalog".to_string()),
+    );
+    // The live catalog, or what the settings imply when the server has none.
+    // `None` while either is still loading, so a selection is never made twice.
+    let provider_catalog = Memo::new(move |_| {
+        let admin = context.is_admin();
+        settings.data.with(|data| {
+            if !data.is_object() {
+                return None;
+            }
+            catalog_resource.data.with(Catalog::parse).or_else(|| {
+                (!catalog_resource.loading.get()).then(|| Catalog::fallback(data, admin))
+            })
+        })
+    });
     let user_id = context.user.with_untracked(|u| {
         u.as_ref()
             .and_then(|u| u.get("id"))
@@ -356,7 +395,7 @@ pub fn AiChatTab() -> impl IntoView {
     let input = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let send_ticket = RwSignal::new(0u64);
-    let failure = RwSignal::new(None::<String>);
+    let failure = RwSignal::new(None::<Failure>);
     let provider = RwSignal::new(String::new());
     let model = RwSignal::new(String::new());
     let initialized = RwSignal::new(false);
@@ -435,19 +474,21 @@ pub fn AiChatTab() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let data = settings.data.get();
-        let admin = context.is_admin();
-        if !data.is_object() {
+        let Some(catalog) = provider_catalog.get() else {
             provider.set(String::new());
             model.set(String::new());
             initialized.set(false);
-        } else if !initialized.get_untracked()
-            || !provider_selectable(&data, &provider.get_untracked(), admin)
-        {
-            let (preferred, default) = configured_selection(&data);
-            if provider_selectable(&data, &preferred, admin) {
+            return;
+        };
+        if !initialized.get_untracked() || !catalog.selectable(&provider.get_untracked()) {
+            let preferred = catalog.default_provider.clone();
+            if catalog.selectable(&preferred) {
+                model.set(
+                    settings
+                        .data
+                        .with_untracked(|data| catalog.model_for(data, &preferred)),
+                );
                 provider.set(preferred);
-                model.set(default);
             } else {
                 // The operator chooses before sending a conversation to a different provider.
                 provider.set(String::new());
@@ -458,17 +499,16 @@ pub fn AiChatTab() -> impl IntoView {
     });
     let provider_ready = Memo::new(move |_| {
         let id = provider.get();
-        settings
-            .data
-            .with(|data| provider_selectable(data, &id, context.is_admin()))
+        provider_catalog.with(|catalog| catalog.as_ref().is_some_and(|c| c.selectable(&id)))
             && context.can_write_area(PeerArea::Settings)
     });
     let available_providers = Memo::new(move |_| {
-        let admin = context.is_admin();
-        settings.data.with(|settings| {
-            PROVIDERS
-                .into_iter()
-                .filter(|(id, _, _)| provider_selectable(settings, id, admin))
+        provider_catalog.with(|catalog| {
+            catalog
+                .iter()
+                .flat_map(|catalog| &catalog.providers)
+                .filter(|provider| provider.selectable)
+                .map(|provider| (provider.id, provider.kind))
                 .collect::<Vec<_>>()
         })
     });
@@ -476,17 +516,17 @@ pub fn AiChatTab() -> impl IntoView {
         if !context.can_write_area_untracked(PeerArea::Settings) || provider.get_untracked() == id {
             return;
         }
-        settings.data.with_untracked(|data| {
-            if !provider_selectable(data, id, context.is_admin_untracked()) {
+        provider_catalog.with_untracked(|catalog| {
+            let Some(catalog) = catalog.as_ref().filter(|c| c.selectable(id)) else {
                 return;
-            }
-            let (preferred, saved_model) = configured_selection(data);
-            model.set(if id == preferred {
-                saved_model
-            } else {
-                default_model(id).into()
-            });
+            };
+            model.set(
+                settings
+                    .data
+                    .with_untracked(|data| catalog.model_for(data, id)),
+            );
             provider.set(id.into());
+            failure.set(None);
         });
     };
     let configure_provider = move |id: &str| {
@@ -519,9 +559,15 @@ pub fn AiChatTab() -> impl IntoView {
             return;
         }
         if !valid_model(&selected_model) {
-            failure.set(Some(
-                "Specify an inference model ID; provider aliases are not models.".into(),
-            ));
+            failure.set(Some(Failure {
+                error: ApiError {
+                    status: 0,
+                    code: None,
+                    message: "Specify an inference model ID; provider aliases are not models."
+                        .into(),
+                },
+                provider: provider.get_untracked(),
+            }));
             return;
         }
         let session_epoch = context.session_epoch.get_untracked();
@@ -538,7 +584,8 @@ pub fn AiChatTab() -> impl IntoView {
         );
         let thread_id = active.get_untracked();
         let history = messages.get_untracked();
-        let mut body = json!({"message":message,"history":history,"model":selected_model,"provider":provider.get_untracked()});
+        let selected_provider = provider.get_untracked();
+        let mut body = json!({"message":message,"history":history,"model":selected_model,"provider":selected_provider});
         let (endpoint, attach_telemetry) =
             resolve_ai_chat_endpoint(attach.get_untracked(), context.is_admin_untracked());
         if attach_telemetry {
@@ -644,7 +691,10 @@ pub fn AiChatTab() -> impl IntoView {
                     // Roll back the origin even when another conversation is
                     // active or the composer already contains a newer edit.
                     threads.update(|threads| pending.rollback(threads));
-                    failure.set(Some(error.message));
+                    failure.set(Some(Failure {
+                        error,
+                        provider: selected_provider,
+                    }));
                     if active.get_untracked() == thread_id
                         && input.with_untracked(|s| s.trim().is_empty())
                     {
@@ -708,9 +758,28 @@ pub fn AiChatTab() -> impl IntoView {
                                         disabled=move || !context.can_write_area(PeerArea::Settings)
                                         on:change=move |event| select_provider(&event_target_value(&event))>
                                         <option value="" disabled selected=move || provider.with(String::is_empty)>{move || tt(context, "AiChat.pickProvider")}</option>
-                                        {move || available_providers.get().into_iter().map(|(id, name, _)| view! {
-                                            <option value=id selected=move || provider.get() == id>{move || tt(context, name)}</option>
-                                        }).collect_view()}
+                                        {move || {
+                                            let available = available_providers.get();
+                                            [ProviderKind::Cli, ProviderKind::Cloud, ProviderKind::Local]
+                                                .into_iter()
+                                                .filter_map(|kind| {
+                                                    let group = available
+                                                        .iter()
+                                                        .filter(|(_, k)| *k == kind)
+                                                        .map(|(id, _)| *id)
+                                                        .collect::<Vec<_>>();
+                                                    (!group.is_empty()).then(|| view! {
+                                                        <optgroup label=move || tt(context, kind_label_key(kind))>
+                                                            {group.into_iter().map(|id| view! {
+                                                                <option value=id selected=move || provider.get() == id>
+                                                                    {move || provider_label(context, id)}
+                                                                </option>
+                                                            }).collect_view()}
+                                                        </optgroup>
+                                                    })
+                                                })
+                                                .collect_view()
+                                        }}
                                     </select>
                                 </label>
                             </Show>
@@ -728,12 +797,13 @@ pub fn AiChatTab() -> impl IntoView {
                                 <datalist id="flowai-models">
                                     {move || {
                                         let current = provider.get();
-                                        model_presets().filter(|id| match current.as_str() {
-                                            "gemini" => cloud_provider_for_model(id) == Some("gemini"),
-                                            "openai" => cloud_provider_for_model(id) == Some("openai"),
-                                            "anthropic" => cloud_provider_for_model(id) == Some("anthropic"),
-                                            _ => !matches!(cloud_provider_for_model(id), Some("gemini" | "openai")),
-                                        }).map(|id| view! { <option value=id /> }).collect_view()
+                                        provider_catalog.with(|catalog| {
+                                            catalog
+                                                .iter()
+                                                .flat_map(|catalog| catalog.models(&current).to_vec())
+                                                .map(|entry| view! { <option value=entry.id>{entry.label}</option> })
+                                                .collect_view()
+                                        })
                                     }}
                                 </datalist>
                             </Show>
@@ -908,11 +978,49 @@ pub fn AiChatTab() -> impl IntoView {
                     {move || {
                         failure
                             .get()
-                            .map(|error| {
+                            .map(|failed| {
+                                let Failure { error, provider } = failed;
+                                let configurable = error
+                                    .code
+                                    .as_deref()
+                                    .and_then(errors::error_key)
+                                    .is_some();
+                                let detail = errors::detail(&error);
+                                let target = provider.clone();
+                                let name = provider.clone();
                                 view! {
-                                    <p role="alert" class="text-rose-300">
-                                        {move || tt(context, &error)}
-                                    </p>
+                                    <div class="af-notice af-notice-danger space-y-2">
+                                        <p role="alert">
+                                            {move || errors::user_message(context, &error, &provider)}
+                                        </p>
+                                        {detail.map(|detail| view! {
+                                            <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all">{detail}</pre>
+                                        })}
+                                        <Show when=move || configurable
+                                            && context.is_admin()
+                                            && context.can_write_area(PeerArea::Settings)>
+                                            <div class="af-actions">
+                                                <button
+                                                    type="button"
+                                                    class="af-btn"
+                                                    data-tone="accent"
+                                                    on:click={
+                                                        let target = target.clone();
+                                                        move |_| configure_provider(&target)
+                                                    }
+                                                >
+                                                    {
+                                                        let name = name.clone();
+                                                        move || tt_with(
+                                                            context,
+                                                            "AiChat.configureProvider",
+                                                            &[("provider", &provider_label(context, &name))],
+                                                        )
+                                                    }
+                                                </button>
+                                            </div>
+                                        </Show>
+                                    </div>
                                 }
                             })
                     }}

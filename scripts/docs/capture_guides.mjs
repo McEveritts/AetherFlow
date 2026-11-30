@@ -1548,22 +1548,23 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('tab', { name: /FlowAI providers/i }).click();
+        await page.getByRole('tab', { name: /FlowAI/ }).click();
         const modelInput = page.locator('#main-content input[list="settings-model-presets"]').first();
         await modelInput.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
         const card = modelInput.locator(SECTION_ANCESTOR).first();
-        const localSelect = card.locator('select').first();
-        const apiKeyInput = card.locator('input[type="password"]').first();
+        const providerSelect = card.locator('select').first();
+        const geminiRow = page.getByTestId('provider-row-gemini');
+        await geminiRow.waitFor({ state: 'visible', timeout: 15_000 });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: modelInput, placement: 'left' },
-            { num: 2, locator: localSelect, placement: 'right' },
-            { num: 3, locator: apiKeyInput, placement: 'left' },
+            { num: 1, locator: providerSelect, placement: 'left' },
+            { num: 2, locator: modelInput, placement: 'right' },
+            { num: 3, locator: geminiRow, placement: 'left' },
           ],
-          contextLocator: card,
+          contextLocators: [card, geminiRow],
           minWidth: 1680,
           minHeight: 740,
           padX: 64,

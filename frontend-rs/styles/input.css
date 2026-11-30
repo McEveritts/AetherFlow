@@ -746,6 +746,16 @@ html[data-theme="light"] {
     max-width: 100%;
   }
 
+  /* FlowAI provider list: each provider is a setting row plus its fold-out
+     fields, so the rule goes between providers rather than between those parts. */
+  .af-provider-list > .af-provider + .af-provider {
+    border-top: 1px solid var(--af-rule-soft);
+  }
+
+  .af-provider-panel {
+    margin-bottom: 0.75rem;
+  }
+
   /* Option: a selectable tile or row. Selection is the indigo bar, never a fill. */
   .af-option {
     position: relative;

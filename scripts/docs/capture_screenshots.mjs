@@ -2279,6 +2279,18 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     route.fulfill({ status: 200, contentType: 'image/svg+xml', body: buildAvatarSvg() }),
   );
 
+  // FlowAI provider catalog and CLI status. A catalog without providers makes
+  // the UI build its pickers from the settings fixture.
+  await page.route(/\/api\/v1\/auth\/ai\/catalog(?:\?.*)?$/, (route) =>
+    json(route, {}),
+  );
+  await page.route(/\/api\/v1\/admin\/ai\/providers\/status(?:\?.*)?$/, (route) =>
+    json(route, {
+      runAs: { user: 'aetherflow', home: '/var/lib/aetherflow/ai-cli' },
+      providers: [],
+    }),
+  );
+
   // Settings & System updates
   await page.route(/\/api(\/v1)?(\/(auth|admin))?\/settings(?:\?.*)?$/, (route) =>
     json(route, fixtures.settings),
