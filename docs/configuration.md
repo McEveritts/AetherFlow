@@ -117,7 +117,7 @@ sudo systemctl restart aetherflow-api
 
 ## FlowAI Multi-Provider Engine
 
-Settings here act as fallback defaults; API keys configured in **Settings → FlowAI providers** are encrypted at rest in SQLite (`AES-256-GCM`) and take precedence:
+Settings here act as fallback defaults; API keys configured in **Settings → FlowAI** are encrypted at rest in SQLite (`AES-256-GCM`) and take precedence:
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |

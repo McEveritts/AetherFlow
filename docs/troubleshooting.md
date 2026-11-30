@@ -108,7 +108,7 @@ openssl rand -hex 32
 Set `AES_MASTER_KEY=<64-hex-value>` (or a 32-byte `openssl rand -base64 32` value) in `/etc/aetherflow/aetherflow.env` and restart `aetherflow-api`.
 
 > [!CAUTION]
-> Rotating `AES_MASTER_KEY` invalidates **all** `enc:v1:` secrets, including AI provider keys (**Settings → FlowAI providers**), enrolled 2FA secrets (`users.totp_secret` — which can lock out TOTP-enrolled accounts until reset), streaming server API keys (`streaming_servers.api_key`), notification channel configurations (`notification_channels.config`), `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials`. Back up the previous key before rotating and re-enter affected credentials afterward.
+> Rotating `AES_MASTER_KEY` invalidates **all** `enc:v1:` secrets, including AI provider keys (**Settings → FlowAI**), enrolled 2FA secrets (`users.totp_secret` — which can lock out TOTP-enrolled accounts until reset), streaming server API keys (`streaming_servers.api_key`), notification channel configurations (`notification_channels.config`), `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials`. Back up the previous key before rotating and re-enter affected credentials afterward.
 
 ### 5. `readonly database` or McBrowser Storage Permission Errors
 

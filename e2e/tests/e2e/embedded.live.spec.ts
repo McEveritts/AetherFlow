@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { basename, dirname, join } from 'node:path';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { clickAction } from './support/menus';
@@ -1429,7 +1431,33 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       const userId = provisionOrdinaryUser(username);
       const memberContext = await browser.newContext({ baseURL: new URL(page.url()).origin, serviceWorkers: 'block' });
       let primaryError: unknown;
+      // FlowAI offers members only configured local runtimes, so point Ollama at a
+      // stand-in that lists one model, and restore the settings afterwards.
+      let fakeOllama: Server | undefined;
+      let originalSettings: Record<string, unknown> | undefined;
+      const putSettings = async (body: Record<string, unknown>) => {
+        const saved = await page.request.put('/api/v1/admin/settings', {
+          headers: await mutationHeaders(page),
+          data: body,
+          timeout: 10_000,
+        });
+        expect(saved.ok(), await saved.text()).toBeTruthy();
+      };
       try {
+        fakeOllama = createServer((request, response) => {
+          if (request.url === '/api/tags') {
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ models: [{ name: 'live-member-model:latest' }] }));
+            return;
+          }
+          response.writeHead(404).end();
+        });
+        await new Promise<void>((resolve) => fakeOllama!.listen(0, '127.0.0.1', resolve));
+        const ollamaPort = (fakeOllama.address() as AddressInfo).port;
+        const current = await page.request.get('/api/v1/auth/settings');
+        expect(current.ok()).toBeTruthy();
+        originalSettings = await current.json();
+        await putSettings({ ...originalSettings, ollamaEndpoint: `http://127.0.0.1:${ollamaPort}` });
         const member = await memberContext.newPage();
         member.setDefaultTimeout(15_000);
         await member.goto('/login', { waitUntil: 'domcontentloaded' });
@@ -1501,6 +1529,8 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       } finally {
         try {
           await memberContext.close();
+          if (originalSettings) await putSettings(originalSettings);
+          await new Promise<void>((resolve) => (fakeOllama ? fakeOllama.close(() => resolve()) : resolve()));
           const removed = await page.request.delete(`/api/v1/admin/users/${userId}`, {
             headers: await mutationHeaders(page),
             timeout: 10_000,

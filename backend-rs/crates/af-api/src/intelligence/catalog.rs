@@ -366,6 +366,35 @@ async fn discover_local_models(id: &str, endpoint: &str, max_age: Duration) -> O
     refresh_discovery(&key).await
 }
 
+/// Ollama and LM Studio answer at a fixed address by default, so either one
+/// running there needs no setting. Anthropic-compatible runtimes have no common
+/// default and must be configured.
+fn autodetects(info: &ProviderInfo) -> bool {
+    matches!(info.id, PROVIDER_OLLAMA | PROVIDER_LM_STUDIO)
+}
+
+/// Whether discovery should run for a local runtime: it is configured, or it
+/// may be answering at its default address.
+fn probes_runtime(info: &ProviderInfo, source: Source) -> bool {
+    info.kind == ProviderKind::Local && (source != Source::None || autodetects(info))
+}
+
+/// A runtime found at its default address counts as configured by endpoint.
+fn detected_source(
+    info: &ProviderInfo,
+    source: Source,
+    discovered: &HashMap<&'static str, (String, Option<Vec<String>>)>,
+) -> Source {
+    let answered = discovered
+        .get(info.id)
+        .is_some_and(|(_, models)| models.is_some());
+    if source == Source::None && autodetects(info) && answered {
+        Source::Endpoint
+    } else {
+        source
+    }
+}
+
 /// Discover the configured local runtimes among `ids` concurrently.
 async fn discover_all(
     ids: impl Iterator<Item = &'static str>,
@@ -585,12 +614,16 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
     let discovered = discover_all(
         permitted
             .iter()
-            .filter(|(info, source)| info.kind == ProviderKind::Local && *source != Source::None)
+            .filter(|(info, source)| probes_runtime(info, *source))
             .map(|(info, _)| info.id),
         &ps,
         DISCOVERY_TTL,
     )
     .await;
+    let permitted: Vec<(&ProviderInfo, Source)> = permitted
+        .into_iter()
+        .map(|(info, source)| (info, detected_source(info, source, &discovered)))
+        .collect();
 
     let (default_provider, default_model) = effective_default(&ps);
     let providers: Vec<CatalogProvider> = permitted
@@ -742,15 +775,17 @@ pub async fn get_ai_providers_status(
         discover_all(
             sources
                 .iter()
-                .filter(|(info, source)| {
-                    info.kind == ProviderKind::Local && *source != Source::None
-                })
+                .filter(|(info, source)| probes_runtime(info, *source))
                 .map(|(info, _)| info.id),
             &ps,
             max_age,
         ),
         cli_statuses(&rt, config.acp_agent(), refresh),
     );
+    let sources: Vec<(&ProviderInfo, Source)> = sources
+        .into_iter()
+        .map(|(info, source)| (info, detected_source(info, source, &local)))
+        .collect();
     let providers: Vec<serde_json::Value> = sources
         .into_iter()
         .filter_map(|(info, source)| {
@@ -768,7 +803,8 @@ pub async fn get_ai_providers_status(
             });
             if info.kind == ProviderKind::Local {
                 let found = local.get(info.id);
-                if let Some((endpoint, _)) = found {
+                // An unconfigured runtime was only tried at its default address.
+                if let Some((endpoint, _)) = found.filter(|_| source != Source::None) {
                     entry["endpoint"] = serde_json::json!(endpoint);
                 }
                 entry["reachable"] =
@@ -791,6 +827,46 @@ pub async fn get_ai_providers_status(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_runtime_answering_at_its_default_address_counts_as_configured() {
+        let info = |id| PROVIDERS.iter().find(|p| p.id == id).unwrap();
+        let answered = |id: &'static str, models: Option<Vec<String>>| {
+            HashMap::from([(id, ("http://localhost:1".to_string(), models))])
+        };
+        let up = Some(vec!["llama3".to_string()]);
+        for id in [PROVIDER_OLLAMA, PROVIDER_LM_STUDIO] {
+            assert!(probes_runtime(info(id), Source::None));
+            assert_eq!(
+                detected_source(info(id), Source::None, &answered(id, up.clone())),
+                Source::Endpoint
+            );
+            // Unreachable, or reachable with an empty model list, as probed.
+            assert_eq!(
+                detected_source(info(id), Source::None, &answered(id, None)),
+                Source::None
+            );
+            assert_eq!(
+                detected_source(info(id), Source::None, &answered(id, Some(Vec::new()))),
+                Source::Endpoint
+            );
+            assert_eq!(
+                detected_source(info(id), Source::Env, &answered(id, None)),
+                Source::Env
+            );
+        }
+        let anthropic_local = info(PROVIDER_ANTHROPIC_LOCAL);
+        assert!(!probes_runtime(anthropic_local, Source::None));
+        assert_eq!(
+            detected_source(
+                anthropic_local,
+                Source::None,
+                &answered(PROVIDER_ANTHROPIC_LOCAL, up)
+            ),
+            Source::None
+        );
+        assert!(!probes_runtime(info(PROVIDER_GEMINI), Source::None));
+    }
 
     #[tokio::test]
     async fn discovery_runs_once_per_endpoint_and_serves_stale_while_refreshing() {

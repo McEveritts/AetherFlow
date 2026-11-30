@@ -10,9 +10,9 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
 ## Step-by-Step Workflow
 
-1. **Configure an AI provider**: Open **Settings → FlowAI providers**, select a cloud provider (Gemini, OpenAI, Anthropic) or local runtime (LM Studio, Ollama, Anthropic-Local), enter your API key or endpoint URL, click **Test API**, and save. See also [Configuration Reference](./configuration.md#flowai-multi-provider-engine) and [API Reference](./API.md#7-flowai-action-approval-gate--audit-log-apiv1authai-apiv1adminactions).
+1. **Configure an AI provider**: Open **Settings → FlowAI**, open a provider row (a subscription CLI, a cloud API such as Gemini, OpenAI or Anthropic, or a local runtime such as LM Studio, Ollama or Anthropic-compatible), enter its API key, endpoint or sign-in, click its **Test** button, and save. Choose the default assistant at the top of the page. See also [Configuration Reference](./configuration.md#flowai-multi-provider-engine) and [API Reference](./API.md#7-flowai-action-approval-gate--audit-log-apiv1authai-apiv1adminactions).
 
-   ![Step 1 — Configure an AI provider, API key or local endpoint, and test connectivity in Settings → FlowAI providers](assets/guides/flowai/01-providers.png)
+   ![Step 1 — Configure an AI provider, API key or local endpoint, and test connectivity in Settings → FlowAI](assets/guides/flowai/01-providers.png)
 
 2. **Ask FlowAI**: Open the **FlowAI** tab (`/?tab=ai`), type a question in the prompt box or expand **Diagnostic prompts** to choose a question, then select **Send**.
 
@@ -36,7 +36,7 @@ FlowAI uses a provider-agnostic routing layer in the Rust control plane (`backen
 ┌────────────────────────────────────────────────────────────────────┐
 │  WASM Frontend (Leptos / frontend-rs)                              │
 │  tabs/ai_chat.rs -> sends { message, model, provider, history }    │
-│  tabs/settings/providers.rs -> provider config & Test API action   │
+│  tabs/settings/providers/ -> provider rows & per-provider Test     │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │ POST /api/v1/auth/ai/{chat,support}
                                 ▼
@@ -255,15 +255,15 @@ The sandbox is a second barrier behind the disabled tools. It does not stop thes
 
 ### Provider Setup
 
-Configure providers in **Settings → FlowAI providers**:
+Configure providers in **Settings → FlowAI**:
 
 | Provider | Stored Key / Env Var | Endpoint Setting / Env Var | Default Endpoint & Notes |
 | :--- | :--- | :--- | :--- |
 | **Gemini** | `gemini_api_key` / `GEMINI_API_KEY` | N/A | Default provider (`gemini-4-argon`; single 404 retry to `gemini-3.8-flash`). |
 | **OpenAI** | `openai_api_key` / `OPENAI_API_KEY` | N/A | Defaults to `gpt-6.2-sol`. |
 | **Anthropic** | `anthropic_api_key` / `ANTHROPIC_API_KEY` | `anthropic_endpoint` | Defaults to `claude-sonnet-5-5` at `https://api.anthropic.com`. |
-| **LM Studio** | N/A | `lm_studio_endpoint` / `LM_STUDIO_ENDPOINT` | Defaults to `http://localhost:1234`. OpenAI-compatible API. Select via `provider`/`local_provider="lm-studio"` (or `PUT /admin/settings` `localProvider="lm-studio"`, `localModel`) and concrete `model`. |
-| **Ollama** | N/A | `ollama_endpoint` / `OLLAMA_ENDPOINT` | Defaults to `http://localhost:11434`. OpenAI-compatible API. Select via `provider`/`local_provider="ollama"` (or `PUT /admin/settings` `localProvider="ollama"`, `localModel`) and concrete `model`. |
+| **LM Studio** | N/A | `lm_studio_endpoint` / `LM_STUDIO_ENDPOINT` | Defaults to `http://localhost:1234`; an LM Studio answering there is offered without any setting. OpenAI-compatible API. Select via `provider`/`local_provider="lm-studio"` (or `PUT /admin/settings` `localProvider="lm-studio"`, `localModel`) and concrete `model`. |
+| **Ollama** | N/A | `ollama_endpoint` / `OLLAMA_ENDPOINT` | Defaults to `http://localhost:11434`; an Ollama answering there is offered without any setting. OpenAI-compatible API. Select via `provider`/`local_provider="ollama"` (or `PUT /admin/settings` `localProvider="ollama"`, `localModel`) and concrete `model`. |
 | **Anthropic-Local** | None (never attaches stored cloud `anthropic_api_key`) | `anthropic_endpoint` | Defaults to `http://127.0.0.1:8081` (`DEFAULT_ANTHROPIC_LOCAL_ENDPOINT`). Select via `provider`/`local_provider="anthropic-local"` (or `PUT /admin/settings` `localProvider="anthropic-local"`, `localModel`) and concrete `model`. |
 | **LocalAI (`localai`)** | Inherits resolved runtime | Inherits resolved runtime | Generic local-runtime router (`infer_local_runtime`): uses explicit `local_provider`/`localProvider`, else custom `anthropic_endpoint` (`anthropic-local`), else custom `ollama_endpoint` (`ollama`), else `lm-studio`. |
 
@@ -295,7 +295,7 @@ Chat and Settings suggest the same text models, defined in the shared `af-models
 
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| `500` `"Generation error: ... API key not configured"` / `502 AI_CONNECTION_FAILED` | Missing or invalid API key | Verify key in **Settings → FlowAI providers** or environment variables. |
+| `500` `"Generation error: ... API key not configured"` / `502 AI_CONNECTION_FAILED` | Missing or invalid API key | Verify key in **Settings → FlowAI** or environment variables. |
 | `400` "Invalid AI model" | Model not in the cloud allowlist or uses a forbidden alias (`ollama`, `lm-studio`, etc.) | Select an allowlisted cloud model or pass a concrete `local_model` / `<runtime>:<model>`. |
 | `400 ENDPOINT_KEY_REBIND_DENIED` | `anthropicEndpoint` (`anthropic_endpoint`) changed while reusing a stored API key | Supply a fresh `anthropicApiKey` or clear it (`""`) alongside the new `anthropicEndpoint`. |
 | `400 INSECURE_AI_ENDPOINT` | Non-loopback `http://` endpoint paired with an API key | Switch the remote endpoint to `https://`. |
@@ -382,4 +382,4 @@ Model selection precedence for `test-ai`:
 2. Saved matching provider model (`settings.ai_model` for cloud providers; `settings.local_model`, then non-allowlisted non-alias `settings.ai_model` for local runtimes).
 3. Provider fallback defaults: `gemini` -> `gemini-4-argon`, `openai` -> `gpt-6.2-sol`, `anthropic` -> `claude-sonnet-5-5`, and local runtimes (`localai`, `lm-studio`, `ollama`, `anthropic-local`) -> `qwen2.5-coder:7b` when neither request `model`, `settings.local_model`, nor a non-allowlisted non-alias `settings.ai_model` is provided.
 
-In **Settings → FlowAI providers**, select the provider in the dropdown and click **Test API** to validate unsaved keys or endpoints before saving.
+In **Settings → FlowAI**, click **Test** on a provider row to validate unsaved keys, endpoints or CLI switches before saving.

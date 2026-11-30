@@ -190,6 +190,11 @@ Unless noted, every new route needs the `settings:read` peer scope, and it is ad
 ```
 
 *   `source` is one of `key`, `env`, `endpoint`, `cli`, or `none`.
+*   Ollama and LM Studio are also probed at their default addresses
+    (`http://localhost:11434`, `http://localhost:1234`) when nothing configures them. A
+    runtime that answers there reports `source: "endpoint"`, so members can use a local
+    runtime that was never set up. Anthropic-compatible runtimes have no default and must
+    be configured.
 *   Cloud models come from `af_models::ai_models` (the single source).
 *   Local models are discovered live: Ollama `GET /api/tags`, and LM Studio and
     Anthropic-compatible `GET /v1/models`. Each probe has a 2 s timeout and its result
