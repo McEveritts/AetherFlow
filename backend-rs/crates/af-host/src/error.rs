@@ -26,6 +26,9 @@ pub enum HostBackupError {
     #[error("unsafe overwrite rejected for '{target}': {reason}")]
     UnsafeOverwriteRejected { target: PathBuf, reason: String },
 
+    #[error("backup '{path}' changed after it was verified")]
+    GenerationChanged { path: PathBuf },
+
     #[error("manifest validation failed: {0}")]
     InvalidManifest(String),
 

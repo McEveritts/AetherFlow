@@ -1,10 +1,11 @@
 use super::backup_uploads::{finalize_assembled_backup_upload, process_backup_chunk_upload_in_dir};
 use super::backups::{
-    authorize_backup_password, backup_reauth_password, backup_restore_guidance,
-    build_backup_overview, compute_file_sha256, delete_backup_in_dir, get_optimal_backup_window,
-    is_valid_backup_filename, list_verified_backups_in_dir, percent_decode_header_utf8,
-    query_optimal_backup_window_conn, read_verified_backup_checksum, safe_backup_path,
-    scan_backup_inventory, verify_backup_password, BackupDeleteError, BACKUP_REAUTH,
+    authorize_backup_password, backup_maintenance_lock_path, backup_reauth_password,
+    backup_restore_guidance, build_backup_overview, compute_file_sha256, delete_backup_in_dir,
+    get_optimal_backup_window, is_valid_backup_filename, list_verified_backups_in_dir,
+    percent_decode_header_utf8, query_optimal_backup_window_conn, read_verified_backup_checksum,
+    remove_backup_generation, safe_backup_path, scan_backup_inventory, verify_backup_password,
+    BackupDeleteError, BACKUP_REAUTH,
 };
 use crate::auth::AuthUser;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -548,21 +549,55 @@ impl BackupDir {
         Self(dir)
     }
 
-    /// Writes a verified backup whose manifest records `created_at`.
+    /// Writes a verified backup this server made, whose manifest records `created_at`.
     fn add(&self, name: &str, created_at: &str) {
-        let staged = self.0.join(format!("{name}.uploading"));
+        self.import(name, "fixture");
+        self.edit_manifest(name, |manifest| {
+            manifest.created_at = created_at.to_string();
+            manifest.imported_at = None;
+        });
+    }
+
+    /// Writes a snapshot holding a `table`, staged as an upload would be.
+    fn stage(&self, name: &str, table: &str) -> (std::path::PathBuf, String) {
+        let staged = self.0.join(format!("{name}.{table}.uploading"));
         let conn = rusqlite::Connection::open(&staged).unwrap();
-        conn.execute_batch("CREATE TABLE fixture (id INTEGER PRIMARY KEY);")
+        conn.execute_batch(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY);"))
             .unwrap();
         drop(conn);
         let checksum = compute_file_sha256(&staged).unwrap();
+        (staged, checksum)
+    }
+
+    /// Publishes an upload and returns its checksum.
+    fn import(&self, name: &str, table: &str) -> String {
+        let (staged, checksum) = self.stage(name, table);
         finalize_assembled_backup_upload(&self.0, name, &staged, &self.0.join(name), &checksum)
             .unwrap();
-        let manifest_path = self.0.join(format!("{name}.manifest.json"));
-        let mut manifest =
-            af_runner::af_host::BackupManifest::load_from_path(&manifest_path, true).unwrap();
-        manifest.created_at = created_at.to_string();
-        manifest.save_atomic(&manifest_path).unwrap();
+        checksum
+    }
+
+    fn manifest(&self, name: &str) -> af_runner::af_host::BackupManifest {
+        let path = self.0.join(format!("{name}.manifest.json"));
+        af_runner::af_host::BackupManifest::load_from_path(&path, true).unwrap()
+    }
+
+    fn edit_manifest(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut af_runner::af_host::BackupManifest),
+    ) {
+        let mut manifest = self.manifest(name);
+        edit(&mut manifest);
+        manifest
+            .save_atomic(&self.0.join(format!("{name}.manifest.json")))
+            .unwrap();
+    }
+
+    fn has_all_files(&self, name: &str) -> bool {
+        ["", ".sha256", ".manifest.json", ".manifest.json.sha256"]
+            .iter()
+            .all(|suffix| self.0.join(format!("{name}{suffix}")).is_file())
     }
 
     fn add_corrupt(&self, name: &str) {
@@ -700,25 +735,25 @@ fn delete_backup_keeps_the_last_verified_backup() {
     let dir = BackupDir::new();
     let lock = dir.lock();
     assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "absent.sqlite"),
+        delete_backup_in_dir(&dir.0, &lock, "absent.sqlite", None),
         Err(BackupDeleteError::NotFound)
     ));
     dir.add("keep.sqlite", "2026-11-30T03:00:00Z");
     dir.add_corrupt("broken.sqlite");
     // An unverifiable file is not a remaining backup.
     assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "keep.sqlite"),
+        delete_backup_in_dir(&dir.0, &lock, "keep.sqlite", None),
         Err(BackupDeleteError::LastBackup)
     ));
     assert!(dir.0.join("keep.sqlite").exists());
     // Files without a verifiable checksum sidecar are left for the operator to inspect.
     assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "broken.sqlite"),
+        delete_backup_in_dir(&dir.0, &lock, "broken.sqlite", None),
         Err(BackupDeleteError::Integrity(_))
     ));
 
     dir.add("extra.sqlite", "2026-11-29T03:00:00Z");
-    delete_backup_in_dir(&dir.0, &lock, "extra.sqlite").unwrap();
+    delete_backup_in_dir(&dir.0, &lock, "extra.sqlite", None).unwrap();
     for suffix in ["", ".sha256", ".manifest.json", ".manifest.json.sha256"] {
         assert!(
             !dir.0.join(format!("extra.sqlite{suffix}")).exists(),
@@ -727,7 +762,7 @@ fn delete_backup_keeps_the_last_verified_backup() {
     }
     assert!(dir.0.join("keep.sqlite").exists());
     assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "keep.sqlite"),
+        delete_backup_in_dir(&dir.0, &lock, "keep.sqlite", None),
         Err(BackupDeleteError::LastBackup)
     ));
 }
@@ -817,4 +852,236 @@ async fn delete_backup_route_validates_authorizes_and_writes_an_audit_entry() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["verified"], true);
+}
+
+fn manual_schedule_conn() -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE settings (id INTEGER PRIMARY KEY, backup_schedule_mode TEXT, backup_next_run_at TEXT);
+         INSERT INTO settings VALUES (1, 'manual', '');
+         CREATE TABLE metrics_history (id INTEGER PRIMARY KEY, timestamp TEXT, cpu_avg REAL, mem_used_gb REAL, mem_total_gb REAL);",
+    )
+    .unwrap();
+    conn
+}
+
+/// The identity the delete path captures after verifying a file.
+fn generation_of(path: &std::path::Path) -> af_runner::af_host::BackupGeneration {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).unwrap();
+    af_runner::af_host::BackupGeneration {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        sha256: compute_file_sha256(path).unwrap(),
+    }
+}
+
+#[test]
+fn delete_backup_removes_only_the_generation_that_was_verified_or_confirmed() {
+    let dir = BackupDir::new();
+    let lock = dir.lock();
+    dir.add("keep.sqlite", "2026-11-30T03:00:00Z");
+    dir.add("nightly.sqlite", "2026-11-29T03:00:00Z");
+    let verified = generation_of(&dir.0.join("nightly.sqlite"));
+
+    // An upload publishes a new generation after the old one was verified.
+    let replacement = dir.import("nightly.sqlite", "replacement");
+    assert_ne!(replacement, verified.sha256);
+    assert!(matches!(
+        remove_backup_generation(&dir.0, "nightly.sqlite", &verified),
+        Err(BackupDeleteError::Changed)
+    ));
+    assert!(dir.has_all_files("nightly.sqlite"));
+
+    // Same content in a different file is also a different generation.
+    let current = generation_of(&dir.0.join("nightly.sqlite"));
+    let copy = dir.0.join("copy.tmp");
+    fs::copy(dir.0.join("nightly.sqlite"), &copy).unwrap();
+    fs::rename(&copy, dir.0.join("nightly.sqlite")).unwrap();
+    assert!(matches!(
+        remove_backup_generation(&dir.0, "nightly.sqlite", &current),
+        Err(BackupDeleteError::Changed)
+    ));
+    assert!(dir.has_all_files("nightly.sqlite"));
+
+    // The checksum the administrator confirmed no longer matches the published file.
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "nightly.sqlite", Some(&verified.sha256)),
+        Err(BackupDeleteError::Changed)
+    ));
+    assert!(dir.has_all_files("nightly.sqlite"));
+    delete_backup_in_dir(
+        &dir.0,
+        &lock,
+        "nightly.sqlite",
+        Some(&replacement.to_ascii_uppercase()),
+    )
+    .unwrap();
+    assert!(!dir.0.join("nightly.sqlite").exists());
+}
+
+#[test]
+fn upload_publication_waits_for_the_maintenance_lock_delete_holds() {
+    let dir = BackupDir::new();
+    dir.add("nightly.sqlite", "2026-11-29T03:00:00Z");
+    let original = compute_file_sha256(&dir.0.join("nightly.sqlite")).unwrap();
+    let (staged, replacement) = dir.stage("nightly.sqlite", "replacement");
+
+    // The delete route and upload publication resolve the same lock.
+    let lock_path = backup_maintenance_lock_path(&dir.0);
+    let held = af_runner::af_host::HostMaintenanceLockGuard::acquire(
+        &lock_path,
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let upload = scope.spawn(|| {
+            finalize_assembled_backup_upload(
+                &dir.0,
+                "nightly.sqlite",
+                &staged,
+                &dir.0.join("nightly.sqlite"),
+                &replacement,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!upload.is_finished(), "publication ignored the lock");
+        let (verified, _) = read_verified_backup_checksum(&dir.0, "nightly.sqlite").unwrap();
+        assert_eq!(verified.actual_sha256, original);
+        drop(held);
+        upload.join().unwrap().unwrap();
+    });
+    let (verified, _) = read_verified_backup_checksum(&dir.0, "nightly.sqlite").unwrap();
+    assert_eq!(verified.actual_sha256, replacement);
+}
+
+#[test]
+fn files_the_inventory_hides_are_never_deleted_and_never_count_as_backups() {
+    let dir = BackupDir::new();
+    let lock = dir.lock();
+
+    // A checksum-only legacy file is hidden, so it stays even when it is the only file.
+    let (staged, _) = dir.stage("legacy.sqlite", "legacy");
+    let legacy = dir.0.join("legacy.sqlite");
+    fs::rename(staged, &legacy).unwrap();
+    af_runner::af_host::write_sha256_sidecar(&legacy).unwrap();
+    assert!(scan_backup_inventory(&dir.0).unwrap().backups.is_empty());
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "legacy.sqlite", None),
+        Err(BackupDeleteError::Integrity(_))
+    ));
+    assert!(legacy.exists());
+
+    // A temporary name is not a backup even with a complete, verifiable sidecar set.
+    dir.add("real.sqlite", "2026-11-30T03:00:00Z");
+    dir.add("source.sqlite", "2026-11-29T03:00:00Z");
+    fs::copy(
+        dir.0.join("source.sqlite"),
+        dir.0.join("project.tmp.sqlite"),
+    )
+    .unwrap();
+    let mut manifest = dir.manifest("source.sqlite");
+    manifest.primary_artifact = "project.tmp.sqlite".to_string();
+    manifest.entries[0].relative_path = "project.tmp.sqlite".to_string();
+    manifest
+        .sqlite_snapshot
+        .as_mut()
+        .unwrap()
+        .snapshot_relative_path = "project.tmp.sqlite".to_string();
+    manifest
+        .save_atomic(&dir.0.join("project.tmp.sqlite.manifest.json"))
+        .unwrap();
+    af_runner::af_host::write_sha256_sidecar(&dir.0.join("project.tmp.sqlite")).unwrap();
+    assert!(read_verified_backup_checksum(&dir.0, "project.tmp.sqlite").is_ok());
+
+    let inventory = scan_backup_inventory(&dir.0).unwrap();
+    let mut listed: Vec<&str> = inventory
+        .backups
+        .iter()
+        .map(|backup| backup.filename.as_str())
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(listed, ["real.sqlite", "source.sqlite"]);
+    assert_eq!(inventory.skipped, 2);
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "project.tmp.sqlite", None),
+        Err(BackupDeleteError::Integrity(_))
+    ));
+    assert!(dir.has_all_files("project.tmp.sqlite"));
+    // The hidden files do not count towards the last-backup guard.
+    delete_backup_in_dir(&dir.0, &lock, "source.sqlite", None).unwrap();
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "real.sqlite", None),
+        Err(BackupDeleteError::LastBackup)
+    ));
+
+    // Everything listed can be named by an upload, and nothing hidden can.
+    for name in [
+        "other.tmp.sqlite",
+        "x.staging.sqlite",
+        ".hidden.sqlite",
+        "_x.sqlite",
+        "a..b.sqlite",
+    ] {
+        let error =
+            process_backup_chunk_upload_in_dir(&dir.0, name, 0, 1, None, None, None, b"payload")
+                .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST, "{name}");
+        assert!(!dir.0.join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn imported_backups_hide_source_metadata_and_are_never_the_latest_backup() {
+    let dir = BackupDir::new();
+    dir.add("local.sqlite", "2026-11-01T03:00:00Z");
+    dir.import("imported.sqlite", "imported");
+
+    let inventory = scan_backup_inventory(&dir.0).unwrap();
+    let find = |name: &str| {
+        let backup = inventory
+            .backups
+            .iter()
+            .find(|backup| backup.filename == name)
+            .unwrap();
+        serde_json::to_value(backup).unwrap()
+    };
+    let imported = find("imported.sqlite");
+    assert!(imported["app_version"].is_null(), "{imported}");
+    assert!(imported["created_at"].is_null(), "{imported}");
+    assert_eq!(imported["imported_at"], imported["timestamp"]);
+    assert!(imported["imported_at"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty()));
+    let local = find("local.sqlite");
+    assert_eq!(local["created_at"], "2026-11-01T03:00:00Z");
+    assert!(local["imported_at"].is_null(), "{local}");
+    assert!(local["app_version"].is_string(), "{local}");
+
+    // The import is newer than the local snapshot, but is not the latest backup.
+    let overview = build_backup_overview(&manual_schedule_conn(), &dir.0).unwrap();
+    assert_eq!(overview["totals"]["count"], 2);
+    assert_eq!(overview["latest"]["filename"], "local.sqlite");
+
+    // Uploading an identical copy keeps the metadata this server already verified.
+    let copy = dir.0.join("local.copy.uploading");
+    fs::copy(dir.0.join("local.sqlite"), &copy).unwrap();
+    let checksum = compute_file_sha256(&copy).unwrap();
+    finalize_assembled_backup_upload(
+        &dir.0,
+        "local.sqlite",
+        &copy,
+        &dir.0.join("local.sqlite"),
+        &checksum,
+    )
+    .unwrap();
+    let kept = dir.manifest("local.sqlite");
+    assert_eq!(kept.created_at, "2026-11-01T03:00:00Z");
+    assert_eq!(kept.imported_at, None);
+
+    // Different content under the same name is an import.
+    dir.import("local.sqlite", "other");
+    assert!(dir.manifest("local.sqlite").imported_at.is_some());
+    let overview = build_backup_overview(&manual_schedule_conn(), &dir.0).unwrap();
+    assert!(overview["latest"].is_null(), "{overview}");
 }

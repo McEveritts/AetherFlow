@@ -215,9 +215,15 @@ All backup routes require an administrator session. Through a peer grant, reads 
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/admin/backup/list` | Bare array of verified snapshots: `filename`, `size`, `timestamp`, `checksum`, `app_version` (string or `null`), `kind` (`sqlite-snapshot`), and `verified` (`true`). Files that fail verification are left out. |
-| `GET` | `/api/v1/admin/backup/overview` | `directory`, `retention` (`maxBackups`, `maxAgeDays`), `schedule` (`mode`, `optimalWindow`, `nextRunAt`, `lastRunAt`, `running`), `totals` (`count`, `bytes`), `latest` (`filename`, `timestamp`, `size`, or `null`), `skipped` (files that failed verification), and `restore` (`steps`, each with `id`, `description`, and `command`, plus the primary restore `command`). |
-| `DELETE` | `/api/v1/admin/backup/{filename}` | Deletes one `.sqlite` backup with its sidecars and writes a `backup_delete` audit entry. `404` when the file is missing; `409 LAST_BACKUP` for the only verified backup; `409 INTEGRITY_ERROR` when the file cannot be verified. |
+| `GET` | `/api/v1/admin/backup/list` | Bare array of verified snapshots: `filename`, `size`, `timestamp`, `checksum`, `app_version` (string or `null`), `kind` (`sqlite-snapshot`), `verified` (`true`), `created_at`, and `imported_at` (both string or `null`). Files that fail verification or the [eligibility rules](#backup-files) are left out. |
+| `GET` | `/api/v1/admin/backup/overview` | `directory`, `retention` (`maxBackups`, `maxAgeDays`), `schedule` (`mode`, `optimalWindow`, `nextRunAt`, `lastRunAt`, `running`), `totals` (`count`, `bytes`), `latest` (`filename`, `timestamp`, `size`, or `null`; the newest snapshot this server made, ignoring imports), `skipped` (files that failed verification), and `restore` (`steps`, each with `id`, `description`, and `command`, plus the primary restore `command`). |
+| `DELETE` | `/api/v1/admin/backup/{filename}` | Deletes one listed backup with its sidecars and writes a `backup_delete` audit entry. Optional `?checksum=<sha256>` names the content the caller confirmed. `404` when the file is missing; `409 LAST_BACKUP` for the only listed backup; `409 INTEGRITY_ERROR` when the file is not a listed backup; `409 BACKUP_CHANGED` (nothing deleted) when it differs from the confirmed or verified generation; `503 BUSY` while other backup maintenance holds the lock. |
+
+##### Backup files
+
+List, overview, and delete share one definition of a backup: a regular `.sqlite` file with a trusted owner, a matching `.sha256` sidecar, and a verified `.manifest.json`, whose name starts with a letter or digit and contains no `..`, `.tmp`, or `.staging`. Upload rejects any other name with `400`. A checksum-only file from an older tool is neither listed nor deletable here; manage it on the host with `af backup`.
+
+An uploaded file records the import time in `imported_at` (also returned as `timestamp`). Its source version and creation time are unknown, so `app_version` and `created_at` are `null`. Uploading a byte-identical copy of an already verified backup under the same name keeps that backup's metadata. Publishing an upload and deleting a backup take the same maintenance lock as backup runs and `af backup`; an upload that cannot take it answers `503 BUSY`, and resending the last chunk retries.
 
 Retention keeps the 10 newest backups; older ones beyond that are pruned once they are more than 7 days old. Restores run on the host through `af backup restore` (see [Backup & Staged Restore](./RUNBOOK.md#backup--staged-restore-af-host)); no API route overwrites the live database.
 

@@ -51,6 +51,13 @@ pub struct BackupFile {
     /// Only artifacts that passed checksum and manifest verification are ever listed.
     #[serde(default)]
     pub verified: bool,
+    /// When this server created the snapshot. `None` for an imported file, whose real
+    /// creation time is unknown; `timestamp` then repeats the import time.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// When the file was uploaded here. `None` for snapshots this server created.
+    #[serde(default)]
+    pub imported_at: Option<String>,
 }
 
 pub fn get_active_db_path() -> PathBuf {
@@ -285,6 +292,29 @@ fn open_verified_backup_with_manifest(
         "Backup changed before download"
     );
     Ok((file, verification, manifest))
+}
+
+/// Whether `filename` may name a dashboard backup. Shares the host inventory's name rules,
+/// so `af backup` and the dashboard agree on which files are backups.
+pub(super) fn is_eligible_backup_name(filename: &str) -> bool {
+    filename.ends_with(".sqlite") && af_runner::af_host::is_backup_primary_name(filename)
+}
+
+/// The one definition of a dashboard backup, shared by list, overview and delete: an
+/// eligible name, a regular file with a trusted owner, and a verified checksum and manifest.
+fn open_eligible_backup(
+    directory: &StdPath,
+    filename: &str,
+) -> anyhow::Result<(
+    fs::File,
+    af_runner::af_host::ChecksumVerification,
+    af_runner::af_host::BackupManifest,
+)> {
+    anyhow::ensure!(
+        is_eligible_backup_name(filename),
+        "{filename} is not an eligible backup filename"
+    );
+    open_verified_backup_with_manifest(directory, filename)
 }
 
 pub(super) fn open_verified_backup(
@@ -781,6 +811,15 @@ pub fn prune_old_backups() {
     maintain_backup_upload_staging();
 }
 
+/// The maintenance lock shared by backup runs, deletion, upload publication and `af backup`.
+pub(super) fn backup_maintenance_lock_path(backup_dir: &StdPath) -> PathBuf {
+    af_models::resolve_canonical_maintenance_lock_path_from_env(
+        None,
+        Some(&get_active_db_path()),
+        Some(backup_dir),
+    )
+}
+
 pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
     let active_db_path = get_active_db_path();
     let backup_dir = af_models::resolve_active_backup_dir_from_env(
@@ -790,11 +829,7 @@ pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
     );
     fs::create_dir_all(&backup_dir)?;
 
-    let lock_path = af_models::resolve_canonical_maintenance_lock_path_from_env(
-        None,
-        Some(&active_db_path),
-        Some(&backup_dir),
-    );
+    let lock_path = backup_maintenance_lock_path(&backup_dir);
     let _maint_lock = af_runner::af_host::HostMaintenanceLockGuard::acquire(
         &lock_path,
         std::time::Duration::from_secs(30),
@@ -845,6 +880,8 @@ pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
         filename,
         size,
         app_version: manifest_app_version(&receipt.manifest.app_version),
+        created_at: Some(receipt.manifest.created_at.clone()),
+        imported_at: None,
         timestamp: receipt.manifest.created_at,
         checksum,
         kind: default_backup_kind(),
@@ -896,6 +933,7 @@ pub(super) struct BackupInventory {
 }
 
 /// Verifies every `.sqlite` backup in `backup_dir`. A missing directory is an empty inventory.
+/// Files that are not eligible (see [`open_eligible_backup`]) are counted as skipped.
 pub(super) fn scan_backup_inventory(backup_dir: &StdPath) -> std::io::Result<BackupInventory> {
     let mut inventory = BackupInventory {
         backups: Vec::new(),
@@ -918,14 +956,19 @@ pub(super) fn scan_backup_inventory(backup_dir: &StdPath) -> std::io::Result<Bac
         if !name.ends_with(".sqlite") {
             continue;
         }
-        let Ok((_file, verification, manifest)) =
-            open_verified_backup_with_manifest(backup_dir, &name)
-        else {
+        let Ok((_file, verification, manifest)) = open_eligible_backup(backup_dir, &name) else {
             inventory.skipped += 1;
             continue;
         };
-        let app_version = manifest_app_version(&manifest.app_version);
-        let ts = if !manifest.created_at.trim().is_empty() {
+        // An imported file's manifest describes the import, not where the data came from.
+        let imported_at = manifest.imported_at;
+        let app_version = imported_at
+            .is_none()
+            .then(|| manifest_app_version(&manifest.app_version))
+            .flatten();
+        let ts = if let Some(imported) = imported_at.clone() {
+            imported
+        } else if !manifest.created_at.trim().is_empty() {
             manifest.created_at
         } else {
             entry
@@ -938,6 +981,8 @@ pub(super) fn scan_backup_inventory(backup_dir: &StdPath) -> std::io::Result<Bac
         inventory.backups.push(BackupFile {
             filename: name,
             size: verification.size_bytes as i64,
+            created_at: imported_at.is_none().then(|| ts.clone()),
+            imported_at,
             timestamp: ts,
             checksum: verification.actual_sha256,
             app_version,
@@ -1061,9 +1106,11 @@ pub(super) fn build_backup_overview(
         .iter()
         .map(|backup| backup.size.max(0))
         .fold(0, i64::saturating_add);
+    // An import is a copy of older data, so it never counts as the latest backup.
     let latest = inventory
         .backups
         .iter()
+        .filter(|backup| backup.imported_at.is_none())
         .max_by_key(|backup| {
             (
                 DateTime::parse_from_rfc3339(&backup.timestamp).ok(),
@@ -1116,6 +1163,8 @@ pub async fn get_backup_overview() -> Response {
 pub(super) enum BackupDeleteError {
     NotFound,
     LastBackup,
+    /// The file is no longer the generation that was verified or confirmed.
+    Changed,
     Integrity(String),
     Busy(String),
     Internal(String),
@@ -1129,6 +1178,11 @@ impl BackupDeleteError {
                 StatusCode::CONFLICT,
                 "LAST_BACKUP",
                 "This is the only remaining backup. Create another backup before deleting it.",
+            ),
+            Self::Changed => api_error(
+                StatusCode::CONFLICT,
+                "BACKUP_CHANGED",
+                "This backup changed since it was listed. Review it and delete it again.",
             ),
             Self::Integrity(error) => {
                 tracing::warn!(%error, "Refusing to delete an unverifiable backup");
@@ -1172,12 +1226,15 @@ fn require_backup_file(backup_dir: &StdPath, filename: &str) -> Result<(), Backu
 }
 
 /// Removes one backup and its sidecars while holding the host maintenance lock, so the
-/// "keep at least one" check cannot race another delete, a backup run, or the `af` CLI.
+/// "keep at least one" check cannot race another delete, a backup run, an upload being
+/// published, or the `af` CLI. The removal is bound to the file verified here, and to
+/// `confirmed_sha256` when the caller says which content it meant to delete.
 /// `filename` must already have passed [`is_valid_backup_filename`].
 pub(super) fn delete_backup_in_dir(
     backup_dir: &StdPath,
     lock_path: &StdPath,
     filename: &str,
+    confirmed_sha256: Option<&str>,
 ) -> Result<(), BackupDeleteError> {
     require_backup_file(backup_dir, filename)?;
     let _maint_lock = af_runner::af_host::HostMaintenanceLockGuard::acquire(
@@ -1187,22 +1244,68 @@ pub(super) fn delete_backup_in_dir(
     .map_err(|error| BackupDeleteError::Busy(error.to_string()))?;
     require_backup_file(backup_dir, filename)?;
 
+    // Only a file the dashboard lists can be deleted from it.
+    let (file, verification, _) = open_eligible_backup(backup_dir, filename)
+        .map_err(|error| BackupDeleteError::Integrity(format!("{error:#}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| BackupDeleteError::Internal(error.to_string()))?;
+    let generation = {
+        use std::os::unix::fs::MetadataExt;
+        af_runner::af_host::BackupGeneration {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            sha256: verification.actual_sha256,
+        }
+    };
+    if confirmed_sha256.is_some_and(|sha256| !sha256.eq_ignore_ascii_case(&generation.sha256)) {
+        return Err(BackupDeleteError::Changed);
+    }
+
     let inventory = scan_backup_inventory(backup_dir)
         .map_err(|error| BackupDeleteError::Internal(error.to_string()))?;
-    if matches!(inventory.backups.as_slice(), [only] if only.filename == filename) {
+    if !inventory
+        .backups
+        .iter()
+        .any(|backup| backup.filename == filename)
+    {
+        return Err(BackupDeleteError::Changed);
+    }
+    if inventory.backups.len() == 1 {
         return Err(BackupDeleteError::LastBackup);
     }
 
-    use af_runner::af_host::HostBackupError;
-    af_runner::af_host::delete_backup_artifacts(backup_dir, filename)
-        .map(|_| ())
-        .map_err(|error| match error {
-            HostBackupError::Io { .. } => BackupDeleteError::Internal(error.to_string()),
-            _ => BackupDeleteError::Integrity(error.to_string()),
-        })
+    remove_backup_generation(backup_dir, filename, &generation)
 }
 
-pub async fn delete_backup(Path(filename): Path<String>, req: Request) -> Response {
+/// Unlinks exactly the verified generation. `file` handles stay open in the caller, so its
+/// inode cannot be reused by a replacement in the meantime.
+pub(super) fn remove_backup_generation(
+    backup_dir: &StdPath,
+    filename: &str,
+    generation: &af_runner::af_host::BackupGeneration,
+) -> Result<(), BackupDeleteError> {
+    use af_runner::af_host::HostBackupError;
+    let (trusted_sqlite_uid, _) = af_models::resolve_trusted_sqlite_ids_from_env(None);
+    af_runner::af_host::delete_backup_generation(
+        backup_dir,
+        filename,
+        trusted_sqlite_uid,
+        generation,
+    )
+    .map(|_| ())
+    .map_err(|error| match error {
+        HostBackupError::GenerationChanged { .. } => BackupDeleteError::Changed,
+        HostBackupError::Io { .. } => BackupDeleteError::Internal(error.to_string()),
+        _ => BackupDeleteError::Integrity(error.to_string()),
+    })
+}
+
+pub async fn delete_backup(
+    Path(filename): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
     let Some(user) = req.extensions().get::<AuthUser>().cloned() else {
         return api_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid session");
     };
@@ -1230,15 +1333,20 @@ pub async fn delete_backup(Path(filename): Path<String>, req: Request) -> Respon
         .unwrap_or("")
         .to_string();
 
+    // Optional SHA-256 of the backup the caller confirmed; a mismatch deletes nothing.
+    let confirmed_sha256 = query
+        .get("checksum")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let result = blocking_backup_work(move || -> Result<String, BackupDeleteError> {
-        let active_db_path = get_active_db_path();
         let backup_dir = get_backup_dir();
-        let lock_path = af_models::resolve_canonical_maintenance_lock_path_from_env(
-            None,
-            Some(&active_db_path),
-            Some(&backup_dir),
-        );
-        delete_backup_in_dir(&backup_dir, &lock_path, &filename)?;
+        let lock_path = backup_maintenance_lock_path(&backup_dir);
+        delete_backup_in_dir(
+            &backup_dir,
+            &lock_path,
+            &filename,
+            confirmed_sha256.as_deref(),
+        )?;
         af_db::record_audit(
             user.user_id,
             &user.username,

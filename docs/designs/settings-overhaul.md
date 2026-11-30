@@ -288,8 +288,12 @@ legacy.
 ### Backend
 
 *   **List:** `GET /admin/backup/list` keeps its bare-array shape and adds these fields to
-    each item: `app_version` (string or null), `kind: "sqlite-snapshot"`, and
-    `verified: true`.
+    each item: `app_version` (string or null), `kind: "sqlite-snapshot"`,
+    `verified: true`, `created_at`, and `imported_at` (both string or null).
+*   **Eligibility:** list, overview, and delete share one rule (name, trusted owner,
+    checksum and manifest verification). Upload rejects names the rule excludes.
+*   **Imports:** an uploaded file shows "Imported <time>". Its source version and
+    creation time stay unknown, and it never counts as the latest backup.
 *   **Overview:** new route `GET /admin/backup/overview` returns
     `{directory, retention:{maxBackups, maxAgeDays}, schedule:{mode, optimalWindow, nextRunAt, lastRunAt, running}, totals:{count, bytes}, latest:{filename, timestamp, size}|null, skipped, restore:{steps:[...], command}}`.
     *   `skipped` counts files that failed verification.
@@ -298,7 +302,9 @@ legacy.
 *   **Delete:** new route `DELETE /admin/backup/:filename`. It uses the same filename
     validation as download, writes an audit-log entry, and returns 404 when the file is
     missing. It never removes the newest remaining backup when only one is left. The UI
-    asks for confirmation first.
+    asks for confirmation first. Delete and upload publication hold the same maintenance
+    lock, and delete is bound to the verified file: `409 BACKUP_CHANGED` if it differs
+    from that generation or from the checksum the UI sends.
 
 ### UI
 

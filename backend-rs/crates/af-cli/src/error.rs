@@ -126,6 +126,7 @@ impl CliError {
                 HostBackupError::ChecksumMismatch { .. }
                 | HostBackupError::MissingChecksumSidecar { .. }
                 | HostBackupError::SqliteIntegrity { .. }
+                | HostBackupError::GenerationChanged { .. }
                 | HostBackupError::InvalidManifest(_)
                 | HostBackupError::IncompatibleManifest { .. }
                 | HostBackupError::IncompatibleVersion { .. } => {
