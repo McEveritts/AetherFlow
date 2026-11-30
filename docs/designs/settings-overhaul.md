@@ -144,6 +144,10 @@ arbitrary executable would be an RCE primitive. Resolution order:
     *   Claude: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --tools "" --permission-mode dontAsk --strict-mcp-config --setting-sources "" --disable-slash-commands --no-session-persistence [--model M] [--system-prompt S]`.
     *   Codex: `codex app-server`, then `initialize` / `initialized` / `thread/start{sandbox:"read-only", approvalPolicy:"never", ephemeral:true, cwd, model?, baseInstructions?}` / `turn/start`. Decline every server→client approval or elicitation request.
     *   ACP: `initialize` with `fs.readTextFile=false`, `fs.writeTextFile=false`, and `terminal=false`, then `session/new{cwd, mcpServers:[]}`, an optional `session/set_config_option` for the model, then `session/prompt`. Answer every `session/request_permission` with a reject option, or `cancelled`.
+*   **OS sandbox.** The tool flags are the first barrier. Each process also starts under
+    a Landlock ruleset (files, TCP ports, signals) and a seccomp filter that denies new
+    unix sockets and io_uring, so it cannot reach the privileged runner socket. See
+    [OS sandbox](../flowai.md#os-sandbox) for the rules and the remaining gaps.
 *   **Conversation shape.** FlowAI sends the history on every request. Fold the history
     into a single turn: send the system prompt through the CLI's system or instructions
     channel, and the transcript plus the new message as one user turn. Return the
@@ -219,7 +223,8 @@ unless `refresh=1`)
 
 *   `auth.state` is `logged_in`, `logged_out`, or `unknown`.
 *   `auth.method` is `subscription`, `api_key` (billed to an API account), or `null`.
-*   `sandbox` is `enforced`, `partial`, `unavailable`, or `off`. See
+*   `sandbox` is `enforced`, `partial`, `unavailable`, or `off`. `enforced` needs
+    both Landlock (ABI 6) and the seccomp filter that denies new unix sockets. See
     [OS sandbox](../flowai.md#os-sandbox).
 *   `detail` is optional. It is present when the probe was skipped because every CLI
     slot was busy and no earlier result existed.

@@ -150,7 +150,7 @@ Server-side features that need a model (metadata matching, bandwidth analysis an
 FlowAI uses these programs as chat models, not as coding agents.
 
 - **One process per request**, in a new empty working directory under the CLI home that is removed afterwards. The process group is killed on completion, timeout, error or client disconnect.
-- **[OS sandbox](#os-sandbox)**: every CLI process, status probes included, is confined by Landlock before it starts.
+- **[OS sandbox](#os-sandbox)**: every CLI process, status probes included, is confined by Landlock and a seccomp filter before it starts.
 - **Minimal environment**: `PATH`, `HOME`, `LANG`, `TERM=dumb`, a `TMPDIR` inside the per-run directory and the CLI's own configuration variables. No `*_API_KEY` or `*_TOKEN` variable is passed, so the CLI uses its subscription sign-in.
 - **No tools.**
   - Claude Code starts with an empty tool list, no MCP servers, no settings files, no slash commands and no session persistence. `@path` mentions and attachments are disabled, because the empty tool list alone does not stop Claude Code reading mentioned files.
@@ -170,7 +170,9 @@ FlowAI uses these programs as chat models, not as coding agents.
 
 ### OS sandbox
 
-On Linux the API applies a Landlock ruleset in each CLI process between `fork` and `exec`, so it also covers everything that process starts. It holds even if a CLI runs a tool despite its flags.
+On Linux the API applies a Landlock ruleset and a seccomp filter in each CLI process between `fork` and `exec`, so both also cover everything that process starts. They hold even if a CLI runs a tool despite its flags.
+
+Landlock limits files, TCP ports and signals:
 
 | Access | Paths |
 | :--- | :--- |
@@ -186,14 +188,44 @@ Everything else is denied, including the rest of `/var/lib/aetherflow`, `/run`, 
 - A CLI installed inside the CLI home can be rewritten by a CLI, so it gets no access outside the home beyond the system directories. If it is a link to a program elsewhere, point `AF_*_CLI` at the real path.
 - **Network** (Landlock ABI 4 and newer): outgoing TCP only to port 443, plus the ports in `AF_AI_CLI_ALLOWED_PORTS`; listening is denied. List the port of a proxy or custom endpoint, and `53` if your resolver needs DNS over TCP.
 - **Processes** (ABI 6 and newer): no signals to, and no abstract unix sockets of, processes outside the sandbox.
-- **Not covered**: Landlock does not restrict connecting to unix sockets that have a path, including `/run/aetherflow/runner.sock`, which accepts the API's user. It also leaves UDP open and lets a process see that a path exists. Treat the sandbox as a second barrier behind the disabled tools.
 
-`AF_AI_CLI_SANDBOX` selects the behaviour. The status response reports the result as `sandbox` on each CLI, and the API logs one warning when it is not `enforced`.
+#### Unix sockets (seccomp)
+
+Landlock cannot restrict connecting to a unix socket that has a path, such as `/run/aetherflow/runner.sock`, which accepts the API's user. A seccomp-BPF filter (x86_64 and aarch64) therefore stops a CLI from creating unix sockets:
+
+| System call | Result |
+| :--- | :--- |
+| `socket(AF_UNIX, …)` | `EACCES` |
+| `socketpair(AF_UNIX, …)` of type `SOCK_DGRAM` or `SOCK_RAW` | `EACCES`: such a pair can still send to the path of any datagram socket |
+| `socketpair(AF_UNIX, …)` of type `SOCK_STREAM` or `SOCK_SEQPACKET` | Allowed: runtimes use them for child processes, and a connected pair cannot be pointed elsewhere |
+| `io_uring_setup`, `io_uring_enter`, `io_uring_register` | `ENOSYS`: io_uring could open sockets without the calls above, and runtimes fall back without it |
+| Any x32 system call (x86_64) | `EPERM` |
+| Any system call of another architecture, such as a 32-bit program | The process is killed |
+
+The filter applies to every local service reached through a unix socket, so inside the sandbox:
+
+- Host names are resolved over the network. `nss-resolve` and `nscd` are unreachable, and glibc falls through to the `dns` module. Keep `dns` in the `hosts:` line of `/etc/nsswitch.conf`; a host that resolves names only through a unix socket cannot reach the vendor.
+- D-Bus (and so a desktop keyring), syslog, the journal and container engine sockets are unavailable.
+- A proxy or agent reachable only through a unix socket does not work.
+
+Claude Code 2.1.332 and Codex 0.172.0 completed a turn with the filter active. The ACP agents were not tested with it.
+
+#### Not covered
+
+The sandbox is a second barrier behind the disabled tools. It does not stop these:
+
+- **Other network protocols**: the port list covers TCP sockets only. UDP is open, and a Multipath TCP socket (`IPPROTO_MPTCP`) connects to any port, including local services, on kernels with MPTCP enabled.
+- **File names**: a process can see that a path exists.
+- **Older hosts**: in the `partial` state one of the two layers is missing or incomplete. Without the filter, a CLI can connect to the runner socket.
+
+#### Modes
+
+`AF_AI_CLI_SANDBOX` selects the behaviour. The status response reports the result as `sandbox` on each CLI, and the API logs one warning when it is not `enforced`. A layer the host supports but cannot install in a CLI process stops that process in every mode except `off`.
 
 | Mode | Behaviour |
 | :--- | :--- |
-| `auto` (default) | Enforce what the kernel supports: `enforced` (ABI 6, Linux 6.12 and newer), `partial` (ABI 1 to 5) or `unavailable` (no Landlock; the CLI runs without it) |
-| `required` | Refuse to run (`AI_CLI_FAILED`) unless the state is `enforced`. Unknown values count as `required` |
+| `auto` (default) | Enforce what the host supports: `enforced` (Landlock ABI 6, Linux 6.12 and newer, and the seccomp filter), `partial` (an older Landlock ABI, or only one of the two layers) or `unavailable` (neither; the CLI runs without a sandbox) |
+| `required` | Refuse to run (`AI_CLI_FAILED`) unless the state is `enforced` and both layers install. Unknown values count as `required` |
 | `off` | No sandbox (`off`) |
 
 ### Models, status and background jobs
