@@ -381,7 +381,7 @@ Peer clustering enforces layered transport, authentication, scope, and OS-isolat
 Migration 26 permanently retires the legacy single-master cluster implementation (`CLUSTER_MODE`, `CLUSTER_PSK`, `CLUSTER_ALLOW_INSECURE_LOOPBACK`, `/api/v1/admin/cluster/*`, `/cluster/v1/*`, HTTP/2 gRPC `cluster.ClusterService` on `:50051`, and SQLite tables `cluster_nodes`, `cluster_enrollment_tokens`, and `cluster_commands`). See [Upgrading Guide — Migration 26](upgrading.md#migration-26-removal-of-legacy-masterworker-clustering).
 
 1. **Before upgrading**: Create a WAL-safe backup via **Settings → Backups & restore** or `sudo af backup create` on every node in the legacy cluster.
-2. **Upgrade each host**: Deploy v4.0.3 (`sudo af release deploy --channel stable` or **Settings → General & localization → System updates**); Migration 26 runs automatically on first `aetherflow-api` startup.
+2. **Upgrade each host**: Deploy v4.0.3 (`sudo af release deploy --channel stable` or **Settings → Updates**); Migration 26 runs automatically on first `aetherflow-api` startup.
 3. **Clean up obsolete environment variables**: Remove legacy `CLUSTER_MODE`, `CLUSTER_PSK`, and `CLUSTER_ALLOW_INSECURE_LOOPBACK` entries from `/etc/aetherflow/aetherflow.env` (and any firewall rules previously opened only for TCP `50051`) and restart `aetherflow-api.service`.
 4. **Re-pair servers as peers**: Follow [Pair two servers](#pair-two-servers) in **Cluster** (`/?tab=cluster`), then open each peer row's **⋯** menu and choose **Grants** to save explicit per-area permissions.
 

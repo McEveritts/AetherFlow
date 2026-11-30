@@ -1447,22 +1447,24 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
+        await page.getByRole('tab', { name: 'Updates', exact: true }).click();
         const checkBtn = page.getByRole('button', { name: 'Check for updates', exact: true });
         await checkBtn.waitFor({ state: 'visible', timeout: 20_000 });
         await checkBtn.scrollIntoViewIfNeeded();
         await waitForSettle(page);
 
-        const card = checkBtn.locator(SECTION_ANCESTOR).first();
-        const channelSelect = card.locator('select').first();
-        const applyBtn = card.getByRole('button', { name: 'Apply self-update', exact: true });
+        const channelChoice = page.locator('fieldset').filter({
+          has: page.getByRole('radio', { name: 'Stable', exact: true }),
+        });
+        const applyBtn = page.getByRole('button', { name: 'Install update', exact: true });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: channelSelect, placement: 'top-left' },
+            { num: 1, locator: channelChoice, placement: 'top-left' },
             { num: 2, locator: checkBtn, placement: 'bottom-left' },
             { num: 3, locator: applyBtn, placement: 'bottom-right' },
           ],
-          contextLocator: card,
+          contextLocator: page.locator('#main-content'),
           minWidth: 1620,
           minHeight: 520,
           padX: 60,
@@ -1514,6 +1516,7 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
+        await page.getByRole('tab', { name: 'Updates', exact: true }).click();
         const receiptLine = page.getByText(/aetherflow-self-update-20261125-001/i).first();
         await receiptLine.waitFor({ state: 'visible', timeout: 20_000 });
         await receiptLine.scrollIntoViewIfNeeded();
@@ -1548,7 +1551,7 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('tab', { name: /FlowAI providers/i }).click();
+        await page.getByRole('tab', { name: 'FlowAI', exact: true }).click();
         const modelInput = page.locator('#main-content input[list="settings-model-presets"]').first();
         await modelInput.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
