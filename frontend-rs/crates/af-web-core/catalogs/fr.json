@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Règles sur ce que McBrowser peut lire et modifier.",
     "openPolicy": "Ouvrir la politique",
     "changeInSettings": "Modifier dans les paramètres",
-    "ingressNoBaseDomain": "Aucun domaine de base défini. Ajoutez-en un dans les paramètres pour construire les adresses publiques."
+    "ingressNoBaseDomain": "Aucun domaine de base défini. Ajoutez-en un dans les paramètres pour construire les adresses publiques.",
+    "saveConflict": "Les paramètres ont changé sur le serveur pendant l’enregistrement. Vos modifications sont toujours là ; vérifiez-les et enregistrez à nouveau."
   },
   "SettingsAppearance": {
     "tab": "Apparence et appareil",

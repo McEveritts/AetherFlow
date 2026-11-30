@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Regler for, hvad McBrowser må læse og ændre.",
     "openPolicy": "Åbn politik",
     "changeInSettings": "Skift i Indstillinger",
-    "ingressNoBaseDomain": "Der er ikke angivet et basisdomæne. Tilføj et i Indstillinger for at danne offentlige adresser."
+    "ingressNoBaseDomain": "Der er ikke angivet et basisdomæne. Tilføj et i Indstillinger for at danne offentlige adresser.",
+    "saveConflict": "Indstillingerne blev ændret på serveren, mens du gemte. Dine ændringer er her stadig; kontrollér dem, og gem igen."
   },
   "SettingsAppearance": {
     "tab": "Udseende & enhed",

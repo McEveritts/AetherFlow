@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "控制 McBrowser 可读取和修改内容的规则。",
     "openPolicy": "打开策略",
     "changeInSettings": "在设置中更改",
-    "ingressNoBaseDomain": "尚未设置基础域名。请在设置中添加，以生成公开地址。"
+    "ingressNoBaseDomain": "尚未设置基础域名。请在设置中添加，以生成公开地址。",
+    "saveConflict": "保存时服务器上的设置发生了变化。您的更改仍然保留，请检查后重新保存。"
   },
   "SettingsAppearance": {
     "tab": "外观与设备",

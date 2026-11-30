@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Regeln dafür, was McBrowser lesen und ändern darf.",
     "openPolicy": "Richtlinie öffnen",
     "changeInSettings": "In den Einstellungen ändern",
-    "ingressNoBaseDomain": "Keine Basisdomain festgelegt. Legen Sie sie in den Einstellungen fest, um öffentliche Adressen zu bilden."
+    "ingressNoBaseDomain": "Keine Basisdomain festgelegt. Legen Sie sie in den Einstellungen fest, um öffentliche Adressen zu bilden.",
+    "saveConflict": "Die Einstellungen wurden beim Speichern auf dem Server geändert. Ihre Änderungen sind noch vorhanden; prüfen Sie sie und speichern Sie erneut."
   },
   "SettingsAppearance": {
     "tab": "Darstellung & Gerät",

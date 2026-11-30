@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Rules for what McBrowser can read and change.",
     "openPolicy": "Open policy",
     "changeInSettings": "Change in Settings",
-    "ingressNoBaseDomain": "No base domain is set. Add one in Settings to build public addresses."
+    "ingressNoBaseDomain": "No base domain is set. Add one in Settings to build public addresses.",
+    "saveConflict": "Settings changed on the server while saving. Your changes are still here; check them and save again."
   },
   "SettingsAppearance": {
     "tab": "Appearance & device",

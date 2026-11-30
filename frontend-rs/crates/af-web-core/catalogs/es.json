@@ -2148,7 +2148,8 @@
     "mcbrowserPolicyHint": "Reglas sobre lo que McBrowser puede leer y modificar.",
     "openPolicy": "Abrir la política",
     "changeInSettings": "Cambiar en Configuración",
-    "ingressNoBaseDomain": "No hay un dominio base. Añada uno en Configuración para crear direcciones públicas."
+    "ingressNoBaseDomain": "No hay un dominio base. Añada uno en Configuración para crear direcciones públicas.",
+    "saveConflict": "Los ajustes cambiaron en el servidor mientras se guardaban. Sus cambios siguen aquí; revíselos y vuelva a guardar."
   },
   "SettingsAppearance": {
     "tab": "Apariencia y dispositivo",
