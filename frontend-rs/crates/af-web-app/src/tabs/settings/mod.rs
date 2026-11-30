@@ -289,6 +289,11 @@ pub fn SettingsTab() -> impl IntoView {
             context.toast(tt(context, "Enter a model identifier"), true);
             return;
         }
+        // Every subtab saves the shared draft, so the FlowAI pairing check runs here too.
+        if blocks_save(&sent, fields.iter().map(String::as_str)) {
+            context.toast(tt(context, "FlowAISettings.fixModel"), true);
+            return;
+        }
         if fields.iter().any(|field| field == "/timezone")
             && !valid_time_zone(&text(&sent, "timezone"))
         {
@@ -420,10 +425,11 @@ pub fn SettingsTab() -> impl IntoView {
                     <Show when=move || shows("appearance")>
                         <AppearanceSettings />
                     </Show>
-                    <Show when=move || shows("providers") && can_read_settings.get() && context.is_admin()>
+                    // Members get the read-only summary inside `ProviderSettings`.
+                    <Show when=move || shows("providers") && can_read_settings.get()>
                         <ProviderSettings draft busy on_save=save focus_provider />
                     </Show>
-                    <Show when=move || shows("providers") && !context.is_admin()>
+                    <Show when=move || shows("providers") && !can_read_settings.get() && !context.is_admin()>
                         <Section title=Signal::derive(move || tt(context, "Settings.flowAIProviders"))>
                             <p class="text-sm text-[var(--af-fg-muted)]">{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
                             <button type="button" class="af-btn mt-3" data-tone="accent" on:click=move |_| context.select_tab(TabId::AiChat)>

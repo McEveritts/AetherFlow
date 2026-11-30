@@ -13,6 +13,7 @@ use af_web_core::api::ApiError;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod default_assistant;
+pub(super) use default_assistant::blocks_save;
 use default_assistant::*;
 mod keys;
 use keys::*;

@@ -12,7 +12,10 @@ pub(super) fn default_model_issue(value: &Value) -> Option<(String, String)> {
 
 /// Only a change to the pairing blocks a save, so a stored mismatch never holds
 /// unrelated edits hostage.
-pub(super) fn blocks_save<'a>(value: &Value, mut dirty: impl Iterator<Item = &'a str>) -> bool {
+pub(in crate::tabs::settings) fn blocks_save<'a>(
+    value: &Value,
+    mut dirty: impl Iterator<Item = &'a str>,
+) -> bool {
     default_model_issue(value).is_some()
         && dirty.any(|field| field == "/aiModel" || field == "/aiProvider")
 }
