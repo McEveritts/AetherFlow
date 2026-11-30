@@ -764,6 +764,14 @@ pub(crate) fn render_managed_apache_vhost(
     {
         blocks.push("    IncludeOptional /etc/aetherflow/librespeed-proxy-token.conf".to_string());
     }
+    if req.app_name == "invidious"
+        && !blocks
+            .iter()
+            .any(|block| block.contains("/etc/aetherflow/invidious-obsidian-cache.conf"))
+    {
+        blocks
+            .push("    IncludeOptional /etc/aetherflow/invidious-obsidian-cache.conf".to_string());
+    }
     for block in blocks {
         out.push_str(&block);
         out.push('\n');

@@ -537,6 +537,7 @@ elif command in ('curl', 'wget'):
         if 'prometheus-' in source_url: return (root / 'prometheus.tar.gz').read_bytes()
         if 'influxdb2-' in source_url: return (root / 'influxdb2.tar.gz').read_bytes()
         if 'scrutiny-web-frontend' in source_url: return (root / 'scrutiny-frontend.tar.gz').read_bytes()
+        if 'obsidian-invidious' in source_url: return (root / 'obsidian-invidious.tar.gz').read_bytes()
         if 'librespeed' in source_url or 'speedtest' in source_url:
             return (root / ('librespeed-src.tar.gz' if '/archive/' in source_url else 'release.tar.gz')).read_bytes()
         if app == 'notifiarr' and source_url.endswith('.linux.gz'):
@@ -744,6 +745,8 @@ elif command == 'jq':
         else:
             sys.exit(2)
     elif '.layers' in query or '.manifests' in query: print('sha256:' + hashlib.sha256((root / 'release.tar.gz').read_bytes()).hexdigest())
+    elif 'digest' in query and any('obsidian-invidious' in argument for argument in arguments):
+        print('sha256:' + hashlib.sha256((root / 'obsidian-invidious.tar.gz').read_bytes()).hexdigest())
     elif 'digest' in query: print('sha256:' + hashlib.sha256((root / 'release.tar.gz').read_bytes()).hexdigest())
     elif 'browser_download_url' in query:
         if app == 'invidious':
@@ -1164,6 +1167,36 @@ youtube_private_port() {
         pattern = re.compile(r"(?<![\w/.-])(" + "|".join(re.escape(prefix) for prefix in prefixes) + r")(?=/|[^\w.-]|$)")
         return pattern.sub(lambda match: str(self.root) + match.group(0), text)
 
+    def prepare_obsidian_theme(self):
+        # Stand-in for the obsidian-invidious release the Invidious installer applies.
+        css = b"/* obsidian stub */\nbody { background: #000; }\n"
+        apply_script = (
+            "#!/bin/bash\nset -euo pipefail\ncmd=\"$1\"; shift\ntarget=\"\" manifest=\"\"\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  case \"$1\" in --target) target=\"$2\"; shift 2 ;; --manifest) manifest=\"$2\"; shift 2 ;;"
+            " --dist|--owner|--group|--check-url) shift 2 ;; *) shift ;; esac\n"
+            "done\n"
+            "css=\"$target/assets/css/default.css\"\n"
+            "if [[ \"$cmd\" == apply ]]; then\n"
+            "  mkdir -p \"${css%/*}\"\n"
+            "  grep -qs 'BEGIN OBSIDIAN-INVIDIOUS' \"$css\" || printf '\\n/* BEGIN OBSIDIAN-INVIDIOUS */\\n' >> \"$css\"\n"
+            "  printf '{\"version\":\"0.1.0\"}\\n' > \"$manifest\"\n"
+            "else\n"
+            "  grep -qs 'BEGIN OBSIDIAN-INVIDIOUS' \"$css\" && test -f \"$manifest\"\n"
+            "fi\n"
+        ).encode()
+        theme_files = {
+            "dist/assets/css/obsidian-default.css": (css, 0o644),
+            "dist/SHA256SUMS": (f"{hashlib.sha256(css).hexdigest()}  assets/css/obsidian-default.css\n".encode(), 0o644),
+            "deploy/aetherflow-apache-cache.conf": (b'Header set Cache-Control "public, max-age=0, must-revalidate"\n', 0o644),
+            "scripts/apply-obsidian-invidious.sh": (apply_script, 0o755),
+        }
+        with tarfile.open(self.root / "obsidian-invidious.tar.gz", "w:gz") as output:
+            for name, (payload, mode) in theme_files.items():
+                entry = tarfile.TarInfo("obsidian-invidious-v0.1.0/" + name)
+                entry.size, entry.mode = len(payload), mode
+                output.addfile(entry, io.BytesIO(payload))
+
     def prepare_release(self):
         executable = (
             HOST_COMMAND
@@ -1246,6 +1279,8 @@ youtube_private_port() {
             entry = tarfile.TarInfo("speedtest-go-2.1.0/speedtest-backend")
             entry.size, entry.mode = len(binary), 0o755
             output.addfile(entry, io.BytesIO(binary))
+        if self.app == "invidious":
+            self.prepare_obsidian_theme()
         if self.app == "outlinevpn":
             outline_files = {
                 "opt/outline-server/app/main.js": ("const O=yield t.reserveFirstFreePort(9090);\n", 0o640),

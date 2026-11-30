@@ -154,6 +154,30 @@ install -m 755 "${TMP_DIR}/invidious_companion" "${INSTALL_DIR}/invidious_compan
 af_set_stage "fetch_source" 30
 youtube_source iv-org/invidious "${INSTALL_DIR}/source"
 
+af_set_stage "theme" 35
+OBSIDIAN_THEME_REPO="${AF_INVIDIOUS_THEME_REPO:-McEveritts/obsidian-invidious}"
+OBSIDIAN_THEME_VERSION="${AF_INVIDIOUS_THEME_VERSION:-v0.1.0}"
+OBSIDIAN_THEME_ASSET="obsidian-invidious-${OBSIDIAN_THEME_VERSION}-dist.tar.gz"
+OBSIDIAN_THEME_DIR="${TMP_DIR}/obsidian-invidious"
+report_progress 25 "Downloading and applying Obsidian theme (${OBSIDIAN_THEME_VERSION})..."
+youtube_asset "$OBSIDIAN_THEME_REPO" "$OBSIDIAN_THEME_VERSION" "$OBSIDIAN_THEME_ASSET" "${TMP_DIR}/obsidian-invidious.tar.gz"
+af_validate_tar_archive --strip-components=1 "${TMP_DIR}/obsidian-invidious.tar.gz"
+install -d "$OBSIDIAN_THEME_DIR"
+tar -xzf "${TMP_DIR}/obsidian-invidious.tar.gz" --strip-components=1 --no-same-owner --no-same-permissions -C "$OBSIDIAN_THEME_DIR"
+chmod -R a+rX,go-w "$OBSIDIAN_THEME_DIR"
+(cd "${OBSIDIAN_THEME_DIR}/dist" && sha256sum -c SHA256SUMS >/dev/null)
+OBSIDIAN_OWNER_ARGS=()
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    OBSIDIAN_OWNER_ARGS=(--owner "$APP_NAME" --group "$APP_NAME")
+fi
+af_logged bash "${OBSIDIAN_THEME_DIR}/scripts/apply-obsidian-invidious.sh" apply \
+    --target "${INSTALL_DIR}/source" \
+    --dist "${OBSIDIAN_THEME_DIR}/dist" \
+    --manifest "${INSTALL_DIR}/.obsidian-invidious-manifest.json" \
+    "${OBSIDIAN_OWNER_ARGS[@]}"
+[[ -d /etc/aetherflow ]] || install -d -m 750 /etc/aetherflow
+install -m 644 "${OBSIDIAN_THEME_DIR}/deploy/aetherflow-apache-cache.conf" /etc/aetherflow/invidious-obsidian-cache.conf
+
 af_set_stage "build" 40
 report_progress 35 "Building Invidious as the service user..."
 af_logged runuser -u "$APP_NAME" -- env HOME="$DATA_DIR" PATH="${CRYSTAL_PATH}:$PATH" bash -euc 'cd "$1"; make' _ "${INSTALL_DIR}/source"
@@ -211,6 +235,15 @@ INVIDIOUS_READY_URL="http://127.0.0.1:${APP_PORT}/"
 youtube_ready "$INVIDIOUS_READY_URL"
 systemctl is-active --quiet af-invidious.service
 systemctl is-active --quiet af-invidious-companion.service
+OBSIDIAN_VERIFY_ARGS=()
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    OBSIDIAN_VERIFY_ARGS=(--check-url "http://127.0.0.1:${APP_PORT}")
+fi
+af_logged bash "${OBSIDIAN_THEME_DIR}/scripts/apply-obsidian-invidious.sh" verify \
+    --target "${INSTALL_DIR}/source" \
+    --dist "${OBSIDIAN_THEME_DIR}/dist" \
+    --manifest "${INSTALL_DIR}/.obsidian-invidious-manifest.json" \
+    "${OBSIDIAN_VERIFY_ARGS[@]}"
 
 af_set_stage "record_version" 95
 queue_app_version "${INSTALL_DIR}/.af-version" "$(runuser -u "$APP_NAME" -- git -C "${INSTALL_DIR}/source" rev-parse HEAD)"

@@ -173,6 +173,9 @@ runuser() {
             if [[ "$target" == */backend ]]; then
                 mkdir -p "$target/src/main/java/me/kavin/piped/server"
                 printf '%s\n' 'new InetSocketAddress(Constants.PORT)' > "$target/src/main/java/me/kavin/piped/server/ServerLauncher.java"
+            elif [[ "$target" == */source ]]; then
+                mkdir -p "$target/assets/css"
+                printf '%s\n' 'body { color: #000; }' > "$target/assets/css/default.css"
             fi
         elif [[ " $* " == *' rev-parse '* ]]; then
             printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -225,7 +228,10 @@ OVERRIDES = r'''
 youtube_asset() {
     if [[ "${MOCK_BAD_ASSET:-0}" == 1 ]]; then return 42; fi
     local fixture=companion
-    [[ "$1" != crystal-lang/crystal ]] || fixture=crystal
+    case "$1" in
+        crystal-lang/crystal) fixture=crystal ;;
+        McEveritts/obsidian-invidious) fixture=obsidian ;;
+    esac
     cp "$TEST_ROOT/$fixture.tar.gz" "$4"
 }
 '''
@@ -311,7 +317,7 @@ class YouTubeLifecycleTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="af-youtube-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for directory in ("etc/systemd/system", "var/lib", "var/log/aetherflow", "opt", "install", "tmp", "mock-bin", "systemd-state"):
+        for directory in ("etc/systemd/system", "etc/aetherflow", "var/lib", "var/log/aetherflow", "opt", "install", "tmp", "mock-bin", "systemd-state"):
             (self.root / directory).mkdir(parents=True)
         for command in ("apt-get", "dpkg-query", "dpkg"):
             executable = self.root / "mock-bin" / command
@@ -336,6 +342,33 @@ class YouTubeLifecycleTest(unittest.TestCase):
             source.write_text("#!/bin/sh\nexit 0\n")
             with tarfile.open(self.root / f"{fixture}.tar.gz", "w:gz") as archive:
                 archive.add(source, arcname=filename)
+        import hashlib, io
+        obsidian_css = b"/* obsidian stub */\nbody { background: #000; }\n"
+        obsidian_sha = hashlib.sha256(obsidian_css).hexdigest()
+        obsidian_files = {
+            "obsidian-invidious-v0.1.0/dist/assets/css/obsidian-default.css": (obsidian_css, 0o644),
+            "obsidian-invidious-v0.1.0/dist/SHA256SUMS": (f"{obsidian_sha}  assets/css/obsidian-default.css\n".encode(), 0o644),
+            "obsidian-invidious-v0.1.0/deploy/aetherflow-apache-cache.conf": (b"Header set Cache-Control \"public, max-age=0, must-revalidate\"\n", 0o644),
+            "obsidian-invidious-v0.1.0/scripts/apply-obsidian-invidious.sh": (
+                b"#!/bin/bash\nset -euo pipefail\ncmd=\"$1\"; shift\ntarget=\"\" dist=\"\" manifest=\"\"\n"
+                b"while [[ $# -gt 0 ]]; do\n"
+                b"  case \"$1\" in --target) target=\"$2\"; shift 2 ;; --dist) dist=\"$2\"; shift 2 ;; --manifest) manifest=\"$2\"; shift 2 ;; --owner|--group|--check-url) shift 2 ;; *) shift ;; esac\n"
+                b"done\n"
+                b"if [[ \"$cmd\" == apply ]]; then\n"
+                b"  grep -q 'BEGIN OBSIDIAN-INVIDIOUS' \"$target/assets/css/default.css\" || printf '\\n/* BEGIN OBSIDIAN-INVIDIOUS */\\n' >> \"$target/assets/css/default.css\"\n"
+                b"  printf '{\"version\":\"0.1.0\"}\\n' > \"$manifest\"\n"
+                b"elif [[ \"$cmd\" == verify ]]; then\n"
+                b"  grep -q 'BEGIN OBSIDIAN-INVIDIOUS' \"$target/assets/css/default.css\" && test -f \"$manifest\"\n"
+                b"fi\n",
+                0o755,
+            ),
+        }
+        with tarfile.open(self.root / "obsidian.tar.gz", "w:gz") as archive:
+            for arcname, (payload, mode) in obsidian_files.items():
+                info = tarfile.TarInfo(arcname)
+                info.size = len(payload)
+                info.mode = mode
+                archive.addfile(info, io.BytesIO(payload))
 
     def rewrite(self, source):
         return re.sub(r"/(?:etc|opt|var/lib|var/log|tmp)/", lambda match: str(self.root) + match.group(), source)
@@ -417,6 +450,9 @@ rollback_apt_packages
                     companion_key = (config_dir / "companion-key").read_text().strip()
                     self.assertRegex(companion_key, r"^[a-zA-Z0-9]{16}$")
                     self.assertIn(f"SERVER_SECRET_KEY={companion_key}\n", (config_dir / "companion.env").read_text())
+                    self.assertIn("BEGIN OBSIDIAN-INVIDIOUS", (self.root / "opt/invidious/source/assets/css/default.css").read_text())
+                    self.assertTrue((self.root / "opt/invidious/.obsidian-invidious-manifest.json").is_file())
+                    self.assertTrue((self.root / "etc/aetherflow/invidious-obsidian-cache.conf").is_file())
                 result = self.run_script(app, AF_APP_PORT="18281")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for name, value in secrets.items():
