@@ -160,7 +160,7 @@ class TestB21IngressModalInvalidDomain(TestCase):
         helpers = inspector.read_file(NETWORK_HELPERS_RS)
         ingress = inspector.read_file(TAILSCALE_INGRESS_RS)
         self.assert_true(
-            bool(helpers and "pub(super) fn valid_domain" in helpers and ingress and "/api/v1/admin/ingress/apps/" in ingress),
+            bool(helpers and "pub(crate) fn valid_domain" in helpers and ingress and "/api/v1/admin/ingress/apps/" in ingress),
             "B21: Network helpers and ingress settings must validate domain input",
         )
 

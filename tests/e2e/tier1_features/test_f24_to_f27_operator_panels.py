@@ -9,6 +9,7 @@ Features:
 
 from ..framework import TestCase, CodebaseInspector, AetherFlowApiClient
 
+SETTINGS_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/mod.rs"
 TABS_MOD = "frontend-rs/crates/af-web-app/src/tabs/mod.rs"
 STATE_RS = "frontend-rs/crates/af-web-app/src/state.rs"
 NETWORK_MOD = "frontend-rs/crates/af-web-app/src/tabs/network/mod.rs"
@@ -85,13 +86,18 @@ class TestF25NotificationsTabExists(TestCase):
 
 class TestF25NotificationsTabMountedInSidebar(TestCase):
     def __init__(self):
-        super().__init__("T1_F25_02", "F25", 1, "NotificationsTab is registered in TabId navigation and TabRouter")
+        super().__init__("T1_F25_02", "F25", 1, "Notifications is registered in TabId navigation and mounted inside Settings")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         state = inspector.read_file(STATE_RS)
         tabs = inspector.read_file(TABS_MOD)
-        mounted = bool(state and "TabId::Notifications" in state and tabs and "notifications::NotificationsTab" in tabs)
-        self.assert_true(mounted, "F25: NotificationsTab must be navigable via TabId::Notifications and mounted in TabRouter")
+        settings = inspector.read_file(SETTINGS_RS)
+        mounted = bool(
+            state and "TabId::Notifications" in state
+            and tabs and "TabId::Notifications" in tabs
+            and settings and "<NotificationsSettings />" in settings
+        )
+        self.assert_true(mounted, "F25: Notifications must stay navigable via TabId::Notifications and mount inside Settings")
 
 
 class TestF25NotificationRulesList(TestCase):

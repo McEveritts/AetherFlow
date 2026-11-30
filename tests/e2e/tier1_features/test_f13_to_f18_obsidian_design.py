@@ -17,6 +17,8 @@ SHELL_RS = "frontend-rs/crates/af-web-app/src/shell.rs"
 STATE_RS = "frontend-rs/crates/af-web-app/src/state.rs"
 AUDIT_RS = "frontend-rs/crates/af-web-app/src/tabs/audit.rs"
 SETTINGS_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/mod.rs"
+# Device preferences live on the "Appearance & device" subtab.
+APPEARANCE_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/appearance.rs"
 PRIMITIVES_RS = "frontend-rs/crates/af-web-ui/src/primitives.rs"
 GRID_RS = "frontend-rs/crates/af-web-ui/src/grid.rs"
 LOGIN_RS = "frontend-rs/crates/af-web-app/src/routes/login.rs"
@@ -315,7 +317,7 @@ class TestF17AuroraIntensityControl(TestCase):
         super().__init__("T1_F17_01", "F17", 1, "Settings tab exposes high-refresh cadence control and retires aurora opacity")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        settings = inspector.read_file(SETTINGS_RS) or ""
+        settings = (inspector.read_file(SETTINGS_RS) or "") + (inspector.read_file(APPEARANCE_RS) or "")
         self.assert_true(
             "settings-high-refresh-mode" in settings,
             "F17: Settings tab must expose settings-high-refresh-mode cadence control",
@@ -323,7 +325,7 @@ class TestF17AuroraIntensityControl(TestCase):
         self.assert_not_in(
             "settings-aurora-opacity",
             settings,
-            "F17: retired settings-aurora-opacity control must be removed from settings/mod.rs",
+            "F17: retired settings-aurora-opacity control must be removed from Settings",
         )
 
 
@@ -332,7 +334,7 @@ class TestF17AnimationToggleControl(TestCase):
         super().__init__("T1_F17_02", "F17", 1, "Settings tab exposes touch mode control and retires aurora animation")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        settings = inspector.read_file(SETTINGS_RS) or ""
+        settings = (inspector.read_file(SETTINGS_RS) or "") + (inspector.read_file(APPEARANCE_RS) or "")
         self.assert_true(
             "settings-touch-mode" in settings,
             "F17: Settings tab must expose settings-touch-mode control",
@@ -340,7 +342,7 @@ class TestF17AnimationToggleControl(TestCase):
         self.assert_not_in(
             "settings-aurora-animation",
             settings,
-            "F17: retired settings-aurora-animation control must be removed from settings/mod.rs",
+            "F17: retired settings-aurora-animation control must be removed from Settings",
         )
 
 
@@ -349,7 +351,7 @@ class TestF17MicroGrainToggleControl(TestCase):
         super().__init__("T1_F17_03", "F17", 1, "Settings tab exposes reduced-motion control and retires tactile grain")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        settings = inspector.read_file(SETTINGS_RS) or ""
+        settings = (inspector.read_file(SETTINGS_RS) or "") + (inspector.read_file(APPEARANCE_RS) or "")
         self.assert_true(
             'id="settings-reduced-motion"' in settings
             and "settings-reduced-motion-hint" in settings
@@ -359,7 +361,7 @@ class TestF17MicroGrainToggleControl(TestCase):
         self.assert_not_in(
             "settings-grain-display",
             settings,
-            "F17: retired settings-grain-display control must be removed from settings/mod.rs",
+            "F17: retired settings-grain-display control must be removed from Settings",
         )
 
 
@@ -368,7 +370,7 @@ class TestF17CardLiftDensityControl(TestCase):
         super().__init__("T1_F17_04", "F17", 1, "Settings tab provides immersive layout density control and retires card hover lift")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        settings = inspector.read_file(SETTINGS_RS) or ""
+        settings = (inspector.read_file(SETTINGS_RS) or "") + (inspector.read_file(APPEARANCE_RS) or "")
         self.assert_true(
             "immersive_overview" in settings,
             "F17: Settings tab must provide immersive_overview layout density control",
@@ -376,7 +378,7 @@ class TestF17CardLiftDensityControl(TestCase):
         self.assert_not_in(
             "settings-card-lift",
             settings,
-            "F17: retired settings-card-lift control must be removed from settings/mod.rs",
+            "F17: retired settings-card-lift control must be removed from Settings",
         )
 
 
