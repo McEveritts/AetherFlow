@@ -3511,6 +3511,54 @@ async fn worker_mount_allowlist_calling_link_confinement_and_atomic_rollback() {
             },
         )
         .unwrap();
+        // Two OTHER peer links paired with B: `other-peer` owns its derived segment, and
+        // `renamed-peer` still owns a legacy `/mnt/af-peers/legacy-name/...` mount row from
+        // before it was renamed. Neither segment may be claimed by link A's media binds.
+        for (id, name, key, tip) in [
+            ("link-other-peer", "other-peer", 211u8, "10.91.0.11"),
+            ("link-renamed-peer", "renamed-peer", 212u8, "10.91.0.12"),
+        ] {
+            db_peers::insert_peer_link(
+                &conn,
+                &af_db::peers::PeerLink {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    wg_pubkey: fixture_wg_pubkey(key),
+                    tunnel_ip: tip.to_string(),
+                    endpoint: tip.to_string(),
+                    wg_port: 51821,
+                    state: "active".to_string(),
+                    peer_version: Some("4.0.0-p9-test".to_string()),
+                    peer_protocol: Some(1),
+                    capabilities: Some(r#"["links","grants","storage"]"#.to_string()),
+                    rtt_ms: None,
+                    last_ok_at: None,
+                    last_error: None,
+                    consecutive_failures: 0,
+                    inbound_token_hash: None,
+                    pending_attempt_id: None,
+                    pending_expires_at: None,
+                    created_at: now_str.clone(),
+                    updated_at: now_str.clone(),
+                },
+            )
+            .unwrap();
+        }
+        db_peers::insert_peer_mount(
+            &conn,
+            &PeerMount {
+                id: "mnt-legacy-renamed".to_string(),
+                link_id: "link-renamed-peer".to_string(),
+                remote_path: "/srv/legacy".to_string(),
+                mount_path: "/mnt/af-peers/legacy-name/legacy".to_string(),
+                unit_name: "mnt-af\\x2dpeers-legacy\\x2dname-legacy.mount".to_string(),
+                writable: false,
+                purpose: "media".to_string(),
+                state: "mounted".to_string(),
+                last_error: None,
+            },
+        )
+        .unwrap();
     }
 
     async fn post_mounts(
@@ -3602,16 +3650,22 @@ async fn worker_mount_allowlist_calling_link_confinement_and_atomic_rollback() {
         "non-allowlisted transcode_paths must be rejected before calling af-runner"
     );
 
-    // 3. Calling-link confinement rejects cross-link shadowing & prefix-overlap on worker-holds-media
-    for bad_to in [
-        "/mnt/af-peers/other-peer/movies",
-        "/mnt/af-peers/seedbox-10/movies",
-        "/mnt/af-peers/gpu-worker2/movies",
+    // 3. Worker-holds-media binds may never claim a segment owned by ANOTHER peer link on the
+    // worker (by derived link name or by an existing mount row), and every such bind in one sync
+    // must share a single segment.
+    for bad_binds in [
+        json!([{ "from": "/srv/media/movies", "to": "/mnt/af-peers/other-peer/movies", "writable": false }]),
+        json!([{ "from": "/srv/media/movies", "to": "/mnt/af-peers/legacy-name/movies", "writable": false }]),
+        json!([
+            { "from": "/srv/media/movies", "to": "/mnt/af-peers/gpu-worker/movies", "writable": false },
+            { "from": "/srv/media/shows", "to": "/mnt/af-peers/gpu-worker2/shows", "writable": false }
+        ]),
     ] {
+        let bad_to = bad_binds.to_string();
         let payload = serde_json::to_vec(&json!({
             "action": "sync",
             "transcode_paths": ["/var/cache/jellyfin/transcodes"],
-            "media_binds": [{ "from": "/srv/media/movies", "to": bad_to, "writable": false }]
+            "media_binds": bad_binds
         }))
         .unwrap();
         let (st, body) = post_mounts(
@@ -3798,6 +3852,63 @@ async fn worker_mount_allowlist_calling_link_confinement_and_atomic_rollback() {
             ),
         ],
         "BindMedia must pass exact calling_link_segment and skip out-of-root auto-binds"
+    );
+
+    // 7. The controller names this worker independently of the worker's hostname (e.g. the
+    // controller's link is "McStor" while this worker runs as "gpu-worker"). A worker-holds-media
+    // bind under that controller-chosen, unowned segment must be accepted and confined to it.
+    tc_runner_b.state.lock().unwrap().calls.clear();
+    let (st, body) = post_mounts(
+        &rt_b,
+        ip_a,
+        &link_token,
+        &grant_token,
+        Some("application/json"),
+        serde_json::to_vec(&json!({
+            "action": "sync",
+            "transcode_paths": ["/var/cache/jellyfin/transcodes"],
+            "media_binds": [
+                { "from": "/srv/media/movies", "to": "/mnt/af-peers/McStor/movies", "writable": false },
+                { "from": "/srv/media/shows", "to": "/mnt/af-peers/McStor/shows", "writable": false }
+            ]
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "controller-chosen worker segment must be accepted: {body}"
+    );
+    let renamed_bind_calls: Vec<(String, Option<String>)> = tc_runner_b
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            PeerTranscodeRequest::BindMedia {
+                to,
+                calling_link_segment,
+                ..
+            } if to.starts_with("/mnt/af-peers/") => {
+                Some((to.clone(), calling_link_segment.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        renamed_bind_calls,
+        vec![
+            (
+                "/mnt/af-peers/McStor/movies".to_string(),
+                Some("McStor".to_string()),
+            ),
+            (
+                "/mnt/af-peers/McStor/shows".to_string(),
+                Some("McStor".to_string()),
+            ),
+        ]
     );
 
     rt_a.shutdown_all().await;

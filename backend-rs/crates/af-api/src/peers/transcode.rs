@@ -3468,18 +3468,28 @@ async fn handle_tunnel_transcode_mounts_inner(
 
             let calling_link_segment = super::storage::derive_link_mount_segment(link);
             // When the worker holds media and exports it to the controller, the controller mounts
-            // the worker's export under `/mnt/af-peers/<worker-server-name>/<export>`. Allow this
-            // worker's own local server segment on `to` ONLY when it does not collide with another
-            // peer link's mount segment, so cross-link shadowing of any other peer is impossible.
-            let local_server_segment = validate_peer_mount_segment(&server)
-                .ok()
-                .map(str::to_string)
-                .filter(|loc_seg| {
-                    !all_links.iter().any(|other| {
-                        other.id != link.id
-                            && super::storage::derive_link_mount_segment(other) == *loc_seg
-                    })
-                });
+            // the worker's export under `/mnt/af-peers/<controller's-name-for-this-worker>/<export>`.
+            // Link display names are chosen independently on each side, so that segment need not
+            // match this worker's hostname or `AF_SERVER_NAME` (e.g. a controller that labels this
+            // worker "McStor" while its hostname is "mcstor-nas"). Accept the controller-chosen
+            // segment ONLY when no OTHER peer link on this worker owns it — neither by its current
+            // derived segment nor by any existing mount row (covers renamed links) — so cross-link
+            // shadowing of any other peer's hierarchy stays impossible.
+            let foreign_owned_segments: HashSet<String> = all_links
+                .iter()
+                .filter(|other| other.id != link.id)
+                .map(super::storage::derive_link_mount_segment)
+                .chain(
+                    all_mounts
+                        .iter()
+                        .filter(|m| m.link_id != link.id)
+                        .filter_map(|m| extract_peer_mount_segments(&m.mount_path).ok())
+                        .map(|(seg, _)| seg),
+                )
+                .collect();
+            // A controller mounts all of this worker's exports under a single segment, so every
+            // worker-holds-media bind in one sync must agree on it.
+            let mut worker_media_segment: Option<String> = None;
             let bind_allowed_roots = resolve_worker_bind_media_allowed_roots(runtime);
 
             let mut verified_binds: Vec<VerifiedBindEntry> = Vec::new();
@@ -3576,9 +3586,15 @@ async fn handle_tunnel_transcode_mounts_inner(
                                 "Use clean canonical media export and peer mount paths",
                             ));
                         }
-                        let segment_allowed = to_link_seg == calling_link_segment
-                            || local_server_segment.as_deref() == Some(to_link_seg.as_str());
-                        if !segment_allowed {
+                        let segment_allowed = validate_peer_mount_segment(&to_link_seg).is_ok()
+                            && (to_link_seg == calling_link_segment
+                                || !foreign_owned_segments.contains(&to_link_seg))
+                            && worker_media_segment
+                                .as_deref()
+                                .is_none_or(|seg| seg == to_link_seg);
+                        if segment_allowed {
+                            worker_media_segment.get_or_insert_with(|| to_link_seg.clone());
+                        } else {
                             runtime
                                 .db
                                 .record_audit(
@@ -3599,9 +3615,9 @@ async fn handle_tunnel_transcode_mounts_inner(
                                 &server,
                                 step,
                                 format!(
-                                    "Media bind destination '{to}' lies outside calling link segment '{calling_link_segment}'"
+                                    "Media bind destination '{to}' uses mount segment '{to_link_seg}', which belongs to another peer link on this worker or conflicts with this sync's other media binds"
                                 ),
-                                "Bind worker exports strictly under the calling peer's own /mnt/af-peers/<segment>/ hierarchy",
+                                "Rename the peer link on the controller so its /mnt/af-peers/<segment>/ does not collide with another peer paired with this worker",
                             ));
                         }
                         to_link_seg
