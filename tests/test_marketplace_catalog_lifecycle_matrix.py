@@ -456,6 +456,8 @@ if command == 'systemctl':
         if failure == 'missing-unit': sys.exit(4)
         print('[Service]\nExecStart=/fixture/service')
 elif command in ('python3', 'python'):
+    if arguments[:2] == ['-I', str(root / 'opt/outlinevpn/bin/outlinectl')]:
+        sys.exit(1 if failure == 'readiness' else 0)
     if arguments[:2] == ['-m', 'venv']:
         if failure == 'build': sys.exit(74)
         directory = pathlib.Path(arguments[-1]) / 'bin'
@@ -1137,6 +1139,9 @@ youtube_private_port() {
 '''
             self.file("packages/youtube-common.sh", text)
             self.file("opt/AetherFlow/packages/youtube-common.sh", text)
+        if app == "outlinevpn":
+            asset = Path("packages/package/assets/outlinevpn/outlinectl")
+            self.file(asset, self.rewrite((ROOT / asset).read_text()))
         self.prepare_release()
 
     def __enter__(self):

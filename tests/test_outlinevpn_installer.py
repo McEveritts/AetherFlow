@@ -1,13 +1,15 @@
 """Outline VPN installer: OCI provenance, secret handling, retention and rollback."""
-import base64
 import hashlib
 import io
 import json
 from pathlib import Path
-import re
+import ssl
+import subprocess
 import sys
 import tarfile
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_marketplace_catalog_lifecycle_matrix import HOST_COMMAND, InstallerFixture  # noqa: E402
@@ -89,7 +91,9 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         self.assertIn("reserveFirstFreePort(Number(process.env.AF_OUTLINE_PROMETHEUS_PORT)||9090)",
                       self.path("opt/outlinevpn/app/main.js").read_text())
         staged = sorted(str(p.relative_to(self.path("opt/outlinevpn"))) for p in self.path("opt/outlinevpn").rglob("*") if p.is_file())
-        self.assertEqual(staged, [".af-version", "app/main.js", "bin/outline-ss-server", "bin/prometheus", "package.json"])
+        self.assertEqual(staged, [".af-version", "app/main.js", "bin/outline-ss-server", "bin/outlinectl", "bin/prometheus", "package.json"])
+        for directory in ("app", "bin"):
+            self.assertEqual(self.path("opt/outlinevpn/" + directory).stat().st_mode & 0o777, 0o755)
         self.assertTrue(self.path("opt/outlinevpn/bin/outline-ss-server").stat().st_mode & 0o111)
         unit = self.path("etc/systemd/system/af-outlinevpn.service").read_text()
         self.assertIn("User=outlinevpn", unit)
@@ -97,6 +101,52 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         self.assertIn("KillMode=control-group", unit)
         self.assertEqual(self.receipt(), "2.1.0")
         self.assertTrue(self.fixture.lock.exists())
+
+    def test_cli_pins_tls_before_sending_the_secret_and_lists_only_ids_and_names(self):
+        observed = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle(self):
+                try:
+                    super().handle()
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+
+            def do_GET(self):
+                observed.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"accessKeys":[{"id":"1","name":"laptop","accessUrl":"private"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        cert, key = self.path("cert.pem"), self.path("key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+                        "-subj", "/CN=outline-test", "-keyout", str(key), "-out", str(cert)],
+                       check=True, capture_output=True)
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        prefix = "privateTestPrefix123"
+        command = [sys.executable, "-I", str(self.path("packages/package/assets/outlinevpn/outlinectl")), "list"]
+        config = {"apiUrl": f"https://example.invalid:{server.server_port}/{prefix}", "certSha256": "0" * 64}
+        manager = self.fixture.file("etc/outlinevpn/manager-config.json", json.dumps(config))
+        failed = subprocess.run(command, text=True, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("fingerprint mismatch", failed.stderr)
+        self.assertEqual(observed, [])
+        config["certSha256"] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+        manager.write_text(json.dumps(config))
+        result = subprocess.check_output(command, text=True)
+        self.assertEqual(json.loads(result), [{"id": "1", "name": "laptop"}])
+        self.assertEqual(observed, [f"/{prefix}/access-keys"])
 
     def test_update_retains_secret_certificate_and_manager_edits(self):
         self.install()
@@ -107,14 +157,18 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         server_config.write_text(json.dumps(edited))
         self.path("var/lib/outlinevpn/shadowbox_config.json").write_text('{"accessKeys":[{"id":"0"}]}\n')
 
+        ctl = self.path("opt/outlinevpn/bin/outlinectl")
+        ctl.unlink()  # Simulate upgrading from the first Marketplace package.
+        self.path("etc/outlinevpn/manager-config.json").unlink()
         self.install("update", AF_FIXTURE_VERSION="2.2.0")
+        self.assertTrue(ctl.is_file() and ctl.stat().st_mode & 0o111)
         self.assertEqual(self.receipt(), "2.2.0")
-        self.assertEqual(self.env(), {**env, "SB_PUBLIC_IP": "vpn.example.net"})
+        self.assertEqual(self.env(), env)
         self.assertEqual(self.path("etc/outlinevpn/shadowbox-selfsigned.crt").read_bytes(), certificate)
         self.assertEqual(json.loads(server_config.read_text()), edited)
         self.assertEqual(json.loads(self.path("var/lib/outlinevpn/shadowbox_config.json").read_text()), {"accessKeys": [{"id": "0"}]})
         manager = json.loads(self.path("etc/outlinevpn/manager-config.json").read_text())
-        self.assertEqual(manager["apiUrl"], f"https://vpn.example.net:28441/{env['SB_API_PREFIX']}")
+        self.assertEqual(manager["apiUrl"], f"https://192.0.2.2:28441/{env['SB_API_PREFIX']}")
 
     def test_explicit_overrides_replace_hostname_and_ports(self):
         self.install()
@@ -128,17 +182,20 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         manager = json.loads(self.path("etc/outlinevpn/manager-config.json").read_text())
         self.assertEqual(manager["apiUrl"], f"https://[2001:db8::7]:30001/{prefix}")
 
-    def test_runner_port_seeds_fresh_installs_but_never_moves_a_retained_api(self):
+    def test_update_retains_port_and_reinstall_honors_requested_port(self):
         self.install(port=30500)
         self.assertEqual(self.env()["SB_API_PORT"], "30500")
         self.install("update", port=30600, AF_FIXTURE_VERSION="2.2.0")
         self.assertEqual(self.env()["SB_API_PORT"], "30500")
         manager = json.loads(self.path("etc/outlinevpn/manager-config.json").read_text())
         self.assertIn(":30500/", manager["apiUrl"])
+        self.install("reinstall", port=30600, AF_FIXTURE_VERSION="2.2.0")
+        self.assertEqual(self.env()["SB_API_PORT"], "30600")
 
-    def test_invalid_ports_and_hostname_fail_closed_before_staging(self):
+    def test_invalid_ports_and_hostname_leave_no_installation(self):
         for environment in ({"AF_OUTLINEVPN_KEYS_PORT": "28441"}, {"AF_OUTLINEVPN_API_PORT": "70000"},
-                            {"AF_OUTLINEVPN_HOSTNAME": "bad host;id"}):
+                            {"AF_OUTLINEVPN_HOSTNAME": "bad host;id"},
+                            {"AF_OUTLINEVPN_API_PORT": "4444", "AF_OUTLINEVPN_KEYS_PORT": "04444"}):
             with self.subTest(environment=environment):
                 result = self.fixture.run("install", **environment)
                 self.assertNotEqual(result.returncode, 0)
@@ -153,6 +210,14 @@ class OutlineVpnInstallerTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, failure)
                 self.assertFalse(self.fixture.lock.exists())
                 self.assertFalse(self.path("opt/outlinevpn/.af-version").exists())
+
+    def test_update_rejects_broken_retained_settings(self):
+        self.install()
+        settings = self.path("var/lib/outlinevpn/shadowbox_server_config.json")
+        settings.write_text("{")
+        self.assertNotEqual(self.fixture.run("update", AF_FIXTURE_VERSION="2.2.0").returncode, 0)
+        self.assertEqual(settings.read_text(), "{")
+        self.assertEqual(self.receipt(), "2.1.0")
 
     def test_failed_layer_verification_keeps_previous_release(self):
         self.install()
@@ -220,6 +285,7 @@ class OutlineVpnInstallerTests(unittest.TestCase):
             self.assertFalse(self.path(relative).exists(), relative)
         self.assertFalse(self.path("var/lib/outlinevpn").exists())
         self.assertFalse(self.path("etc/outlinevpn").exists())
+        self.assertEqual(list(self.path("opt").glob("outlinevpn.af-backup.*")), [])
 
 
 if __name__ == "__main__":

@@ -642,7 +642,7 @@
   "outlinevpn": {
     "update_source": "github",
     "require_download_sha256": true,
-    "update_repo": "Jigsaw-Code/outline-server",
+    "update_repo": "OutlineFoundation/outline-server",
     "version_command": [
       "cat",
       "/opt/outlinevpn/.af-version"

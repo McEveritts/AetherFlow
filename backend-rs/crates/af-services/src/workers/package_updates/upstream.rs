@@ -818,19 +818,23 @@ pub async fn detect_latest_github_release_for_channel(
         if is_stable && rel.prerelease {
             continue;
         }
-        let version = extract_version_or_normalized(&rel.tag_name);
+        let Some(tag) =
+            af_release::lifecycle::github_package_release_tag(clean_repo, &rel.tag_name)
+        else {
+            continue;
+        };
+        let version = extract_version_or_normalized(tag);
         if version.is_empty() {
             continue;
         }
 
         if !tag_allowed_by_channel_for_source(&version, effective_channel, "github")
-            || !tag_allowed_by_channel_for_source(&rel.tag_name, effective_channel, "github")
+            || !tag_allowed_by_channel_for_source(tag, effective_channel, "github")
         {
             continue;
         }
 
-        let is_pre =
-            rel.prerelease || !tag_allowed_by_channel_for_source(&rel.tag_name, "stable", "github");
+        let is_pre = rel.prerelease || !tag_allowed_by_channel_for_source(tag, "stable", "github");
         match &best_candidate {
             None => {
                 best_candidate = Some((version, rel.html_url, is_pre));

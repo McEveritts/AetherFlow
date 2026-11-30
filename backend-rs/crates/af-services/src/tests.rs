@@ -1128,6 +1128,22 @@ fn test_stopped_aetherflow_frontend_not_fabricated_as_running() {
 
 #[test]
 fn test_catalog_require_download_sha256_and_blueprint_metadata_parity() {
+    if !crate::inventory_regressions::isolated(
+        "tests::test_catalog_require_download_sha256_and_blueprint_metadata_parity",
+    ) {
+        return;
+    }
+    let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config");
+    env::set_var("AETHERFLOW_PACKAGES_CONFIG", config.join("packages.json"));
+    env::set_var(
+        "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+        config.join("package_automation.json"),
+    );
+    assert!(
+        get_blueprint("outlinevpn")
+            .expect("Outline blueprint")
+            .is_network_app
+    );
     let catalog = get_package_catalog().expect("load package catalog");
     assert_eq!(catalog.len(), 78, "expected all 78 catalog packages");
     for pkg in &catalog {

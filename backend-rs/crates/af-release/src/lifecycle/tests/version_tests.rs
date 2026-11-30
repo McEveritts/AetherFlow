@@ -609,3 +609,16 @@ fn test_exact_apt_version_validation_and_dpkg_status_parsing() {
         "1:0.14.0~rc1-1"
     ));
 }
+
+#[test]
+fn outline_release_tags_are_scoped_to_the_server() {
+    let repo = "OutlineFoundation/outline-server";
+    assert_eq!(github_package_release_tag(repo, "v1.9.0"), None);
+    let version = github_package_release_tag(repo, "server-v1.12.3").unwrap();
+    assert_eq!(version, "1.12.3");
+    assert!(validate_target_version(version));
+    assert!(!is_prerelease_version_for_channel_with_source(
+        version,
+        Some("github")
+    ));
+}

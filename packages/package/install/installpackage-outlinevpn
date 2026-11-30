@@ -4,8 +4,8 @@
 #
 # Outline does not publish a standalone server tarball; the official
 # distribution is the quay.io/outline/shadowbox image. AetherFlow runs it
-# natively: every registry object is verified against its content digest, only
-# /opt/outline-server is extracted, and Node.js runs it under systemd.
+# natively: the HTTPS tag selects a manifest, digest references are verified,
+# and Node.js runs the extracted /opt/outline-server runtime under systemd.
 
 set -euo pipefail
 
@@ -85,13 +85,13 @@ read_env_value() {
 
 read_server_config_value() {
     [[ -f "$SERVER_CONFIG" && ! -L "$SERVER_CONFIG" ]] || return 0
-    python3 - "$SERVER_CONFIG" "$1" <<'PYEOF'
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        value = json.load(handle).get(sys.argv[2])
-except (OSError, ValueError, AttributeError):
-    raise SystemExit(0)
+    safe_config_python "$SERVER_CONFIG" "$1" <<'PYEOF'
+import json
+with ManagedConfig(sys.argv[1], create_parents=False) as config:
+    data = json.loads(config.read_text(max_bytes=4 * 1024 * 1024))
+    if not isinstance(data, dict):
+        raise SystemExit("Invalid retained Outline server configuration")
+    value = data.get(sys.argv[2])
 if isinstance(value, (str, int)) and not isinstance(value, bool):
     print(value)
 PYEOF
@@ -105,57 +105,6 @@ valid_hostname() {
     [[ "$host" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
 }
 
-# --- Resolve ports, hostname and retained secrets ---------------------------
-# Outline Manager pins the API URL, so a retained port only changes when
-# AF_OUTLINEVPN_API_PORT asks for it explicitly.
-RETAINED_API_PORT="$(read_env_value SB_API_PORT)"
-REQUESTED_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
-[[ "$REQUESTED_APP_PORT" != 0 ]] || REQUESTED_APP_PORT=""
-API_PORT="${AF_OUTLINEVPN_API_PORT:-${RETAINED_API_PORT:-${REQUESTED_APP_PORT:-$DEFAULT_API_PORT}}}"
-if ! valid_port "$API_PORT"; then
-    print_error "Invalid Outline management API port: $API_PORT"
-    exit 1
-fi
-
-RETAINED_KEYS_PORT="$(read_server_config_value portForNewAccessKeys)"
-KEYS_PORT="${AF_OUTLINEVPN_KEYS_PORT:-${RETAINED_KEYS_PORT:-$DEFAULT_KEYS_PORT}}"
-if ! valid_port "$KEYS_PORT" || [[ "$KEYS_PORT" == "$API_PORT" ]]; then
-    print_error "Invalid Outline access key port: $KEYS_PORT (must be distinct from the API port)"
-    exit 1
-fi
-if (( 10#$API_PORT < 1024 || 10#$KEYS_PORT < 1024 )); then
-    log_warn "Outline runs unprivileged under the AetherFlow sandbox; ports below 1024 may fail to bind"
-fi
-
-PROMETHEUS_PORT="$(read_env_value AF_OUTLINE_PROMETHEUS_PORT)"
-PROMETHEUS_PORT="${PROMETHEUS_PORT:-$DEFAULT_PROMETHEUS_PORT}"
-valid_port "$PROMETHEUS_PORT" || PROMETHEUS_PORT="$DEFAULT_PROMETHEUS_PORT"
-
-RETAINED_HOSTNAME="$(read_server_config_value hostname)"
-PUBLIC_HOSTNAME="${AF_OUTLINEVPN_HOSTNAME:-$RETAINED_HOSTNAME}"
-if [[ -z "$PUBLIC_HOSTNAME" ]]; then
-    report_progress 20 "Detecting this server's public address for Outline access keys..."
-    PUBLIC_HOSTNAME="$(curl --proto '=https' --proto-redir '=https' -4 -fsSL --max-time 5 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')"
-    PUBLIC_HOSTNAME="${PUBLIC_HOSTNAME//[[:space:]]/}"
-fi
-if ! valid_hostname "$PUBLIC_HOSTNAME"; then
-    print_error "Could not determine a valid public hostname or IP for Outline; set AF_OUTLINEVPN_HOSTNAME and retry"
-    exit 1
-fi
-
-API_PREFIX="$(read_env_value SB_API_PREFIX)"
-if [[ ! "$API_PREFIX" =~ ^[A-Za-z0-9_-]{16,64}$ ]]; then
-    API_PREFIX="$(python3 - <<'PYEOF'
-import secrets
-print(secrets.token_urlsafe(16))
-PYEOF
-)"
-fi
-if [[ ! "$API_PREFIX" =~ ^[A-Za-z0-9_-]{16,64}$ ]]; then
-    print_error "Failed to generate the Outline management API secret"
-    exit 1
-fi
-
 # --- Resolve the release and its official image -----------------------------
 ARCH="$(dpkg --print-architecture)"
 case "$ARCH" in
@@ -165,7 +114,7 @@ case "$ARCH" in
 esac
 
 report_progress 30 "Resolving the Outline server release..."
-OUTLINE_VERSION="$(github_latest_tag "Jigsaw-Code/outline-server" "1.12.3")"
+OUTLINE_VERSION="$(github_latest_tag "OutlineFoundation/outline-server" "1.12.3")"
 OUTLINE_VERSION="${OUTLINE_VERSION#server-}"
 OUTLINE_VERSION="${OUTLINE_VERSION#[vV]}"
 if [[ ! "$OUTLINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
@@ -259,6 +208,7 @@ while IFS= read -r LAYER_DIGEST; do
     python3 - "$BLOB_FILE" "$STAGE_ROOT" <<'PYEOF'
 import os, pathlib, shutil, sys, tarfile
 
+os.umask(0o022)  # The root-owned runtime must be traversable by the service user.
 blob, stage = sys.argv[1], pathlib.Path(sys.argv[2])
 prefix = ("opt", "outline-server")
 try:
@@ -277,12 +227,7 @@ try:
                 continue
             name = relative[-1]
             if name.startswith(".wh."):
-                target = stage.joinpath(*relative[:-1], name[4:])
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target)
-                elif target.exists() or target.is_symlink():
-                    target.unlink()
-                continue
+                raise ValueError("Unsupported whiteout in Outline runtime layer")
             target = stage.joinpath(*relative)
             if member.isdir():
                 target.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -330,19 +275,84 @@ fi
 if ! id -u outlinevpn >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin outlinevpn
 fi
-FRESH_STATE=true
-[[ ! -s "${STATE_DIR}/shadowbox_config.json" ]] || FRESH_STATE=false
+install -m 0755 "${SELF_DIR}/../assets/outlinevpn/outlinectl" "${STAGE_ROOT}/bin/outlinectl"
 
 report_progress 65 "Staging Outline ${OUTLINE_VERSION}..."
 stage_app_archive "$STAGE_ROOT" "$APP_DIR" "bin/outline-ss-server" "$STATE_DIR" "$SERVICE_UNIT" "." "$CONFIG_DIR"
 rm -rf -- "$TMP_EXTRACT"
 queue_app_version "${APP_DIR}/.af-version" "$OUTLINE_VERSION"
 
+# Read Manager-owned settings after the old service has stopped.
+FRESH_STATE=true
+if [[ -e "$ENV_FILE" || -e "$MANAGER_FILE" || -e "$SERVER_CONFIG" || -e "${STATE_DIR}/shadowbox_config.json" ]]; then
+    FRESH_STATE=false
+fi
+# --- Resolve ports, hostname and retained secrets ---------------------------
+# Outline Manager pins the API URL, so a retained port only changes when
+# the operator selects a reinstall port or sets AF_OUTLINEVPN_API_PORT.
+RETAINED_API_PORT="$(read_env_value SB_API_PORT)"
+REQUESTED_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+[[ "$REQUESTED_APP_PORT" != 0 ]] || REQUESTED_APP_PORT=""
+if [[ "${AF_LIFECYCLE_ACTION:-}" == reinstall && -n "$REQUESTED_APP_PORT" ]]; then
+    RETAINED_API_PORT="$REQUESTED_APP_PORT"
+fi
+API_PORT="${AF_OUTLINEVPN_API_PORT:-${RETAINED_API_PORT:-${REQUESTED_APP_PORT:-$DEFAULT_API_PORT}}}"
+if ! valid_port "$API_PORT"; then
+    print_error "Invalid Outline management API port: $API_PORT"
+    exit 1
+fi
+
+RETAINED_KEYS_PORT="$(read_server_config_value portForNewAccessKeys)"
+KEYS_PORT="${AF_OUTLINEVPN_KEYS_PORT:-${RETAINED_KEYS_PORT:-$DEFAULT_KEYS_PORT}}"
+if ! valid_port "$KEYS_PORT" || (( 10#$KEYS_PORT == 10#$API_PORT )); then
+    print_error "Invalid Outline access key port: $KEYS_PORT (must be distinct from the API port)"
+    exit 1
+fi
+if (( 10#$API_PORT < 1024 || 10#$KEYS_PORT < 1024 )); then
+    log_warn "Outline runs unprivileged under the AetherFlow sandbox; ports below 1024 may fail to bind"
+fi
+
+PROMETHEUS_PORT="$(read_env_value AF_OUTLINE_PROMETHEUS_PORT)"
+PROMETHEUS_PORT="${PROMETHEUS_PORT:-$DEFAULT_PROMETHEUS_PORT}"
+valid_port "$PROMETHEUS_PORT" || PROMETHEUS_PORT="$DEFAULT_PROMETHEUS_PORT"
+
+RETAINED_HOSTNAME="$(read_server_config_value hostname)"
+PUBLIC_HOSTNAME="${AF_OUTLINEVPN_HOSTNAME:-$RETAINED_HOSTNAME}"
+if [[ -z "$PUBLIC_HOSTNAME" ]]; then
+    report_progress 70 "Detecting this server's public address for Outline access keys..."
+    PUBLIC_HOSTNAME="$(curl --proto '=https' --proto-redir '=https' -4 -fsSL --max-time 5 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')"
+    PUBLIC_HOSTNAME="${PUBLIC_HOSTNAME//[[:space:]]/}"
+fi
+if ! valid_hostname "$PUBLIC_HOSTNAME"; then
+    print_error "Could not determine a valid public hostname or IP for Outline; set AF_OUTLINEVPN_HOSTNAME and retry"
+    exit 1
+fi
+
+API_PREFIX="$(read_env_value SB_API_PREFIX)"
+if [[ ! "$API_PREFIX" =~ ^[A-Za-z0-9_-]{16,64}$ ]]; then
+    if [[ "$FRESH_STATE" != true ]]; then
+        print_error "Missing or invalid retained API secret; restore the Outline configuration before retrying"
+        exit 1
+    fi
+    API_PREFIX="$(python3 - <<'PYEOF'
+import secrets
+print(secrets.token_urlsafe(16))
+PYEOF
+)"
+fi
+if [[ ! "$API_PREFIX" =~ ^[A-Za-z0-9_-]{16,64}$ ]]; then
+    print_error "Failed to generate the Outline management API secret"
+    exit 1
+fi
+
 report_progress 75 "Configuring Outline management API on port ${API_PORT} and access keys on port ${KEYS_PORT}..."
 install -d -m 0750 "$STATE_DIR" "$CONFIG_DIR"
 
 if [[ ! -s "$CERT_FILE" || ! -s "$KEY_FILE" ]]; then
-    rm -f -- "$CERT_FILE" "$KEY_FILE"
+    if [[ "$FRESH_STATE" != true || -e "$CERT_FILE" || -e "$KEY_FILE" ]]; then
+        print_error "Incomplete retained Outline TLS identity; restore the certificate and key before retrying"
+        exit 1
+    fi
     (umask 077; af_logged openssl req -x509 -nodes -days 36500 -newkey rsa:4096 \
         -subj "/CN=${PUBLIC_HOSTNAME}" -keyout "$KEY_FILE" -out "$CERT_FILE")
 fi
@@ -351,6 +361,11 @@ if [[ ! -s "$CERT_FILE" || ! -s "$KEY_FILE" ]]; then
     exit 1
 fi
 
+# The Manager endpoint and the hostname advertised in access keys can differ.
+API_HOST="${AF_OUTLINEVPN_HOSTNAME:-$(read_env_value SB_PUBLIC_IP)}"
+API_HOST="${API_HOST:-$PUBLIC_HOSTNAME}"
+valid_hostname "$API_HOST" || { print_error "Invalid retained management hostname"; exit 1; }
+
 (umask 077; write_config_file "$ENV_FILE" 0640 <<EOF
 SB_STATE_DIR=${STATE_DIR}
 SB_API_PORT=${API_PORT}
@@ -358,36 +373,26 @@ SB_API_PREFIX=${API_PREFIX}
 SB_CERTIFICATE_FILE=${CERT_FILE}
 SB_PRIVATE_KEY_FILE=${KEY_FILE}
 SB_METRICS_URL=https://prod.metrics.getoutline.org
-SB_PUBLIC_IP=${PUBLIC_HOSTNAME}
+SB_PUBLIC_IP=${API_HOST}
 AF_OUTLINE_PROMETHEUS_PORT=${PROMETHEUS_PORT}
 EOF
 )
 
 # Outline owns shadowbox_server_config.json at runtime (Manager edits it);
 # only the hostname and new-key port are seeded or explicitly overridden.
-python3 - "$SERVER_CONFIG" "$PUBLIC_HOSTNAME" "$KEYS_PORT" "${AF_OUTLINEVPN_HOSTNAME:+1}" "${AF_OUTLINEVPN_KEYS_PORT:+1}" <<'PYEOF'
-import json, os, sys, tempfile
-path, hostname, keys_port, force_host, force_port = sys.argv[1:6]
-data = {}
-if os.path.isfile(path):
-    try:
-        with open(path, encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict):
-            data = loaded
-    except ValueError:
-        data = {}
-if force_host or not data.get("hostname"):
-    data["hostname"] = hostname
-if force_port or not data.get("portForNewAccessKeys"):
-    data["portForNewAccessKeys"] = int(keys_port)
-data.setdefault("metricsEnabled", False)
-directory = os.path.dirname(path)
-fd, temporary = tempfile.mkstemp(dir=directory, prefix=".shadowbox_server_config.")
-with os.fdopen(fd, "w", encoding="utf-8") as handle:
-    json.dump(data, handle)
-    handle.write("\n")
-os.replace(temporary, path)
+safe_config_python "$SERVER_CONFIG" "$PUBLIC_HOSTNAME" "$KEYS_PORT" "${AF_OUTLINEVPN_HOSTNAME:+1}" "${AF_OUTLINEVPN_KEYS_PORT:+1}" <<'PYEOF'
+import json
+path, hostname, keys_port, force_host, force_port = sys.argv[1:]
+with ManagedConfig(path) as config:
+    data = {} if config.descriptor is None else json.loads(config.read_text(max_bytes=4 * 1024 * 1024))
+    if not isinstance(data, dict):
+        raise SystemExit("Invalid retained Outline server configuration")
+    if force_host or not data.get("hostname"):
+        data["hostname"] = hostname
+    if force_port or not data.get("portForNewAccessKeys"):
+        data["portForNewAccessKeys"] = int(keys_port)
+    data.setdefault("metricsEnabled", False)
+    config.write_text(json.dumps(data) + "\n", 0o600)
 PYEOF
 
 CERT_SHA256="$(python3 - "$CERT_FILE" <<'PYEOF'
@@ -400,7 +405,6 @@ print(hashlib.sha256(base64.b64decode("".join(match.group(1).split()))).hexdiges
 PYEOF
 )" || { print_error "Failed to fingerprint the Outline management API certificate"; exit 1; }
 
-API_HOST="$PUBLIC_HOSTNAME"
 [[ "$API_HOST" != *:* ]] || API_HOST="[${API_HOST}]"
 PUBLIC_API_URL="https://${API_HOST}:${API_PORT}/${API_PREFIX}"
 (umask 077
@@ -435,6 +439,8 @@ ExecStart=${NODE_BIN} ${APP_DIR}/app/main.js
 UMask=0007
 LimitNOFILE=65535
 KillMode=control-group
+# Shadowbox logs the secret management URL on startup.
+LogFilterPatterns=~Manager listening at
 TimeoutStopSec=20
 Restart=on-failure
 RestartSec=5
@@ -445,19 +451,13 @@ EOF
 chmod 0644 "/etc/systemd/system/${SERVICE_UNIT}.service"
 
 af_logged systemctl daemon-reload
-af_logged systemctl enable --now "$SERVICE_UNIT"
+af_logged systemctl enable "$SERVICE_UNIT"
 af_logged systemctl restart "$SERVICE_UNIT"
 
-# Probe the authenticated API with the secret kept off the command line.
-outline_api_status() {
-    local method="$1" path="$2"
-    printf 'url = "https://127.0.0.1:%s/%s/%s"\nrequest = "%s"\n' "$API_PORT" "$API_PREFIX" "$path" "$method" |
-        curl -K - -k --noproxy '*' -sS --connect-timeout 2 --max-time 10 -o /dev/null -w '%{http_code}' 2>/dev/null
-}
-
+OUTLINECTL="${APP_DIR}/bin/outlinectl"
 READY=false
 for ((attempt = 1; attempt <= 60; attempt++)); do
-    if systemctl is-active --quiet "$SERVICE_UNIT" && [[ "$(outline_api_status GET server || true)" == 200 ]]; then
+    if systemctl is-active --quiet "$SERVICE_UNIT" && python3 -I "$OUTLINECTL" server >/dev/null 2>&1; then
         READY=true
         break
     fi
@@ -469,10 +469,7 @@ if [[ "$READY" != true ]]; then
 fi
 
 if [[ "$FRESH_STATE" == true ]]; then
-    status="$(outline_api_status POST access-keys || true)"
-    if [[ "$status" != 201 && "$status" != 200 ]]; then
-        log_warn "Outline is running, but the first access key could not be created (HTTP ${status:-none}); create one in Outline Manager"
-    fi
+    python3 -I "$OUTLINECTL" create >/dev/null
 fi
 
 if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
@@ -484,5 +481,5 @@ fi
 commit_app_versions
 chmod 0644 "${APP_DIR}/.af-version"
 write_lock "${PACKAGE_NAME}"
-report_progress 100 "Outline VPN ${OUTLINE_VERSION} installed. Open TCP ${API_PORT} and TCP+UDP ${KEYS_PORT}, then paste ${MANAGER_FILE} into Outline Manager."
+report_progress 100 "Outline VPN ${OUTLINE_VERSION} ready. Manage locally with ${OUTLINECTL} or import ${MANAGER_FILE} in Outline Manager. Client port: ${KEYS_PORT}/tcp+udp."
 log_info "${PACKAGE_NAME} installed successfully"

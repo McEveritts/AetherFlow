@@ -88,10 +88,25 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 ### Outline VPN
 
-- **Outline VPN** runs Jigsaw's Outline Shadowsocks server natively as `af-outlinevpn.service` (Node.js plus the bundled `outline-ss-server` and `prometheus`, as the unprivileged `outlinevpn` user). Outline publishes the server only as the `quay.io/outline/shadowbox` image, so the installer reads the image manifest anonymously from quay.io, verifies the manifest, configuration and every layer against their SHA-256 digests, checks the `shadowbox.github.release` label against the requested release, and extracts only `/opt/outline-server` (regular files only) into `/opt/outlinevpn`. Docker is not used. Images are published for Linux `amd64` only; other architectures fail closed. Updates track [`Jigsaw-Code/outline-server`](https://github.com/Jigsaw-Code/outline-server) releases.
-- **Ports**: the management API listens on TCP **28441** (HTTPS with a self-signed certificate and a random secret path) and access keys use TCP+UDP **28442**. Open both in your firewall or cloud security group. The internal Prometheus binds `127.0.0.1:28450-28452` instead of upstream's `9090+`, so it does not collide with the Prometheus or Transmission packages. Override at install time (running the installer directly as root) with `AF_OUTLINEVPN_API_PORT`, `AF_OUTLINEVPN_KEYS_PORT`, and `AF_OUTLINEVPN_HOSTNAME` (default: the detected public IPv4 address).
-- **Connect Outline Manager**: after installation, run `sudo cat /etc/outlinevpn/manager-config.json` and paste the `{"apiUrl":…,"certSha256":…}` line into [Outline Manager](https://getoutline.org/get-started/) (**Set up Outline anywhere**). The installer creates the first access key; create and share more keys from Manager. The file grants full control of the server, so keep it private (`0600 root`).
-- **Data**: access keys and server settings live in `/var/lib/outlinevpn`; the API secret, certificate and private key live in `/etc/outlinevpn`. Updates and ordinary uninstall retain both, so Manager stays connected. `DELETE_DATA=true` removes them, and Manager has to be reconnected afterwards.
+AetherFlow runs the Outline server as `af-outlinevpn.service`. Marketplace updates track the upstream server releases. The installer downloads the matching Shadowbox image from Quay, checks the platform and release label, verifies the configuration and layer digests, and installs the server and its bundled binaries without Docker. Outline 1.12.3 provides a Linux amd64 image. [Outline server releases](https://github.com/OutlineFoundation/outline-server/releases)
+
+**Management options.** The official Outline Manager is a desktop app for Linux, macOS and Windows. AetherFlow’s web dashboard controls the service lifecycle. To manage keys graphically, choose **Set up Outline anywhere** in the desktop app and paste the output of `sudo cat /etc/outlinevpn/manager-config.json`. That JSON grants administrative access. Give clients only their individual access URLs. [Outline Manager](https://getoutline.org/get-started/)
+
+**From the server CLI**, use the helper installed with the package. It connects over loopback and verifies the certificate fingerprint before sending the management credential.
+
+```bash
+sudo /opt/outlinevpn/bin/outlinectl server
+sudo /opt/outlinevpn/bin/outlinectl list            # IDs and names
+sudo /opt/outlinevpn/bin/outlinectl create          # prints the new private access URL
+sudo /opt/outlinevpn/bin/outlinectl rename 0 laptop
+sudo /opt/outlinevpn/bin/outlinectl show 0          # prints an existing private access URL
+```
+
+Use an ID from `list` in place of `0`. To revoke one key, run `sudo /opt/outlinevpn/bin/outlinectl revoke ID` with its ID.
+
+A fresh install creates the first key. Running **Update** or **Reinstall** in Marketplace configures the service again, restores the CLI and regenerates the root-only Manager JSON from the retained identity. Existing keys, names, limits and the TLS identity survive. The CLI equivalents are `sudo af package update outlinevpn` and `sudo af package reinstall outlinevpn`. An ordinary uninstall retains `/etc/outlinevpn` and `/var/lib/outlinevpn`. An explicit purge removes both and the package’s rollback backups.
+
+By default, clients need **28442/TCP and UDP**. Allow **28441/TCP** from the desktop Manager’s address if you manage remotely. CLI-only administration works with the management port closed to external traffic. Metrics start at loopback port 28450. For a direct installer invocation, `AF_OUTLINEVPN_API_PORT`, `AF_OUTLINEVPN_KEYS_PORT` and `AF_OUTLINEVPN_HOSTNAME` override the defaults. Changing the API port requires importing the refreshed Manager JSON.
 
 ### Remote Desktop Access
 

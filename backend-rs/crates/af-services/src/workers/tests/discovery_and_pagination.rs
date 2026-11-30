@@ -1,6 +1,34 @@
 use super::*;
 
 #[tokio::test]
+async fn outline_discovery_selects_stable_server_release() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 2048];
+        socket.read(&mut buf).await.unwrap();
+        let body = r#"[{"tag_name":"v9.0.0"},{"tag_name":"server-v2.0.0-beta.1"},{"tag_name":"server-v1.12.3"}]"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let (target, _, _) = detect_latest_github_release_for_channel(
+        &build_github_http_client(),
+        &origin,
+        "OutlineFoundation/outline-server",
+        "stable",
+    )
+    .await
+    .unwrap();
+    assert_eq!(target, "1.12.3");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn test_github_release_discovery_rejects_prerelease_on_stable_channel() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

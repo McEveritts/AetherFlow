@@ -342,7 +342,8 @@ fn discover_latest_github_tag(
         .and_then(|item| item.get("name"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("no {missing_label} found for {repo}"))?;
-    normalize_discovered_target_version(tag)
+    af_release::lifecycle::github_package_release_tag(repo, tag)
+        .and_then(normalize_discovered_target_version)
         .ok_or_else(|| format!("invalid {invalid_label} {:?} for {repo}", tag))
 }
 
@@ -522,7 +523,9 @@ fn discover_live_upstream_target_version(
             if let Ok(body) = http_get_text(&release_url) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
                     if let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) {
-                        if let Some(ver) = normalize_discovered_target_version(tag) {
+                        if let Some(ver) = af_release::lifecycle::github_package_release_tag(repo, tag)
+                            .and_then(normalize_discovered_target_version)
+                        {
                             return Ok(ver);
                         }
                     }

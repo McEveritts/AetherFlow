@@ -43,3 +43,14 @@ pub use version_matching::{
     validate_exact_apt_version, validate_single_version_token, validate_target_version,
     versions_match_target,
 };
+
+/// The Outline repository also publishes Manager releases with unprefixed tags.
+pub fn github_package_release_tag<'a>(repo: &str, tag: &'a str) -> Option<&'a str> {
+    if repo.eq_ignore_ascii_case("OutlineFoundation/outline-server")
+        || repo.eq_ignore_ascii_case("Jigsaw-Code/outline-server")
+    {
+        tag.strip_prefix("server-v")
+    } else {
+        Some(tag)
+    }
+}

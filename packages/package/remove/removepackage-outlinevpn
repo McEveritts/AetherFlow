@@ -38,7 +38,7 @@ purge_systemd_unit "af-outlinevpn"
 report_progress 65 "Removing the Outline server runtime..."
 safe_rm_rf /opt/outlinevpn
 if [[ "${DELETE_DATA:-false}" == true ]]; then
-    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/outlinevpn"
+    purge_app_archive_backups "af-outlinevpn" "/opt/outlinevpn" require-owner
     # Access keys, the management API secret and its certificate live here.
     safe_rm_rf /var/lib/outlinevpn /etc/outlinevpn
     purge_system_user "outlinevpn"

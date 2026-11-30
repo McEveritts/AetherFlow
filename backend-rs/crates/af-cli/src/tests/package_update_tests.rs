@@ -884,3 +884,40 @@ fn update_target_resolution_rejects_installed_and_marker_fallbacks_and_discovers
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn outline_cli_resolves_server_tag_to_install_target() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fixture = TempTestDir::new("outline-cli-discovery");
+    let config = fixture.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("package_automation.json"), json!({
+        "outlinevpn": {"update_source": "github", "update_repo": "OutlineFoundation/outline-server",
+                       "api_base_url": format!("http://{addr}")}
+    }).to_string()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 2048];
+        let _ = stream.read(&mut buf).unwrap();
+        let body = r#"{"tag_name":"server-v1.12.3"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let global = GlobalOptions {
+        root: Some(fixture.path().to_owned()),
+        ..Default::default()
+    };
+    let target = crate::commands::package_discovery::resolve_cli_package_target_version(
+        &global,
+        "outlinevpn",
+        None,
+    )
+    .unwrap();
+    assert_eq!(target, "1.12.3");
+    server.join().unwrap();
+}

@@ -1,0 +1,81 @@
+#!/usr/bin/python3 -I
+"""Manage the local Outline server using its root-only Manager credentials."""
+
+import argparse
+import hashlib
+import http.client
+import json
+import re
+import ssl
+import sys
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+
+def request(method, endpoint, data=None):
+    config = json.loads(Path("/etc/outlinevpn/manager-config.json").read_text())
+    url = urlsplit(config["apiUrl"])
+    if not re.fullmatch(r"/[A-Za-z0-9_-]{16,64}", url.path):
+        raise ValueError("Invalid Outline management prefix")
+    # Outline Manager authenticates the self-signed certificate by its DER hash.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.check_hostname = False
+    tls.verify_mode = ssl.CERT_NONE
+    conn = http.client.HTTPSConnection("127.0.0.1", url.port, timeout=5, context=tls)
+    try:
+        conn.connect()
+        fingerprint = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+        if fingerprint != config["certSha256"].lower():
+            raise ValueError("Outline management certificate fingerprint mismatch")
+        body = json.dumps(data).encode() if data is not None else None
+        conn.request(method, f"{url.path}/{endpoint}", body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        expected = {"GET": (200,), "POST": (201,), "PUT": (204,), "DELETE": (204,)}
+        if response.status not in expected[method]:
+            raise ValueError(f"Outline API returned HTTP {response.status}")
+        payload = response.read()
+        return json.loads(payload) if payload else None
+    finally:
+        conn.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("server", help="show server settings")
+    commands.add_parser("list", help="list key IDs and names")
+    commands.add_parser("create", help="create a key and print its private access URL")
+    for command, help_text in (("show", "print a key's private access URL"),
+                               ("rename", "change a key's name"), ("revoke", "delete a key")):
+        sub = commands.add_parser(command, help=help_text)
+        sub.add_argument("id")
+        if command == "rename":
+            sub.add_argument("name")
+    args = parser.parse_args()
+    if args.command == "server":
+        server = request("GET", "server")
+        if not isinstance(server, dict) or not server.get("version"):
+            raise ValueError("Incomplete Outline server response")
+        print(json.dumps(server, indent=2))
+    elif args.command == "list":
+        keys = request("GET", "access-keys")["accessKeys"]
+        print(json.dumps([{"id": key["id"], "name": key["name"]} for key in keys], indent=2))
+    elif args.command == "create":
+        print(request("POST", "access-keys")["accessUrl"])
+    else:
+        if args.id in ("", ".", ".."):
+            parser.error("Invalid key ID")
+        endpoint = "access-keys/" + quote(args.id, safe="")
+        if args.command == "show":
+            print(request("GET", endpoint)["accessUrl"])
+        elif args.command == "rename":
+            request("PUT", endpoint + "/name", {"name": args.name})
+        else:
+            request("DELETE", endpoint)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, http.client.HTTPException, KeyError, ValueError) as error:
+        sys.exit(f"outlinectl: {error}")
