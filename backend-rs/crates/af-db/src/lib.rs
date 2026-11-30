@@ -130,6 +130,30 @@ pub(crate) const LEGACY_CLUSTER_REMOVAL_MIGRATION_26_SQL: &[&str] = &[
     "DROP TABLE IF EXISTS cluster_nodes;",
 ];
 
+/// Retired cloud model names and their replacements, as SQL literal lists.
+const LEGACY_AI_MODEL_REWRITES: &[(&str, &str)] = &[
+    (
+        "gemini-4-argon",
+        "'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-1.5-pro', 'gemini-1.5-flash', \
+         'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview', \
+         'gemini-3.1-flash-lite-preview', 'gemini-3-pro-image-preview', \
+         'gemini-3.1-flash-image-preview'",
+    ),
+    (
+        "gpt-6.2-sol",
+        "'gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-5.4', 'gpt-5.4-mini'",
+    ),
+    (
+        "claude-opus-5-5",
+        "'claude-opus', 'claude-opus-4.5', 'claude-opus-4.6', 'claude-4-5-opus'",
+    ),
+    (
+        "claude-sonnet-5-5",
+        "'claude-sonnet-4.5', 'claude-sonnet-4.6', 'claude-4-6-sonnet'",
+    ),
+    ("claude-haiku-5-5", "'claude-4-6-haiku'"),
+];
+
 pub fn init_db() -> anyhow::Result<()> {
     let db_path = try_resolve_db_path()?;
     if db_path != ":memory:" && !db_path.starts_with("file:") {
@@ -866,26 +890,18 @@ pub fn init_db() -> anyhow::Result<()> {
     )?;
 
     let _ = conn.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)", []);
-    let _ = conn.execute(
-        "UPDATE settings SET ai_model = 'gemini-4-argon' WHERE id = 1 AND ai_model IN ('gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image-preview')",
-        [],
-    );
-    let _ = conn.execute(
-        "UPDATE settings SET ai_model = 'gpt-6.2-sol' WHERE id = 1 AND ai_model IN ('gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-5.4', 'gpt-5.4-mini')",
-        [],
-    );
-    let _ = conn.execute(
-        "UPDATE settings SET ai_model = 'claude-opus-5-5' WHERE id = 1 AND ai_model IN ('claude-opus', 'claude-opus-4.5', 'claude-opus-4.6', 'claude-4-5-opus')",
-        [],
-    );
-    let _ = conn.execute(
-        "UPDATE settings SET ai_model = 'claude-sonnet-5-5' WHERE id = 1 AND ai_model IN ('claude-sonnet-4.5', 'claude-sonnet-4.6', 'claude-4-6-sonnet')",
-        [],
-    );
-    let _ = conn.execute(
-        "UPDATE settings SET ai_model = 'claude-haiku-5-5' WHERE id = 1 AND ai_model IN ('claude-4-6-haiku')",
-        [],
-    );
+    // Retired model names are rewritten only for automatic and cloud routing.
+    // A model chosen for a CLI or local provider belongs to that provider. This
+    // must run after migration 29, which adds `ai_provider`.
+    for (replacement, retired) in LEGACY_AI_MODEL_REWRITES {
+        let _ = conn.execute(
+            &format!(
+                "UPDATE settings SET ai_model = ?1 WHERE id = 1 AND ai_model IN ({retired}) \
+                 AND COALESCE(ai_provider, '') IN ('', 'gemini', 'openai', 'anthropic')"
+            ),
+            params![replacement],
+        );
+    }
 
     let _ = conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_metrics_history_ts_id ON metrics_history(timestamp DESC, id DESC);

@@ -1,13 +1,13 @@
 //! Agent Client Protocol (JSON-RPC 2.0 over NDJSON), served by `gemini --acp`
 //! or `agy acp`.
 
+use super::gemini_storage::RunRecords;
 use super::process::{EnvVars, RunDir, Session};
 use super::{
     defuse_file_mentions, looks_unauthenticated, AcpAgent, AuthState, CliError, CliErrorKind,
     CliModel, CliRuntime, DriverProbe, TurnRequest,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::Path;
 use tokio::time::Instant;
 
@@ -23,6 +23,7 @@ const AUTH_REQUIRED_CODE: i64 = -32000;
 const GEMINI_TOOLS: &[&str] = &[
     "activate_skill",
     "ask_user",
+    "complete_task",
     "enter_plan_mode",
     "exit_plan_mode",
     "get_internal_docs",
@@ -30,16 +31,53 @@ const GEMINI_TOOLS: &[&str] = &[
     "google_web_search",
     "grep_search",
     "list_directory",
+    "list_mcp_resources",
     "read_file",
     "read_many_files",
+    "read_mcp_resource",
     "replace",
     "run_shell_command",
     "save_memory",
     "search_file_content",
+    "tracker_add_dependency",
+    "tracker_create_task",
+    "tracker_get_task",
+    "tracker_list_tasks",
+    "tracker_update_task",
+    "tracker_visualize",
+    "update_topic",
     "web_fetch",
     "write_file",
     "write_todos",
+    // Subagents: the dispatcher, its earlier name and the built-in agents.
+    "invoke_agent",
+    "delegate_to_agent",
+    "browser_agent",
+    "cli_help",
+    "codebase_investigator",
+    "generalist",
 ];
+
+/// Built-in Gemini CLI subagents, disabled one by one as well.
+const GEMINI_AGENTS: &[&str] = &[
+    "browser_agent",
+    "cli_help",
+    "codebase_investigator",
+    "generalist",
+];
+
+fn gemini_settings() -> Value {
+    let overrides: serde_json::Map<String, Value> = GEMINI_AGENTS
+        .iter()
+        .map(|agent| (agent.to_string(), json!({ "enabled": false })))
+        .collect();
+    json!({
+        "tools": { "exclude": GEMINI_TOOLS },
+        "excludeTools": GEMINI_TOOLS,
+        "experimental": { "enableAgents": false },
+        "agents": { "overrides": overrides },
+    })
+}
 
 /// Argument sets to try, newest spelling first.
 fn arg_sets(agent: AcpAgent) -> &'static [&'static [&'static str]] {
@@ -52,11 +90,8 @@ fn arg_sets(agent: AcpAgent) -> &'static [&'static [&'static str]] {
 fn env(agent: AcpAgent, run_dir: &RunDir) -> Result<EnvVars, CliError> {
     match agent {
         AcpAgent::Gemini => {
-            let settings = json!({
-                "tools": { "exclude": GEMINI_TOOLS },
-                "excludeTools": GEMINI_TOOLS,
-            });
-            let path = run_dir.write_file("gemini-settings.json", &settings.to_string())?;
+            let path =
+                run_dir.write_file("gemini-settings.json", &gemini_settings().to_string())?;
             Ok(vec![(
                 "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
                 path.into_os_string(),
@@ -64,6 +99,12 @@ fn env(agent: AcpAgent, run_dir: &RunDir) -> Result<EnvVars, CliError> {
         }
         AcpAgent::Antigravity => Ok(Vec::new()),
     }
+}
+
+/// Gemini CLI keeps transcripts per working directory. Where Antigravity stores
+/// conversations is unverified.
+fn run_records(rt: &CliRuntime, agent: AcpAgent, run_dir: &RunDir) -> Option<RunRecords> {
+    (agent == AcpAgent::Gemini).then(|| RunRecords::new(&rt.home, run_dir.cwd()))
 }
 
 fn rpc_error(method: &str, error: &Value) -> CliError {
@@ -110,7 +151,6 @@ struct Turn {
     /// Text is collected only once the prompt has been sent.
     prompting: bool,
     text: String,
-    tool_kinds: HashMap<String, String>,
 }
 
 impl Turn {
@@ -124,26 +164,13 @@ impl Turn {
                     self.text.push_str(text);
                 }
             }
+            // No tool of any kind or status is acceptable: Gemini CLI reports
+            // its subagent tool as `think`. Plain reasoning arrives as
+            // `agent_thought_chunk`, which is ignored.
             Some("tool_call" | "tool_call_update") => {
-                let id = update
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(kind) = update.get("kind").and_then(Value::as_str) {
-                    if self.tool_kinds.len() < 256 {
-                        self.tool_kinds.insert(id.clone(), kind.to_string());
-                    }
-                }
-                let ran = matches!(
-                    update.get("status").and_then(Value::as_str),
-                    Some("completed")
-                );
-                if ran && self.tool_kinds.get(&id).map(String::as_str) != Some("think") {
-                    return Err(CliError::failed(
-                        "The agent used a tool although tools are disabled; the turn was stopped",
-                    ));
-                }
+                return Err(CliError::failed(
+                    "The agent used a tool although tools are disabled; the turn was stopped",
+                ));
             }
             _ => {}
         }
@@ -289,7 +316,8 @@ fn session_models(session_info: &Value) -> Vec<CliModel> {
         .collect()
 }
 
-/// Select `model` when the agent offers it; otherwise its default stays.
+/// Select `model`, which must be one the agent offers: answering from another
+/// model without saying so would mislead.
 async fn select_model(
     session: &mut Session,
     turn: &mut Turn,
@@ -298,11 +326,9 @@ async fn select_model(
     model: &str,
 ) -> Result<(), CliError> {
     if !session_models(session_info).iter().any(|m| m.id == model) {
-        tracing::debug!(
-            model,
-            "ACP agent does not offer the model; using its default"
-        );
-        return Ok(());
+        return Err(CliError::failed(format!(
+            "The agent does not offer the model {model}. Choose one of its listed models, or leave the model empty for the agent default."
+        )));
     }
     let (method, params) = match model_option(session_info).and_then(|o| o.get("id")) {
         Some(config_id) => (
@@ -350,8 +376,8 @@ pub(super) async fn run(
     let sets = arg_sets(agent);
     for (index, args) in sets.iter().enumerate() {
         let run_dir = RunDir::create(rt)?;
-        let session =
-            Session::spawn(rt, binary, args, &env(agent, &run_dir)?, run_dir.cwd()).await?;
+        let _records = run_records(rt, agent, &run_dir);
+        let session = Session::spawn(rt, binary, args, &env(agent, &run_dir)?, &run_dir).await?;
         let cwd = run_dir.cwd().to_string_lossy().into_owned();
         let cap = rt.max_output_bytes;
         let outcome = session
@@ -422,8 +448,8 @@ pub(super) async fn probe(
     let sets = arg_sets(agent);
     for (index, args) in sets.iter().enumerate() {
         let run_dir = RunDir::create(rt)?;
-        let session =
-            Session::spawn(rt, binary, args, &env(agent, &run_dir)?, run_dir.cwd()).await?;
+        let _records = run_records(rt, agent, &run_dir);
+        let session = Session::spawn(rt, binary, args, &env(agent, &run_dir)?, &run_dir).await?;
         let cwd = run_dir.cwd().to_string_lossy().into_owned();
         let outcome = session
             .run_until(rt, deadline, async |session| {

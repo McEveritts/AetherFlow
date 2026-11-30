@@ -18,6 +18,8 @@ Ensure your development environment provides:
 
 The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-runner`, `af-release`, `af-host`, `af-cli`, `af-services`, `af-api`, `af-librespeed`, `af-transcode`) contains unit, security, and HTTP/IPC contract tests. CI (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) runs parallel `cargo nextest` across workspace crates (with process-per-test isolation); local `cargo test` runs use `--test-threads=1` to avoid process-global SQLite/env collisions.
 
+FlowAI CLI drivers are tested against fake executables, including the Landlock sandbox (those cases print `SKIPPED` on kernels without Landlock). The live smoke tests are ignored by default: they use the current user's signed-in CLI, spend subscription quota, require full sandbox enforcement and fail if a file in the CLI home keeps the conversation. Run them one at a time with `cargo test -p af-api live_claude_smoke -- --ignored --nocapture` (or `live_codex_smoke`).
+
 ```bash
 cd backend-rs
 

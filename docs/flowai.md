@@ -128,7 +128,7 @@ FlowAI can answer through an agent CLI that is installed on the server and signe
 
 ### Enabling a CLI provider
 
-1. **Install the CLI where the service user can run it.** A system-wide install (for example under `/usr/local/bin` or `/opt/<name>/bin`) works best. `aetherflow-api` runs as `aetherflow` and usually cannot read another user's home directory. If the program is not on the service `PATH`, set its override variable (see [Configuration Reference](./configuration.md#subscription-cli-providers)).
+1. **Install the CLI where the service user can run it.** A system-wide install (for example under `/usr/local/bin` or `/opt/<name>/bin`) works best. `aetherflow-api` runs as `aetherflow` and usually cannot read another user's home directory, and the [sandbox](#os-sandbox) opens only system directories, the CLI's own installation and the CLI home. If the program is not on the service `PATH`, set its override variable (see [Configuration Reference](./configuration.md#subscription-cli-providers)).
 2. **Sign in as the service user with the CLI home.** `GET /api/v1/admin/ai/providers/status` returns the exact command as `loginCommand`, built from the real service user, CLI home and binary path. With the defaults:
 
    ```bash
@@ -150,17 +150,58 @@ Server-side features that need a model (metadata matching, bandwidth analysis an
 FlowAI uses these programs as chat models, not as coding agents.
 
 - **One process per request**, in a new empty working directory under the CLI home that is removed afterwards. The process group is killed on completion, timeout, error or client disconnect.
-- **Minimal environment**: `PATH`, `HOME`, `LANG`, `TERM=dumb` and the CLI's own configuration variables. No `*_API_KEY` or `*_TOKEN` variable is passed, so the CLI uses its subscription sign-in.
+- **[OS sandbox](#os-sandbox)**: every CLI process, status probes included, is confined by Landlock before it starts.
+- **Minimal environment**: `PATH`, `HOME`, `LANG`, `TERM=dumb`, a `TMPDIR` inside the per-run directory and the CLI's own configuration variables. No `*_API_KEY` or `*_TOKEN` variable is passed, so the CLI uses its subscription sign-in.
 - **No tools.**
   - Claude Code starts with an empty tool list, no MCP servers, no settings files, no slash commands and no session persistence. `@path` mentions and attachments are disabled, because the empty tool list alone does not stop Claude Code reading mentioned files.
   - Codex starts with a read-only sandbox, approvals set to `never`, no execution environment, and shell, web, plugin and sub-agent features off. It can still list MCP resources, which returns names only.
-  - ACP agents are offered no file system or terminal access.
-  - Every permission or approval request is declined. If a CLI reports that a tool ran anyway, the turn is discarded with `AI_CLI_FAILED`.
-- **Verification limits**: the Claude Code and Codex restrictions were checked against real CLIs (2.1.332 and 0.172.0). The ACP restrictions rely on the protocol: an agent that runs a tool without asking is only detected after the fact. Keep `geminiAcpEnabled` off unless you trust the installed agent.
+  - ACP agents are offered no file system or terminal access. Gemini CLI also gets per-run settings that exclude its built-in tools and subagents and set `experimental.enableAgents` to `false`.
+  - Every permission or approval request is declined. A Claude Code or Codex turn that reports a tool use is discarded with `AI_CLI_FAILED`. An ACP turn stops at the first tool call of any kind or status; plain reasoning (`agent_thought_chunk`) is ignored.
+- **Verification limits**: the Claude Code and Codex restrictions were checked against real CLIs (2.1.332 and 0.172.0). The ACP restrictions rely on the protocol: an agent that runs a tool without asking is only detected after the fact, and the sandbox is what limits that tool. Keep `geminiAcpEnabled` off unless you trust the installed agent.
+- **No kept conversations**:
+  - Claude Code runs with `--no-session-persistence` and Codex with ephemeral threads. In live turns with the versions above, no file in the CLI home held the conversation. Both still update their own bookkeeping files.
+  - Gemini CLI has no setting that turns chat recording off. AetherFlow deletes the run's directories below `.gemini/tmp` and `.gemini/history` after every turn and probe, including after errors, timeouts and cancelled requests, and removes those left by runs that no longer exist. Gemini's project list keeps the removed paths.
+  - Where Antigravity stores conversations is **unverified**, so assume it keeps them in the CLI home.
 - **Keep the CLI home dedicated.** Instructions, configuration and MCP servers found there apply to FlowAI turns. Do not point `AF_AI_CLI_HOME` at a personal home directory.
-- **Limits**: a time limit per turn, 2 MiB of reply text, and a global concurrency limit.
+- **Limits**: a time limit per turn, 2 MiB of reply text, and a global concurrency limit that status probes share.
 - **Fixed binaries**: paths come only from the environment and the host search order, never from the web UI.
-- Prompts (including the administrator telemetry context) are sent to the CLI vendor. Error details are redacted and shown only to administrators.
+- Prompts (including the administrator telemetry context) are sent to the CLI vendor.
+- **Error details** go only to administrators; other users get a fixed message for the error code. Details are cut to 600 characters, email addresses are removed, and every run of 24 or more token-like characters is replaced with `[redacted]` unless it is a vendor documentation URL, a model id, a name made of plain words or an existing file path.
+
+### OS sandbox
+
+On Linux the API applies a Landlock ruleset in each CLI process between `fork` and `exec`, so it also covers everything that process starts. It holds even if a CLI runs a tool despite its flags.
+
+| Access | Paths |
+| :--- | :--- |
+| Read and execute | `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/etc`, `/opt`, and `/nix/store` and `/snap` when present |
+| Read and execute | The CLI's resolved installation: its directory (only the file itself when that directory is `/`, a home directory or a shared one such as `/tmp`), its outermost `node_modules` tree, and the interpreter named by its `#!` line |
+| Read | `/proc`, `/sys`, and the file `/etc/resolv.conf` resolves to (systemd-resolved keeps it below `/run`, and DNS fails without it) |
+| Read and write | `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` |
+| Read and write, no execution | The CLI home, which holds the per-run working and temporary directories |
+
+Everything else is denied, including the rest of `/var/lib/aetherflow`, `/run`, `/home`, `/root` and `/tmp`. `/etc/aetherflow`, `/opt/AetherFlow`, the `AETHERFLOW_ENV_FILE` file, the working directory's `.env`, and the API's data directories, database and backups stay closed even below a readable directory. Other processes' environment and memory cannot be read.
+
+- A CLI does not start (`AI_CLI_FAILED`) when the CLI home equals or contains a data directory, the database or the backup directory, overlaps the configuration paths above, or when its `.aetherflow-runs` directory links outside it.
+- A CLI installed inside the CLI home can be rewritten by a CLI, so it gets no access outside the home beyond the system directories. If it is a link to a program elsewhere, point `AF_*_CLI` at the real path.
+- **Network** (Landlock ABI 4 and newer): outgoing TCP only to port 443, plus the ports in `AF_AI_CLI_ALLOWED_PORTS`; listening is denied. List the port of a proxy or custom endpoint, and `53` if your resolver needs DNS over TCP.
+- **Processes** (ABI 6 and newer): no signals to, and no abstract unix sockets of, processes outside the sandbox.
+- **Not covered**: Landlock does not restrict connecting to unix sockets that have a path, including `/run/aetherflow/runner.sock`, which accepts the API's user. It also leaves UDP open and lets a process see that a path exists. Treat the sandbox as a second barrier behind the disabled tools.
+
+`AF_AI_CLI_SANDBOX` selects the behaviour. The status response reports the result as `sandbox` on each CLI, and the API logs one warning when it is not `enforced`.
+
+| Mode | Behaviour |
+| :--- | :--- |
+| `auto` (default) | Enforce what the kernel supports: `enforced` (ABI 6, Linux 6.12 and newer), `partial` (ABI 1 to 5) or `unavailable` (no Landlock; the CLI runs without it) |
+| `required` | Refuse to run (`AI_CLI_FAILED`) unless the state is `enforced`. Unknown values count as `required` |
+| `off` | No sandbox (`off`) |
+
+### Models, status and background jobs
+
+- A model named for `gemini-acp` must be in the agent's current list, otherwise the turn fails with `AI_CLI_FAILED`. Without a model the agent uses its own default; the saved `aiModel` applies only while `gemini-acp` is the default provider.
+- Each CLI in the status response carries `auth.method`: `subscription`, `api_key` (usage is billed to an API account) or `null` when signed out or not reported. It comes from `claude auth status` and Codex `account/read`; ACP agents report `null`.
+- A status probe waits up to 2 s for a free CLI slot. When none frees up, the previous result is returned, or an entry with unknown sign-in and a `detail` explaining that the check was skipped.
+- AI metadata enrichment reads the settings again before each batch. It stops, with the reason in the scan status `error`, when the default provider changes, the provider is disabled, the ACP agent changes or the Gemini key is removed, and after 3 consecutive provider failures.
 
 ### CLI error codes
 
@@ -171,7 +212,7 @@ FlowAI uses these programs as chat models, not as coding agents.
 | `424 AI_CLI_NOT_LOGGED_IN` | The CLI has no usable sign-in in the CLI home | Run the `loginCommand` |
 | `429 AI_CLI_BUSY` | All CLI slots stayed busy for 10 s | Retry, or raise `AF_AI_CLI_MAX_CONCURRENCY` |
 | `504 AI_CLI_TIMEOUT` | The turn exceeded `AF_AI_CLI_TIMEOUT_SECS` | Retry or raise the limit |
-| `502 AI_CLI_FAILED` | Any other CLI failure, with a redacted message for administrators | Check the CLI version and the `aetherflow-api` logs |
+| `502 AI_CLI_FAILED` | Any other CLI failure, including a sandbox refusal, an unoffered ACP model or a tool call, with a redacted message for administrators | Check the message, the CLI version and the `aetherflow-api` logs |
 
 `PUT /api/v1/admin/settings` also returns `400 INVALID_AI_PROVIDER` for an unknown `aiProvider` and `400 AI_MODEL_PROVIDER_MISMATCH` when the selected provider does not offer `aiModel`. The five provider fields (`aiProvider`, `claudeCliEnabled`, `codexCliEnabled`, `geminiAcpEnabled`, `geminiAcpAgent`) are optional on `PUT`: omitted fields keep their stored values. If an older client changes only `aiModel` to one the stored provider does not offer, `aiProvider` returns to empty (automatic).
 

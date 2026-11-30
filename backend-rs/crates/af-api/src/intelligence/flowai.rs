@@ -1,7 +1,7 @@
 use super::ai_providers::{
     ai_endpoint_origin_tuple, allowed_cloud_model, call_anthropic_api, call_cli_provider,
-    call_gemini_api, call_openai_compatible_api, default_provider_accepts, infer_local_runtime,
-    is_forbidden_model_alias, is_local_provider_id, is_loopback_ai_endpoint,
+    call_gemini_api, call_openai_compatible_api, cli_default_model, default_provider_accepts,
+    infer_local_runtime, is_forbidden_model_alias, is_local_provider_id, is_loopback_ai_endpoint,
     is_self_target_ai_endpoint, is_valid_gemini_model_id, is_valid_local_model_id,
     member_may_use_provider, model_for_provider, resolve_provider, resolve_provider_settings,
     sanitize_chat_history, split_runtime_prefixed_model, ChatMessage, ProposedAction,
@@ -315,9 +315,17 @@ pub(super) async fn run_chat_session(
 
     let result = match provider_type {
         "claude-cli" | "codex-cli" | "gemini-acp" => match CliProvider::from_id(provider_type) {
-            Some(cli) => call_cli_provider(&ps, cli, &ai_model, &prompt, &history, &message)
-                .await
-                .map_err(anyhow::Error::new),
+            Some(cli) => {
+                // Without a requested model, `ai_model` may only be a preset.
+                let model = if clean_override.is_empty() {
+                    cli_default_model(&ps, provider_type)
+                } else {
+                    ai_model.as_str()
+                };
+                call_cli_provider(&ps, cli, model, &prompt, &history, &message)
+                    .await
+                    .map_err(anyhow::Error::new)
+            }
             None => Err(anyhow::anyhow!("Unknown CLI provider")),
         },
         "openai" => {
@@ -843,9 +851,10 @@ async fn test_cli_connection(
             );
         }
         Some(model) => model,
-        None => model_for_provider(provider.id(), &ps.default_model),
+        None => cli_default_model(&ps, provider.id()),
     };
-    if !is_valid_model_id(model) {
+    // Empty selects the agent's own default.
+    if !model.is_empty() && !is_valid_model_id(model) {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid AI model");
     }
     match call_cli_provider(

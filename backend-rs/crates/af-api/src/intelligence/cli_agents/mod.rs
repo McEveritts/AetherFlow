@@ -6,6 +6,7 @@
 //!   environment that carries no API key or token;
 //! * no tools: every approval, elicitation or client capability request is
 //!   declined, and a turn that still reports a completed tool call fails;
+//! * an OS filesystem and network sandbox around every process;
 //! * bounded runtime, output size and concurrency;
 //! * binaries come only from the host (environment override, `PATH` or
 //!   well-known directories), never from web settings.
@@ -13,7 +14,10 @@
 mod acp;
 mod claude;
 mod codex;
+mod gemini_storage;
 mod process;
+mod redact;
+mod sandbox;
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +38,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+pub(crate) use redact::sanitize_detail;
+pub(crate) use sandbox::{SandboxConfig, SandboxState};
+
 pub(crate) const DEFAULT_CLI_HOME: &str = "/var/lib/aetherflow/ai-cli";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
@@ -42,6 +49,11 @@ const DEFAULT_MAX_CONCURRENCY: usize = 2;
 const MAX_CONCURRENCY_LIMIT: usize = 16;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a status probe waits for a CLI slot before it is skipped.
+const PROBE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The `detail` of a status whose probe found every CLI slot in use.
+pub(crate) const PROBE_SKIPPED_DETAIL: &str =
+    "The status check was skipped because all CLI sessions are busy.";
 /// Upper bound on the assistant text returned by one turn.
 pub(crate) const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -217,6 +229,15 @@ impl CliError {
         Self::new(CliErrorKind::Failed, message)
     }
 
+    /// A message built only from AetherFlow's own text and host configuration,
+    /// which may name long paths. Never pass CLI output here.
+    pub(crate) fn trusted(kind: CliErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn disabled(provider: CliProvider) -> Self {
         let label = ai_models::provider_info(provider.id()).map_or(provider.id(), |p| p.label);
         Self::new(
@@ -243,34 +264,6 @@ impl std::fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
-
-static EMAIL_PATTERN: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
-        .expect("valid email pattern")
-});
-static ANSI_PATTERN: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI pattern"));
-
-const MAX_DETAIL_CHARS: usize = 1200;
-
-/// Strip terminal control codes, secrets and email addresses from CLI output,
-/// keeping the most recent part.
-pub(crate) fn sanitize_detail(raw: &str) -> String {
-    let plain = ANSI_PATTERN.replace_all(raw, "");
-    let redacted = af_services::redact_secrets(&plain);
-    let masked = EMAIL_PATTERN.replace_all(&redacted, "[email]");
-    let cleaned: String = masked
-        .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
-        .collect();
-    let cleaned = cleaned.trim();
-    let count = cleaned.chars().count();
-    if count <= MAX_DETAIL_CHARS {
-        return cleaned.to_string();
-    }
-    let tail: String = cleaned.chars().skip(count - MAX_DETAIL_CHARS).collect();
-    format!("\u{2026}{tail}")
-}
 
 /// Whether CLI error text says the subscription sign-in is missing or expired.
 pub(crate) fn looks_unauthenticated(text: &str) -> bool {
@@ -299,6 +292,7 @@ pub(crate) struct CliRuntime {
     pub(crate) timeout: Duration,
     pub(crate) probe_timeout: Duration,
     pub(crate) acquire_timeout: Duration,
+    pub(crate) probe_acquire_timeout: Duration,
     pub(crate) max_output_bytes: usize,
     /// `PATH` searched for binaries and handed to the CLI.
     pub(crate) path: OsString,
@@ -306,6 +300,7 @@ pub(crate) struct CliRuntime {
     pub(crate) well_known_dirs: Vec<PathBuf>,
     pub(crate) lang: String,
     pub(crate) semaphore: Arc<Semaphore>,
+    pub(crate) sandbox: SandboxConfig,
 }
 
 static GLOBAL_SEMAPHORE: Lazy<Arc<Semaphore>> = Lazy::new(|| {
@@ -428,6 +423,7 @@ impl CliRuntime {
             timeout: parse_timeout_secs(env::var("AF_AI_CLI_TIMEOUT_SECS").ok().as_deref()),
             probe_timeout: PROBE_TIMEOUT,
             acquire_timeout: ACQUIRE_TIMEOUT,
+            probe_acquire_timeout: PROBE_ACQUIRE_TIMEOUT,
             max_output_bytes: MAX_OUTPUT_BYTES,
             path: non_empty_env("PATH").unwrap_or_else(|| DEFAULT_PATH.into()),
             overrides,
@@ -436,6 +432,7 @@ impl CliRuntime {
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| "C.UTF-8".to_string()),
             semaphore: GLOBAL_SEMAPHORE.clone(),
+            sandbox: SandboxConfig::from_env(),
         }
     }
 
@@ -644,6 +641,22 @@ impl AuthState {
     }
 }
 
+/// How a signed-in CLI is billed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignInMethod {
+    Subscription,
+    ApiKey,
+}
+
+impl SignInMethod {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subscription => "subscription",
+            Self::ApiKey => "api_key",
+        }
+    }
+}
+
 /// A model offered by a CLI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CliModel {
@@ -656,7 +669,7 @@ pub(crate) struct CliModel {
 #[derive(Debug, Default)]
 struct DriverProbe {
     auth: AuthState,
-    method: Option<String>,
+    method: Option<SignInMethod>,
     /// Empty when the CLI could not list models.
     models: Vec<CliModel>,
 }
@@ -669,13 +682,17 @@ pub(crate) struct CliStatus {
     pub(crate) binary: Option<PathBuf>,
     pub(crate) version: Option<String>,
     pub(crate) auth: AuthState,
-    pub(crate) method: Option<String>,
+    /// `None` when signed out or when the CLI does not say.
+    pub(crate) method: Option<SignInMethod>,
     /// Default model first. Falls back to the shared presets.
     pub(crate) models: Vec<CliModel>,
     /// Whether `models` came from the CLI itself.
     pub(crate) models_discovered: bool,
     pub(crate) login_command: String,
     pub(crate) error: Option<String>,
+    pub(crate) sandbox: SandboxState,
+    /// Set when no probe ran because every CLI slot was in use.
+    pub(crate) skipped: bool,
     pub(crate) checked_at: DateTime<Utc>,
 }
 
@@ -731,6 +748,8 @@ pub(crate) async fn probe(rt: &CliRuntime, provider: CliProvider, agent: AcpAgen
         models_discovered: false,
         login_command: rt.login_command(tool, resolved.as_deref().ok()),
         error: None,
+        sandbox: rt.sandbox.state(),
+        skipped: false,
         checked_at: Utc::now(),
     };
     let binary = match resolved {
@@ -739,6 +758,16 @@ pub(crate) async fn probe(rt: &CliRuntime, provider: CliProvider, agent: AcpAgen
             status.error = Some(error.message);
             return status;
         }
+    };
+    // Probes start processes too, so they count against the session limit.
+    let Ok(Ok(_permit)) = tokio::time::timeout(
+        rt.probe_acquire_timeout,
+        rt.semaphore.clone().acquire_owned(),
+    )
+    .await
+    else {
+        status.skipped = true;
+        return status;
     };
     let probe_deadline = || tokio::time::Instant::now() + rt.probe_timeout;
     match process::run_to_end(

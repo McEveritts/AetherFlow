@@ -1,6 +1,6 @@
 //! Bounded subprocess plumbing shared by the CLI drivers.
 
-use super::{sanitize_detail, timeout_error, CliError, CliRuntime};
+use super::{sanitize_detail, timeout_error, CliError, CliErrorKind, CliRuntime};
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -29,10 +29,13 @@ fn create_private_dir(path: &Path) -> Result<(), CliError> {
         .mode(0o700)
         .create(path)
         .map_err(|error| {
-            CliError::failed(format!(
-                "Cannot create the AI CLI directory {}: {error}. Check AF_AI_CLI_HOME.",
-                path.display()
-            ))
+            CliError::trusted(
+                CliErrorKind::Failed,
+                format!(
+                    "Cannot create the AI CLI directory {}: {error}. Check AF_AI_CLI_HOME.",
+                    path.display()
+                ),
+            )
         })
 }
 
@@ -44,20 +47,40 @@ pub(super) fn ensure_home_dir(rt: &CliRuntime, relative: &str) -> Result<PathBuf
     Ok(path)
 }
 
-/// Per-run scratch space, removed on drop. `cwd` stays empty; files the driver
-/// has to pass by path live next to it.
+/// Per-run scratch space, removed on drop. `cwd` stays empty; `tmp` is the
+/// CLI's `TMPDIR`; files the driver has to pass by path live next to them.
 pub(super) struct RunDir {
     root: PathBuf,
     cwd: PathBuf,
+    tmp: PathBuf,
 }
+
+/// The directory below the CLI home that holds the per-run directories.
+pub(super) const RUNS_DIR: &str = ".aetherflow-runs";
 
 impl RunDir {
     pub(super) fn create(rt: &CliRuntime) -> Result<Self, CliError> {
-        let runs = ensure_home_dir(rt, ".aetherflow-runs")?;
+        let runs = ensure_home_dir(rt, RUNS_DIR)?;
+        // A CLI can write its home: do not follow a link it planted out of it.
+        let inside = match (runs.canonicalize(), rt.home.canonicalize()) {
+            (Ok(runs), Ok(home)) => runs.starts_with(home),
+            _ => false,
+        };
+        if !inside {
+            return Err(CliError::trusted(
+                CliErrorKind::Failed,
+                format!(
+                    "Refusing to start: {} leads outside the AI CLI home. Remove that link.",
+                    runs.display()
+                ),
+            ));
+        }
         let root = runs.join(uuid::Uuid::new_v4().to_string());
         let cwd = root.join("cwd");
         create_private_dir(&cwd)?;
-        Ok(Self { root, cwd })
+        let tmp = root.join("tmp");
+        create_private_dir(&tmp)?;
+        Ok(Self { root, cwd, tmp })
     }
 
     pub(super) fn cwd(&self) -> &Path {
@@ -90,7 +113,7 @@ impl Drop for RunDir {
 /// The complete environment of a CLI process. Nothing is inherited, so API keys
 /// and tokens in the API's environment never reach the CLI and the
 /// subscription sign-in is used.
-pub(super) fn minimal_env(rt: &CliRuntime, binary: &Path, extra: &EnvVars) -> EnvVars {
+pub(super) fn minimal_env(rt: &CliRuntime, binary: &Path, tmp: &Path, extra: &EnvVars) -> EnvVars {
     // Script launchers (`#!/usr/bin/env node`) usually sit next to their runtime.
     let path = binary
         .parent()
@@ -106,6 +129,8 @@ pub(super) fn minimal_env(rt: &CliRuntime, binary: &Path, extra: &EnvVars) -> En
         ("HOME", rt.home.clone().into_os_string()),
         ("LANG", OsString::from(&rt.lang)),
         ("TERM", OsString::from("dumb")),
+        // The sandbox denies the system temporary directories.
+        ("TMPDIR", tmp.as_os_str().to_owned()),
     ];
     env.extend(
         extra
@@ -116,7 +141,7 @@ pub(super) fn minimal_env(rt: &CliRuntime, binary: &Path, extra: &EnvVars) -> En
     env
 }
 
-/// A running CLI with piped stdio. Dropping it kills the whole process group.
+/// A running, sandboxed CLI with piped stdio. Dropping it kills the whole process group.
 pub(super) struct Session {
     child: Child,
     process_group: Option<i32>,
@@ -136,19 +161,27 @@ impl Session {
         binary: &Path,
         args: &[S],
         extra_env: &EnvVars,
-        cwd: &Path,
+        run_dir: &RunDir,
     ) -> Result<Self, CliError> {
+        let env = minimal_env(rt, binary, &run_dir.tmp, extra_env);
+        let search_path = env
+            .iter()
+            .find(|(key, _)| *key == "PATH")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
         let mut command = Command::new(binary);
         command
             .args(args)
             .env_clear()
-            .envs(minimal_env(rt, binary, extra_env))
-            .current_dir(cwd)
+            .envs(env)
+            .current_dir(run_dir.cwd())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         command.as_std_mut().process_group(0);
+        rt.sandbox
+            .apply(command.as_std_mut(), &rt.home, binary, &search_path)?;
 
         let mut attempts = 0;
         let mut child = loop {
@@ -357,7 +390,7 @@ pub(super) async fn run_to_end<S: AsRef<OsStr>>(
     deadline: Instant,
 ) -> Result<Output, CliError> {
     let run = RunDir::create(rt)?;
-    let session = Session::spawn(rt, binary, args, extra_env, run.cwd()).await?;
+    let session = Session::spawn(rt, binary, args, extra_env, &run).await?;
     session
         .run_until(rt, deadline, async |session| {
             session.close_stdin();

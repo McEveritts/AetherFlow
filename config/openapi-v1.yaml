@@ -177,7 +177,7 @@ paths:
       tags:
         - AI
       summary: Get ai provider status
-      description: Requires an administrator. Reports provider configuration, local runtime reachability and CLI install and sign-in state.
+      description: Requires an administrator. Reports provider configuration, local runtime reachability and CLI install and sign-in state. Each CLI entry has auth.method (subscription, api_key or null), sandbox (enforced, partial, unavailable or off) and, when the check was skipped because all CLI sessions were busy, an optional detail string.
       responses:
         '200':
           description: OK

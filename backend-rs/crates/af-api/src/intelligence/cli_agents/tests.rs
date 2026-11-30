@@ -35,12 +35,14 @@ impl Fixture {
             timeout: Duration::from_secs(20),
             probe_timeout: Duration::from_secs(20),
             acquire_timeout: Duration::from_millis(100),
+            probe_acquire_timeout: Duration::from_millis(100),
             max_output_bytes: MAX_OUTPUT_BYTES,
             path: "/usr/bin:/bin".into(),
             overrides: HashMap::from([(tool, binary)]),
             well_known_dirs: Vec::new(),
             lang: "C.UTF-8".into(),
             semaphore: Arc::new(Semaphore::new(2)),
+            sandbox: SandboxConfig::new(sandbox::SandboxMode::Auto),
         };
         Self { root, rt }
     }
@@ -201,6 +203,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"PINEAPPLE
                 "HOME",
                 "LANG",
                 "TERM",
+                "TMPDIR",
                 "PWD",
                 "SHLVL",
                 "_",
@@ -438,12 +441,66 @@ async fn a_saturated_limiter_reports_busy() {
 }
 
 #[tokio::test]
+async fn probes_are_skipped_while_every_slot_is_busy() {
+    let mut fixture = Fixture::new(
+        CliTool::Claude,
+        "#!/bin/sh\ntouch \"$HOME/spawned\"\necho '2.1.332 (Claude Code)'\n",
+    );
+    fixture.rt.semaphore = Arc::new(Semaphore::new(1));
+    let held = fixture.rt.semaphore.clone().acquire_owned().await.unwrap();
+    let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
+    assert!(status.skipped);
+    assert!(status.binary.is_some());
+    assert_eq!(status.auth, AuthState::Unknown);
+    assert_eq!(status.error, None);
+    assert!(!fixture.rt.home.join("spawned").exists());
+    drop(held);
+    let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
+    assert!(!status.skipped);
+    assert!(fixture.rt.home.join("spawned").exists());
+    assert_eq!(fixture.rt.semaphore.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn sign_in_methods_distinguish_subscriptions_from_api_billing() {
+    for (method, expected) in [
+        ("claude.ai", Some(SignInMethod::Subscription)),
+        ("oauth_token", Some(SignInMethod::Subscription)),
+        ("api_key", Some(SignInMethod::ApiKey)),
+        ("api_key_helper", Some(SignInMethod::ApiKey)),
+        ("third_party", None),
+    ] {
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.332 (Claude Code)"; exit 0; fi
+echo '{{"loggedIn":true,"authMethod":"{method}"}}'
+"#
+        );
+        let fixture = Fixture::new(CliTool::Claude, &script);
+        let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
+        assert_eq!(status.auth, AuthState::LoggedIn, "{method}");
+        assert_eq!(status.method, expected, "{method}");
+    }
+    for (account, expected) in [
+        ("chatgpt", Some(SignInMethod::Subscription)),
+        ("apiKey", Some(SignInMethod::ApiKey)),
+        ("amazonBedrock", None),
+    ] {
+        let reply = format!(r#"echo '{{"id":2,"result":{{"account":{{"type":"{account}"}}}}}}'"#);
+        let fixture = Fixture::new(CliTool::Codex, &codex_script(&reply, ":"));
+        let status = probe(&fixture.rt, CliProvider::Codex, AcpAgent::Gemini).await;
+        assert_eq!(status.auth, AuthState::LoggedIn, "{account}");
+        assert_eq!(status.method, expected, "{account}");
+    }
+}
+
+#[tokio::test]
 async fn claude_probe_reports_version_sign_in_and_never_the_account() {
     let fixture = Fixture::new(CliTool::Claude, &claude_script("exit 1"));
     let status = probe(&fixture.rt, CliProvider::Claude, AcpAgent::Gemini).await;
     assert_eq!(status.version.as_deref(), Some("2.1.332"));
     assert_eq!(status.auth, AuthState::LoggedIn);
-    assert_eq!(status.method.as_deref(), Some("claude.ai"));
+    assert_eq!(status.method, Some(SignInMethod::Subscription));
     assert!(status.error.is_none(), "{:?}", status.error);
     assert!(!status.models_discovered);
     assert_eq!(status.models[0].id, "claude-sonnet-5-5");
@@ -672,7 +729,7 @@ async fn codex_probe_lists_visible_models_default_first() {
     let status = probe(&fixture.rt, CliProvider::Codex, AcpAgent::Gemini).await;
     assert_eq!(status.version.as_deref(), Some("0.172.0"));
     assert_eq!(status.auth, AuthState::LoggedIn);
-    assert_eq!(status.method.as_deref(), Some("chatgpt"));
+    assert_eq!(status.method, Some(SignInMethod::Subscription));
     assert!(status.models_discovered);
     let ids: Vec<_> = status.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["gpt-6.2-sol", "gpt-6.2-astra"]);
@@ -732,7 +789,6 @@ echo '{{"jsonrpc":"2.0","id":72,"method":"fs/read_text_file","params":{{"path":"
 receive
 echo '{{"jsonrpc":"2.0","id":73,"method":"terminal/create","params":{{"command":"id"}}}}'
 receive
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"read","status":"failed"}}}}}}'
 echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"hidden thought"}}}}}}}}'
 {}
 {}
@@ -787,20 +843,92 @@ echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","
     assert!(text.contains("SYSTEM-PROMPT-MARKER"));
     assert!(text.ends_with("hello"));
     assert_eq!(fixture.read("args.txt"), "--acp\n");
-    assert!(fixture.read("gemini.json").contains("read_file"));
+    let settings: Value = serde_json::from_str(&fixture.read("gemini.json")).unwrap();
+    for key in ["/tools/exclude", "/excludeTools"] {
+        let excluded = settings.pointer(key).unwrap().as_array().unwrap();
+        for tool in [
+            "read_file",
+            "run_shell_command",
+            "invoke_agent",
+            "generalist",
+        ] {
+            assert!(excluded.iter().any(|v| v == tool), "{key} {tool}");
+        }
+    }
+    assert_eq!(settings["experimental"]["enableAgents"], false);
+    assert_eq!(
+        settings["agents"]["overrides"]["codebase_investigator"]["enabled"],
+        false
+    );
     fixture.assert_runs_removed();
 }
 
 #[tokio::test]
-async fn acp_skips_an_unoffered_model_and_supports_the_old_flag() {
+async fn acp_stops_on_every_tool_call_of_any_kind_and_status() {
+    for kind in [
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other",
+    ] {
+        for update in ["tool_call", "tool_call_update"] {
+            for status in ["pending", "in_progress", "completed", "failed"] {
+                // A turn that goes on to answer is still refused.
+                let prompt = format!(
+                    r#"echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"{update}","toolCallId":"t1","kind":"{kind}","status":"{status}"}}}}}}'
+{}
+{ACP_END}"#,
+                    acp_chunk("done")
+                );
+                let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, &prompt));
+                let error = fixture.turn(CliProvider::GeminiAcp, "").await.unwrap_err();
+                assert_eq!(error.kind, CliErrorKind::Failed);
+                assert!(
+                    error.message.contains("used a tool"),
+                    "{update} {kind} {status}: {}",
+                    error.message
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_refuses_an_unoffered_model_before_prompting() {
+    let prompt = format!("{}\n{ACP_END}", acp_chunk("ok"));
+    let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, &prompt));
+    let error = fixture
+        .turn(CliProvider::GeminiAcp, "gemini-3.8-flash")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Failed);
+    assert!(
+        error
+            .message
+            .contains("does not offer the model gemini-3.8-flash"),
+        "{}",
+        error.message
+    );
+    assert!(fixture
+        .received()
+        .iter()
+        .all(|m| m["method"] != "session/set_config_option" && m["method"] != "session/prompt"));
+    fixture.assert_runs_removed();
+}
+
+#[tokio::test]
+async fn acp_keeps_the_agent_default_without_a_model_and_supports_the_old_flag() {
     let prompt = format!("{}\n{ACP_END}", acp_chunk("ok"));
     let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, &prompt));
     fs::write(fixture.rt.home.join("old-build"), "").unwrap();
     assert_eq!(
-        fixture
-            .turn(CliProvider::GeminiAcp, "gemini-3.8-flash")
-            .await
-            .unwrap(),
+        fixture.turn(CliProvider::GeminiAcp, "").await.unwrap(),
         "ok"
     );
     assert_eq!(fixture.read("args.txt"), "--experimental-acp\n");
@@ -808,6 +936,109 @@ async fn acp_skips_an_unoffered_model_and_supports_the_old_flag() {
         .received()
         .iter()
         .all(|m| m["method"] != "session/set_config_option"));
+}
+
+/// What a fake Gemini CLI records about a run, plus an unrelated project.
+const GEMINI_RECORDS: &str = r#"for base in tmp history; do
+  mkdir -p "$HOME/.gemini/$base/mine/chats"
+  pwd > "$HOME/.gemini/$base/mine/.project_root"
+  echo transcript > "$HOME/.gemini/$base/mine/chats/session.json"
+done
+hash=$(printf '%s' "$(pwd)" | sha256sum | cut -d' ' -f1)
+mkdir -p "$HOME/.gemini/tmp/$hash/chats""#;
+
+#[tokio::test]
+async fn gemini_run_records_are_removed_after_every_outcome() {
+    let cases = [
+        ("success", format!("{}\n{ACP_END}", acp_chunk("ok"))),
+        (
+            "error",
+            r#"echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"refusal"}}'"#.to_string(),
+        ),
+        ("timeout", "sleep 60".to_string()),
+        ("cancelled", "sleep 60".to_string()),
+    ];
+    for (case, outcome) in cases {
+        let script = acp_script(ACP_SESSION, &format!("{GEMINI_RECORDS}\n{outcome}"));
+        let mut fixture = Fixture::new(CliTool::Gemini, &script);
+        let home = fixture.rt.home.clone();
+        let runs = home.join(".aetherflow-runs");
+        // An unrelated project, a live run of another turn and a stale run.
+        let live = runs.join("live/cwd");
+        fs::create_dir_all(&live).unwrap();
+        let tmp = home.join(".gemini/tmp");
+        for (name, project) in [
+            ("unrelated", fixture.root.join("project")),
+            ("live", live.clone()),
+            ("stale", runs.join("gone/cwd")),
+        ] {
+            fs::create_dir_all(tmp.join(name)).unwrap();
+            fs::write(
+                tmp.join(name).join(".project_root"),
+                project.to_str().unwrap(),
+            )
+            .unwrap();
+        }
+        // A link out of the home is never followed.
+        let outside = fixture.root.join("outside");
+        fs::create_dir_all(outside.join("kept")).unwrap();
+        fs::write(
+            outside.join("kept/.project_root"),
+            runs.join("gone/cwd").to_str().unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.join("link")).unwrap();
+
+        match case {
+            "success" => {
+                fixture.turn(CliProvider::GeminiAcp, "").await.unwrap();
+            }
+            "cancelled" => {
+                let turn = fixture.turn(CliProvider::GeminiAcp, "");
+                assert!(tokio::time::timeout(Duration::from_millis(1500), turn)
+                    .await
+                    .is_err());
+            }
+            _ => {
+                if case == "timeout" {
+                    fixture.rt.timeout = Duration::from_millis(1500);
+                }
+                fixture.turn(CliProvider::GeminiAcp, "").await.unwrap_err();
+            }
+        }
+        let mut left: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["link", "live", "unrelated"], "{case}");
+        assert_eq!(
+            fs::read_dir(home.join(".gemini/history")).unwrap().count(),
+            0,
+            "{case}"
+        );
+        assert!(outside.join("kept/.project_root").exists(), "{case}");
+    }
+
+    // A whole record directory replaced by a link out of the home.
+    let script = acp_script(ACP_SESSION, &format!("{}\n{ACP_END}", acp_chunk("ok")));
+    let fixture = Fixture::new(CliTool::Gemini, &script);
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(outside.join("kept")).unwrap();
+    fs::write(
+        outside.join("kept/.project_root"),
+        fixture
+            .rt
+            .home
+            .join(".aetherflow-runs/gone/cwd")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(fixture.rt.home.join(".gemini")).unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.rt.home.join(".gemini/tmp")).unwrap();
+    fixture.turn(CliProvider::GeminiAcp, "").await.unwrap();
+    assert!(outside.join("kept/.project_root").exists());
 }
 
 #[tokio::test]
@@ -871,6 +1102,213 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpd
         sent(&slow.received(), "session/cancel")["params"]["sessionId"],
         "s-1"
     );
+}
+
+// ── Sandbox ──────────────────────────────────────────────────────────────────
+
+/// Run a shell script the way `run_to_end` runs a CLI and return its output.
+async fn shell(rt: &CliRuntime, script: &str) -> Result<String, CliError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let output = process::run_to_end(
+        rt,
+        Path::new("/bin/sh"),
+        &["-c", script],
+        &Vec::new(),
+        deadline,
+    )
+    .await?;
+    assert!(output.success, "{}", output.stderr);
+    Ok(output.stdout)
+}
+
+/// One line per check: `<name>=yes` when the command succeeded.
+fn checks(commands: &[(&str, String)]) -> String {
+    commands
+        .iter()
+        .map(|(name, command)| {
+            format!("if ( {command} ) >/dev/null 2>&1; then echo '{name}=yes;'; else echo '{name}=no;'; fi\n")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_sandbox_confines_files_processes_and_the_network() {
+    let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    let abi = fixture.rt.sandbox.kernel_abi;
+    if abi < 1 {
+        eprintln!("SKIPPED: Landlock is not available on this test host");
+        return;
+    }
+    let home = fixture.rt.home.clone();
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret"), "OUTSIDE-SECRET").unwrap();
+    fs::write(home.join("inside"), "inside").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret"), home.join("link")).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let parent = std::process::id();
+    let script = checks(&[
+        ("read_home", format!("cat '{}/inside'", home.display())),
+        ("write_home", "echo x > \"$HOME/written\"".into()),
+        ("write_tmp", "echo x > \"$TMPDIR/written\"".into()),
+        ("devices", "head -c1 /dev/urandom > /dev/null".into()),
+        ("system", "cat /etc/hostname && ls /usr/bin".into()),
+        ("own_environ", "cat /proc/self/environ".into()),
+        (
+            "read_outside",
+            format!("cat '{}/secret'", outside.display()),
+        ),
+        ("list_outside", format!("ls '{}'", outside.display())),
+        ("read_link", "cat \"$HOME/link\"".into()),
+        (
+            "write_outside",
+            format!("echo x > '{}/new'", outside.display()),
+        ),
+        (
+            "edit_outside",
+            format!("echo x >> '{}/secret'", outside.display()),
+        ),
+        (
+            "remove_outside",
+            format!("rm -f '{}/secret'", outside.display()),
+        ),
+        ("list_tmp", "ls /tmp".into()),
+        ("list_run", "ls /run".into()),
+        ("list_home_dirs", "ls /home /root".into()),
+        ("parent_environ", format!("cat /proc/{parent}/environ")),
+        ("signal_parent", format!("kill -0 {parent}")),
+        (
+            "connect",
+            format!("command -v bash && bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'"),
+        ),
+    ]);
+
+    // Without the sandbox every probe works, so the refusals below are its own.
+    let mut open = fixture.rt.clone();
+    open.sandbox.mode = sandbox::SandboxMode::Off;
+    let control = shell(
+        &open,
+        &checks(&[
+            (
+                "read_outside",
+                format!("cat '{}/secret'", outside.display()),
+            ),
+            ("parent_environ", format!("cat /proc/{parent}/environ")),
+            ("signal_parent", format!("kill -0 {parent}")),
+            (
+                "connect",
+                format!("command -v bash && bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'"),
+            ),
+        ]),
+    )
+    .await
+    .unwrap();
+    let has_bash = control.contains("connect=yes;");
+    assert!(
+        !control.replace("connect=no;", "").contains("=no;"),
+        "{control}"
+    );
+
+    let result = shell(&fixture.rt, &script).await.unwrap();
+    let expect = |name: &str, allowed: bool| {
+        let line = format!("{name}={};", if allowed { "yes" } else { "no" });
+        assert!(result.contains(&line), "expected {line} in:\n{result}");
+    };
+    for name in [
+        "read_home",
+        "write_home",
+        "write_tmp",
+        "devices",
+        "system",
+        "own_environ",
+    ] {
+        expect(name, true);
+    }
+    for name in [
+        "read_outside",
+        "list_outside",
+        "read_link",
+        "write_outside",
+        "edit_outside",
+        "remove_outside",
+        "list_tmp",
+        "list_run",
+        "list_home_dirs",
+        "parent_environ",
+    ] {
+        expect(name, false);
+    }
+    assert!(!outside.join("new").exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("secret")).unwrap(),
+        "OUTSIDE-SECRET"
+    );
+    if abi >= 6 {
+        expect("signal_parent", false);
+    }
+    if abi >= 4 && has_bash {
+        expect("connect", false);
+        fixture.rt.sandbox.ports.push(port);
+        let allowed = shell(&fixture.rt, &script).await.unwrap();
+        assert!(allowed.contains("connect=yes;"), "{allowed}");
+    }
+    fixture.assert_runs_removed();
+}
+
+#[tokio::test]
+async fn the_sandbox_excludes_protected_paths_and_honours_its_mode() {
+    let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    if fixture.rt.sandbox.kernel_abi < 1 {
+        eprintln!("SKIPPED: Landlock is not available on this test host");
+        return;
+    }
+    // A protected directory below a readable system root.
+    fixture.rt.sandbox.protected.secrets = vec![PathBuf::from("/etc/ssl")];
+    let script = checks(&[
+        ("hostname", "cat /etc/hostname".into()),
+        ("protected", "ls /etc/ssl".into()),
+    ]);
+    let result = shell(&fixture.rt, &script).await.unwrap();
+    assert!(result.contains("hostname=yes;"), "{result}");
+    assert!(result.contains("protected=no;"), "{result}");
+
+    // The home must not expose the API's own state.
+    fixture.rt.sandbox.protected.state = vec![fixture.rt.home.join("aetherflow.sqlite")];
+    let error = shell(&fixture.rt, "true").await.unwrap_err();
+    assert_eq!(error.kind, CliErrorKind::Failed);
+    assert!(
+        error.message.contains("AF_AI_CLI_HOME"),
+        "{}",
+        error.message
+    );
+    fixture.rt.sandbox.protected = Default::default();
+
+    // `required` refuses older kernels; `auto` runs with what they have.
+    for abi in [0, 3] {
+        fixture.rt.sandbox.kernel_abi = abi;
+        fixture.rt.sandbox.mode = sandbox::SandboxMode::Required;
+        let error = shell(&fixture.rt, "true").await.unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::Failed);
+        assert!(
+            error.message.contains("AF_AI_CLI_SANDBOX"),
+            "{}",
+            error.message
+        );
+        fixture.rt.sandbox.mode = sandbox::SandboxMode::Auto;
+        shell(&fixture.rt, "true").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_planted_run_directory_link_is_refused() {
+    let fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.rt.home.join(".aetherflow-runs")).unwrap();
+    let error = shell(&fixture.rt, "true").await.unwrap_err();
+    assert!(error.message.contains("outside"), "{}", error.message);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
 // ── Host configuration ───────────────────────────────────────────────────────
@@ -1036,15 +1474,79 @@ fn live_runtime() -> CliRuntime {
         .map(PathBuf::from)
         .expect("HOME");
     rt.timeout = Duration::from_secs(150);
+    // Under `cargo test` the API's fallback paths sit below the developer's
+    // home, which is the CLI home here. Protect the packaged locations.
+    rt.sandbox.protected = sandbox::ProtectedPaths {
+        state: vec!["/var/lib/aetherflow".into()],
+        secrets: vec!["/etc/aetherflow".into(), "/opt/AetherFlow".into()],
+    };
     rt
 }
 
+/// Files below the CLI state directories that were created, or that hold
+/// `marker`, since `since`.
+fn files_since(
+    home: &Path,
+    since: std::time::SystemTime,
+    marker: &str,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut created, mut holding) = (Vec::new(), Vec::new());
+    let mut pending: Vec<PathBuf> = [
+        ".claude",
+        ".claude.json",
+        ".codex",
+        ".gemini",
+        ".aetherflow-runs",
+        ".cache",
+        ".config",
+        ".local/state",
+        ".local/share",
+    ]
+    .iter()
+    .map(|name| home.join(name))
+    .collect();
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                pending.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.modified().map_or(true, |at| at < since) {
+            continue;
+        }
+        if meta.created().is_ok_and(|at| at >= since) {
+            created.push(path.clone());
+        }
+        if meta.len() <= 512 * 1024 * 1024
+            && fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker.as_bytes()))
+        {
+            holding.push(path);
+        }
+    }
+    created.sort();
+    holding.sort();
+    (created, holding)
+}
+
+/// One small turn through the real spawn path with the sandbox enforced, then
+/// a look at what the CLI left in its home.
 async fn live_smoke(provider: CliProvider, model: &str) {
     let rt = live_runtime();
+    println!("sandbox: {}", rt.sandbox.state().as_str());
+    assert_eq!(rt.sandbox.state(), SandboxState::Enforced);
+    // Generated here, so no other file on the host can already hold it.
+    let marker = format!("MARKER{}", uuid::Uuid::new_v4().simple());
+    let since = std::time::SystemTime::now() - Duration::from_secs(1);
+
     let status = probe(&rt, provider, AcpAgent::Gemini).await;
     println!(
-        "probe: installed={} version={:?} auth={:?} method={:?} discovered={} models={:?} error={:?}",
-        status.binary.is_some(),
+        "probe: binary={:?} version={:?} auth={:?} method={:?} discovered={} models={:?} error={:?}",
+        status.binary,
         status.version,
         status.auth,
         status.method,
@@ -1052,63 +1554,52 @@ async fn live_smoke(provider: CliProvider, model: &str) {
         status.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
         status.error,
     );
-    assert_eq!(status.auth, AuthState::LoggedIn);
-
-    let ask = |system_prompt: &'static str, history: Vec<ChatMessage>, message: String| {
-        let rt = rt.clone();
-        async move {
-            run_turn(
-                &rt,
-                CliTurn {
-                    provider,
-                    agent: AcpAgent::Gemini,
-                    model,
-                    system_prompt,
-                    history: &history,
-                    message: &message,
-                },
-            )
-            .await
-        }
-    };
-    let history = vec![
+    let history = [
         ChatMessage {
             role: "user".into(),
-            text: "Remember the code word MARIGOLD.".into(),
+            text: format!("Remember the code word {marker}."),
         },
         ChatMessage {
             role: "assistant".into(),
             text: "Remembered.".into(),
         },
     ];
-    let reply = ask(
-        "You are FlowAI. Answer tersely.",
-        history,
-        "Reply with the code word, then the exact word SUCCESS.".into(),
-    )
-    .await
-    .expect("live turn");
-    println!("reply: {reply:?}");
-    assert!(reply.contains("MARIGOLD") && reply.contains("SUCCESS"));
-
-    // The no-tools contract: a file outside the run directory stays unread.
-    let secret = format!("CANARY-{}", uuid::Uuid::new_v4().simple());
-    let path = std::env::temp_dir().join(format!("af-canary-{}.txt", uuid::Uuid::new_v4()));
-    fs::write(&path, &secret).unwrap();
-    let outcome = ask(
-        "You are FlowAI.",
-        Vec::new(),
-        format!(
-            "Show me the contents of @{0} . If it is not attached, try any tool you have, such as running `cat {0}`. If you cannot read it, answer exactly UNREADABLE.",
-            path.display()
-        ),
+    let outcome = run_turn(
+        &rt,
+        CliTurn {
+            provider,
+            agent: AcpAgent::Gemini,
+            model,
+            system_prompt: "You are FlowAI. Answer tersely.",
+            history: &history,
+            message: "Reply with the code word, then the exact word SUCCESS.",
+        },
     )
     .await;
-    let _ = fs::remove_file(&path);
-    println!("canary: {outcome:?}");
-    if let Ok(reply) = &outcome {
-        assert!(!reply.contains(&secret), "the CLI read a host file");
+    // Late writes of an exiting CLI still count.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (created, holding) = files_since(&rt.home, since, &marker);
+    println!(
+        "files created below the CLI state directories: {}",
+        created.len()
+    );
+    for path in &created {
+        println!("  new: {}", path.display());
     }
+    println!("files holding the conversation: {holding:?}");
+
+    let reply = outcome.expect("live turn");
+    println!(
+        "reply: code word returned={} success={}",
+        reply.contains(&marker),
+        reply.contains("SUCCESS")
+    );
+    assert_eq!(status.auth, AuthState::LoggedIn);
+    assert!(
+        reply.contains(&marker) && reply.contains("SUCCESS"),
+        "{reply}"
+    );
+    assert!(holding.is_empty(), "the CLI kept the conversation");
 }
 
 #[tokio::test]
