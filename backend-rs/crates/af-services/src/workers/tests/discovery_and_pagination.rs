@@ -8,7 +8,7 @@ async fn outline_discovery_selects_stable_server_release() {
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buf = [0; 2048];
-        socket.read(&mut buf).await.unwrap();
+        let _ = socket.read(&mut buf).await.unwrap();
         let body = r#"[{"tag_name":"v9.0.0"},{"tag_name":"server-v2.0.0-beta.1"},{"tag_name":"server-v1.12.3"}]"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

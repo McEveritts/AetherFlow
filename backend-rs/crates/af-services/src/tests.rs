@@ -1133,7 +1133,11 @@ fn test_catalog_require_download_sha256_and_blueprint_metadata_parity() {
     ) {
         return;
     }
-    let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config");
+    // Catalog reads reject `..` components, so pass a resolved path.
+    let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../config")
+        .canonicalize()
+        .expect("repository config directory");
     env::set_var("AETHERFLOW_PACKAGES_CONFIG", config.join("packages.json"));
     env::set_var(
         "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
