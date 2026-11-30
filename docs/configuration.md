@@ -142,7 +142,7 @@ These control the [CLI providers](./flowai.md#subscription-cli-providers) (`clau
 | `AF_ANTIGRAVITY_CLI` | Absolute path of the Antigravity executable. | searched |
 | `AF_AI_CLI_TIMEOUT_SECS` | Time limit for one CLI turn, in seconds (1 to 3600). | `180` |
 | `AF_AI_CLI_MAX_CONCURRENCY` | CLI turns and status probes that may run at once (1 to 16). A request that waits more than 10 s gets `429 AI_CLI_BUSY`. | `2` |
-| `AF_AI_CLI_SANDBOX` | [Landlock sandbox](./flowai.md#os-sandbox) around CLI processes: `auto` enforces what the kernel supports, `required` refuses to run without full enforcement (Landlock ABI 6), `off` disables it. Any other value counts as `required`. | `auto` |
+| `AF_AI_CLI_SANDBOX` | [Landlock and seccomp sandbox](./flowai.md#os-sandbox) around CLI processes: `auto` enforces what the host supports, `required` refuses to run without full enforcement (Landlock ABI 6 and the unix socket filter, x86_64 or aarch64), `off` disables both. Any other value counts as `required`. | `auto` |
 | `AF_AI_CLI_ALLOWED_PORTS` | Comma-separated TCP ports a sandboxed CLI may connect to in addition to 443 (Landlock ABI 4 and newer). | none |
 
 Without an override, a CLI is looked up on the service `PATH`, then in `/usr/local/bin`, `/usr/bin`, `/opt/*/bin`, and the `.local/bin` and `.npm-global/bin` directories of the CLI home and the service user's home. An override that does not point to an executable makes the provider unavailable; it does not fall back to the search.
