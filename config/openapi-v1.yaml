@@ -670,6 +670,29 @@ paths:
           $ref: '#/components/responses/Error'
       security:
         - cookieAuth: []
+  /admin/backup/overview:
+    get:
+      tags:
+        - Backup
+      summary: Get backup overview
+      description: Backup directory, retention policy, schedule, totals, latest verified snapshot, count of files that failed verification, and the host restore workflow.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupOverview'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
   /admin/backup/run:
     post:
       tags:
@@ -728,6 +751,42 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/GenericObject'
+  /admin/backup/{filename}:
+    parameters:
+      - in: path
+        name: filename
+        required: true
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9_.-]+\.sqlite$'
+    delete:
+      tags:
+        - Backup
+      summary: Delete one backup
+      description: Removes a verified backup and its sidecar files and writes a `backup_delete` audit entry. Responds `409` with code `LAST_BACKUP` when it is the only verified backup, or `INTEGRITY_ERROR` when it cannot be verified.
+      responses:
+        '200':
+          description: Backup deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
   /admin/blueprints/{appName}/sync:
     parameters:
       - in: path
@@ -2648,6 +2707,97 @@ paths:
         - cookieAuth: []
       parameters:
         - $ref: '#/components/parameters/CsrfToken'
+    patch:
+      tags:
+        - OIDC
+        - Operator
+      summary: Edit an OIDC client
+      description: Renames a client or replaces its redirect URIs using the same validation as create. Not reachable through a peer grant.
+      responses:
+        '200':
+          description: Updated client
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcClient'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                redirect_uris:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+  /admin/oidc/clients/{id}/rotate-secret:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - OIDC
+        - Operator
+      summary: Rotate a confidential client secret
+      description: Returns the new secret once. Issued tokens are not revoked. Responds `409` with code `PUBLIC_CLIENT` for public clients. Not reachable through a peer grant.
+      responses:
+        '200':
+          description: New secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcClientSecret'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+  /admin/oidc/provider:
+    get:
+      tags:
+        - OIDC
+        - Operator
+      summary: Get identity provider details
+      description: Issuer and endpoints matching `/.well-known/openid-configuration` for the current request, plus read-only Google sign-in state.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcProviderInfo'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
   /admin/packages/updates/check:
     post:
       tags:
@@ -7923,6 +8073,157 @@ components:
         pending_cleanup_count:
           type: integer
           minimum: 0
+    BackupOverview:
+      type: object
+      required:
+        - directory
+        - retention
+        - schedule
+        - totals
+        - latest
+        - skipped
+        - restore
+      properties:
+        directory:
+          type: string
+        retention:
+          type: object
+          properties:
+            maxBackups:
+              type: integer
+            maxAgeDays:
+              type: integer
+        schedule:
+          type: object
+          properties:
+            mode:
+              type: string
+              enum:
+                - manual
+                - smart
+            optimalWindow:
+              type: object
+              additionalProperties: true
+            nextRunAt:
+              type:
+                - string
+                - 'null'
+            lastRunAt:
+              type:
+                - string
+                - 'null'
+            running:
+              type: boolean
+        totals:
+          type: object
+          properties:
+            count:
+              type: integer
+            bytes:
+              type: integer
+        latest:
+          type:
+            - object
+            - 'null'
+          properties:
+            filename:
+              type: string
+            timestamp:
+              type: string
+            size:
+              type: integer
+        skipped:
+          type: integer
+        restore:
+          type: object
+          properties:
+            command:
+              type: string
+            steps:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  description:
+                    type: string
+                  command:
+                    type: string
+    OidcClient:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        redirect_uris:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+        public:
+          type: boolean
+        token_endpoint_auth_method:
+          type: string
+          enum:
+            - none
+            - client_secret_basic
+    OidcClientSecret:
+      type: object
+      required:
+        - client_id
+        - client_secret
+      properties:
+        client_id:
+          type: string
+        client_secret:
+          type: string
+    OidcProviderInfo:
+      type: object
+      properties:
+        issuer:
+          type: string
+        discoveryUrl:
+          type: string
+        authorizationEndpoint:
+          type: string
+        tokenEndpoint:
+          type: string
+        userinfoEndpoint:
+          type: string
+        jwksUri:
+          type: string
+        revocationEndpoint:
+          type: string
+        introspectionEndpoint:
+          type: string
+        deviceAuthorizationEndpoint:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        grantTypes:
+          type: array
+          items:
+            type: string
+        pkce:
+          type: array
+          items:
+            type: string
+        signingAlg:
+          type: string
+        googleLogin:
+          type: object
+          properties:
+            configured:
+              type: boolean
+            redirectUri:
+              type:
+                - string
+                - 'null'
     GenericObject:
       type: object
       additionalProperties: true

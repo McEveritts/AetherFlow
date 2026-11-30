@@ -2136,7 +2136,7 @@ const GUIDE_STEPS = [
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
         await page.getByRole('tab', { name: /Backups & restore/i }).click();
-        const snapBtn = page.getByRole('button', { name: /Create database snapshot|Create snapshot|Create Backup/i }).first();
+        const snapBtn = page.getByRole('button', { name: 'Run backup now', exact: true });
         await snapBtn.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 

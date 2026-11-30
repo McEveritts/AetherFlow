@@ -1,9 +1,10 @@
 use super::backup_uploads::{finalize_assembled_backup_upload, process_backup_chunk_upload_in_dir};
 use super::backups::{
-    authorize_backup_password, backup_reauth_password, compute_file_sha256,
-    get_optimal_backup_window, is_valid_backup_filename, list_verified_backups_in_dir,
-    percent_decode_header_utf8, query_optimal_backup_window_conn, read_verified_backup_checksum,
-    safe_backup_path, verify_backup_password, BACKUP_REAUTH,
+    authorize_backup_password, backup_reauth_password, backup_restore_guidance,
+    build_backup_overview, compute_file_sha256, delete_backup_in_dir, get_optimal_backup_window,
+    is_valid_backup_filename, list_verified_backups_in_dir, percent_decode_header_utf8,
+    query_optimal_backup_window_conn, read_verified_backup_checksum, safe_backup_path,
+    scan_backup_inventory, verify_backup_password, BackupDeleteError, BACKUP_REAUTH,
 };
 use crate::auth::AuthUser;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -536,4 +537,284 @@ async fn get_optimal_backup_window_returns_internal_error_on_db_failure() {
     }
     let resp = get_optimal_backup_window().await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+struct BackupDir(std::path::PathBuf);
+
+impl BackupDir {
+    fn new() -> Self {
+        let dir = env::temp_dir().join(format!("af-backup-manage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// Writes a verified backup whose manifest records `created_at`.
+    fn add(&self, name: &str, created_at: &str) {
+        let staged = self.0.join(format!("{name}.uploading"));
+        let conn = rusqlite::Connection::open(&staged).unwrap();
+        conn.execute_batch("CREATE TABLE fixture (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(conn);
+        let checksum = compute_file_sha256(&staged).unwrap();
+        finalize_assembled_backup_upload(&self.0, name, &staged, &self.0.join(name), &checksum)
+            .unwrap();
+        let manifest_path = self.0.join(format!("{name}.manifest.json"));
+        let mut manifest =
+            af_runner::af_host::BackupManifest::load_from_path(&manifest_path, true).unwrap();
+        manifest.created_at = created_at.to_string();
+        manifest.save_atomic(&manifest_path).unwrap();
+    }
+
+    fn add_corrupt(&self, name: &str) {
+        fs::write(self.0.join(name), b"not a verified backup").unwrap();
+    }
+
+    fn lock(&self) -> std::path::PathBuf {
+        self.0.join("maintenance.lock")
+    }
+}
+
+impl Drop for BackupDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn backup_inventory_reports_version_kind_verification_and_skipped_files() {
+    let dir = BackupDir::new();
+    dir.add("aetherflow_a.sqlite", "2026-11-29T03:00:00Z");
+    dir.add_corrupt("broken.sqlite");
+    fs::write(dir.0.join("notes.txt"), b"ignored").unwrap();
+
+    let inventory = scan_backup_inventory(&dir.0).unwrap();
+    assert_eq!(inventory.skipped, 1);
+    assert_eq!(inventory.backups.len(), 1);
+    let item = serde_json::to_value(&inventory.backups[0]).unwrap();
+    assert_eq!(item["filename"], "aetherflow_a.sqlite");
+    assert_eq!(item["kind"], "sqlite-snapshot");
+    assert_eq!(item["verified"], true);
+    assert_eq!(item["timestamp"], "2026-11-29T03:00:00Z");
+    assert!(item["app_version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert_eq!(item["checksum"].as_str().unwrap().len(), 64);
+
+    let missing = scan_backup_inventory(&dir.0.join("absent")).unwrap();
+    assert!(missing.backups.is_empty());
+    assert_eq!(missing.skipped, 0);
+}
+
+#[test]
+fn backup_overview_summarizes_inventory_schedule_retention_and_restore() {
+    let dir = BackupDir::new();
+    dir.add("aetherflow_newer.sqlite", "2026-11-30T03:00:00+00:00");
+    dir.add("aetherflow_older.sqlite", "2026-11-28T03:00:00Z");
+    dir.add_corrupt("broken.sqlite");
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE settings (id INTEGER PRIMARY KEY, backup_schedule_mode TEXT, backup_next_run_at TEXT);
+         INSERT INTO settings VALUES (1, 'manual', '');
+         CREATE TABLE metrics_history (id INTEGER PRIMARY KEY, timestamp TEXT, cpu_avg REAL, mem_used_gb REAL, mem_total_gb REAL);",
+    )
+    .unwrap();
+
+    // The scheduler creates `smart_backup_last_run` lazily; its absence is not an error.
+    let overview = build_backup_overview(&conn, &dir.0).unwrap();
+    assert_eq!(overview["directory"], dir.0.to_string_lossy().as_ref());
+    assert_eq!(
+        overview["retention"],
+        serde_json::json!({"maxBackups": 10, "maxAgeDays": 7})
+    );
+    assert_eq!(overview["schedule"]["mode"], "manual");
+    assert_eq!(overview["schedule"]["running"], false);
+    assert!(overview["schedule"]["nextRunAt"].is_null());
+    assert!(overview["schedule"]["lastRunAt"].is_null());
+    assert!(overview["schedule"]["optimalWindow"]["optimal_hour"].is_number());
+    assert_eq!(overview["totals"]["count"], 2);
+    let sizes: u64 = ["aetherflow_newer.sqlite", "aetherflow_older.sqlite"]
+        .iter()
+        .map(|name| fs::metadata(dir.0.join(name)).unwrap().len())
+        .sum();
+    assert_eq!(overview["totals"]["bytes"], sizes);
+    assert_eq!(overview["latest"]["filename"], "aetherflow_newer.sqlite");
+    assert_eq!(overview["latest"]["timestamp"], "2026-11-30T03:00:00+00:00");
+    assert_eq!(overview["skipped"], 1);
+    assert!(overview["restore"]["steps"].as_array().unwrap().len() >= 4);
+
+    conn.execute_batch(
+        "ALTER TABLE settings ADD COLUMN smart_backup_last_run TEXT DEFAULT '';
+         UPDATE settings SET backup_schedule_mode = 'smart', backup_next_run_at = '2026-12-01T03:00:00+00:00', smart_backup_last_run = '2026-11-30T03:00:05+00:00';",
+    )
+    .unwrap();
+    let overview = build_backup_overview(&conn, &dir.0.join("empty")).unwrap();
+    assert_eq!(overview["schedule"]["running"], true);
+    assert_eq!(
+        overview["schedule"]["nextRunAt"],
+        "2026-12-01T03:00:00+00:00"
+    );
+    assert_eq!(
+        overview["schedule"]["lastRunAt"],
+        "2026-11-30T03:00:05+00:00"
+    );
+    assert_eq!(
+        overview["totals"],
+        serde_json::json!({"count": 0, "bytes": 0})
+    );
+    assert!(overview["latest"].is_null());
+
+    let broken = rusqlite::Connection::open_in_memory().unwrap();
+    assert!(build_backup_overview(&broken, &dir.0).is_err());
+}
+
+#[test]
+fn restore_guidance_uses_the_documented_af_workflow_and_names_custom_directories() {
+    let standard = backup_restore_guidance(std::path::Path::new("/var/lib/aetherflow/backups"));
+    let command = standard["command"].as_str().unwrap();
+    assert_eq!(
+        command,
+        "sudo af backup restore <backup-filename> --target-root / --allow-overwrite --confirm-destructive-restore --trusted-sqlite-uid \"$(id -u aetherflow)\" --trusted-sqlite-gid \"$(id -g aetherflow)\""
+    );
+    let steps = standard["steps"].as_array().unwrap();
+    let ids: Vec<&str> = steps.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["verify", "preflight", "restore", "health", "recover"]);
+    assert!(steps.iter().all(|step| {
+        step["command"].as_str().unwrap().starts_with("sudo af ")
+            && !step["command"].as_str().unwrap().contains("--backup-dir")
+            && !step["description"].as_str().unwrap().is_empty()
+    }));
+    assert_eq!(steps[2]["command"], command);
+
+    // `sudo` drops AETHERFLOW_BACKUP_DIR, so custom directories are explicit and shell-quoted.
+    let custom = backup_restore_guidance(std::path::Path::new("/srv/af backups/it's"));
+    assert!(custom["command"]
+        .as_str()
+        .unwrap()
+        .contains("--backup-dir '/srv/af backups/it'\\''s' --target-root /"));
+    assert!(custom["steps"][0]["command"]
+        .as_str()
+        .unwrap()
+        .starts_with("sudo af backup verify <backup-filename> --backup-dir "));
+}
+
+#[test]
+fn delete_backup_keeps_the_last_verified_backup() {
+    let dir = BackupDir::new();
+    let lock = dir.lock();
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "absent.sqlite"),
+        Err(BackupDeleteError::NotFound)
+    ));
+    dir.add("keep.sqlite", "2026-11-30T03:00:00Z");
+    dir.add_corrupt("broken.sqlite");
+    // An unverifiable file is not a remaining backup.
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "keep.sqlite"),
+        Err(BackupDeleteError::LastBackup)
+    ));
+    assert!(dir.0.join("keep.sqlite").exists());
+    // Files without a verifiable checksum sidecar are left for the operator to inspect.
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "broken.sqlite"),
+        Err(BackupDeleteError::Integrity(_))
+    ));
+
+    dir.add("extra.sqlite", "2026-11-29T03:00:00Z");
+    delete_backup_in_dir(&dir.0, &lock, "extra.sqlite").unwrap();
+    for suffix in ["", ".sha256", ".manifest.json", ".manifest.json.sha256"] {
+        assert!(
+            !dir.0.join(format!("extra.sqlite{suffix}")).exists(),
+            "{suffix}"
+        );
+    }
+    assert!(dir.0.join("keep.sqlite").exists());
+    assert!(matches!(
+        delete_backup_in_dir(&dir.0, &lock, "keep.sqlite"),
+        Err(BackupDeleteError::LastBackup)
+    ));
+}
+
+#[tokio::test]
+async fn delete_backup_route_validates_authorizes_and_writes_an_audit_entry() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    use tower::ServiceExt;
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    ensure_shared_test_db();
+    let dir = BackupDir::new();
+    env::set_var("AETHERFLOW_BACKUP_DIR", &dir.0);
+    dir.add("first.sqlite", "2026-11-30T03:00:00Z");
+    dir.add("second.sqlite", "2026-11-29T03:00:00Z");
+    {
+        let conn = af_db::get_conn().unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, role) VALUES (821, 'backup-admin', 'admin'), (822, 'backup-member', 'user')",
+            [],
+        )
+        .unwrap();
+    }
+    let (admin, _) = crate::auth::create_standard_jwt(821, &HeaderMap::new()).unwrap();
+    let (member, _) = crate::auth::create_standard_jwt(822, &HeaderMap::new()).unwrap();
+    let app = crate::routes::build_router();
+    let call = |method: &str, path: &str, token: &str| {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/admin/backup/{path}"))
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    };
+
+    let (status, body) = call("GET", "overview", &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totals"]["count"], 2);
+    assert_eq!(body["latest"]["filename"], "first.sqlite");
+
+    let (status, _) = call("DELETE", "first.sqlite", &member).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for invalid in ["first.sqlite.sha256", "overview.db", "..%2Ffirst.sqlite"] {
+        let (status, body) = call("DELETE", invalid, &admin).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    let (status, _) = call("DELETE", "missing.sqlite", &admin).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = call("DELETE", "second.sqlite", &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["filename"], "second.sqlite");
+    assert!(!dir.0.join("second.sqlite").exists());
+
+    let (status, body) = call("DELETE", "first.sqlite", &admin).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "LAST_BACKUP", "{body}");
+    assert!(dir.0.join("first.sqlite").exists());
+
+    let audited: Vec<(i64, String)> = {
+        let conn = af_db::get_conn().unwrap();
+        let mut statement = conn
+            .prepare("SELECT user_id, target_id FROM admin_audit_log WHERE action = 'backup_delete' AND target_type = 'backup'")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(audited, vec![(821, "second.sqlite".to_string())]);
+
+    let (status, list) = call("GET", "list", &admin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["verified"], true);
 }

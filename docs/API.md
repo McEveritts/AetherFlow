@@ -199,15 +199,40 @@ Contract paths and core typed models (`4.0.x`) for these namespaces are defined 
 
 | Domain | Representative Endpoints |
 | :--- | :--- |
-| **Backups** | `GET /api/v1/admin/backup/list`, `POST /api/v1/admin/backup/run`, `POST`/`GET /api/v1/admin/backup/download/{filename}`, `POST /api/v1/admin/backup/upload/{filename}` |
+| **Backups** ([details](#backups)) | `GET /api/v1/admin/backup/list`, `GET /api/v1/admin/backup/overview`, `POST /api/v1/admin/backup/run`, `POST`/`GET /api/v1/admin/backup/download/{filename}`, `POST /api/v1/admin/backup/upload/{filename}`, `DELETE /api/v1/admin/backup/{filename}` |
 | **Plugins** ([Plugin SDK](../plugins/README.md); plugins declaring `*:write`, `*:control`, or `*:admin` require an admin session on `/ui` and `/proxy`) | `GET /api/v1/auth/plugins`, `GET /api/v1/auth/plugins/{id}/ui`, `GET /api/v1/auth/plugins/{id}/proxy` (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`), `GET /api/v1/auth/plugins/{id}/proxy/{rest}` (Axum wildcard `*rest`; sandboxed iframe bridge forwards `GET\|POST\|PUT\|DELETE` only), `GET /api/v1/admin/plugins`, `POST /api/v1/admin/plugins/{id}/control`, `POST /api/v1/admin/plugins/{id}/token` |
 | **Users & Quotas** | `GET /api/v1/admin/quotas`, `PUT /api/v1/admin/quotas/{id}`, `POST /api/v1/admin/quotas/{id}/refresh` |
 | **Notifications** | `GET /api/v1/auth/notifications`, `PUT /api/v1/auth/notifications/{id}/read`, `POST /api/v1/auth/notifications/dismiss-all`, `GET`/`POST /api/v1/admin/notifications/channels`, `GET`/`POST /api/v1/admin/notifications/rules` |
-| **OIDC Provider** | `GET /api/v1/public/oidc/authorize`, `POST /api/v1/public/oidc/token`, `GET /api/v1/public/oidc/userinfo`, `GET /api/v1/public/oidc/jwks`, `POST /api/v1/public/oidc/revoke`, `POST /api/v1/public/oidc/introspect`, `POST /api/v1/public/oidc/device/authorize`, `POST /api/v1/auth/oidc/consent`, `POST /api/v1/auth/oidc/device/verify`, `POST /api/v1/auth/oidc/device/consent`, `GET`/`POST /api/v1/admin/oidc/clients` |
+| **OIDC Provider** | `GET /api/v1/public/oidc/authorize`, `POST /api/v1/public/oidc/token`, `GET /api/v1/public/oidc/userinfo`, `GET /api/v1/public/oidc/jwks`, `POST /api/v1/public/oidc/revoke`, `POST /api/v1/public/oidc/introspect`, `POST /api/v1/public/oidc/device/authorize`, `POST /api/v1/auth/oidc/consent`, `POST /api/v1/auth/oidc/device/verify`, `POST /api/v1/auth/oidc/device/consent`, `GET`/`POST /api/v1/admin/oidc/clients` ([identity provider administration](#identity-provider-administration)) |
 | **System Logs & Bookmarks** | `GET /api/v1/admin/logs`, `GET /api/v1/admin/logs/sources`, `GET`/`POST /api/v1/admin/logs/bookmarks`, `GET /api/v1/auth/ws/logs` |
 | **MediaFlow** *(automated media scan and transcode approval queue)* | `GET /api/v1/admin/mediaflow/queue`, `POST /api/v1/admin/mediaflow/scan`, `POST /api/v1/admin/mediaflow/approve/{id}`, `POST /api/v1/admin/mediaflow/decline/{id}` |
 | **Ingress & Blueprints** *(subdomain vhosts and multi-app config templates)* | `GET /api/v1/admin/ingress/configs`, `PUT /api/v1/admin/ingress/apps/{appName}`, `POST /api/v1/admin/blueprints/{appName}/sync` |
 | **File Share** *(admin-staged transfers under `/var/lib/aetherflow/uploads`)* | `POST /api/v1/admin/fileshare/upload`, `GET /api/v1/admin/fileshare/download/{filename}`, `DELETE /api/v1/admin/fileshare/{filename}` |
+
+#### Backups
+
+All backup routes require an administrator session. Through a peer grant, reads need `settings: read`; running, uploading, downloading, and deleting need `settings: write`.
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/backup/list` | Bare array of verified snapshots: `filename`, `size`, `timestamp`, `checksum`, `app_version` (string or `null`), `kind` (`sqlite-snapshot`), and `verified` (`true`). Files that fail verification are left out. |
+| `GET` | `/api/v1/admin/backup/overview` | `directory`, `retention` (`maxBackups`, `maxAgeDays`), `schedule` (`mode`, `optimalWindow`, `nextRunAt`, `lastRunAt`, `running`), `totals` (`count`, `bytes`), `latest` (`filename`, `timestamp`, `size`, or `null`), `skipped` (files that failed verification), and `restore` (`steps`, each with `id`, `description`, and `command`, plus the primary restore `command`). |
+| `DELETE` | `/api/v1/admin/backup/{filename}` | Deletes one `.sqlite` backup with its sidecars and writes a `backup_delete` audit entry. `404` when the file is missing; `409 LAST_BACKUP` for the only verified backup; `409 INTEGRITY_ERROR` when the file cannot be verified. |
+
+Retention keeps the 10 newest backups; older ones beyond that are pruned once they are more than 7 days old. Restores run on the host through `af backup restore` (see [Backup & Staged Restore](./RUNBOOK.md#backup--staged-restore-af-host)); no API route overwrites the live database.
+
+#### Identity provider administration
+
+AetherFlow is the OpenID Connect provider for other apps. Reads are available through a `settings: read` peer grant; every client mutation is administrator-local and never reachable through a grant.
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/oidc/provider` | `issuer`, `discoveryUrl`, `authorizationEndpoint`, `tokenEndpoint`, `userinfoEndpoint`, `jwksUri`, `revocationEndpoint`, `introspectionEndpoint`, `deviceAuthorizationEndpoint`, `scopes`, `grantTypes`, `pkce`, `signingAlg`, and `googleLogin` (`configured`, `redirectUri`). Values match `/.well-known/openid-configuration` for the same request. Google client credentials are never returned. |
+| `GET` | `/api/v1/admin/oidc/clients` | `clients`, each with `id`, `name`, `redirect_uris`, `created_at`, `public`, and `token_endpoint_auth_method` (`none` for public clients; `client_secret_basic` for confidential ones, which may also use `client_secret_post`). |
+| `POST` | `/api/v1/admin/oidc/clients` | Takes `name`, `redirect_uris`, and optional `public` or `token_endpoint_auth_method`. Redirect URIs must use HTTPS (HTTP only for `localhost`, `127.0.0.1`, or `[::1]`) without credentials or fragments. Returns `201` with `client_id` and the one-time `client_secret` (empty for public clients). |
+| `PATCH` | `/api/v1/admin/oidc/clients/{id}` | Takes `name` and/or `redirect_uris` with the same validation as create, and returns the updated client. |
+| `POST` | `/api/v1/admin/oidc/clients/{id}/rotate-secret` | Returns `client_id` and a new one-time `client_secret`. Issued tokens stay valid. `409 PUBLIC_CLIENT` for public clients. |
+| `DELETE` | `/api/v1/admin/oidc/clients/{id}` | Deletes the client and revokes its tokens, authorization codes, device codes, and consents. |
 
 ---
 

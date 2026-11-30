@@ -1315,7 +1315,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         const backupsTab = page.getByRole('tab', { name: 'Backups & restore', exact: true });
         await backupsTab.press('Enter');
         await expect(backupsTab).toHaveAttribute('aria-selected', 'true');
-        await page.getByRole('button', { name: `Details · ${archive}`, exact: true }).click();
+        await page.getByRole('button', { name: `Download ${archive}`, exact: true }).click();
         const dialog = page.getByRole('dialog', { name: 'Download verified backup', exact: true });
         const password = '密码-échec-été';
         await dialog.getByLabel('Current password', { exact: true }).fill(password);
@@ -1889,20 +1889,22 @@ test.describe('Real persisted profile and backup workflows', () => {
       await page.goto('/?tab=settings');
       await page.getByRole('tab', { name: 'Backups & restore', exact: true }).click();
       const schedule = page.getByRole('region', { name: 'Automatic backup schedule', exact: true });
+      const manual = schedule.getByRole('radio', { name: 'Manual', exact: true });
+      const smart = schedule.getByRole('radio', { name: 'Smart', exact: true });
       if (original.mode === 'smart') {
-        await schedule.getByRole('button', { name: 'Disable automatic backups', exact: true }).click();
-        await expect(schedule).toContainText('Schedule mode: Manual');
+        await manual.click();
+        await expect(manual).toBeChecked();
       }
-      await schedule.getByRole('button', { name: 'Enable automatic backups', exact: true }).click();
-      await expect(schedule).toContainText('Schedule mode: Smart');
+      await smart.click();
+      await expect(smart).toBeChecked();
       const scheduled = await (await page.request.get('/api/v1/admin/ai/backup/optimal-window')).json();
       expect(scheduled).toEqual(expect.objectContaining({ mode: 'smart', running: true }));
       expect(scheduled.next_backup_at).toBeTruthy();
       await page.reload();
       await page.getByRole('tab', { name: 'Backups & restore', exact: true }).click();
-      await expect(schedule).toContainText('Schedule mode: Smart');
-      await schedule.getByRole('button', { name: 'Disable automatic backups', exact: true }).click();
-      await expect(schedule).toContainText('Schedule mode: Manual');
+      await expect(smart).toBeChecked();
+      await manual.click();
+      await expect(manual).toBeChecked();
       expect(await (await page.request.get('/api/v1/admin/ai/backup/optimal-window')).json()).toEqual(expect.objectContaining({ mode: 'manual', running: false }));
 
       await page.getByRole('tab', { name: 'Security & 2FA', exact: true }).click();
@@ -1938,6 +1940,67 @@ test.describe('Real persisted profile and backup workflows', () => {
         : await page.request.delete('/api/v1/auth/profile/avatar', { headers });
       expect(restoredAvatar.ok()).toBeTruthy();
     }
+  });
+
+  test('manages a connected app and backup deletion against the real backend', async ({ page }) => {
+    test.setTimeout(180_000);
+    await signInLive(page);
+    await page.goto('/?tab=settings');
+    await page.getByRole('tab', { name: /Single sign-on|OIDC/ }).click();
+    const discovery = await (await page.request.get('/.well-known/openid-configuration')).json();
+    await expect(page.getByTestId('oidc-issuer').locator('code')).toHaveText(discovery.issuer);
+
+    const name = `live-app-${Date.now()}`;
+    await page.getByRole('button', { name: 'Add app', exact: true }).click();
+    const wizard = page.getByRole('dialog');
+    await wizard.locator('[data-preset="generic"]').click();
+    await wizard.getByLabel('App name').fill(name);
+    await wizard.getByLabel('Redirect URIs (one per line)').fill('https://app.example.com/callback');
+    await wizard.getByRole('button', { name: 'Create app', exact: true }).click();
+    const first = await wizard.getByTestId('oidc-client-secret').locator('code').innerText();
+    expect(first.length).toBeGreaterThan(20);
+    await wizard.getByRole('button', { name: 'Done', exact: true }).click();
+
+    const row = page.getByTestId('oidc-client-row').filter({ hasText: name });
+    await expect(row).toContainText('Confidential');
+    await row.getByRole('button', { name: `More actions for ${name}` }).click();
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    const editor = page.getByRole('dialog', { name: 'Edit app' });
+    await editor.getByLabel('Redirect URIs (one per line)').fill('https://app.example.com/callback\nhttp://localhost:3000/callback');
+    await editor.getByRole('button', { name: 'Save changes' }).click();
+    await expect(row).toContainText('Redirect URIs: 2');
+
+    await row.getByRole('button', { name: `More actions for ${name}` }).click();
+    await page.getByRole('button', { name: 'Rotate secret', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Rotate secret', exact: true }).click();
+    const revealed = page.getByRole('dialog', { name: 'New client secret' });
+    await expect(revealed.getByTestId('oidc-client-secret').locator('code')).not.toHaveText(first);
+    await revealed.getByRole('button', { name: 'Done', exact: true }).click();
+
+    await row.getByRole('button', { name: `More actions for ${name}` }).click();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(row).toHaveCount(0);
+
+    await page.getByRole('tab', { name: 'Backups & restore', exact: true }).click();
+    const table = page.getByRole('table', { name: 'Backup list' });
+    const listed = async () => (await (await page.request.get('/api/v1/admin/backup/list')).json()) as Array<{ filename: string }>;
+    const runNow = page.getByRole('button', { name: 'Run backup now', exact: true });
+    const known = new Set((await listed()).map(item => item.filename));
+    // Two archives guarantee that deleting one is allowed.
+    for (const expected of [1, 2]) {
+      await runNow.click();
+      await expect.poll(async () => (await listed()).filter(item => !known.has(item.filename)).length,
+        { timeout: 60_000 }).toBeGreaterThanOrEqual(expected);
+      await expect(runNow).toBeEnabled();
+    }
+    const doomed = (await listed()).find(item => !known.has(item.filename))!.filename;
+    await table.getByRole('button', { name: `More actions for ${doomed}` }).click();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(table.getByRole('button', { name: `Download ${doomed}`, exact: true })).toHaveCount(0);
+    expect((await listed()).map(item => item.filename)).not.toContain(doomed);
+    await expect(page.getByTestId('backup-restore-steps')).toContainText('af backup restore');
   });
 });
 

@@ -31,9 +31,10 @@ use crate::notifications_ext::{
     test_notification_channel, update_notification_rule,
 };
 use crate::oidc::{
-    create_oidc_client, delete_oidc_client, get_oidc_clients, google_callback, google_login,
-    oidc_authorize, oidc_consent, oidc_device_authorize, oidc_device_consent, oidc_device_verify,
-    oidc_discovery, oidc_introspect, oidc_jwks, oidc_revoke, oidc_token, oidc_userinfo,
+    create_oidc_client, delete_oidc_client, get_oidc_clients, get_oidc_provider, google_callback,
+    google_login, oidc_authorize, oidc_consent, oidc_device_authorize, oidc_device_consent,
+    oidc_device_verify, oidc_discovery, oidc_introspect, oidc_jwks, oidc_revoke, oidc_token,
+    oidc_userinfo, rotate_oidc_client_secret, update_oidc_client,
 };
 use crate::plugins::{
     control_plugin_handler, list_plugins_handler, mint_plugin_token_handler,
@@ -41,11 +42,11 @@ use crate::plugins::{
     ProxiedPluginResponse,
 };
 use crate::storage::{
-    check_update, delete_shared_file, download_backup, download_file, get_backups_list,
-    get_files_list, get_optimal_backup_window, get_own_quota, get_system_update_status,
-    handle_deploy_process, handle_deploy_stream, list_user_quotas, prepare_backup_download,
-    refresh_user_quota, run_backup, run_update, set_backup_schedule, update_user_quota,
-    upload_backup_chunk, upload_file,
+    check_update, delete_backup, delete_shared_file, download_backup, download_file,
+    get_backup_overview, get_backups_list, get_files_list, get_optimal_backup_window,
+    get_own_quota, get_system_update_status, handle_deploy_process, handle_deploy_stream,
+    list_user_quotas, prepare_backup_download, refresh_user_quota, run_backup, run_update,
+    set_backup_schedule, update_user_quota, upload_backup_chunk, upload_file,
 };
 use crate::streaming_ext::{
     control_streaming_session, get_streaming_artwork, sync_streaming_server_history,
@@ -681,6 +682,8 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/plugins/:id/token", post(mint_plugin_token_handler))
         .route("/backup/run", post(run_backup))
         .route("/backup/list", get(get_backups_list))
+        .route("/backup/overview", get(get_backup_overview))
+        .route("/backup/:filename", delete(delete_backup))
         .route(
             "/backup/download/:filename",
             get(download_backup).post(prepare_backup_download),
@@ -725,7 +728,15 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
             "/oidc/clients",
             get(get_oidc_clients).post(create_oidc_client),
         )
-        .route("/oidc/clients/:id", delete(delete_oidc_client))
+        .route(
+            "/oidc/clients/:id",
+            delete(delete_oidc_client).patch(update_oidc_client),
+        )
+        .route(
+            "/oidc/clients/:id/rotate-secret",
+            post(rotate_oidc_client_secret),
+        )
+        .route("/oidc/provider", get(get_oidc_provider))
         .route("/ai/metadata/scan", post(metadata_scan))
         .route("/ai/metadata/status", get(metadata_status))
         .route("/ai/metadata/results", get(metadata_results))

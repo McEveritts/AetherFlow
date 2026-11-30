@@ -81,9 +81,9 @@ use backups::{
     DEFAULT_BACKUP_CHUNK_SIZE,
 };
 pub use backups::{
-    download_backup, get_active_db_path, get_backup_dir, get_backups_list,
-    get_optimal_backup_window, perform_system_backup, prepare_backup_download, prune_old_backups,
-    run_backup, set_backup_schedule, BackupFile,
+    delete_backup, download_backup, get_active_db_path, get_backup_dir, get_backup_overview,
+    get_backups_list, get_optimal_backup_window, perform_system_backup, prepare_backup_download,
+    prune_old_backups, run_backup, set_backup_schedule, BackupFile,
 };
 #[allow(unused_imports)]
 pub(crate) use backups::{
