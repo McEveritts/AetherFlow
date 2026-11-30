@@ -24,8 +24,9 @@ use crate::state::{app, PeerArea, TabId};
 use leptos::prelude::*;
 
 /// Primary `PeerArea` read grants whose live revocation invalidates the mounted tab view.
-/// Multi-area panels inside `Overview`, `Settings`, `Network`, `Mediaflow`, `Streaming`,
-/// and `Notifications` use `GrantInvalidationBoundary` for fine-grained invalidation.
+/// Multi-area panels inside `Overview`, `Settings` (which hosts Notifications),
+/// `Network`, `Mediaflow` and `Streaming` use `GrantInvalidationBoundary` for
+/// fine-grained invalidation.
 pub(crate) fn tab_grant_areas(tab: TabId) -> &'static [PeerArea] {
     match tab {
         TabId::Services | TabId::Inbox | TabId::Streaming => &[PeerArea::Services],
@@ -156,7 +157,9 @@ pub fn TabRouter() -> impl IntoView {
                 TabId::Users => view! { <users::UsersTab /> }.into_any(),
                 TabId::Audit => view! { <audit::AuditTab /> }.into_any(),
                 TabId::Settings => view! { <settings::SettingsTab /> }.into_any(),
-                TabId::Notifications => view! { <notifications::NotificationsTab /> }.into_any(),
+                // Navigation resolves this retired destination to Settings →
+                // Notifications; a direct assignment still renders Settings.
+                TabId::Notifications => view! { <settings::SettingsTab /> }.into_any(),
                 TabId::Quotas => view! { <quotas::QuotasTab /> }.into_any(),
             }
         />

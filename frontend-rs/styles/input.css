@@ -1271,10 +1271,10 @@ html[data-theme="light"] {
     overflow-y: auto;
   }
 
-  /* The header's two switchers read as text with a chevron; their outline
-     appears when they are pointed at or focused, so nothing in the top bar is
-     boxed at rest. */
-  .af-header :is(.af-server-select, .af-locale-select),
+  /* The server switcher and the public language picker read as text with a
+     chevron; their outline appears when they are pointed at or focused, so
+     nothing in the top bar is boxed at rest. */
+  .af-header .af-server-select,
   .af-public-toolbar .af-locale-select {
     border-color: transparent;
   }
@@ -3111,10 +3111,6 @@ html[data-high-refresh="true"]:not([data-reduced-motion="true"]) {
     width: 100%;
     justify-content: space-between;
     column-gap: 0;
-  }
-  .af-header .af-locale-select {
-    max-width: 5.25rem;
-    padding-inline: 0.375rem;
   }
   .af-header-popover-anchor {
     position: static;

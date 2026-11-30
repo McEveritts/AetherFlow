@@ -278,6 +278,7 @@ pub fn install_session(context: AppContext) {
                             | "aetherflow-haptic-feedback"
                             | "aetherflow-high-refresh-mode"
                             | "aetherflow-touch-mode"
+                            | "aetherflow-sidebar-pinned"
                             | "aetherflow-system-storage"
                             | "aetherflow-connection-storage"
                     )
@@ -291,9 +292,14 @@ pub fn install_session(context: AppContext) {
                         Some("aetherflow-language" | "aetherflow-system-storage")
                     )
                 {
-                    let locale = hydrated.locale.unwrap_or_else(|| "en".into());
-                    context.locale.set(locale.clone());
-                    context.load_locale(locale);
+                    context.device_locale.set(hydrated.locale.clone());
+                    match hydrated.locale {
+                        Some(locale) => {
+                            context.locale.set(locale.clone());
+                            context.load_locale(locale);
+                        }
+                        None => context.show_default_locale(),
+                    }
                 }
                 context.immersive_overview.set(hydrated.immersive_overview);
                 context.show_gpu.set(hydrated.show_gpu);
@@ -304,6 +310,7 @@ pub fn install_session(context: AppContext) {
                 context.haptic_feedback.set(hydrated.haptic_feedback);
                 context.high_refresh_mode.set(hydrated.high_refresh_mode);
                 context.touch_mode.set(hydrated.touch_mode);
+                context.sidebar_pinned.set(hydrated.sidebar_pinned);
             }
             if key
                 .as_deref()

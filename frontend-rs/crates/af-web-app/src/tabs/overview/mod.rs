@@ -211,7 +211,7 @@ pub fn OverviewTab() -> impl IntoView {
                         type="button"
                         class="af-btn shrink-0"
                         data-testid="overview-configure-button"
-                        on:click=move |_| context.navigate_to_subtab(TabId::Settings, "general")
+                        on:click=move |_| context.navigate_to_subtab(TabId::Settings, "appearance")
                     >
                         {move || tt(context, "Configure")}
                     </button>

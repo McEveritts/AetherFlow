@@ -13,6 +13,7 @@ pub use server::{
 use server::{peer_area_read_mask, peer_snapshot_allows_area_read, ServerStateSnapshot};
 use std::collections::BTreeMap;
 
+pub(crate) use preferences::fallback_locale;
 pub(crate) use preferences::hydrate_preferences_with;
 #[allow(unused_imports)]
 pub(crate) use preferences::HydratedPreferences;
@@ -22,7 +23,7 @@ pub use preferences::{
     resolve_high_refresh_active, resolve_touch_mode_active,
 };
 use preferences::{
-    detect_reduced_motion_preference, detect_touch_device, initial_preference,
+    browser_language, detect_reduced_motion_preference, detect_touch_device, initial_preference,
     legacy_storage_envelope, legacy_touch_mode_value, normalize_theme, theme_is_light,
 };
 #[allow(unused_imports)]
@@ -118,6 +119,10 @@ pub struct AppContext {
     pub tab: RwSignal<TabId>,
     pub pending_subtab: RwSignal<Option<(TabId, String)>>,
     pub locale: RwSignal<String>,
+    /// The language chosen on this device; `None` follows the server default.
+    pub device_locale: RwSignal<Option<String>>,
+    /// The local server's `language` setting, once Settings have been read.
+    pub server_default_locale: RwSignal<Option<String>>,
     pub catalog_revision: RwSignal<u32>,
     pub theme: RwSignal<String>,
     pub immersive_overview: RwSignal<bool>,
@@ -130,6 +135,7 @@ pub struct AppContext {
     pub detected_refresh_rate: RwSignal<u32>,
     pub touch_mode: RwSignal<String>,
     pub detected_touch_device: RwSignal<bool>,
+    pub sidebar_pinned: RwSignal<bool>,
     pub settings: RwSignal<Value>,
     settings_order: RwSignal<RequestOrder>,
     pub metrics: RwSignal<Value>,
@@ -160,13 +166,15 @@ impl AppContext {
         #[cfg(not(target_arch = "wasm32"))]
         let tab = TabId::default();
         let hydrated = hydrate_preferences_with(initial_preference);
-        let locale = hydrated.locale.clone().unwrap_or_else(|| {
-            #[cfg(target_arch = "wasm32")]
-            let language = web_sys::window().and_then(|window| window.navigator().language());
-            #[cfg(not(target_arch = "wasm32"))]
-            let language: Option<String> = None;
-            detect_browser_locale(language.as_deref()).into()
-        });
+        let locale = hydrated
+            .locale
+            .clone()
+            .unwrap_or_else(|| fallback_locale(None, browser_language().as_deref()).into());
+        // A retired destination in the address opens its new home instead.
+        let (tab, pending_subtab) = match tab.moved_to() {
+            Some((home, subtab)) => (home, Some((home, subtab.to_string()))),
+            None => (tab, None),
+        };
         #[cfg(target_arch = "wasm32")]
         apply_locale_dom(&locale);
         let context = Self {
@@ -186,8 +194,10 @@ impl AppContext {
             area_revocation_epochs: std::array::from_fn(|_| RwSignal::new(0u64)),
             authenticated_at: RwSignal::new(0.0),
             tab: RwSignal::new(tab),
-            pending_subtab: RwSignal::new(None),
+            pending_subtab: RwSignal::new(pending_subtab),
             locale: RwSignal::new(locale),
+            device_locale: RwSignal::new(hydrated.locale),
+            server_default_locale: RwSignal::new(None),
             catalog_revision: RwSignal::new(0),
             theme: RwSignal::new(hydrated.theme),
             immersive_overview: RwSignal::new(hydrated.immersive_overview),
@@ -200,6 +210,7 @@ impl AppContext {
             detected_refresh_rate: RwSignal::new(60),
             touch_mode: RwSignal::new(hydrated.touch_mode),
             detected_touch_device: RwSignal::new(detect_touch_device()),
+            sidebar_pinned: RwSignal::new(hydrated.sidebar_pinned),
             settings: RwSignal::new(Value::Null),
             settings_order: RwSignal::new(RequestOrder::default()),
             metrics: RwSignal::new(Value::Null),
@@ -743,14 +754,61 @@ impl AppContext {
         self.catalog_revision.get();
         af_web_core::i18n::translate_with(&self.locale.get(), key, vars)
     }
+    /// Chooses this device's language.
     pub fn set_locale(self, locale: &str) {
         if af_web_core::i18n::LOCALES.contains(&locale) {
             storage_set("aetherflow-language", locale);
-            self.locale.set(locale.into());
+            self.device_locale.set(Some(locale.into()));
+            self.show_locale(locale);
             self.sync_legacy_system_storage();
-            apply_locale_dom(locale);
-            self.load_locale(locale.to_string());
         }
+    }
+    /// Drops this device's language so it follows the server default again.
+    pub fn clear_device_locale(self) {
+        // An empty value reads as "no choice" everywhere the key is hydrated.
+        storage_set("aetherflow-language", "");
+        self.device_locale.set(None);
+        self.sync_legacy_system_storage();
+        self.show_default_locale();
+    }
+    /// Applies the server default (or the browser language) when this device has
+    /// not chosen one. Never stores a choice.
+    pub(super) fn show_default_locale(self) {
+        if self.device_locale.with_untracked(Option::is_some) {
+            return;
+        }
+        let locale = self.server_default_locale.with_untracked(|server| {
+            fallback_locale(server.as_deref(), browser_language().as_deref())
+        });
+        if self.locale.with_untracked(|current| current != locale) {
+            self.show_locale(locale);
+        }
+    }
+    fn show_locale(self, locale: &str) {
+        self.locale.set(locale.into());
+        #[cfg(target_arch = "wasm32")]
+        apply_locale_dom(locale);
+        self.load_locale(locale.to_string());
+    }
+    /// Every accepted read or save of the local server's Settings carries the
+    /// default language. A remote peer's default never changes this browser.
+    fn note_server_default_locale(self, settings: &Value) {
+        if self.is_remote_untracked() {
+            return;
+        }
+        let Some(locale) = settings["language"]
+            .as_str()
+            .filter(|locale| af_web_core::i18n::LOCALES.contains(locale))
+        else {
+            return;
+        };
+        if self
+            .server_default_locale
+            .with_untracked(|current| current.as_deref() != Some(locale))
+        {
+            self.server_default_locale.set(Some(locale.into()));
+        }
+        self.show_default_locale();
     }
     pub(super) fn load_locale(self, locale: String) {
         #[cfg(target_arch = "wasm32")]
@@ -810,6 +868,7 @@ impl AppContext {
         }
         self.settings_order
             .update(|order| order.accepted = request.generation);
+        self.note_server_default_locale(&value);
         self.settings.set(value);
         true
     }
@@ -823,6 +882,7 @@ impl AppContext {
             order.issued += 1;
             order.accepted = order.issued;
         });
+        self.note_server_default_locale(&value);
         self.settings.set(value);
         true
     }
@@ -880,10 +940,16 @@ impl AppContext {
             .and_then(|val| val.as_object().cloned())
             .unwrap_or_default();
         state_obj.insert("theme".into(), Value::String(self.theme.get_untracked()));
-        state_obj.insert(
-            "language".into(),
-            Value::String(self.locale.get_untracked()),
-        );
+        // Only an explicit choice is stored; a followed default must stay
+        // followed after a reload.
+        match self.device_locale.get_untracked() {
+            Some(locale) => {
+                state_obj.insert("language".into(), Value::String(locale));
+            }
+            None => {
+                state_obj.remove("language");
+            }
+        }
         state_obj.insert(
             "highRefreshMode".into(),
             Value::String(
@@ -944,6 +1010,14 @@ impl AppContext {
     }
     pub fn is_light(self) -> bool {
         theme_is_light(&self.theme.get())
+    }
+    /// The sidebar logo button and Settings share this one preference.
+    pub fn set_sidebar_pinned(self, pinned: bool) {
+        storage_set(
+            "aetherflow-sidebar-pinned",
+            if pinned { "true" } else { "false" },
+        );
+        self.sidebar_pinned.set(pinned);
     }
     pub fn set_theme(self, pref: &str) {
         let pref = normalize_theme(pref);
@@ -1029,7 +1103,18 @@ impl AppContext {
             }
         }
     }
+    /// The tab that actually renders `tab`, queueing the subtab it moved to.
+    pub fn resolve_tab(self, tab: TabId) -> TabId {
+        match tab.moved_to() {
+            Some((home, subtab)) => {
+                self.pending_subtab.set(Some((home, subtab.to_string())));
+                home
+            }
+            None => tab,
+        }
+    }
     pub fn select_tab(self, tab: TabId) {
+        let tab = self.resolve_tab(tab);
         let tab = clamp_tab_for_role(tab, self.is_admin());
         self.tab.set(tab);
         self.mobile_open.set(false);
