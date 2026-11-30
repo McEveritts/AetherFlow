@@ -348,6 +348,26 @@
       "navidrome.service"
     ]
   },
+  "mopidy": {
+    "update_source": "apt",
+    "require_download_sha256": true,
+    "update_package": "mopidy",
+    "version_command": [
+      "dpkg-query",
+      "-W",
+      "-f=${Version}",
+      "mopidy"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/mopidy",
+      "/var/cache/mopidy"
+    ],
+    "sandbox_service_units": [
+      "mopidy.service",
+      "af-mopidy-scan.service"
+    ]
+  },
   "threadfin": {
     "update_source": "pinned",
     "update_package": "1.2.37",

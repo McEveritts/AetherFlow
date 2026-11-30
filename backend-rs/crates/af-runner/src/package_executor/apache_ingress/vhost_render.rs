@@ -259,6 +259,7 @@ pub fn requires_external_app_auth(app: &str) -> bool {
             | "unmanic"
             | "netdata"
             | "autoscan"
+            | "mopidy"
     )
 }
 

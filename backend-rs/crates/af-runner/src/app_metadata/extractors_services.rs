@@ -1,7 +1,7 @@
 use super::extractors_media::extract_media_app_runtime_meta;
 use super::normalize_runner_app_name;
 use super::parsers::{
-    extract_runner_ini_value, extract_runner_json_key_and_port,
+    extract_runner_ini_section_value, extract_runner_ini_value, extract_runner_json_key_and_port,
     extract_runner_systemd_or_apache_port, extract_runner_yaml_key_in_section,
     parse_host_port_or_port, parse_valid_runner_port, query_app_metadata_sqlite,
     read_runner_config_text, resolve_runner_fs_path,
@@ -226,6 +226,18 @@ fn extract_service_app_runtime_meta(
                         meta.configured_port = port;
                         break;
                     }
+                }
+            }
+        }
+
+        "mopidy" => {
+            // Mopidy-MPD also has a `port` key; only `[http] port` is the web listener.
+            if let Some(content) = read_runner_config_text("/etc/mopidy/mopidy.conf") {
+                let port = parse_valid_runner_port(&extract_runner_ini_section_value(
+                    &content, "http", "port",
+                ));
+                if port > 0 {
+                    meta.configured_port = port;
                 }
             }
         }

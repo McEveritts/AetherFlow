@@ -27,7 +27,7 @@ fn package_list_matches_the_resolved_catalog_in_id_order() {
     let mut catalog: Vec<af_models::Package> =
         serde_json::from_str(include_str!("../../../../../config/packages.json")).unwrap();
     catalog.sort_by(|left, right| left.name.cmp(&right.name));
-    assert_eq!(catalog.len(), 77);
+    assert_eq!(catalog.len(), 78);
     let actual = entries();
     assert_eq!(actual.len(), catalog.len());
     for (entry, package) in actual.iter().zip(&catalog) {

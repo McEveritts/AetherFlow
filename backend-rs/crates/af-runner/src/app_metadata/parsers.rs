@@ -166,6 +166,44 @@ pub(crate) fn extract_runner_ini_value(content: &str, keys: &[&str]) -> String {
     String::new()
 }
 
+/// Reads `key` from one `[section]` of an INI file, ignoring same-named keys in other
+/// sections (for example Mopidy's `[http] port` versus `[mpd] port`). Section and key
+/// names match case-insensitively; inline `;` comments are stripped like Mopidy does.
+pub(crate) fn extract_runner_ini_section_value(content: &str, section: &str, key: &str) -> String {
+    let want_section = section.trim().to_lowercase();
+    let want_key = key.trim().to_lowercase();
+    if want_section.is_empty() || want_key.is_empty() {
+        return String::new();
+    }
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            in_section = name.trim().to_lowercase() == want_section;
+            continue;
+        }
+        if !in_section
+            || trimmed.is_empty()
+            || trimmed.starts_with(['#', ';'])
+            || line.starts_with([' ', '\t'])
+        {
+            continue;
+        }
+        let Some(idx) = trimmed.find(['=', ':']) else {
+            continue;
+        };
+        if trimmed[..idx].trim().to_lowercase() != want_key {
+            continue;
+        }
+        let value = trimmed[idx + 1..].split(" ;").next().unwrap_or_default();
+        return value.trim().trim_matches(['"', '\'']).trim().to_string();
+    }
+    String::new()
+}
+
 pub(crate) fn extract_runner_yaml_key_in_section(
     content: &str,
     section: &str,
@@ -426,4 +464,39 @@ pub(crate) fn extract_runner_systemd_or_apache_port(text: &str) -> i32 {
 
 pub(crate) fn dispatcharr_runtime_port(content: &str) -> i32 {
     parse_valid_runner_port(&extract_runner_ini_value(content, &["DISPATCHARR_PORT"]))
+}
+
+#[cfg(test)]
+mod section_value_tests {
+    use super::extract_runner_ini_section_value;
+
+    #[test]
+    fn reads_only_the_requested_ini_section() {
+        let mopidy = concat!(
+            "# port = 1\n",
+            "[MPD]\n",
+            "port = 6600\n",
+            "[http]\n",
+            "hostname = 127.0.0.1\n",
+            "Port = 6680 ; managed by AetherFlow\n",
+            "allowed_origins =\n",
+            "  port = 7000\n",
+            "[local]\n",
+            "port = 9999\n",
+        );
+        assert_eq!(
+            extract_runner_ini_section_value(mopidy, "http", "port"),
+            "6680"
+        );
+        assert_eq!(
+            extract_runner_ini_section_value(mopidy, "mpd", "port"),
+            "6600"
+        );
+        assert_eq!(extract_runner_ini_section_value(mopidy, "file", "port"), "");
+        assert_eq!(
+            extract_runner_ini_section_value("port = 1\n", "http", "port"),
+            ""
+        );
+        assert_eq!(extract_runner_ini_section_value(mopidy, "", "port"), "");
+    }
 }

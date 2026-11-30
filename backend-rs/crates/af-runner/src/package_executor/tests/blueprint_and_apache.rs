@@ -782,6 +782,7 @@ fn managed_apache_vhost_routes_protected_apps_through_the_gateway() {
         "unmanic",
         "netdata",
         "autoscan",
+        "mopidy",
     ] {
         let req = af_models::RunnerApacheVhostRequest {
             app_name: app.into(),
@@ -1070,7 +1071,7 @@ fn apache_htpasswd_provisions_bcrypt_and_fails_closed_without_credentials() {
         assert_eq!(meta.gid(), crate::lookup_group_gid("www-data").unwrap_or(0));
     }
     ensure_apache_htpasswd_with(&path, || panic!("must preserve an existing file")).unwrap();
-    for app in ["netdata", "unmanic", "autoscan"] {
+    for app in ["netdata", "unmanic", "autoscan", "mopidy"] {
         assert!(external_auth_policy(app, Some(&root))
             .unwrap()
             .contains("Require valid-user"));

@@ -178,6 +178,8 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         || norm_unit.starts_with("scrutiny")
         || norm_unit.starts_with("dispatcharr")
         || norm_unit.starts_with("unmanic")
+        // Mopidy plays through local ALSA/PulseAudio devices.
+        || norm_unit == "mopidy.service"
     {
         "no"
     } else {

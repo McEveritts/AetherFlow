@@ -236,6 +236,7 @@ resolve_app_readiness_path() {
         overseerr*|jellyseerr*) printf '%s\n' /api/v1/status ;;
         vaultwarden*) printf '%s\n' /alive ;;
         n8n*) printf '%s\n' /healthz ;;
+        mopidy*) printf '%s\n' /mopidy/ ;;
         nextcloud*) printf '%s\n' /status.php ;;
         *) printf '%s\n' "${explicit_path:-/}" ;;
     esac
