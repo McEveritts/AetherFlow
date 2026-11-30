@@ -2983,8 +2983,8 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   // --- 5. Settings ProviderSettings Test API: Settings Write -> Read -> Write ---
   await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
-  await page.getByRole('tab', { name: /FlowAI providers/i }).click();
-  const testApiBtn = page.getByRole('button', { name: 'Test API', exact: true });
+  await page.getByRole('tab', { name: /FlowAI/ }).click();
+  const testApiBtn = page.getByRole('button', { name: 'Test Google Gemini', exact: true });
   await expect(testApiBtn).toBeEnabled();
   await testApiBtn.click();
   await testAiHeld.promise;
@@ -3000,7 +3000,8 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   releaseTestAi.resolve();
   await expect.poll(() => testAiOutcome).not.toBe('pending');
-  await expect(page.getByText('STALE_PROVIDER_CONNECTED')).toHaveCount(0);
+  await expect(page.getByTestId('provider-row-gemini').getByRole('status')).toHaveCount(0);
+  await expect(page.getByTestId('provider-row-gemini').getByRole('alert')).toHaveCount(0);
 
   // --- 6. FlowAI AiChatTab Send: Settings Write -> Read -> Write rolls back optimistic turn and drops stale reply ---
   await page.getByRole('button', { name: 'FlowAI', exact: true }).first().click();

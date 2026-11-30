@@ -85,6 +85,66 @@ function buildMarketplaceApps(): MockApp[] {
   ];
 }
 
+const CLI_LOGIN: Record<string, string> = {
+  'claude-cli': 'claude auth login',
+  'codex-cli': 'codex login',
+  'gemini-acp': 'gemini',
+};
+
+/** `GET /api/v1/admin/ai/providers/status` on a host with only Claude Code installed. */
+export function aiProviderStatus() {
+  const home = '/var/lib/aetherflow/ai-cli';
+  return {
+    runAs: { user: 'aetherflow', home },
+    providers: Object.entries(CLI_LOGIN).map(([id, command]) => {
+      const installed = id === 'claude-cli';
+      return {
+        id,
+        kind: 'cli',
+        enabled: false,
+        installed,
+        binary: installed ? '/usr/local/bin/claude' : null,
+        version: installed ? '2.1.332' : null,
+        auth: { state: installed ? 'logged_in' : 'unknown', method: null, account: null },
+        loginCommand: `sudo -u aetherflow env HOME=${home} ${command}`,
+        models: [],
+        error: null,
+        checkedAt: '2026-11-30T12:00:00Z',
+      };
+    }),
+  };
+}
+
+interface MockCatalogProvider {
+  id: string;
+  kind: 'cloud' | 'local' | 'cli';
+  models: string[];
+  selectable?: boolean;
+}
+
+/** `GET /api/v1/auth/ai/catalog`. The first model of each provider is its default. */
+export function aiCatalog(providers: MockCatalogProvider[], defaultProvider = providers[0]?.id ?? '') {
+  return {
+    defaultProvider,
+    defaultModel: providers.find((provider) => provider.id === defaultProvider)?.models[0] ?? '',
+    providers: providers.map(({ id, kind, models, selectable = true }) => ({
+      id,
+      kind,
+      configured: selectable,
+      source: selectable ? (kind === 'cloud' ? 'key' : kind === 'local' ? 'endpoint' : 'cli') : 'none',
+      enabled: selectable,
+      selectable,
+      models: models.map((model, index) => ({
+        id: model,
+        label: model,
+        default: index === 0,
+        legacy: false,
+        discovered: kind === 'local',
+      })),
+    })),
+  };
+}
+
 function json(route: Route, payload: unknown, status = 200) {
   return route.fulfill({
     status,
@@ -159,7 +219,39 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
       defaultDashboard: 'overview',
       setupCompleted: true,
       geminiApiKey: '',
+      aiProvider: '',
+      claudeCliEnabled: false,
+      codexCliEnabled: false,
+      geminiAcpEnabled: false,
+      geminiAcpAgent: 'gemini',
     });
+  });
+
+  // Specs that need a live catalog register their own (see `aiCatalog`). The
+  // default is a server without the route, so the UI builds one from settings.
+  await page.route(/\/api\/v1\/auth\/ai\/catalog(?:\?.*)?$/, async (route: Route) => {
+    await json(route, { message: 'Not found' }, 404);
+  });
+
+  await page.route(/\/api\/v1\/admin\/ai\/providers\/status(?:\?.*)?$/, async (route: Route) => {
+    await json(route, aiProviderStatus());
+  });
+
+  // Registered after the settings route, whose pattern also matches this path.
+  await page.route(/\/api\/v1\/admin\/settings\/test-ai$/, async (route: Route) => {
+    const body = route.request().postDataJSON() as { provider?: string; enabled?: boolean };
+    const provider = body.provider ?? '';
+    if (provider in CLI_LOGIN) {
+      if (body.enabled !== true) {
+        await json(route, { code: 'AI_PROVIDER_DISABLED', message: 'The provider is disabled' }, 409);
+        return;
+      }
+      if (provider !== 'claude-cli') {
+        await json(route, { code: 'AI_CLI_NOT_INSTALLED', message: 'The CLI is not installed' }, 424);
+        return;
+      }
+    }
+    await json(route, { message: `${provider} connection successful` });
   });
 
   await page.route(/\/api(\/v1)?(\/auth)?\/system\/metrics(\/history)?/, async (route: Route) => {
