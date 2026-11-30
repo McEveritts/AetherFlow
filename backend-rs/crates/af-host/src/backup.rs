@@ -17,7 +17,7 @@ use crate::verify::{
     ensure_private_dir_all, open_existing_regular_file_nofollow, open_or_create_dir_nofollow,
     parse_exact_chunk_index, reject_if_symlink, reject_symlink_chain, safe_backup_file_path,
     split_backup_into_chunks, sync_parent_directory, validate_backup_filename,
-    validate_no_parent_traversal, validate_relative_backup_path, verify_file_with_sidecar,
+    validate_no_parent_traversal, validate_relative_backup_path,
     verify_file_with_sidecar_and_trusted_uid, write_sha256_sidecar,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -965,7 +965,7 @@ fn list_backup_inventory_with_trusted_uid(
 /// 1. Only inventoried primary backup artifacts (`list_backup_inventory(backup_dir)`) ending in
 ///    `.sqlite` or `.tar.gz` may be deleted — arbitrary files in `backup_dir` (such as `.conf`,
 ///    `.db`, `.env`, lockfiles, or non-backup files) are rejected.
-/// 2. The primary artifact MUST have a valid, matching `.sha256` sidecar (`verify_file_with_sidecar`),
+/// 2. The primary artifact MUST have a valid, matching `.sha256` sidecar (`verify_file_with_sidecar_and_trusted_uid`),
 ///    and if `<filename>.manifest.json` exists it must pass `BackupManifest::load_from_path(..., true)`
 ///    with `manifest.primary_artifact == filename`.
 /// 3. Uses dirfd-relative `unlink_file_at_destination` (`unlinkat` on Unix) after rejecting symlinks.
