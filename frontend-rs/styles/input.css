@@ -746,12 +746,6 @@ html[data-theme="light"] {
     max-width: 100%;
   }
 
-  /* Fields in a setting row share one width so their edges line up. */
-  .af-setting-control > .af-input {
-    width: 18rem;
-    max-width: 100%;
-  }
-
   /* Option: a selectable tile or row. Selection is the indigo bar, never a fill. */
   .af-option {
     position: relative;
@@ -804,7 +798,11 @@ html[data-theme="light"] {
 
   /* A switch is a text action with a small track before its label. The track
      turns green when the switch is on; nothing is filled. */
+  /* Flex, so the track keeps its size when the button holds no text. */
   .af-btn[role="switch"] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     gap: 0.5rem;
   }
 
@@ -1545,6 +1543,12 @@ html[data-theme="light"] {
     border-color: var(--af-control-disabled-border);
     opacity: 1;
     cursor: not-allowed;
+  }
+
+  /* Fields in a setting row share one width so their edges line up. */
+  .af-setting-control > .af-input {
+    width: 18rem;
+    max-width: 100%;
   }
 
   /* Tabs and segmented controls: words in a row, the current one underlined.
