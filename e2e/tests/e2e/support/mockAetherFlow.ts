@@ -205,13 +205,22 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     await json(route, { message: 'Logged out' });
   });
 
+  // Like the API, a save that names an older revision is refused.
+  let settingsRevision = 1;
   await page.route(/\/api(\/v1)?(\/(auth|admin))?\/settings/, async (route: Route) => {
     const method = route.request().method();
     if (method === 'PUT') {
-      await json(route, { message: 'Settings saved successfully', data: {} });
+      const { revision } = (route.request().postDataJSON() ?? {}) as { revision?: number };
+      if (revision !== undefined && revision !== settingsRevision) {
+        await json(route, { code: 'SETTINGS_CHANGED', message: 'Settings changed after they were loaded' }, 409);
+        return;
+      }
+      settingsRevision += 1;
+      await json(route, { message: 'Settings saved successfully', revision: settingsRevision, data: { revision: settingsRevision } });
       return;
     }
     await json(route, {
+      revision: settingsRevision,
       aiModel: 'gemini-2.5-pro',
       systemPrompt: 'You are FlowAI.',
       language: 'en',
@@ -527,6 +536,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     [/\/api\/v1\/admin\/oidc\/clients(?:\?.*)?$/, { clients: [] }],
     [/\/api\/v1\/admin\/oidc\/provider(?:\?.*)?$/, {
       issuer: 'https://aetherflow.example.com',
+      issuerUnavailableReason: null,
       discoveryUrl: 'https://aetherflow.example.com/.well-known/openid-configuration',
       authorizationEndpoint: 'https://aetherflow.example.com/oauth/authorize',
       tokenEndpoint: 'https://aetherflow.example.com/oauth/token',
