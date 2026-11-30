@@ -198,6 +198,7 @@ Landlock cannot restrict connecting to a unix socket that has a path, such as `/
 | `socket(AF_UNIX, …)` | `EACCES` |
 | `socketpair(AF_UNIX, …)` of type `SOCK_DGRAM` or `SOCK_RAW` | `EACCES`: such a pair can still send to the path of any datagram socket |
 | `socketpair(AF_UNIX, …)` of type `SOCK_STREAM` or `SOCK_SEQPACKET` | Allowed: runtimes use them for child processes, and a connected pair cannot be pointed elsewhere |
+| `socket(AF_INET or AF_INET6, …)` with protocol `IPPROTO_MPTCP` or `IPPROTO_SCTP` | `EACCES`: the Landlock port list covers only plain TCP, and Multipath TCP falls back to TCP on any port |
 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | `ENOSYS`: io_uring could open sockets without the calls above, and runtimes fall back without it |
 | Any x32 system call (x86_64) | `EPERM` |
 | Any system call of another architecture, such as a 32-bit program | The process is killed |
@@ -214,7 +215,7 @@ Claude Code 2.1.332 and Codex 0.172.0 completed a turn with the filter active. T
 
 The sandbox is a second barrier behind the disabled tools. It does not stop these:
 
-- **Other network protocols**: the port list covers TCP sockets only. UDP is open, and a Multipath TCP socket (`IPPROTO_MPTCP`) connects to any port, including local services, on kernels with MPTCP enabled.
+- **UDP**: the port list covers TCP only, and the filter blocks Multipath TCP and SCTP. UDP stays open to any host and port, including local services.
 - **File names**: a process can see that a path exists.
 - **Older hosts**: in the `partial` state one of the two layers is missing or incomplete. Without the filter, a CLI can connect to the runner socket.
 

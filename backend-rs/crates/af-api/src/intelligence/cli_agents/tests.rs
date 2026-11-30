@@ -1361,6 +1361,14 @@ report("child_unix", child)
 report("inet", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
 report("tcp_allowed", lambda: tcp(allowed_port))
 report("tcp_denied", lambda: tcp(denied_port))
+# MPTCP falls back to plain TCP, outside Landlock's TCP port rules.
+def mptcp(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262) as conn:
+        conn.settimeout(5)
+        conn.connect(("127.0.0.1", port))
+report("mptcp_denied", lambda: mptcp(denied_port))
+report("mptcp6", lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM, 262).close())
+report("sctp", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_SCTP).close())
 report("io_uring_setup", lambda: raw(425, 1, ctypes.create_string_buffer(120)))
 report("io_uring_enter", lambda: raw(426, -1, 0, 0, 0, 0, 0))
 report("io_uring_register", lambda: raw(427, -1, 0, 0, 0))
@@ -1500,6 +1508,9 @@ async fn the_sandbox_denies_unix_sockets_but_keeps_socket_pairs() {
                 ("child_unix", "EACCES"),
                 ("inet", "ok"),
                 ("tcp_allowed", "ok"),
+                ("mptcp_denied", "EACCES"),
+                ("mptcp6", "EACCES"),
+                ("sctp", "EACCES"),
                 ("io_uring_setup", "ENOSYS"),
                 ("io_uring_enter", "ENOSYS"),
                 ("io_uring_register", "ENOSYS"),

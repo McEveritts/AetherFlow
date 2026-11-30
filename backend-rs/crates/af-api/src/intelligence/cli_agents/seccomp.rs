@@ -8,6 +8,7 @@
 //! | :--- | :--- |
 //! | `socket(AF_UNIX, ..)` | `EACCES` |
 //! | `socketpair(AF_UNIX, SOCK_DGRAM or SOCK_RAW, ..)` | `EACCES` |
+//! | `socket(AF_INET or AF_INET6, .., IPPROTO_MPTCP or IPPROTO_SCTP)` | `EACCES` |
 //! | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | `ENOSYS` |
 //! | any x32 call (x86_64) | `EPERM` |
 //! | any call of another architecture, such as `int 0x80` | process killed |
@@ -17,6 +18,10 @@
 //! at another address. A datagram pair could: it accepts `connect()` and
 //! `sendto()` with the path of any datagram socket, and the kernel turns a raw
 //! unix socket into a datagram one.
+//!
+//! Landlock's TCP port rules cover only `IPPROTO_TCP`. An MPTCP socket falls
+//! back to plain TCP and an SCTP socket is its own stream transport, so either
+//! would reach any port.
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod filter {
@@ -28,6 +33,8 @@ mod filter {
 
     /// The socket type without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
     const SOCK_TYPE_MASK: u64 = 0xf;
+    /// `IPPROTO_MPTCP` from `<linux/in.h>`; not every libc release defines it.
+    const IPPROTO_MPTCP: i32 = 262;
     /// Set in the number of every x32 system call.
     #[cfg(target_arch = "x86_64")]
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
@@ -129,8 +136,21 @@ mod filter {
             let unix = || argument(0, u64::from(u32::MAX), libc::AF_UNIX);
             let datagram_pair =
                 |kind: i32| SeccompRule::new(vec![unix()?, argument(1, SOCK_TYPE_MASK, kind)?]);
+            // Protocols that Landlock's TCP port rules do not see.
+            let unscoped_stream = |family: i32, protocol: i32| {
+                SeccompRule::new(vec![
+                    argument(0, u64::from(u32::MAX), family)?,
+                    argument(2, u64::from(u32::MAX), protocol)?,
+                ])
+            };
+            let mut socket_rules = vec![SeccompRule::new(vec![unix()?])?];
+            for family in [libc::AF_INET, libc::AF_INET6] {
+                for protocol in [IPPROTO_MPTCP, libc::IPPROTO_SCTP] {
+                    socket_rules.push(unscoped_stream(family, protocol)?);
+                }
+            }
             let sockets = BTreeMap::from([
-                (libc::SYS_socket, vec![SeccompRule::new(vec![unix()?])?]),
+                (libc::SYS_socket, socket_rules),
                 (
                     libc::SYS_socketpair,
                     vec![
