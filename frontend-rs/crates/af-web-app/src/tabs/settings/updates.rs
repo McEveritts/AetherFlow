@@ -668,14 +668,19 @@ pub(super) fn SystemUpdates(
                         }}
                     </div>
                 </Show>
-                <p class="text-[var(--af-fg-muted)] break-all">
-                    {move || {
-                        status_value
-                            .with(|v| {
-                                tt_with(context, "State: {state} · Phase: {phase} · Receipt: {receipt}", &[("state", &(tt(context, &(text(v, "state")).to_string())).to_string()), ("phase", &(tt(context, &(text(v, "phase")).to_string())).to_string()), ("receipt", &(text(v, "operationId")).to_string())])
-                            })
-                    }}
-                </p>
+                // Operation details only mean something once an update has started.
+                <Show when=move || {
+                    status_value.with(|v| !text(v, "state").is_empty() || !text(v, "operationId").is_empty())
+                }>
+                    <p class="text-[var(--af-fg-muted)] break-all">
+                        {move || {
+                            status_value
+                                .with(|v| {
+                                    tt_with(context, "State: {state} · Phase: {phase} · Receipt: {receipt}", &[("state", &(tt(context, &(text(v, "state")).to_string())).to_string()), ("phase", &(tt(context, &(text(v, "phase")).to_string())).to_string()), ("receipt", &(text(v, "operationId")).to_string())])
+                                })
+                        }}
+                    </p>
+                </Show>
                 <Show when=move || {
                     status_value.with(|v| v["state"] == "running") || launching.get()
                         || uncertain.get()
