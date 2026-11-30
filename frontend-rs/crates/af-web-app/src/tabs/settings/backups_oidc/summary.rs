@@ -1,0 +1,248 @@
+//! Pure formatting for the Backups & restore page: relative times, summary tiles,
+//! the schedule window and the restore guidance. Every function takes the clock
+//! as an argument so it can be tested natively.
+use crate::state::AppContext;
+use crate::tabs::l10n::{fmt_bytes, fmt_time, tt, tt_with};
+use af_web_core::charts::parse_utc_timestamp_str_ms;
+use af_web_core::format::EMPTY_VALUE;
+use serde_json::Value;
+
+const MINUTE_MS: f64 = 60_000.0;
+const HOUR_MS: f64 = 60.0 * MINUTE_MS;
+const DAY_MS: f64 = 24.0 * HOUR_MS;
+
+/// Milliseconds since the Unix epoch in the browser; zero in native tests, which
+/// always pass their own clock.
+pub(super) fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
+/// How long ago something happened. A timestamp slightly in the future (clock
+/// skew between host and browser) reads as "just now".
+pub(super) fn elapsed_parts(then_ms: f64, now_ms: f64) -> (&'static str, u64) {
+    let span = now_ms - then_ms;
+    if span < MINUTE_MS {
+        ("SettingsBackups.justNow", 0)
+    } else if span < HOUR_MS {
+        ("SettingsBackups.minutesAgo", (span / MINUTE_MS) as u64)
+    } else if span < DAY_MS {
+        ("SettingsBackups.hoursAgo", (span / HOUR_MS) as u64)
+    } else {
+        ("SettingsBackups.daysAgo", (span / DAY_MS) as u64)
+    }
+}
+
+/// How long until something is due. A time that has passed reads as "due now".
+pub(super) fn until_parts(then_ms: f64, now_ms: f64) -> (&'static str, u64) {
+    let span = then_ms - now_ms;
+    if span < MINUTE_MS {
+        ("SettingsBackups.dueNow", 0)
+    } else if span < HOUR_MS {
+        ("SettingsBackups.inMinutes", (span / MINUTE_MS) as u64)
+    } else if span < DAY_MS {
+        ("SettingsBackups.inHours", (span / HOUR_MS) as u64)
+    } else {
+        ("SettingsBackups.inDays", (span / DAY_MS) as u64)
+    }
+}
+
+fn relative(context: AppContext, (key, count): (&'static str, u64)) -> String {
+    tt_with(context, key, &[("count", &count.to_string())])
+}
+
+pub(super) fn elapsed_label(context: AppContext, raw: &str, now_ms: f64) -> String {
+    match parse_utc_timestamp_str_ms(raw) {
+        Some(then) => relative(context, elapsed_parts(then, now_ms)),
+        None => EMPTY_VALUE.into(),
+    }
+}
+
+pub(super) fn until_label(context: AppContext, raw: &str, now_ms: f64) -> String {
+    match parse_utc_timestamp_str_ms(raw) {
+        Some(then) => relative(context, until_parts(then, now_ms)),
+        None => EMPTY_VALUE.into(),
+    }
+}
+
+/// The absolute time, or nothing at all when there is no timestamp.
+pub(super) fn optional_time(context: AppContext, value: &Value) -> String {
+    value
+        .as_str()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| fmt_time(context, raw))
+        .unwrap_or_default()
+}
+
+/// Manifests newest first. Entries without a readable timestamp go last.
+pub(super) fn newest_first(mut rows: Vec<Value>) -> Vec<Value> {
+    let key = |row: &Value| {
+        (
+            row["timestamp"]
+                .as_str()
+                .and_then(parse_utc_timestamp_str_ms)
+                .unwrap_or(0.0),
+            row["filename"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    rows.sort_by(|a, b| {
+        let (a_time, a_name) = key(a);
+        let (b_time, b_name) = key(b);
+        b_time.total_cmp(&a_time).then_with(|| b_name.cmp(&a_name))
+    });
+    rows
+}
+
+/// The first twelve characters of a checksum, enough to compare by eye.
+pub(super) fn short_checksum(checksum: &str) -> String {
+    if checksum.chars().count() <= 12 {
+        checksum.to_string()
+    } else {
+        format!("{}…", checksum.chars().take(12).collect::<String>())
+    }
+}
+
+pub(super) fn last_backup_value(context: AppContext, overview: &Value, now_ms: f64) -> String {
+    if !overview.is_object() {
+        return EMPTY_VALUE.into();
+    }
+    match overview["latest"]["timestamp"].as_str() {
+        Some(raw) => elapsed_label(context, raw, now_ms),
+        None => tt(context, "SettingsBackups.never"),
+    }
+}
+
+pub(super) fn kept_value(context: AppContext, overview: &Value) -> String {
+    match (
+        overview["totals"]["count"].as_u64(),
+        overview["retention"]["maxBackups"].as_u64(),
+    ) {
+        (Some(count), Some(max)) => tt_with(
+            context,
+            "SettingsBackups.keptValue",
+            &[("count", &count.to_string()), ("max", &max.to_string())],
+        ),
+        _ => EMPTY_VALUE.into(),
+    }
+}
+
+pub(super) fn skipped_hint(context: AppContext, overview: &Value) -> String {
+    match overview["skipped"].as_u64() {
+        Some(count) if count > 0 => tt_with(
+            context,
+            "SettingsBackups.skippedHint",
+            &[("count", &count.to_string())],
+        ),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn total_size_value(context: AppContext, overview: &Value) -> String {
+    match overview["totals"]["bytes"].as_f64() {
+        Some(bytes) => fmt_bytes(context, bytes),
+        None => EMPTY_VALUE.into(),
+    }
+}
+
+/// `schedule` is the `/admin/ai/backup/optimal-window` document.
+pub(super) fn next_run_value(context: AppContext, schedule: &Value, now_ms: f64) -> String {
+    match schedule["mode"].as_str() {
+        Some("smart") => until_label(
+            context,
+            schedule["next_backup_at"].as_str().unwrap_or_default(),
+            now_ms,
+        ),
+        Some("manual") => tt(context, "SettingsBackups.notScheduled"),
+        _ => EMPTY_VALUE.into(),
+    }
+}
+
+pub(super) fn next_run_hint(context: AppContext, schedule: &Value) -> String {
+    match schedule["mode"].as_str() {
+        Some("smart") => optional_time(context, &schedule["next_backup_at"]),
+        Some("manual") => tt(context, "SettingsBackups.manualMode"),
+        _ => String::new(),
+    }
+}
+
+/// What the scheduler measured: the quietest hour, how sure it is, and why.
+pub(super) fn window_lines(context: AppContext, schedule: &Value) -> Vec<String> {
+    let window = &schedule["optimal_window"];
+    let mut lines = Vec::new();
+    if let Some(hour) = window["optimal_hour"]
+        .as_u64()
+        .or_else(|| window["hour"].as_u64())
+        .filter(|hour| *hour < 24)
+    {
+        lines.push(tt_with(
+            context,
+            "SettingsBackups.window",
+            &[("window", &format!("{hour:02}:00 UTC"))],
+        ));
+    }
+    if let Some(confidence) = window["confidence"]
+        .as_f64()
+        .filter(|value| (0.0..=1.0).contains(value))
+    {
+        lines.push(tt_with(
+            context,
+            "SettingsBackups.confidence",
+            &[("percent", &format!("{:.0}", confidence * 100.0))],
+        ));
+    }
+    if let Some(samples) = window["sample_count"].as_u64() {
+        lines.push(tt_with(
+            context,
+            "SettingsBackups.samples",
+            &[("count", &samples.to_string())],
+        ));
+    }
+    if let Some(reason) = window["reason"].as_str().filter(|text| !text.is_empty()) {
+        lines.push(tt(context, reason));
+    }
+    lines
+}
+
+pub(super) fn retention_text(context: AppContext, overview: &Value) -> String {
+    match (
+        overview["retention"]["maxBackups"].as_u64(),
+        overview["retention"]["maxAgeDays"].as_u64(),
+    ) {
+        (Some(max), Some(days)) => tt_with(
+            context,
+            "SettingsBackups.retention",
+            &[("max", &max.to_string()), ("days", &days.to_string())],
+        ),
+        _ => EMPTY_VALUE.into(),
+    }
+}
+
+/// The translation of a restore step the server describes. An unknown step keeps
+/// the server's own description.
+pub(super) fn restore_step_key(id: &str) -> Option<&'static str> {
+    match id {
+        "verify" => Some("SettingsBackups.stepVerify"),
+        "preflight" => Some("SettingsBackups.stepPreflight"),
+        "restore" => Some("SettingsBackups.stepRestore"),
+        "health" => Some("SettingsBackups.stepHealth"),
+        "recover" => Some("SettingsBackups.stepRecover"),
+        _ => None,
+    }
+}
+
+/// The translation of a refusal from `DELETE /admin/backup/:filename`.
+pub(super) fn delete_error_key(code: Option<&str>) -> Option<&'static str> {
+    match code {
+        Some("LAST_BACKUP") => Some("SettingsBackups.errorLastBackup"),
+        Some("INTEGRITY_ERROR") => Some("SettingsBackups.errorIntegrity"),
+        Some("BUSY") => Some("SettingsBackups.errorBusy"),
+        Some("NOT_FOUND") => Some("SettingsBackups.errorNotFound"),
+        _ => None,
+    }
+}
