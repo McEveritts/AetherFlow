@@ -1193,7 +1193,15 @@
     "testProvider": "测试 {provider}",
     "testSucceeded": "{provider} 已响应测试。",
     "testUsesSavedKey": "保存之前，测试仍使用已保存的密钥。",
-    "testing": "正在测试…"
+    "testing": "正在测试…",
+    "authSubscription": "订阅",
+    "authApiKey": "API 密钥，按用量计费",
+    "sandbox": "系统沙箱",
+    "sandboxEnforced": "已启用",
+    "sandboxPartial": "部分：此内核缺少部分保护",
+    "sandboxUnavailable": "不可用：此内核不支持 Landlock",
+    "sandboxOff": "已通过 AF_AI_CLI_SANDBOX 关闭",
+    "probeSkipped": "所有 CLI 会话都在使用中，已跳过状态检查。请稍后再试。"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI 对话",

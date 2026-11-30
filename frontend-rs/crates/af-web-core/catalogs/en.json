@@ -1193,7 +1193,15 @@
     "testProvider": "Test {provider}",
     "testSucceeded": "{provider} answered the test.",
     "testUsesSavedKey": "Tests still use the saved key until you save.",
-    "testing": "Testing…"
+    "testing": "Testing…",
+    "authSubscription": "Subscription",
+    "authApiKey": "API key, billed per use",
+    "sandbox": "OS sandbox",
+    "sandboxEnforced": "Enforced",
+    "sandboxPartial": "Partial: this kernel lacks some protections",
+    "sandboxUnavailable": "Unavailable: this kernel does not support Landlock",
+    "sandboxOff": "Off, turned off with AF_AI_CLI_SANDBOX",
+    "probeSkipped": "The status check was skipped because every CLI session is busy. Try again shortly."
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI conversation",

@@ -1193,7 +1193,15 @@
     "testProvider": "Probar {provider}",
     "testSucceeded": "{provider} respondió a la prueba.",
     "testUsesSavedKey": "Las pruebas siguen usando la clave guardada hasta que guarde.",
-    "testing": "Probando…"
+    "testing": "Probando…",
+    "authSubscription": "Suscripción",
+    "authApiKey": "Clave de API, facturada por uso",
+    "sandbox": "Aislamiento del sistema",
+    "sandboxEnforced": "Aplicado",
+    "sandboxPartial": "Parcial: a este kernel le faltan algunas protecciones",
+    "sandboxUnavailable": "No disponible: este kernel no admite Landlock",
+    "sandboxOff": "Desactivado con AF_AI_CLI_SANDBOX",
+    "probeSkipped": "Se omitió la comprobación de estado porque todas las sesiones de CLI están ocupadas. Inténtalo de nuevo en breve."
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "Conversación de FlowAI",

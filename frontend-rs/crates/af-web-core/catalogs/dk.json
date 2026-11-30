@@ -1193,7 +1193,15 @@
     "testProvider": "Afprøv {provider}",
     "testSucceeded": "{provider} svarede på testen.",
     "testUsesSavedKey": "Test bruger fortsat den gemte nøgle, indtil du gemmer.",
-    "testing": "Afprøver…"
+    "testing": "Afprøver…",
+    "authSubscription": "Abonnement",
+    "authApiKey": "API-nøgle, afregnes pr. brug",
+    "sandbox": "OS-sandkasse",
+    "sandboxEnforced": "Aktiv",
+    "sandboxPartial": "Delvis: Denne kerne mangler nogle beskyttelser",
+    "sandboxUnavailable": "Ikke tilgængelig: Denne kerne understøtter ikke Landlock",
+    "sandboxOff": "Fra, slået fra med AF_AI_CLI_SANDBOX",
+    "probeSkipped": "Statuskontrollen blev sprunget over, fordi alle CLI-sessioner er optaget. Prøv igen om lidt."
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI-samtale",

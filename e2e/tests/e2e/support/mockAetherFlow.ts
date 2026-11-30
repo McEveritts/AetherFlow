@@ -105,10 +105,11 @@ export function aiProviderStatus() {
         installed,
         binary: installed ? '/usr/local/bin/claude' : null,
         version: installed ? '2.1.332' : null,
-        auth: { state: installed ? 'logged_in' : 'unknown', method: null, account: null },
+        auth: { state: installed ? 'logged_in' : 'unknown', method: installed ? 'subscription' : null, account: null },
         loginCommand: `sudo -u aetherflow env HOME=${home} ${command}`,
         models: [],
         error: null,
+        sandbox: 'enforced',
         checkedAt: '2026-11-30T12:00:00Z',
       };
     }),

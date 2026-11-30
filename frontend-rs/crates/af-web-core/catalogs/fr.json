@@ -1193,7 +1193,15 @@
     "testProvider": "Tester {provider}",
     "testSucceeded": "{provider} a répondu au test.",
     "testUsesSavedKey": "Les tests utilisent encore la clé enregistrée tant que vous n'avez pas enregistré.",
-    "testing": "Test en cours…"
+    "testing": "Test en cours…",
+    "authSubscription": "Abonnement",
+    "authApiKey": "Clé API, facturée à l'usage",
+    "sandbox": "Bac à sable du système",
+    "sandboxEnforced": "Appliqué",
+    "sandboxPartial": "Partiel : ce noyau ne prend pas en charge certaines protections",
+    "sandboxUnavailable": "Indisponible : ce noyau ne prend pas en charge Landlock",
+    "sandboxOff": "Désactivé avec AF_AI_CLI_SANDBOX",
+    "probeSkipped": "La vérification de l'état a été ignorée, car toutes les sessions CLI sont occupées. Réessayez dans un instant."
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "Conversation FlowAI",

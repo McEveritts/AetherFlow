@@ -1193,7 +1193,15 @@
     "testProvider": "{provider} testen",
     "testSucceeded": "{provider} hat auf den Test geantwortet.",
     "testUsesSavedKey": "Tests verwenden bis zum Speichern weiterhin den gespeicherten Schlüssel.",
-    "testing": "Wird getestet…"
+    "testing": "Wird getestet…",
+    "authSubscription": "Abonnement",
+    "authApiKey": "API-Schlüssel, Abrechnung nach Nutzung",
+    "sandbox": "Betriebssystem-Sandbox",
+    "sandboxEnforced": "Aktiv",
+    "sandboxPartial": "Teilweise: Diesem Kernel fehlen einige Schutzfunktionen",
+    "sandboxUnavailable": "Nicht verfügbar: Dieser Kernel unterstützt Landlock nicht",
+    "sandboxOff": "Aus, mit AF_AI_CLI_SANDBOX abgeschaltet",
+    "probeSkipped": "Die Statusprüfung wurde übersprungen, weil alle CLI-Sitzungen belegt sind. Versuchen Sie es gleich noch einmal."
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI-Unterhaltung",

@@ -446,9 +446,14 @@ fn CliFields(panel: Panel, provider: &'static str) -> impl IntoView {
         if entry["installed"] != true {
             return String::new();
         }
+        let method = match text(&entry["auth"], "method").as_str() {
+            "subscription" => tt(context, "FlowAISettings.authSubscription"),
+            "api_key" => tt(context, "FlowAISettings.authApiKey"),
+            _ => String::new(),
+        };
         [
             tt(context, sign_in_key(entry)),
-            text(&entry["auth"], "method"),
+            method,
             text(&entry["auth"], "account"),
         ]
         .into_iter()
@@ -464,8 +469,20 @@ fn CliFields(panel: Panel, provider: &'static str) -> impl IntoView {
             fmt_time(context, &raw)
         }
     });
+    let sandbox = fact(|context, entry| {
+        let key = match text(entry, "sandbox").as_str() {
+            "enforced" => "FlowAISettings.sandboxEnforced",
+            "partial" => "FlowAISettings.sandboxPartial",
+            "unavailable" => "FlowAISettings.sandboxUnavailable",
+            "off" => "FlowAISettings.sandboxOff",
+            _ => return String::new(),
+        };
+        tt(context, key)
+    });
     let binary = fact(|_, entry| text(entry, "binary"));
     let problem = Memo::new(move |_| entry.with(|entry| text(entry, "error")));
+    // `detail` is only sent when the probe was skipped because every CLI slot was busy.
+    let skipped = Memo::new(move |_| entry.with(|entry| !text(entry, "detail").is_empty()));
     let login = Signal::derive(move || entry.with(|entry| text(entry, "loginCommand")));
     view! {
         <p class="text-sm text-[var(--af-fg-secondary)]">
@@ -494,8 +511,14 @@ fn CliFields(panel: Panel, provider: &'static str) -> impl IntoView {
             <Fact label="FlowAISettings.installed" value=installed />
             <Fact label="FlowAISettings.signInState" value=signed_in />
             <Fact label="FlowAISettings.binary" value=binary />
+            <Fact label="FlowAISettings.sandbox" value=sandbox />
             <Fact label="FlowAISettings.lastChecked" value=checked />
         </dl>
+        <Show when=move || skipped.get()>
+            <p class="text-xs text-[var(--af-fg-muted)]">
+                {move || tt(context, "FlowAISettings.probeSkipped")}
+            </p>
+        </Show>
         <Show when=move || !problem.with(String::is_empty)>
             <p class="af-notice af-notice-warn text-sm break-words">{move || problem.get()}</p>
         </Show>
