@@ -10,8 +10,9 @@ use af_models::{
     SelfUpdateRequest, SystemctlRequest,
 };
 use af_runner::{
-    HostsUpdateRequest, PeerMountStateResponse, PeerNetworkRequest, PeerSentinelProbeResponse,
-    PeerStatusResponse, PeerStorageRequest,
+    decode_peer_transcode_response, HostsUpdateRequest, JellyfinTranscodePaths,
+    PeerMountStateResponse, PeerNetworkRequest, PeerSentinelProbeResponse, PeerStatusResponse,
+    PeerStorageRequest, PeerTranscodeRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -385,6 +386,15 @@ pub trait RunnerClientTransport: Send + Sync {
                 .to_string(),
         })
     }
+
+    /// Inspects the local Jellyfin transcode shim via `POST /v1/peer-transcode`
+    /// (`InspectJellyfinPaths`).
+    fn query_jellyfin_transcode_paths(&self) -> CliResult<JellyfinTranscodePaths> {
+        Err(CliError::RunnerIpc {
+            endpoint: "/v1/peer-transcode".to_string(),
+            message: "peer-transcode inspect query is not supported by this transport".to_string(),
+        })
+    }
 }
 
 /// Production Unix domain socket (`AF_UNIX`) client for `/run/aetherflow/runner.sock`.
@@ -751,6 +761,21 @@ impl RunnerClientTransport for UnixSocketRunnerClient {
             endpoint: "/v1/peer-network".to_string(),
             message: format!("malformed peer-network status payload: {err}"),
         })
+    }
+
+    fn query_jellyfin_transcode_paths(&self) -> CliResult<JellyfinTranscodePaths> {
+        let req = PeerTranscodeRequest::InspectJellyfinPaths;
+        let resp = Self::run_async(self.post_json_async(
+            "/v1/peer-transcode",
+            &req,
+            Duration::from_secs(20),
+        ))?;
+        decode_peer_transcode_response(&req, &resp.output)
+            .and_then(|decoded| decoded.into_jellyfin_paths())
+            .map_err(|err| CliError::RunnerIpc {
+                endpoint: "/v1/peer-transcode".to_string(),
+                message: format!("malformed peer-transcode inspect payload: {err}"),
+            })
     }
 
     fn query_peer_mount_status(&self, mount_path: &str) -> CliResult<PeerMountStateResponse> {

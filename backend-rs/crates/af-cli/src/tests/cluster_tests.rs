@@ -5,8 +5,8 @@ use af_models::{
     SelfUpdateRequest, SystemctlRequest,
 };
 use af_runner::{
-    HostsUpdateRequest, PeerMountStateResponse, PeerSentinelProbeResponse, PeerStatusPeer,
-    PeerStatusResponse,
+    HostsUpdateRequest, JellyfinTranscodePaths, PeerMountStateResponse, PeerSentinelProbeResponse,
+    PeerStatusPeer, PeerStatusResponse,
 };
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -30,9 +30,21 @@ struct MockClusterTransport {
     network_calls: Arc<Mutex<usize>>,
     mount_status_calls: Arc<Mutex<Vec<String>>>,
     sentinel_probe_calls: Arc<Mutex<Vec<String>>>,
+    jellyfin_paths: Arc<Mutex<Option<JellyfinTranscodePaths>>>,
 }
 
 impl RunnerClientTransport for MockClusterTransport {
+    fn query_jellyfin_transcode_paths(&self) -> CliResult<JellyfinTranscodePaths> {
+        self.jellyfin_paths
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| CliError::RunnerIpc {
+                endpoint: "/v1/peer-transcode".to_string(),
+                message: "connection refused (runner offline)".to_string(),
+            })
+    }
+
     fn check_health(&self) -> CliResult<RunnerResponse> {
         Ok(RunnerResponse {
             success: true,
@@ -1448,4 +1460,82 @@ fn cluster_unix_socket_client_dispatches_peer_network_and_peer_storage_requests(
             assert!(m["probe_skipped_reason"].as_str().is_some());
         }
     }
+}
+
+fn jellyfin_paths_fixture(running_ffmpeg: Option<&str>) -> JellyfinTranscodePaths {
+    JellyfinTranscodePaths {
+        transcoding_temp_path: "/var/cache/jellyfin/transcodes".to_string(),
+        tmp_dir: "/var/cache/jellyfin/af-tmp".to_string(),
+        cache_dir: "/var/cache/jellyfin".to_string(),
+        shim_path: "/usr/lib/aetherflow/transcode/ffmpeg".to_string(),
+        shim_installed: true,
+        dropin_enabled: true,
+        worker_unit_installed: false,
+        worker_unit_active: false,
+        jellyfin_uid: Some(108),
+        jellyfin_gid: Some(114),
+        jellyfin_running_ffmpeg: running_ffmpeg.map(str::to_string),
+        shim_access_issue: None,
+    }
+}
+
+#[test]
+fn cluster_diagnose_reports_whether_jellyfin_runs_the_transcode_shim() {
+    let tmp = TempTestDir::new("cluster-diagnose-jellyfin-shim");
+    let db_path = tmp.path().join("aetherflow.sqlite");
+    create_cluster_test_db(&db_path);
+    let db_str = db_path.to_string_lossy().to_string();
+    let inv =
+        parse_cli_args(["--json", "cluster", "diagnose", "media-2", "--db", &db_str]).unwrap();
+
+    // Healthy: Jellyfin runs the shim.
+    let transport = MockClusterTransport::default();
+    *transport.jellyfin_paths.lock().unwrap() = Some(jellyfin_paths_fixture(Some(
+        "/usr/lib/aetherflow/transcode/ffmpeg",
+    )));
+    let env = execute_invocation(&inv, &transport);
+    assert_eq!(env.status, "ok", "{}", env.message);
+    let shim = &env.data.as_ref().unwrap()["jellyfin_shim"];
+    assert_eq!(shim["available"], true);
+    assert_eq!(shim["jellyfin_uses_shim"], true);
+    assert!(env.message.contains("[Local Jellyfin Shim]"));
+    assert!(env.message.contains("Runnable by jellyfin: yes"));
+    assert!(!env.message.contains("WARNING:"));
+
+    // Issue #14: the stock --ffmpeg option wins and the shim is not searchable by jellyfin.
+    let mut broken = jellyfin_paths_fixture(Some("/usr/lib/jellyfin-ffmpeg/ffmpeg"));
+    broken.shim_access_issue =
+        Some("The jellyfin user cannot enter /usr/lib/aetherflow (mode 0700)".to_string());
+    *transport.jellyfin_paths.lock().unwrap() = Some(broken);
+    let env = execute_invocation(&inv, &transport);
+    let shim = &env.data.as_ref().unwrap()["jellyfin_shim"];
+    assert_eq!(shim["jellyfin_uses_shim"], false);
+    assert_eq!(
+        shim["jellyfin_running_ffmpeg"],
+        "/usr/lib/jellyfin-ffmpeg/ffmpeg"
+    );
+    assert!(env
+        .message
+        .contains("Jellyfin ffmpeg:      /usr/lib/jellyfin-ffmpeg/ffmpeg"));
+    assert!(env
+        .message
+        .contains("no (The jellyfin user cannot enter /usr/lib/aetherflow"));
+    assert!(env.message.contains("WARNING:"));
+
+    // Jellyfin stopped: the running ffmpeg is unknown, which is not a mismatch.
+    *transport.jellyfin_paths.lock().unwrap() = Some(jellyfin_paths_fixture(None));
+    let env = execute_invocation(&inv, &transport);
+    let shim = &env.data.as_ref().unwrap()["jellyfin_shim"];
+    assert!(shim["jellyfin_uses_shim"].is_null());
+    assert!(env.message.contains("Jellyfin ffmpeg:      unknown"));
+    assert!(!env.message.contains("WARNING:"));
+
+    // Runner offline: the section says so instead of failing the report.
+    let offline = MockClusterTransport::default();
+    let env = execute_invocation(&inv, &offline);
+    assert_eq!(env.status, "ok", "{}", env.message);
+    let shim = &env.data.as_ref().unwrap()["jellyfin_shim"];
+    assert_eq!(shim["available"], false);
+    assert!(shim["jellyfin_uses_shim"].is_null());
+    assert!(env.message.contains("Status:               unavailable"));
 }

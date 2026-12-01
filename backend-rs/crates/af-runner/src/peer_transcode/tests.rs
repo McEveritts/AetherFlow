@@ -101,6 +101,13 @@ impl CommandRunner for MockCommandRunner {
                     stderr: String::new(),
                 });
             }
+            if program_owned == "systemctl" && args_owned == jellyfin_main_pid_args() {
+                return Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{FIXTURE_JELLYFIN_PID}\n"),
+                    stderr: String::new(),
+                });
+            }
             if program_owned == "systemctl"
                 && args_owned
                     == vec![
@@ -127,6 +134,44 @@ impl CommandRunner for MockCommandRunner {
                 stderr: String::new(),
             })
         })
+    }
+}
+
+const FIXTURE_JELLYFIN_PID: u32 = 4242;
+const FIXTURE_JELLYFIN_UID: u32 = 108;
+const FIXTURE_JELLYFIN_GID: u32 = 114;
+
+fn jellyfin_main_pid_args() -> Vec<String> {
+    strings(&[
+        "show",
+        "--property=MainPID",
+        "--value",
+        JELLYFIN_SERVICE_UNIT,
+    ])
+}
+
+fn jellyfin_shim_exec_call(fx: &TranscodeFixture) -> RecordedCall {
+    RecordedCall {
+        program: "setpriv".to_string(),
+        args: vec![
+            format!("--reuid={FIXTURE_JELLYFIN_UID}"),
+            format!("--regid={FIXTURE_JELLYFIN_GID}"),
+            "--init-groups".to_string(),
+            "--reset-env".to_string(),
+            "--".to_string(),
+            fx.root
+                .join("usr/lib/aetherflow/transcode/ffmpeg")
+                .to_string_lossy()
+                .into_owned(),
+            "-version".to_string(),
+        ],
+    }
+}
+
+fn jellyfin_main_pid_call() -> RecordedCall {
+    RecordedCall {
+        program: "systemctl".to_string(),
+        args: jellyfin_main_pid_args(),
     }
 }
 
@@ -158,20 +203,52 @@ impl TranscodeFixture {
         fs::set_permissions(&real_ffprobe, fs::Permissions::from_mode(0o755))
             .expect("chmod ffprobe");
 
-        Self {
+        let fx = Self {
             root,
             source_bin,
             real_ffprobe,
             runner: MockCommandRunner::new(),
-        }
+        };
+        // Jellyfin as started with the AetherFlow drop-in on a stock Debian install.
+        fx.set_jellyfin_process(
+            &[
+                "/usr/bin/jellyfin",
+                "--webdir=/usr/share/jellyfin/web",
+                "--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg",
+            ],
+            &["JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg"],
+        );
+        fx
+    }
+
+    fn set_jellyfin_process(&self, args: &[&str], env: &[&str]) {
+        let dir = self
+            .root
+            .join("proc")
+            .join(FIXTURE_JELLYFIN_PID.to_string());
+        fs::create_dir_all(&dir).expect("create fake proc dir");
+        let join = |items: &[&str]| -> Vec<u8> {
+            items.iter().flat_map(|i| i.bytes().chain([0])).collect()
+        };
+        fs::write(dir.join("cmdline"), join(args)).expect("write fake cmdline");
+        fs::write(dir.join("environ"), join(env)).expect("write fake environ");
+    }
+
+    /// Manager with the shim already installed, as the API does before `EnableJellyfin`.
+    async fn manager_with_shim(&self) -> PeerTranscodeManager {
+        let mgr = self.manager();
+        mgr.install_shim().await.expect("install shim");
+        self.runner.clear_calls();
+        mgr
     }
 
     fn config(&self) -> PeerTranscodePathsConfig {
         let mut cfg = PeerTranscodePathsConfig::isolated(&self.root);
         cfg.transcode_bin_override = Some(self.source_bin.clone());
         cfg.real_ffprobe_override = Some(self.real_ffprobe.clone());
-        cfg.jellyfin_identity_override = Some((108, 114));
+        cfg.jellyfin_identity_override = Some((FIXTURE_JELLYFIN_UID, FIXTURE_JELLYFIN_GID));
         cfg.aetherflow_identity_override = Some((998, 998));
+        cfg.jellyfin_verify_timeout = Duration::from_millis(300);
         cfg
     }
 
@@ -600,7 +677,7 @@ async fn ensure_dispatcher_dir_creates_0750_dir_tmpfiles_and_api_dropin_without_
 #[tokio::test]
 async fn enable_and_disable_jellyfin_preserves_sandbox_dropins_and_protects_unmanaged_files() {
     let fx = TranscodeFixture::new();
-    let mgr = fx.manager();
+    let mgr = fx.manager_with_shim().await;
 
     // Pre-create Jellyfin sandbox drop-ins that MUST NEVER be touched.
     let dropin_dir = fx.create_dir("/etc/systemd/system/jellyfin.service.d");
@@ -637,10 +714,26 @@ async fn enable_and_disable_jellyfin_preserves_sandbox_dropins_and_protects_unma
         sandbox_legacy_content
     );
 
+    // The env file loaded after /etc/default/jellyfin replaces the stock --ffmpeg option.
+    let ffmpeg_env = dropin_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    let ffmpeg_env_text = fs::read_to_string(&ffmpeg_env).unwrap();
+    assert!(ffmpeg_env_text.starts_with(PEER_MANAGED_HEADER));
+    assert!(ffmpeg_env_text
+        .contains("\nJELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n"));
+    let transcode_env_line = "EnvironmentFile=-/etc/aetherflow/transcode.env\n";
+    let ffmpeg_env_line = format!(
+        "EnvironmentFile=-/etc/systemd/system/jellyfin.service.d/{JELLYFIN_FFMPEG_ENV_NAME}\n"
+    );
+    let ffmpeg_env_pos = dropin_text
+        .find(&ffmpeg_env_line)
+        .expect("ffmpeg env file line");
+    assert!(dropin_text.find(transcode_env_line).unwrap() < ffmpeg_env_pos);
+
     let calls = fx.runner.calls();
     assert_eq!(
         calls,
         vec![
+            jellyfin_shim_exec_call(&fx),
             RecordedCall {
                 program: "systemctl".to_string(),
                 args: vec!["daemon-reload".to_string()],
@@ -649,17 +742,25 @@ async fn enable_and_disable_jellyfin_preserves_sandbox_dropins_and_protects_unma
                 program: "systemctl".to_string(),
                 args: vec!["restart".to_string(), "jellyfin.service".to_string()],
             },
+            jellyfin_main_pid_call(),
         ]
     );
 
-    // Inspect reports dropin_enabled = true.
-    assert!(mgr.inspect_jellyfin_paths().await.unwrap().dropin_enabled);
+    // Inspect reports the drop-in, the running ffmpeg, and a runnable shim.
+    let inspected = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert!(inspected.dropin_enabled);
+    assert_eq!(
+        inspected.jellyfin_running_ffmpeg.as_deref(),
+        Some("/usr/lib/aetherflow/transcode/ffmpeg")
+    );
+    assert_eq!(inspected.shim_access_issue, None);
 
     // Disable removes managed drop-in, reloads, restarts, and preserves sandbox drop-ins.
     fx.runner.clear_calls();
     let disabled = mgr.disable_jellyfin().await.unwrap();
     assert!(disabled.changed);
     assert!(!transcode_dropin.exists());
+    assert!(!ffmpeg_env.exists());
     assert_eq!(fs::read_to_string(&sandbox_10).unwrap(), sandbox_10_content);
     assert_eq!(
         fs::read_to_string(&sandbox_legacy).unwrap(),
@@ -1317,6 +1418,15 @@ async fn rollbacks_unmanaged_exports_api_dropin_and_lock_contention() {
     fs::remove_file(&unmanaged_export).unwrap();
 
     // 3. Rollback on EnableJellyfin restart failure restores absence of drop-in.
+    mgr.install_shim().await.unwrap();
+    fx.runner.push_rule(|prog, _| {
+        assert_eq!(prog, "setpriv");
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: "ffmpeg version 7.1\n".to_string(),
+            stderr: String::new(),
+        })
+    });
     fx.runner.push_rule(|_, _| {
         Ok(CommandOutput {
             exit_code: 0,
@@ -1343,6 +1453,11 @@ async fn rollbacks_unmanaged_exports_api_dropin_and_lock_contention() {
     assert!(!fx
         .root
         .join("etc/systemd/system/jellyfin.service.d/20-aetherflow-transcode.conf")
+        .exists());
+    assert!(!fx
+        .root
+        .join("etc/systemd/system/jellyfin.service.d")
+        .join(JELLYFIN_FFMPEG_ENV_NAME)
         .exists());
 
     // 4. Rollback on InstallWorkerUnit enable failure removes both worker unit and new API drop-in.
@@ -1612,6 +1727,8 @@ async fn schedule_api_restart_and_api_restart_required_flag_work_and_cleanup_par
     assert!(target.exists());
 
     // 4. BindMedia supports A-holds-media bind-aliasing (`from` under `/mnt/af-peers/<A>/...`).
+    // Hold the env lock: another test sets AF_ALLOWED_FS_ROOTS, which narrows the allowed roots.
+    let _env_guard = ENV_TEST_MUTEX.lock().await;
     let bind_rep = mgr
         .bind_media("/mnt/af-peers/peer-a/movies", "/srv/media/movies", false)
         .await
@@ -2247,6 +2364,7 @@ async fn transcode_env_file_is_0640_idempotent_secret_free_and_wired_to_all_four
 
     // 2. Provision all 4 consuming units and verify EnvironmentFile=-/etc/aetherflow/transcode.env.
     mgr.ensure_dispatcher_dir().await.unwrap();
+    mgr.install_shim().await.unwrap();
     mgr.enable_jellyfin().await.unwrap();
     mgr.install_worker_unit().await.unwrap();
 
@@ -2856,4 +2974,320 @@ fn default_transcode_env_file_is_secret_free_commented_out_and_documents_tuning_
         !content.contains("# AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP=false"),
         "default transcode.env should document AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP=true instead of false:\n{content}"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #14: Jellyfin must really run the shim, and the jellyfin user must be able to execute it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn nul_joined(items: &[&str]) -> Vec<u8> {
+    items.iter().flat_map(|i| i.bytes().chain([0])).collect()
+}
+
+#[test]
+fn effective_jellyfin_ffmpeg_prefers_command_line_over_environment() {
+    let env = nul_joined(&[
+        "HOME=/var/lib/jellyfin",
+        "JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg",
+    ]);
+    // Stock Debian: JELLYFIN_FFMPEG_OPT puts --ffmpeg on the command line, which wins over the env.
+    let stock = nul_joined(&[
+        "/usr/bin/jellyfin",
+        "--webdir=/usr/share/jellyfin/web",
+        "--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg",
+    ]);
+    assert_eq!(
+        effective_jellyfin_ffmpeg(&stock, Some(&env)).as_deref(),
+        Some("/usr/lib/jellyfin-ffmpeg/ffmpeg")
+    );
+    let split = nul_joined(&["/usr/bin/jellyfin", "--ffmpeg", "/opt/ffmpeg"]);
+    assert_eq!(
+        effective_jellyfin_ffmpeg(&split, Some(&env)).as_deref(),
+        Some("/opt/ffmpeg")
+    );
+    let bare = nul_joined(&["/usr/bin/jellyfin", "--webdir=/usr/share/jellyfin/web"]);
+    assert_eq!(
+        effective_jellyfin_ffmpeg(&bare, Some(&env)).as_deref(),
+        Some("/usr/lib/aetherflow/transcode/ffmpeg")
+    );
+    assert_eq!(effective_jellyfin_ffmpeg(&bare, None), None);
+    // argv[0] is never treated as an option.
+    let argv0 = nul_joined(&["--ffmpeg=/bogus"]);
+    assert_eq!(effective_jellyfin_ffmpeg(&argv0, None), None);
+}
+
+#[tokio::test]
+async fn install_shim_makes_aetherflow_dirs_searchable_by_jellyfin() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+
+    // The runner runs with UMask=0077, so a previous install left /usr/lib/aetherflow at 0700.
+    let parent = fx.create_dir("/usr/lib/aetherflow");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let report = mgr.install_shim().await.unwrap();
+    assert!(report.changed);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&parent), 0o711);
+    assert_eq!(mode(&parent.join("transcode")), 0o755);
+    assert_eq!(mgr.shim_access_issue(), None);
+    assert_eq!(
+        mgr.inspect_jellyfin_paths()
+            .await
+            .unwrap()
+            .shim_access_issue,
+        None
+    );
+
+    // A second install changes nothing.
+    assert!(!mgr.install_shim().await.unwrap().changed);
+    assert_eq!(mode(&parent), 0o711);
+
+    // Directories above AetherFlow's own are never changed; the problem is reported instead.
+    let usr_lib = fx.root.join("usr/lib");
+    fs::set_permissions(&usr_lib, fs::Permissions::from_mode(0o750)).unwrap();
+    let issue = mgr
+        .shim_access_issue()
+        .expect("blocked ancestor is reported");
+    assert!(issue.contains("/usr/lib"), "{issue}");
+    assert!(mgr.install_shim().await.unwrap_err().is_conflict());
+    assert_eq!(mode(&usr_lib), 0o750);
+    fs::set_permissions(&usr_lib, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn enable_jellyfin_refuses_a_shim_the_jellyfin_user_cannot_reach() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    let parent = fx.root.join("usr/lib/aetherflow");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let inspected = mgr.inspect_jellyfin_paths().await.unwrap();
+    let issue = inspected
+        .shim_access_issue
+        .expect("inspect reports the problem");
+    assert!(issue.contains("/usr/lib/aetherflow"), "{issue}");
+
+    let err = mgr.enable_jellyfin().await.unwrap_err();
+    assert!(err.is_conflict(), "{err:?}");
+    assert!(err.to_string().contains("/usr/lib/aetherflow"), "{err}");
+    // Nothing was written and Jellyfin was not touched.
+    assert!(!fx
+        .root
+        .join("etc/systemd/system/jellyfin.service.d")
+        .join(JELLYFIN_TRANSCODE_DROPIN_NAME)
+        .exists());
+    assert!(fx.runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn enable_jellyfin_refuses_when_the_shim_fails_to_run_as_jellyfin() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    fx.runner.push_rule(|prog, _| {
+        assert_eq!(prog, "setpriv");
+        Ok(CommandOutput {
+            exit_code: 126,
+            stdout: String::new(),
+            stderr: "setpriv: cannot execute ffmpeg: Permission denied".to_string(),
+        })
+    });
+
+    let err = mgr.enable_jellyfin().await.unwrap_err();
+    assert!(err.is_conflict(), "{err:?}");
+    assert!(err.to_string().contains("Permission denied"), "{err}");
+    assert_eq!(fx.runner.calls(), vec![jellyfin_shim_exec_call(&fx)]);
+    let dropin_dir = fx.root.join("etc/systemd/system/jellyfin.service.d");
+    assert!(!dropin_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME).exists());
+    assert!(!dropin_dir.join(JELLYFIN_FFMPEG_ENV_NAME).exists());
+}
+
+#[tokio::test]
+async fn enable_jellyfin_rolls_back_when_jellyfin_keeps_another_ffmpeg() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    // Something outside AetherFlow still forces the stock binary after the restart.
+    fx.set_jellyfin_process(
+        &[
+            "/usr/bin/jellyfin",
+            "--webdir=/usr/share/jellyfin/web",
+            "--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg",
+        ],
+        &["JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg"],
+    );
+
+    let err = mgr.enable_jellyfin().await.unwrap_err();
+    assert!(err.is_conflict(), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("/usr/lib/jellyfin-ffmpeg/ffmpeg"), "{msg}");
+    assert!(
+        msg.contains("previous Jellyfin transcode drop-in restored"),
+        "{msg}"
+    );
+
+    let dropin_dir = fx.root.join("etc/systemd/system/jellyfin.service.d");
+    assert!(!dropin_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME).exists());
+    assert!(!dropin_dir.join(JELLYFIN_FFMPEG_ENV_NAME).exists());
+
+    let restart = RecordedCall {
+        program: "systemctl".to_string(),
+        args: strings(&["restart", JELLYFIN_SERVICE_UNIT]),
+    };
+    let reload = RecordedCall {
+        program: "systemctl".to_string(),
+        args: strings(&["daemon-reload"]),
+    };
+    assert_eq!(
+        fx.runner.calls(),
+        vec![
+            jellyfin_shim_exec_call(&fx),
+            reload.clone(),
+            restart.clone(),
+            jellyfin_main_pid_call(),
+            // Rollback: Jellyfin restarts on the restored (stock) configuration.
+            reload,
+            restart,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn enable_jellyfin_fails_when_jellyfin_does_not_come_back() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    fs::remove_dir_all(fx.root.join("proc")).unwrap();
+
+    let err = mgr.enable_jellyfin().await.unwrap_err();
+    assert!(matches!(err, PeerTranscodeError::Runtime(_)), "{err:?}");
+    assert!(err.to_string().contains("not running"), "{err}");
+    assert!(!fx
+        .root
+        .join("etc/systemd/system/jellyfin.service.d")
+        .join(JELLYFIN_TRANSCODE_DROPIN_NAME)
+        .exists());
+}
+
+#[tokio::test]
+async fn disable_jellyfin_refuses_an_unmanaged_ffmpeg_env_file() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    mgr.enable_jellyfin().await.unwrap();
+    let dropin_dir = fx.root.join("etc/systemd/system/jellyfin.service.d");
+    let env_file = dropin_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    fs::write(&env_file, "JELLYFIN_FFMPEG_OPT=--ffmpeg=/custom/ffmpeg\n").unwrap();
+
+    assert!(mgr
+        .disable_jellyfin()
+        .await
+        .unwrap_err()
+        .is_unmanaged_file());
+    // Nothing was removed.
+    assert!(dropin_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME).exists());
+    assert!(env_file.exists());
+}
+
+#[tokio::test]
+async fn shim_check_runs_with_a_clean_environment_and_only_the_real_ffmpeg_override() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    // The runner's own environment (aetherflow.env secrets) must never reach a jellyfin process.
+    mgr.enable_jellyfin().await.unwrap();
+    let setpriv = fx
+        .runner
+        .calls()
+        .into_iter()
+        .find(|c| c.program == "setpriv")
+        .unwrap();
+    assert!(setpriv.args.contains(&"--reset-env".to_string()));
+    assert!(!setpriv
+        .args
+        .iter()
+        .any(|a| a.contains("AES_MASTER_KEY") || a.contains("JWT_SECRET")));
+
+    // An operator's AF_TRANSCODE_REAL_FFMPEG reaches the shim, which cannot read transcode.env.
+    fs::write(
+        fx.root.join("etc/aetherflow/transcode.env"),
+        "# tuned\nAF_TRANSCODE_WORKER_MAX_JOBS=4\nAF_TRANSCODE_REAL_FFMPEG=\"/opt/ffmpeg/bin/ffmpeg\"\n",
+    )
+    .unwrap();
+    fx.runner.clear_calls();
+    mgr.enable_jellyfin().await.unwrap();
+    let setpriv = fx.runner.calls().into_iter().next().unwrap();
+    assert_eq!(setpriv.program, "setpriv");
+    let tail: Vec<&str> = setpriv.args.iter().map(String::as_str).skip(3).collect();
+    let shim = fx
+        .root
+        .join("usr/lib/aetherflow/transcode/ffmpeg")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        tail,
+        vec![
+            "--reset-env",
+            "--",
+            "env",
+            "AF_TRANSCODE_REAL_FFMPEG=/opt/ffmpeg/bin/ffmpeg",
+            shim.as_str(),
+            "-version",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn enable_jellyfin_waits_for_jellyfin_to_exec_after_a_simple_restart() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    let ok = || {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    };
+    fx.runner.push_rule(move |_, _| ok()); // setpriv
+    fx.runner.push_rule(move |_, _| ok()); // daemon-reload
+    fx.runner.push_rule(move |_, _| ok()); // restart
+                                           // First look: systemd's executor has not exec'd /usr/bin/jellyfin yet.
+    let proc_dir = fx.root.join("proc").join(FIXTURE_JELLYFIN_PID.to_string());
+    let early = proc_dir.clone();
+    fx.runner.push_rule(move |_, _| {
+        fs::write(early.join("cmdline"), b"(jellyfin)\0").unwrap();
+        fs::write(early.join("environ"), b"").unwrap();
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!("{FIXTURE_JELLYFIN_PID}\n"),
+            stderr: String::new(),
+        })
+    });
+    // Next look: Jellyfin is running with the shim.
+    let late = proc_dir;
+    fx.runner.push_rule(move |_, _| {
+        fs::write(
+            late.join("cmdline"),
+            nul_joined(&[
+                "/usr/bin/jellyfin",
+                "--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg",
+            ]),
+        )
+        .unwrap();
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!("{FIXTURE_JELLYFIN_PID}\n"),
+            stderr: String::new(),
+        })
+    });
+
+    mgr.enable_jellyfin().await.unwrap();
+    let pid_queries = fx
+        .runner
+        .calls()
+        .into_iter()
+        .filter(|c| *c == jellyfin_main_pid_call())
+        .count();
+    assert_eq!(pid_queries, 2);
+    assert!(fx
+        .root
+        .join("etc/systemd/system/jellyfin.service.d")
+        .join(JELLYFIN_TRANSCODE_DROPIN_NAME)
+        .exists());
 }

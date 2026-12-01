@@ -666,6 +666,8 @@
     "transcodeDispatcherSocketLabel": "Dispatcher-Socket",
     "transcodeShimPathLabel": "Shim-Programmdatei",
     "transcodeJellyfinReportedLabel": "Jellyfin-ffmpeg-Pfad",
+    "transcodeShimNotRunnable": "Jellyfin kann den Transcode-Shim nicht ausführen: {reason}. Transcodierungen schlagen fehl, bis das behoben ist.",
+    "transcodeJellyfinFfmpegMismatch": "Jellyfin verwendet ffmpeg aus {path} statt des Transcode-Shims, daher bleiben alle Transcodierungen auf diesem Server. Schalte verteiltes Transcodieren aus und wieder ein, um das zu reparieren.",
     "transcodeLocalPathsLabel": "Transkodierungs- / Temp-Pfade",
     "transcodeVersionHeading": "Abgleich der jellyfin-ffmpeg-Version",
     "transcodeVersionDescription": "Gekoppelte Server müssen für Remote-Transkodierung dieselbe jellyfin-ffmpeg-Paketversion ausführen. Abweichende Worker weichen bis zum Abgleich auf lokale Ausführung aus.",

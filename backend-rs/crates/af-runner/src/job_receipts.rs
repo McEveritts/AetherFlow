@@ -373,6 +373,13 @@ impl ReceiptDirectory {
         &self.chain.last().unwrap().1
     }
 
+    /// Pinned directory handles from the filesystem root (index 0) down to this directory.
+    pub(crate) fn chain(&self) -> impl ExactSizeIterator<Item = (&OsStr, &File)> {
+        self.chain
+            .iter()
+            .map(|(name, file)| (name.as_os_str(), file))
+    }
+
     fn child(&self, name: &OsStr, create: bool) -> Result<Self> {
         self.verify()?;
         if create {

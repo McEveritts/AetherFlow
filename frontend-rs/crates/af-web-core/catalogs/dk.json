@@ -666,6 +666,8 @@
     "transcodeDispatcherSocketLabel": "Dispatcher-socket",
     "transcodeShimPathLabel": "Shim-programfil",
     "transcodeJellyfinReportedLabel": "Jellyfin ffmpeg-sti",
+    "transcodeShimNotRunnable": "Jellyfin kan ikke køre transcode-shimmen: {reason}. Transkodninger fejler, indtil det er rettet.",
+    "transcodeJellyfinFfmpegMismatch": "Jellyfin bruger ffmpeg fra {path} i stedet for transcode-shimmen, så alle transkodninger bliver på denne server. Slå distribueret transkodning fra og til igen for at reparere det.",
     "transcodeLocalPathsLabel": "Transkodnings- / temp-stier",
     "transcodeVersionHeading": "Tilpasning af jellyfin-ffmpeg-version",
     "transcodeVersionDescription": "Parrede servere skal køre samme jellyfin-ffmpeg-pakkeversion til fjerntranskodning. Afvigende workere falder tilbage til lokal kørsel, indtil versionerne stemmer overens.",

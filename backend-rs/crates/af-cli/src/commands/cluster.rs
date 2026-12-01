@@ -202,6 +202,26 @@ pub struct TranscodeWorkerDiagnostic {
     pub recent_jobs: Vec<TranscodeJobSummary>,
 }
 
+/// Whether this host's Jellyfin actually runs the distributed transcode shim.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JellyfinShimDiagnostic {
+    /// `false` when the runner could not be asked; `error` then says why.
+    pub available: bool,
+    pub error: Option<String>,
+    pub dropin_enabled: bool,
+    pub shim_installed: bool,
+    pub shim_path: String,
+    /// Why the `jellyfin` user cannot execute the shim, when it cannot.
+    pub shim_access_issue: Option<String>,
+    /// ffmpeg path the running Jellyfin process was started with.
+    pub jellyfin_running_ffmpeg: Option<String>,
+    /// With the drop-in enabled: `Some(true)` when Jellyfin runs the shim, `Some(false)` when it
+    /// cannot run it or runs another ffmpeg, `None` when unknown (Jellyfin stopped). `None` when
+    /// the drop-in is disabled.
+    pub jellyfin_uses_shim: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditDiagnosticEntry {
     pub id: i64,
@@ -223,6 +243,8 @@ pub struct ClusterDiagnoseReport {
     pub exports: Vec<ExportDiagnosticEntry>,
     pub mounts: Vec<MountDiagnosticEntry>,
     pub transcode_worker: TranscodeWorkerDiagnostic,
+    #[serde(default)]
+    pub jellyfin_shim: JellyfinShimDiagnostic,
     pub audit: Vec<AuditDiagnosticEntry>,
 }
 
@@ -689,6 +711,44 @@ fn build_mount_diagnostics(
         .collect()
 }
 
+fn build_jellyfin_shim_summary(
+    transport: &dyn RunnerClientTransport,
+    exact_secrets: &[String],
+) -> JellyfinShimDiagnostic {
+    match transport.query_jellyfin_transcode_paths() {
+        Ok(paths) => {
+            // Unknown (Jellyfin stopped) stays `None` rather than reading as a mismatch.
+            let running = paths
+                .jellyfin_running_ffmpeg
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            let jellyfin_uses_shim = if !paths.dropin_enabled {
+                None
+            } else if paths.shim_access_issue.is_some() {
+                Some(false)
+            } else {
+                running.map(|p| p == paths.shim_path.trim())
+            };
+            JellyfinShimDiagnostic {
+                available: true,
+                error: None,
+                dropin_enabled: paths.dropin_enabled,
+                shim_installed: paths.shim_installed,
+                shim_path: paths.shim_path,
+                shim_access_issue: paths.shim_access_issue,
+                jellyfin_running_ffmpeg: paths.jellyfin_running_ffmpeg,
+                jellyfin_uses_shim,
+            }
+        }
+        Err(err) => JellyfinShimDiagnostic {
+            available: false,
+            error: Some(redact_diagnostic_secrets(&err.to_string(), exact_secrets)),
+            ..JellyfinShimDiagnostic::default()
+        },
+    }
+}
+
 fn build_transcode_summary(
     worker: Option<TranscodeWorker>,
     jobs: Vec<TranscodeJob>,
@@ -993,6 +1053,7 @@ pub(crate) fn build_cluster_diagnose_report(
     let wireguard = build_wireguard_summary(&link, transport, &exact_secrets);
     let mounts = build_mount_diagnostics(raw_mounts, transport, &exact_secrets);
     let transcode_worker = build_transcode_summary(worker, recent_jobs, &exact_secrets);
+    let jellyfin_shim = build_jellyfin_shim_summary(transport, &exact_secrets);
 
     let public_state = public_link_state(&link.state).to_string();
     let wg_peer_owned = is_wg_peer_owned(&link.state);
@@ -1045,6 +1106,7 @@ pub(crate) fn build_cluster_diagnose_report(
         exports,
         mounts,
         transcode_worker,
+        jellyfin_shim,
         audit,
     })
 }
@@ -1350,6 +1412,46 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
                 job.ended_at.as_deref().unwrap_or("-"),
                 exit
             ));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("[Local Jellyfin Shim]".to_string());
+    let js = &report.jellyfin_shim;
+    if !js.available {
+        lines.push(format!(
+            "  Status:               unavailable ({})",
+            js.error.as_deref().unwrap_or("runner did not answer")
+        ));
+    } else {
+        lines.push(format!("  Drop-in Enabled:      {}", js.dropin_enabled));
+        lines.push(format!(
+            "  Shim:                 {} ({})",
+            js.shim_path,
+            if js.shim_installed {
+                "installed"
+            } else {
+                "missing"
+            }
+        ));
+        lines.push(format!(
+            "  Runnable by jellyfin: {}",
+            match js.shim_access_issue.as_deref() {
+                None if js.shim_installed => "yes".to_string(),
+                None => "-".to_string(),
+                Some(issue) => format!("no ({issue})"),
+            }
+        ));
+        lines.push(format!(
+            "  Jellyfin ffmpeg:      {}",
+            js.jellyfin_running_ffmpeg.as_deref().unwrap_or("unknown")
+        ));
+        if js.jellyfin_uses_shim == Some(false) {
+            lines.push(
+                "  WARNING:              Jellyfin is not running the shim; transcodes stay local or fail. \
+                 Turn distributed transcoding off and on again to repair it."
+                    .to_string(),
+            );
         }
     }
     lines.push(String::new());

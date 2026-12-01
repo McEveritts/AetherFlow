@@ -6361,6 +6361,10 @@ pub struct TranscodeConfigResponse {
     pub shim_path: String,
     pub jellyfin_dropin_enabled: bool,
     pub jellyfin_reported_ffmpeg: Option<String>,
+    /// ffmpeg path the running Jellyfin process was started with.
+    pub jellyfin_running_ffmpeg: Option<String>,
+    /// Why the `jellyfin` user cannot execute the shim, when it cannot.
+    pub shim_access_issue: Option<String>,
     pub api_restart_scheduled: bool,
     pub dispatch_policy: String,
     pub local_max_jobs: i64,
@@ -6432,6 +6436,8 @@ fn default_jellyfin_paths() -> JellyfinTranscodePaths {
         worker_unit_active: false,
         jellyfin_uid: None,
         jellyfin_gid: None,
+        jellyfin_running_ffmpeg: None,
+        shim_access_issue: None,
     }
 }
 
@@ -6792,6 +6798,8 @@ async fn build_transcode_config_response(
         shim_path: paths.shim_path,
         jellyfin_dropin_enabled: paths.dropin_enabled,
         jellyfin_reported_ffmpeg,
+        jellyfin_running_ffmpeg: paths.jellyfin_running_ffmpeg,
+        shim_access_issue: paths.shim_access_issue,
         api_restart_scheduled: false,
         dispatch_policy: dispatch_policy_enum.as_str().to_string(),
         local_max_jobs: local_max_jobs_usize as i64,
@@ -7361,8 +7369,9 @@ async fn put_transcode_settings_inner(
                 .and_then(|resp| resp.into_mutation())
                 .map_err(|err| map_transcode_runner_error(err, &server, "enable_jellyfin"))?;
 
-            // Verify Jellyfin reported ffmpeg path (retrying briefly if Jellyfin is configured
-            // and still booting after restart); if reachable and mismatched, roll back!
+            // `EnableJellyfin` already ran the shim as `jellyfin` and confirmed that the restarted
+            // Jellyfin process uses it. As a second opinion, ask Jellyfin's API (retrying briefly
+            // if Jellyfin is configured and still booting); if it reports another path, roll back.
             let (paths_after, _) = inspect_jellyfin_paths_best_effort(runtime).await;
             let expected_shim = paths_after.shim_path.clone();
             let probe = runtime
@@ -7406,7 +7415,7 @@ async fn put_transcode_settings_inner(
                             reported.trim(),
                             expected_shim.trim()
                         ),
-                        "Verify Jellyfin's JELLYFIN_FFMPEG environment setting and systemd drop-in precedence, then retry",
+                        "Check JELLYFIN_FFMPEG_OPT and JELLYFIN_ADDITIONAL_OPTS in /etc/default/jellyfin and any later jellyfin.service drop-ins for another --ffmpeg option, then retry",
                     ));
                 }
                 JellyfinFfmpegProbeOutcome::ReachableMissingPath => {

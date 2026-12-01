@@ -381,6 +381,15 @@ fn read_transcode_env_var_from_path(path: &Path, key: &str) -> Option<String> {
     match read_transcode_env_file(path) {
         Ok(entries) => entries.get(key).cloned(),
         Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => None,
+        // `/etc/aetherflow` is not searchable by `jellyfin`; systemd's `EnvironmentFile=` already
+        // delivered the file's values, so this fallback has nothing to add.
+        Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied => {
+            tracing::debug!(
+                path = %path.display(),
+                "transcode env file is not readable by this user; relying on the process environment"
+            );
+            None
+        }
         Err(err) => {
             tracing::warn!(
                 path = %path.display(),

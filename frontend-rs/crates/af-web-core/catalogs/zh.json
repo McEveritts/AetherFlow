@@ -666,6 +666,8 @@
     "transcodeDispatcherSocketLabel": "调度器套接字",
     "transcodeShimPathLabel": "垫片二进制文件",
     "transcodeJellyfinReportedLabel": "Jellyfin ffmpeg 路径",
+    "transcodeShimNotRunnable": "Jellyfin 无法运行转码 shim：{reason}。修复之前转码会失败。",
+    "transcodeJellyfinFfmpegMismatch": "Jellyfin 正在使用 {path} 中的 ffmpeg，而不是转码 shim，因此所有转码都留在本服务器上。请关闭再重新开启分布式转码以修复。",
     "transcodeLocalPathsLabel": "转码 / 临时目录",
     "transcodeVersionHeading": "jellyfin-ffmpeg 版本对齐",
     "transcodeVersionDescription": "配对服务器必须运行相同的 jellyfin-ffmpeg 软件包版本才能执行远程转码。版本不一致的工作节点将在对齐前自动回退到本地执行。",

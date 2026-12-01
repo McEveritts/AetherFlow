@@ -666,6 +666,8 @@
     "transcodeDispatcherSocketLabel": "Socket du répartiteur",
     "transcodeShimPathLabel": "Binaire shim",
     "transcodeJellyfinReportedLabel": "Chemin ffmpeg Jellyfin",
+    "transcodeShimNotRunnable": "Jellyfin ne peut pas exécuter le shim de transcodage : {reason}. Les transcodages échoueront tant que ce n’est pas corrigé.",
+    "transcodeJellyfinFfmpegMismatch": "Jellyfin utilise ffmpeg depuis {path} au lieu du shim de transcodage, donc tous les transcodages restent sur ce serveur. Désactivez puis réactivez le transcodage distribué pour le réparer.",
     "transcodeLocalPathsLabel": "Chemins de transcodage / temporaires",
     "transcodeVersionHeading": "Alignement de version jellyfin-ffmpeg",
     "transcodeVersionDescription": "Les serveurs appairés doivent exécuter la même version du paquet jellyfin-ffmpeg pour le transcodage distant. Les nœuds divergents basculent en exécution locale jusqu'à leur alignement.",

@@ -203,6 +203,10 @@ pub struct TranscodeConfigResponse {
     pub shim_path: String,
     pub jellyfin_dropin_enabled: bool,
     pub jellyfin_reported_ffmpeg: Option<String>,
+    /// ffmpeg path the running Jellyfin process was started with.
+    pub jellyfin_running_ffmpeg: Option<String>,
+    /// Why the `jellyfin` user cannot execute the shim, when it cannot.
+    pub shim_access_issue: Option<String>,
     #[serde(default)]
     pub api_restart_scheduled: bool,
     #[serde(default)]
@@ -510,6 +514,53 @@ pub fn format_load_summary(
         parts.push(format!("{ms} ms"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A problem that keeps Jellyfin from using the distributed transcode shim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JellyfinShimProblem {
+    /// The `jellyfin` user cannot execute the shim.
+    NotRunnable(String),
+    /// Jellyfin is running a different ffmpeg binary.
+    OtherFfmpeg(String),
+}
+
+/// Only reported while the Jellyfin drop-in is enabled; otherwise the shim is not meant to be used.
+pub fn jellyfin_shim_problem(cfg: &TranscodeConfigResponse) -> Option<JellyfinShimProblem> {
+    if !cfg.jellyfin_dropin_enabled {
+        return None;
+    }
+    if let Some(reason) = cfg
+        .shim_access_issue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(JellyfinShimProblem::NotRunnable(reason.to_string()));
+    }
+    cfg.jellyfin_running_ffmpeg
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && *path != cfg.shim_path.trim())
+        .map(|path| JellyfinShimProblem::OtherFfmpeg(path.to_string()))
+}
+
+fn jellyfin_shim_warning(
+    context: crate::state::AppContext,
+    cfg: &TranscodeConfigResponse,
+) -> Option<String> {
+    Some(match jellyfin_shim_problem(cfg)? {
+        JellyfinShimProblem::NotRunnable(reason) => tt_with(
+            context,
+            "Cluster.transcodeShimNotRunnable",
+            &[("reason", reason.trim_end_matches('.'))],
+        ),
+        JellyfinShimProblem::OtherFfmpeg(path) => tt_with(
+            context,
+            "Cluster.transcodeJellyfinFfmpegMismatch",
+            &[("path", &path)],
+        ),
+    })
 }
 
 pub fn adapt_backend_badge_key(mode: Option<&str>) -> Option<&'static str> {
@@ -1802,6 +1853,7 @@ pub fn TranscodeSection(
                                 .jellyfin_reported_ffmpeg
                                 .clone()
                                 .filter(|s| !s.trim().is_empty());
+                            let shim_warning = jellyfin_shim_warning(context, &cfg);
                             let local_paths = match (
                                 cfg.local.transcoding_temp_path.as_deref().filter(|s| !s.trim().is_empty()),
                                 cfg.local.tmp_dir.as_deref().filter(|s| !s.trim().is_empty()),
@@ -1814,6 +1866,17 @@ pub fn TranscodeSection(
 
                             Some(view! {
                                 <div class="af-row space-y-3 min-w-0">
+                                    {shim_warning.map(|text| {
+                                        view! {
+                                            <p
+                                                role="status"
+                                                data-testid="transcode-shim-warning"
+                                                class="af-notice af-notice-warn text-xs break-words"
+                                            >
+                                                {text}
+                                            </p>
+                                        }
+                                    })}
                                     <div class="flex flex-wrap items-center justify-between gap-2">
                                         <div class="flex flex-wrap items-center gap-2">
                                             <Badge label=dispatcher_badge.0 tone=dispatcher_badge.1 />
@@ -4155,5 +4218,47 @@ mod tests {
             Some("dec: av1")
         );
         assert_eq!(format_vulkan_video_tooltip(&[], &[]), None);
+    }
+
+    #[test]
+    fn jellyfin_shim_problem_flags_issue_14_states_only_while_enabled() {
+        let mut cfg = TranscodeConfigResponse {
+            shim_path: "/usr/lib/aetherflow/transcode/ffmpeg".to_string(),
+            jellyfin_dropin_enabled: true,
+            jellyfin_running_ffmpeg: Some("/usr/lib/aetherflow/transcode/ffmpeg".to_string()),
+            ..TranscodeConfigResponse::default()
+        };
+        assert_eq!(jellyfin_shim_problem(&cfg), None);
+
+        cfg.jellyfin_running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string());
+        assert_eq!(
+            jellyfin_shim_problem(&cfg),
+            Some(JellyfinShimProblem::OtherFfmpeg(
+                "/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string()
+            ))
+        );
+
+        // Not being able to run the shim is the more urgent problem.
+        cfg.shim_access_issue =
+            Some("The jellyfin user cannot enter /usr/lib/aetherflow (mode 0700)".to_string());
+        assert!(matches!(
+            jellyfin_shim_problem(&cfg),
+            Some(JellyfinShimProblem::NotRunnable(_))
+        ));
+
+        // Unknown running path (Jellyfin stopped) is not reported as a mismatch.
+        cfg.shim_access_issue = None;
+        cfg.jellyfin_running_ffmpeg = None;
+        assert_eq!(jellyfin_shim_problem(&cfg), None);
+
+        cfg.jellyfin_dropin_enabled = false;
+        cfg.jellyfin_running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string());
+        assert_eq!(jellyfin_shim_problem(&cfg), None);
+
+        // Older APIs omit both fields.
+        let parsed: TranscodeConfigResponse =
+            serde_json::from_str(r#"{"jellyfin_dropin_enabled":true}"#).unwrap();
+        assert_eq!(parsed.jellyfin_running_ffmpeg, None);
+        assert_eq!(parsed.shim_access_issue, None);
     }
 }
