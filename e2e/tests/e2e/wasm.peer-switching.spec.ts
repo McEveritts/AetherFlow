@@ -532,6 +532,76 @@ test('switches servers from Cluster and header switcher with persistent accent b
   await expect(bar).toHaveAttribute('data-server-id', 'peer-beta');
 });
 
+test('Cluster never shows this server\'s transcode worker state under a selected peer (issue #12)', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  const peers = [makePeer({ id: 'peer-beta', name: 'Beta Media' })];
+  await page.route(`**${PEERS_API}`, (route) => json(route, peerSnapshot(peers)));
+  await mountPeerDefaults(page, 'peer-beta');
+  const transcodeReads: string[] = [];
+  await page.route(/\/api\/v1\/admin\/peers\/transcode(?:\?.*)?$/, async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.fallback();
+      return;
+    }
+    transcodeReads.push(new URL(route.request().url()).pathname);
+    await json(route, {
+      enabled: true,
+      worker_service_enabled: true,
+      worker_service_active: true,
+      dispatcher_active: true,
+      dispatcher_socket: '/run/aetherflow/transcode.sock',
+      shim_installed: true,
+      shim_path: '/usr/local/lib/aetherflow/bin/af-transcode',
+      jellyfin_dropin_enabled: true,
+      jellyfin_reported_ffmpeg: null,
+      local: {
+        server_name: 'Alpha Local',
+        ffmpeg_version: null,
+        package_name: null,
+        package_version: null,
+        encoders: [],
+        render_nodes: [],
+        primary_render_node: null,
+        transcoding_temp_path: null,
+        tmp_dir: null,
+      },
+      workers: [],
+      recent_jobs: [],
+    });
+  });
+
+  await page.goto('/?tab=cluster');
+  const workerToggle = page.getByTestId('transcode-worker-service-toggle');
+  await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
+  await expect(workerToggle).toHaveAttribute('aria-checked', 'true');
+  await expect(workerToggle).toHaveAccessibleName('Run this server (Alpha Local) as a transcode worker');
+  await expect(page.getByTestId('cluster-transcode-local-only')).toHaveCount(0);
+
+  await page.getByTestId('peer-manage-peer-beta').click();
+  await expect(page.getByTestId('active-server-bar')).toContainText('Managing Beta Media');
+
+  // Local transcode/worker state must not render under the peer's name.
+  await expect(page.getByTestId('cluster-transcode-section')).toHaveCount(0);
+  await expect(workerToggle).toHaveCount(0);
+  await expect(page.getByText('Alpha Local')).toHaveCount(0);
+  const placeholder = page.getByTestId('cluster-transcode-local-only');
+  await expect(placeholder).toBeVisible();
+  await expect(placeholder).toContainText('while you manage Beta Media');
+  const note = page.getByTestId('cluster-local-scope-note');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText('You are managing Beta Media');
+  await expect(note).toContainText("Beta Media's own cluster settings are not shown here.");
+
+  // The tab stays usable for switching, and exiting restores this server's controls.
+  const readsWhileRemote = transcodeReads.length;
+  await page.getByTestId('cluster-exit-to-local').click();
+  await expect(page.getByTestId('active-server-bar')).toHaveCount(0);
+  await expect(note).toHaveCount(0);
+  await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
+  await expect(workerToggle).toHaveAttribute('aria-checked', 'true');
+  expect(transcodeReads.length).toBeGreaterThan(readsWhileRemote);
+});
+
 test('cancels stale in-flight responses and isolates telemetry WebSockets across rapid server switches', async ({ page }) => {
   await installAetherFlowMocks(page, { enableWS: true });
   const peers = [makePeer({ id: 'peer-beta', name: 'Beta Media' })];

@@ -1010,6 +1010,42 @@ enum StatusNotice {
 }
 
 #[component]
+pub fn RemoteTranscodeLocalOnly() -> impl IntoView {
+    let context = app();
+    view! {
+        <Section>
+            <div data-testid="cluster-transcode-local-only" class="space-y-4 min-w-0">
+                <div class="space-y-1 min-w-0">
+                    <h2 class="text-[15px] font-semibold leading-snug">
+                        {move || tt(context, "Cluster.transcodeHeading")}
+                    </h2>
+                    <p class="text-sm text-slate-400 break-words">
+                        {move || {
+                            let server = context.active_server_name().unwrap_or_default();
+                            tt_with(
+                                context,
+                                "PeerSwitch.clusterTranscodeLocalOnly",
+                                &[("server", &server)],
+                            )
+                        }}
+                    </p>
+                </div>
+                <button
+                    type="button"
+                    class="af-btn af-flush-start"
+                    data-tone="accent"
+                    on:click=move |_| context.exit_to_local_server()
+                >
+                    {move || tt(context, "PeerSwitch.exitToThisServer")}
+                </button>
+            </div>
+        </Section>
+    }
+}
+
+/// This server's distributed Jellyfin transcoding controls. Mounted only while no peer is
+/// selected; see [`RemoteTranscodeLocalOnly`].
+#[component]
 pub fn TranscodeSection(
     peers: Signal<Vec<PeerLinkView>>,
     parent_revision: RwSignal<u64>,
@@ -1100,6 +1136,24 @@ pub fn TranscodeSection(
     });
 
     let config_memo = Memo::new(move |_| state.with(|s| s.config.clone()));
+    // Name the server the worker toggle applies to so it can't be mistaken for a selected
+    // peer's setting (issue #12).
+    let worker_service_label = move || {
+        let name = config_memo.with(|c| {
+            c.as_ref()
+                .map(|cfg| cfg.local.server_name.trim().to_string())
+                .unwrap_or_default()
+        });
+        if name.is_empty() {
+            tt(context, "Cluster.transcodeWorkerServiceLabel")
+        } else {
+            tt_with(
+                context,
+                "Cluster.transcodeWorkerServiceLabelNamed",
+                &[("server", &name)],
+            )
+        }
+    };
     let is_mutating = Signal::derive(move || busy_action.get() != TranscodeAction::Idle);
 
     // Submits a targeted PUT /api/v1/admin/peers/transcode fenced by session epoch and
@@ -1532,7 +1586,7 @@ pub fn TranscodeSection(
                         <div class="af-row flex items-start justify-between gap-4 min-w-0">
                             <div class="space-y-1 min-w-0">
                                 <p class="text-sm font-semibold text-slate-100">
-                                    {move || tt(context, "Cluster.transcodeWorkerServiceLabel")}
+                                    {worker_service_label}
                                 </p>
                                 <p class="text-xs text-slate-400 break-words">
                                     {move || tt(context, "Cluster.transcodeWorkerServiceHint")}
@@ -1549,7 +1603,7 @@ pub fn TranscodeSection(
                                         "false"
                                     }
                                 }
-                                aria-label=move || tt(context, "Cluster.transcodeWorkerServiceLabel")
+                                aria-label=worker_service_label
                                 disabled=move || is_mutating.get()
                                 class="af-btn shrink-0"
                                 data-tone=move || {

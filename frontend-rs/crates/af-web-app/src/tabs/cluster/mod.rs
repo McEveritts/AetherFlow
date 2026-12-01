@@ -26,7 +26,7 @@ use pairing::{
 use peers::{is_unlinked_empty_state, PeerListSection, PeersSnapshot};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use transcode::TranscodeSection;
+use transcode::{RemoteTranscodeLocalOnly, TranscodeSection};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
@@ -1111,14 +1111,34 @@ fn ClusterAdminContent() -> impl IntoView {
                         </button>
                     </div>
                 </div>
+                // Every Cluster endpoint (`/api/v1/admin/peers/*`) stays local even while a peer
+                // is selected, so name the selected peer and say plainly that nothing below is
+                // its data (issue #12).
                 <Show when=move || context.is_remote()>
-                    <p
+                    <div
                         role="note"
                         data-testid="cluster-local-scope-note"
-                        class="af-notice af-notice-info text-xs"
+                        class="af-notice af-notice-warn flex flex-wrap items-center justify-between gap-3"
                     >
-                        {move || tt(context, "PeerSwitch.clusterLocalNote")}
-                    </p>
+                        <p class="text-sm font-medium min-w-0 break-words">
+                            {move || {
+                                let server = context.active_server_name().unwrap_or_default();
+                                tt_with(
+                                    context,
+                                    "PeerSwitch.clusterLocalNote",
+                                    &[("server", &server)],
+                                )
+                            }}
+                        </p>
+                        <button
+                            type="button"
+                            class="af-btn shrink-0"
+                            data-testid="cluster-exit-to-local"
+                            on:click=move |_| context.exit_to_local_server()
+                        >
+                            {move || tt(context, "PeerSwitch.exitToThisServer")}
+                        </button>
+                    </div>
                 </Show>
 
                 <Show when=move || loading.get() && snapshot.with(Option::is_none)>
@@ -1170,11 +1190,18 @@ fn ClusterAdminContent() -> impl IntoView {
                 on_refresh=trigger_refresh
             />
 
-            <TranscodeSection
-                peers=peers_list.into()
-                parent_revision=revision
-                on_refresh_peers=trigger_refresh
-            />
+            // Transcode dispatch policy, worker service, and silicon probes are this server's
+            // state; never render them under a selected peer's name (issue #12).
+            <Show
+                when=move || !context.is_remote()
+                fallback=move || view! { <RemoteTranscodeLocalOnly /> }
+            >
+                <TranscodeSection
+                    peers=peers_list.into()
+                    parent_revision=revision
+                    on_refresh_peers=trigger_refresh
+                />
+            </Show>
 
             <OpenPairingWindowModal
                 open=allow_modal_open
