@@ -1,6 +1,6 @@
 # Upgrading Guide
 
-This guide covers the release channels, atomic upgrade pipeline (`af-release`, transient `aetherflow-self-update-<command>-<channel>-<8hex>.service` units, and `deploy/release-manager.sh`), and rollback procedures for **AetherFlow v4.0.3**.
+This guide covers the release channels, atomic upgrade pipeline (`af-release`, transient `aetherflow-self-update-<command>-<channel>-<8hex>.service` units, and `deploy/release-manager.sh`), and rollback procedures for **AetherFlow v4.0.4**.
 
 ## Upgrade Channels
 
@@ -9,13 +9,13 @@ AetherFlow supports two release channels managed from **Settings → Updates** o
 | Channel | Source | Stability | Use Case |
 | :--- | :--- | :--- | :--- |
 | **Stable (`stable`)** | `master` / GitHub Releases | High | Production servers; SHA-256 and Sigstore/SLSA v1 provenance-verified Rust release bundles (`v4.0.x`). |
-| **Nightly (`nightly`)** | `nightly` / versioned GitHub pre-releases | Rolling | Rolling v4 Rust control plane updates, new Marketplace apps, and early validation (`v4.0.3-nightly.<run>.<attempt>`). |
+| **Nightly (`nightly`)** | `nightly` / versioned GitHub pre-releases | Rolling | Rolling v4 Rust control plane updates, new Marketplace apps, and early validation (`v4.0.4-nightly.<run>.<attempt>`). |
 
 The experimental release track is retired. Existing `experimental` channel settings and CLI arguments alias to `nightly`; historical tags and releases remain available.
 
 Changing the update channel in **Settings → Updates** does not deploy an update automatically until you click **Install update** or run `af release deploy`.
 
-Nightly pre-releases use unique immutable tags such as `v4.0.3-nightly.85.1`, with the workflow run and attempt identifying the exact build and commit.
+Nightly pre-releases use unique immutable tags such as `v4.0.4-nightly.85.1`, with the workflow run and attempt identifying the exact build and commit.
 
 ### Updating from the Dashboard
 
@@ -28,7 +28,7 @@ Nightly pre-releases use unique immutable tags such as `v4.0.3-nightly.85.1`, wi
    ![Step 2 — Track self-update progress and inspect the durable update receipt](assets/guides/self-update/02-progress.png)
 
 > [!WARNING]
-> **`v4.0.3` Nightly Comparison Caveat**: Update checks strip `-nightly.<run>.<attempt>` when comparing base versions, so any different tag sharing `v4.0.3` (including older nightlies) can appear available. Verify `<run>.<attempt>` is newer than your installed version before clicking **Install update**.
+> **`v4.0.4` Nightly Comparison Caveat**: Update checks strip `-nightly.<run>.<attempt>` when comparing base versions, so any different tag sharing `v4.0.4` (including older nightlies) can appear available. Verify `<run>.<attempt>` is newer than your installed version before clicking **Install update**.
 
 ---
 
@@ -44,7 +44,7 @@ See [Self-Update Lifecycle](./self-update.md) and [Rust Release Engine (`af-rele
 
 ### v4.0.2+ Pre-Upgrade Security Checklist
 
-Before upgrading an existing host from `v3.2.x`, `v4.0.0`, or `v4.0.1` to `v4.0.3`, verify these fail-closed `v4.0.2+` hardening requirements (see [v4.0.2 Release Notes](./releases/v4.0.2.md)):
+Before upgrading an existing host from `v3.2.x`, `v4.0.0`, or `v4.0.1` to `v4.0.4`, verify these fail-closed `v4.0.2+` hardening requirements (see [v4.0.2 Release Notes](./releases/v4.0.2.md)):
 
 - **`JWT_SECRET` Length & Characters**: Must be at least 32 trimmed bytes with zero ASCII control characters or newlines; `aetherflow-api` fails closed at startup otherwise.
 - **`AES_MASTER_KEY`**: Must be present and valid (32 raw bytes, 64-char hex, or Base64-encoded 32 bytes) when `AETHERFLOW_ENV` is `production` or `release`.
@@ -55,7 +55,7 @@ Before upgrading an existing host from `v3.2.x`, `v4.0.0`, or `v4.0.1` to `v4.0.
 
 ## Upgrading from v3.2.x to v4.0.x (Historical Cutover)
 
-v4.0.3 replaces the legacy Go control plane with the 12-crate **Rust (`Axum` + `Tokio`)** workspace (`backend-rs`: `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode`) paired with the external `web/dist` **Leptos WASM (`frontend-rs`)** dashboard. The updater swaps the complete release atomically, refreshes `/usr/lib/aetherflow/transcode/ffmpeg` and restarts `af-transcode-worker.service` if active, and preserves the HTTP/WS API, `/run/aetherflow/runner.sock`, and SQLite data.
+v4.0.4 replaces the legacy Go control plane with the 12-crate **Rust (`Axum` + `Tokio`)** workspace (`backend-rs`: `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode`) paired with the external `web/dist` **Leptos WASM (`frontend-rs`)** dashboard. The updater swaps the complete release atomically, refreshes `/usr/lib/aetherflow/transcode/ffmpeg` and restarts `af-transcode-worker.service` if active, and preserves the HTTP/WS API, `/run/aetherflow/runner.sock`, and SQLite data.
 
 ### Migration 26: Removal of Legacy Master/Worker Clustering
 
@@ -167,8 +167,8 @@ sudo systemctl daemon-reload && sudo systemctl restart aetherflow-api.service
 
 The API itself keeps running without the line: it probes the sandbox in a separate child process and refuses CLI providers with an error that names the missing line. See [FlowAI: OS sandbox](./flowai.md#os-sandbox).
 
-**Q: Do I need to re-enroll 2FA or re-enter AI API keys after upgrading to v4.0.3?**  
-**A:** TOTP secrets, user accounts, and `AES-256-GCM` encrypted credentials in SQLite persist across `v3.2.x` -> `v4.0.3` upgrades while `AES_MASTER_KEY` and `JWT_SECRET` (`>= 32` trimmed bytes, no ASCII control chars) stay unchanged. Legacy unsalted 64-hex SHA-256 recovery codes from early v3 builds are rejected fail-closed (`$2b$`/`$2*` bcrypt and `sha256:v1:<salt>:<hash>` remain accepted): sign in with your authenticator app and regenerate codes via **Settings → Security & 2FA → Regenerate recovery codes** (`POST /api/v1/auth/user/2fa/recovery/regenerate`).
+**Q: Do I need to re-enroll 2FA or re-enter AI API keys after upgrading to v4.0.4?**  
+**A:** TOTP secrets, user accounts, and `AES-256-GCM` encrypted credentials in SQLite persist across `v3.2.x` -> `v4.0.4` upgrades while `AES_MASTER_KEY` and `JWT_SECRET` (`>= 32` trimmed bytes, no ASCII control chars) stay unchanged. Legacy unsalted 64-hex SHA-256 recovery codes from early v3 builds are rejected fail-closed (`$2b$`/`$2*` bcrypt and `sha256:v1:<salt>:<hash>` remain accepted): sign in with your authenticator app and regenerate codes via **Settings → Security & 2FA → Regenerate recovery codes** (`POST /api/v1/auth/user/2fa/recovery/regenerate`).
 
 **Q: What happens to existing LibreSpeed BoltDB databases (`speedtest.db`) and result share links on upgrade?**  
 **A:** LibreSpeed upgrades are triggered when you update the `librespeed` Marketplace package (`sudo af package update librespeed`, which runs `packages/package/install/installpackage-librespeed`), not automatically during a platform update:

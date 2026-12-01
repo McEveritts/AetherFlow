@@ -17,15 +17,15 @@ export const navLinks = [
   { label: 'Peer Clustering', href: '#peer-clustering' },
   { label: 'Catalog', href: '#catalog' },
   { label: 'Install', href: '#install' },
-  { label: 'v4.0.3 Notes', href: '#whats-new' },
+  { label: 'v4.0.4 Notes', href: '#whats-new' },
 ] as const;
 
 export const heroContent = {
-  versionPill: 'v4.0.3 • Pure Rust Control Plane & One-Surface WASM UI',
+  versionPill: 'v4.0.4 • Pure Rust Control Plane & One-Surface WASM UI',
   headlineLead: 'Bare-metal Linux infrastructure,',
   headlineAccent: 'orchestrated in pure Rust.',
   subheadline:
-    'AetherFlow v4.0.3 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on a one-surface flat design system. Provision 79 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
+    'AetherFlow v4.0.4 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on a one-surface flat design system. Provision 79 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
   primaryCta: {
     label: 'Explore on GitHub',
     href: REPO_URL,
@@ -35,7 +35,7 @@ export const heroContent = {
     href: `${DOCS_BLOB_BASE}/docs/quickstart.md`,
   },
   releasesCta: {
-    label: 'v4.0.3 Releases',
+    label: 'v4.0.4 Releases',
     href: RELEASES_URL,
   },
   trustPills: [
@@ -632,38 +632,38 @@ export interface ChangelogHighlight {
 
 export const whatsNewHighlights: ChangelogHighlight[] = [
   {
-    badge: 'v4.0.3 One-Surface UI',
-    title: 'One-Surface Flat Dashboard & Phone Audit',
+    badge: 'v4.0.4 Settings & FlowAI',
+    title: 'Nine-Tab Settings & Subscription CLI Providers',
     summary:
-      'Every tab sits directly on the page with plain rows, underlined tabs, colored status dots, one primary action per row, and phone-first layouts.',
+      'Settings becomes the single place to configure a server, and FlowAI can chat through Claude Code, Codex, and ACP agents signed in on the host.',
     bullets: [
-      'Sentence-case labels, localized readable values, and CSP-safe table column sizing across all 6 locales',
-      'Phone-first McBrowser files, Streaming live sessions, MediaFlow approvals, and conflict-safe editor drafts',
-      'Explicit target-named confirmations in File Share, Services, and Marketplace plus Settings Save/Discard',
+      'General, Appearance, FlowAI, Notifications, Updates, Backups, Single sign-on, Security & 2FA, and Metadata tabs',
+      'Revision-checked saves that retry once on fresh values instead of overwriting a concurrent edit',
+      'Tool-less CLI drivers in a Landlock + seccomp sandbox with a per-user provider catalog for chat',
     ],
     tone: 'violet',
   },
   {
-    badge: 'v4.0.3 FlowAI & Marketplace',
-    title: 'Refreshed FlowAI Models & Marketplace Fixes',
+    badge: 'v4.0.4 Marketplace & Transcoding',
+    title: 'Outline VPN, Mopidy & Working Jellyfin Offload',
     summary:
-      'Updated cloud model presets and chat layout in FlowAI alongside branch-aware *arr update checks, private app probes, and installer repairs.',
+      'Two new native apps bring the catalog to 79, and distributed Jellyfin transcoding now verifies that Jellyfin really runs the AetherFlow shim.',
     bullets: [
-      'Adds Claude Fable 5.2, Gemini 3.8 Flash, and ChatGPT Instant with shared presets and side-column chat',
-      'Branch-aware Sonarr/Radarr/Lidarr/Prowlarr update checks, runner private-dir probes, and lock waits',
-      'Piped single-link proxy staging, Duplicati verified vendor fallback, and Nextcloud/Organizr FPM fixes',
+      'Native Outline VPN with digest-verified shadowbox layers and an audited Manager config copy action',
+      'Mopidy music server behind the Subdomain Gateway with a daily library scan timer',
+      'Verified Jellyfin shim enablement plus separate controller GPU and CPU job caps for Live TV',
     ],
     tone: 'emerald',
   },
   {
-    badge: 'v4.0.3 & v4.0.2 Security',
-    title: 'Privilege-Boundary & CodeQL Hardening',
+    badge: 'v4.0.4 & v4.0.4 Security',
+    title: 'Backups, Single Sign-On & Code-Scanning Hardening',
     summary:
-      'Six CodeQL security alerts resolved on top of linear-time secret redaction, zeroized in-memory keys, bounded subprocesses, and dirfd/fsuid confinement.',
+      'Checksum-bound backup deletion, OIDC client editing and secret rotation, and fixes for SQL construction, loopback TLS, and key buffers.',
     bullets: [
-      'HTTPS-only artifact redirects, 4,096-domain host caps, AeadCore nonce generation, and CSP-safe script tags',
-      'Conditional Google sign-in availability and member-scoped FlowAI provider visibility',
-      'Zeroized secrets, 32-byte JWT_SECRET floor, root-owned plugin trees, and 31-key release-config allowlist',
+      'Backup delete bound to device, inode, and SHA-256 with 409 BACKUP_CHANGED and a last-backup guard',
+      'OIDC secrets rechecked inside the token transaction and padded redirect URIs rejected at save time',
+      'Static SQL user lookups, strict 127.0.0.1/::1 loopback TLS, and try_from key buffers after six CodeQL fixes',
     ],
     tone: 'amber',
   },
@@ -730,7 +730,7 @@ export const footerColumns = [
     heading: 'Project & Security',
     links: [
       { label: 'GitHub Repository', href: REPO_URL },
-      { label: 'GitHub Releases (v4.0.3)', href: RELEASES_URL },
+      { label: 'GitHub Releases (v4.0.4)', href: RELEASES_URL },
       { label: 'Changelog', href: `${DOCS_BLOB_BASE}/CHANGELOG.md` },
       { label: 'Security Policy (SECURITY.md)', href: `${DOCS_BLOB_BASE}/SECURITY.md` },
       { label: 'Threat Model', href: `${DOCS_BLOB_BASE}/docs/threat_model.md` },

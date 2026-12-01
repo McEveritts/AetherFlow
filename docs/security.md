@@ -1,6 +1,6 @@
 # Security Guide
 
-AetherFlow v4.0.3 implements defense-in-depth across authentication, encryption at rest, volatile memory zeroization, capability-scoped file access, systemd namespace sandboxing, and CI/CD supply-chain verification. See [Security Policy](../SECURITY.md), [Threat Model](./threat_model.md), [Operational Runbook](./RUNBOOK.md), and [API Reference](./API.md) for companion architecture and API details.
+AetherFlow v4.0.4 implements defense-in-depth across authentication, encryption at rest, volatile memory zeroization, capability-scoped file access, systemd namespace sandboxing, and CI/CD supply-chain verification. See [Security Policy](../SECURITY.md), [Threat Model](./threat_model.md), [Operational Runbook](./RUNBOOK.md), and [API Reference](./API.md) for companion architecture and API details.
 
 ## Authentication & Perimeter SSO
 

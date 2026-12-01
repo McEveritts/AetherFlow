@@ -1,3 +1,23 @@
+## Nightly Patch Notes — December 1, 2026 — v4.0.4
+
+- **Distributed Jellyfin transcoding works again ([#14](https://github.com/McEveritts/AetherFlow/issues/14)):** enabling it now writes a managed `20-aetherflow-transcode.env` that points `JELLYFIN_FFMPEG_OPT` at the shim (Debian's `/etc/default/jellyfin` `--ffmpeg` option used to win), makes `/usr/lib/aetherflow` searchable for the `jellyfin` user, runs the shim as `jellyfin`, and checks that the running Jellyfin process uses it before reporting success. Either check failing restores the previous files. **Cluster → Jellyfin transcoding** and `af cluster diagnose <link>` show which ffmpeg Jellyfin runs and whether it can run the shim.
+- **Separate GPU and CPU transcode caps ([#13](https://github.com/McEveritts/AetherFlow/issues/13)):** Live TV and other software jobs no longer use the controller's GPU slots. `local_max_jobs` is the GPU cap and the new `local_max_cpu_jobs` (Cluster form, API, or `AF_TRANSCODE_LOCAL_MAX_CPU_JOBS`) caps CPU jobs, following the GPU cap until saved. The Cluster page shows both caps and live GPU/CPU job counts.
+- **Cluster under a selected peer ([#12](https://github.com/McEveritts/AetherFlow/issues/12)):** the Cluster tab no longer shows this server's transcode worker, dispatch policy, or silicon under "Managing <peer>". A warning names the peer and offers **Exit to This server**.
+- Version files move to `4.0.4` for the stable promotion.
+
+**Upgrade note:** hosts that already enabled distributed transcoding should check **Cluster → Jellyfin transcoding** after upgrading and turn it off and on again if Jellyfin is not running the shim.
+
+---
+
+## Release v4.0.4 — December 1, 2026
+
+Promotes `v4.0.4` to `stable` (`master`) so both `stable` and `nightly` are back at parity. Ships the nine-tab Settings overhaul with conflict-safe saves, FlowAI subscription CLI providers (Claude Code, Codex, ACP agents) in a Landlock and seccomp sandbox, rebuilt Backups & restore and Single sign-on pages, the Outline VPN and Mopidy Marketplace apps (79 packages), working distributed Jellyfin transcoding with separate GPU/CPU caps, and security fixes for SQL construction, loopback TLS, and OIDC secret rotation. No breaking API or CLI changes since `v4.0.3`; database migrations 29 and 30 are additive.
+
+- **Full release notes:** [docs/releases/v4.0.4.md](./docs/releases/v4.0.4.md)
+- **Full compare:** [v4.0.3...v4.0.4](https://github.com/McEveritts/AetherFlow/compare/v4.0.3...v4.0.4)
+
+---
+
 ## Nightly Patch Notes — November 30, 2026 — Settings Overhaul, Outline VPN & Mopidy
 
 - **Settings overhaul & consolidation:** Settings now has nine tabs: General, Appearance & device, FlowAI, Notifications, Updates, Backups & restore, Single sign-on, Security & 2FA, and Metadata. Settings that lived on other tabs moved here, duplicate toggles were removed, and every tab uses the one-surface layout. Server settings saves detect concurrent changes with a settings revision counter and retry once on the fresh values instead of overwriting them.

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/banner.svg?v=4.0.3" alt="AetherFlow — Self-hosted bare-metal control plane" width="100%">
+<img src="./docs/assets/banner.svg?v=4.0.4" alt="AetherFlow — Self-hosted bare-metal control plane" width="100%">
 
 <br>
 
@@ -30,11 +30,26 @@
 
 ---
 
-## ✨ What's new in v4.0.3
+## ✨ What's new in v4.0.4
 
-v4.0.3 promotes the one-surface dashboard redesign, refreshed FlowAI cloud models and chat layout, Marketplace update-check and installer fixes, and six CodeQL security fixes to `master`. Stable and nightly are back at parity ([`v4.0.2...v4.0.3`](https://github.com/McEveritts/AetherFlow/compare/v4.0.2...v4.0.3)) with no breaking API or CLI changes since `v4.0.2`.
+v4.0.4 promotes the Settings overhaul, FlowAI subscription CLI providers, the Outline VPN and Mopidy Marketplace apps, working distributed Jellyfin transcoding, and a round of security fixes to `master`. Stable and nightly are back at parity ([`v4.0.3...v4.0.4`](https://github.com/McEveritts/AetherFlow/compare/v4.0.3...v4.0.4)) with no breaking API or CLI changes since `v4.0.3`.
 
-| | Since v4.0.2 |
+| | Since v4.0.3 |
+| :--- | :--- |
+| ⚙️ **Settings overhaul** | Nine tabs (General, Appearance & device, FlowAI, Notifications, Updates, Backups & restore, Single sign-on, Security & 2FA, Metadata) replace settings scattered across the dashboard. Saves carry a `revision`, so two admins editing at once no longer overwrite each other. |
+| 🤖 **FlowAI subscription CLIs** | Chat through Claude Code CLI, Codex CLI, or an ACP agent (Gemini CLI or Antigravity) signed in on the server. They run tool-less as the `aetherflow` user inside a Landlock and seccomp sandbox. Chat pickers come from a per-user provider catalog, and Ollama and LM Studio are found at their default addresses. |
+| 💾 **Backups & single sign-on** | Backups get an overview, per-file delete bound to the listed checksum, and labeled imports. Single sign-on shows the provider endpoints with Copy buttons and lets you edit connected apps and rotate their secrets. |
+| 📦 **79 Marketplace apps** | Adds **Outline VPN** (native Shadowsocks server with digest-verified images and a Manager config copy action in Services) and **Mopidy** (music server behind the Subdomain Gateway). Invidious installs apply the Obsidian theme. |
+| 🎞️ **Distributed transcoding** | Jellyfin now actually runs the AetherFlow transcode shim, and enabling verifies it. The controller has separate GPU and CPU job caps, so Live TV no longer takes GPU slots. |
+| 🛡️ **Security fixes** | Static SQL for user lookups, unverified loopback TLS limited to `127.0.0.1`/`::1`, OIDC client secrets rechecked inside the token transaction, and the remaining key buffers built with `try_from`. |
+
+Full notes: **[v4.0.4 release notes](./docs/releases/v4.0.4.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
+
+<details>
+<summary><b>Previously in v4.0.3 — One-surface dashboard, FlowAI models &amp; Marketplace fixes</b></summary>
+<br>
+
+| | Shipped in v4.0.3 (`v4.0.2...v4.0.3`) |
 | :--- | :--- |
 | 🎨 **One-surface dashboard** | Every tab sits directly on the page with plain rows, underlined tabs, colored status dots, one primary action per row with the rest in a **⋯** menu, localized readable values, sentence-case labels across all 6 locales, and CSP-safe table column sizing ([Design System](./docs/design-system.md)). |
 | 📱 **Phone & workflow polish** | On phones, McBrowser puts files above navigation, Streaming shows live sessions first, and MediaFlow prioritizes pending approvals and stalls.<br>The McBrowser editor protects drafts on conflicts; File Share delete and Services stop confirmations name the target path or service.<br>Catalog confirmations cover **Repair**, uninstall, and purge (**Install** runs immediately; **Marketplace → Installed plugins → Stop** toggles directly). Settings saves device preferences immediately and adds **Save** and **Discard** for server edits. |
@@ -42,7 +57,7 @@ v4.0.3 promotes the one-surface dashboard redesign, refreshed FlowAI cloud model
 | 📦 **Marketplace & installers** | Sonarr, Radarr, Lidarr, and Prowlarr update checks follow configured branches via local APIs; the runner verifies versions in private app directories (FlareSolverr, Invidious, LibreSpeed, Requestrr, Vaultwarden); jobs wait briefly for transient maintenance locks; Piped stages its Cargo-built proxy from a single-link file; Duplicati verifies vendor `.deb` feeds when GitHub is unavailable; and Nextcloud/Organizr set `ProxyFCGIBackendType FPM` and unset `PATH_TRANSLATED`. |
 | 🛡️ **Auth & CodeQL fixes** | Shows Google sign-in only when configured on the server and resolves six CodeQL code-scanning alerts across `af-db`, `af-librespeed`, `af-runner` (4,096-domain cap and HTTPS-only downloads), and `scripts/finalize_wasm_assets.py`. |
 
-Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.2 release notes](./docs/releases/v4.0.2.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
+</details>
 
 <details>
 <summary><b>Previously in v4.0.2 — Security hardening, load-aware transcoding &amp; service topology map</b></summary>
@@ -94,7 +109,7 @@ Full notes: **[v4.0.3 release notes](./docs/releases/v4.0.3.md)** · **[CHANGELO
 > [!IMPORTANT]
 > **Upgrading a v3.2.x node?** Database Migration 26 permanently removes legacy clustering (`CLUSTER_*` settings and `/api/v1/admin/cluster/*` routes). Create a WAL-safe backup first (`sudo af backup create`), then re-pair servers from the **Cluster** tab after the upgrade.
 >
-> **Upgrading within v4.x:** `v4.0.2` → `v4.0.3` introduces no breaking API or CLI changes. If upgrading directly from `v4.0.0` or `v4.0.1`, review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade) (`JWT_SECRET`, release/plugin ownership, transcode peer UIDs, `TRUSTED_PROXIES`). See [Upgrading & Rollbacks](./docs/upgrading.md).
+> **Upgrading within v4.x:** `v4.0.3` → `v4.0.4` introduces no breaking API or CLI changes; database migrations 29 and 30 are additive, and hosts on systemd older than 257 need one extra API unit line for the FlowAI CLI sandbox ([before you upgrade](./docs/releases/v4.0.4.md#before-you-upgrade)). If upgrading directly from `v4.0.0` or `v4.0.1`, review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade) (`JWT_SECRET`, release/plugin ownership, transcode peer UIDs, `TRUSTED_PROXIES`). See [Upgrading & Rollbacks](./docs/upgrading.md).
 
 ---
 
@@ -383,13 +398,13 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 
 | Channel | Branch | Cadence |
 | :--- | :--- | :--- |
-| **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.3** |
-| **`nightly`** | `nightly` | Continuous prereleases (`v4.0.3-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
+| **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.4** |
+| **`nightly`** | `nightly` | Continuous prereleases (`v4.0.4-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.
 
 > [!NOTE]
-> In `v4.0.3`, **Check for updates** on `nightly` strips `-nightly.<run>.<attempt>` during version comparisons, so any different release tag sharing `v4.0.3` (including older nightlies) can appear available — confirm `<run>.<attempt>` is newer before applying an update.
+> In `v4.0.4`, **Check for updates** on `nightly` strips `-nightly.<run>.<attempt>` during version comparisons, so any different release tag sharing `v4.0.4` (including older nightlies) can appear available — confirm `<run>.<attempt>` is newer before applying an update.
 
 ---
 
