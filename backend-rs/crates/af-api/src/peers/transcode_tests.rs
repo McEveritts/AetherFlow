@@ -18,6 +18,7 @@ use super::transcode::{
     TranscodeRuntimeState, WorkerLoadSnapshot, WsClientMessage, WsClientReader,
     TRANSCODE_MOUNT_SYNC_TIMEOUT,
 };
+use super::transcode::{LocalJobCounts, LocalJobResource};
 use super::{
     start_with_runtime, KeyedAsyncLockPool, PeerDb, PeerRunner, PeerRuntime, RevocationEvent,
     TunnelTransportBinding, HEADER_GRANT_TOKEN, HEADER_LINK_TOKEN, PEER_LOCK_WAIT_TIMEOUT,
@@ -31,6 +32,7 @@ use af_runner::{
     DEFAULT_JELLYFIN_CACHE_DIR, DEFAULT_JELLYFIN_TMP_DIR, DEFAULT_JELLYFIN_TRANSCODE_DIR,
     DEFAULT_TRANSCODE_SHIM_PATH,
 };
+use af_transcode::argv;
 use af_transcode::capabilities::{RenderNodeInfo, TranscodeCapabilities};
 use af_transcode::config::DEFAULT_WORKER_SOCKET_MODE;
 use af_transcode::protocol::{decode_frame_payload, read_frame, write_frame, Frame, StartRequest};
@@ -4832,22 +4834,163 @@ fn try_claim_local_job_slot_enforces_cap_atomically_and_reclaims_exited_pids() {
     let pid1 = child1.id() as i32;
     let pid2 = child2.id() as i32;
 
-    assert!(!state.try_claim_local_job_slot(Some(pid1), 0));
-    assert!(state.try_claim_local_job_slot(Some(pid1), 1));
+    let gpu = LocalJobResource::Gpu;
+    assert!(!state.try_claim_local_job_slot(Some(pid1), gpu, 0));
+    assert!(state.try_claim_local_job_slot(Some(pid1), gpu, 1));
     assert_eq!(state.prune_and_count_local_jobs(), 1);
     // Second concurrent PID must be denied atomically at local_max_jobs = 1.
-    assert!(!state.try_claim_local_job_slot(Some(pid2), 1));
+    assert!(!state.try_claim_local_job_slot(Some(pid2), gpu, 1));
     assert_eq!(state.prune_and_count_local_jobs(), 1);
 
     let _ = child1.kill();
     let _ = child1.wait();
     // Once child1 exits, child2 can claim the freed slot atomically.
-    assert!(state.try_claim_local_job_slot(Some(pid2), 1));
+    assert!(state.try_claim_local_job_slot(Some(pid2), gpu, 1));
     assert_eq!(state.prune_and_count_local_jobs(), 1);
 
     let _ = child2.kill();
     let _ = child2.wait();
     assert_eq!(state.prune_and_count_local_jobs(), 0);
+}
+
+#[test]
+fn local_job_resource_classifies_hardware_and_software_jobs() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let vaapi = argv::required_capability(&args(&[
+        "-hwaccel",
+        "vaapi",
+        "-c:v",
+        "hevc",
+        "-i",
+        "movie.mkv",
+        "-c:v",
+        "h264_vaapi",
+        "out.mkv",
+    ]));
+    assert_eq!(
+        LocalJobResource::for_capability(&vaapi),
+        LocalJobResource::Gpu
+    );
+
+    let software =
+        argv::required_capability(&args(&["-i", "movie.mkv", "-c:v", "libx264", "out.mkv"]));
+    assert_eq!(
+        LocalJobResource::for_capability(&software),
+        LocalJobResource::Cpu
+    );
+
+    // A Live TV tuner stream without hardware acceleration is a CPU job.
+    let live_tv = argv::required_capability(&args(&[
+        "-i",
+        "http://192.0.2.10:5004/auto/v7.1",
+        "-c:v",
+        "libx264",
+        "-f",
+        "hls",
+        "out.m3u8",
+    ]));
+    assert_eq!(
+        LocalJobResource::for_capability(&live_tv),
+        LocalJobResource::Cpu
+    );
+}
+
+#[test]
+fn local_job_slots_are_capped_per_resource_so_live_tv_never_takes_gpu_slots() {
+    let state = TranscodeRuntimeState::new();
+    let spawn = || {
+        std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleep child")
+    };
+    let mut live_tv: Vec<_> = (0..3).map(|_| spawn()).collect();
+    let mut gpu_jobs: Vec<_> = (0..5).map(|_| spawn()).collect();
+    let mut cpu_jobs: Vec<_> = (0..2).map(|_| spawn()).collect();
+    let pid = |c: &std::process::Child| Some(c.id() as i32);
+    let gpu_cap = 4;
+    let cpu_cap = 4;
+
+    // Three Live TV (software, network-input) jobs are recorded without a cap check.
+    for child in &live_tv {
+        state.record_local_job_pid(pid(child), LocalJobResource::Cpu);
+    }
+    assert_eq!(
+        state.prune_and_count_local_jobs_by_resource(),
+        LocalJobCounts { gpu: 0, cpu: 3 }
+    );
+
+    // The controller still accepts its full GPU cap alongside the Live TV jobs...
+    for child in &gpu_jobs[..4] {
+        assert!(state.try_claim_local_job_slot(pid(child), LocalJobResource::Gpu, gpu_cap));
+    }
+    // ...but never more than the GPU cap.
+    assert!(!state.try_claim_local_job_slot(pid(&gpu_jobs[4]), LocalJobResource::Gpu, gpu_cap));
+    assert_eq!(
+        state.prune_and_count_local_jobs_by_resource(),
+        LocalJobCounts { gpu: 4, cpu: 3 }
+    );
+    assert_eq!(state.prune_and_count_local_jobs(), 7);
+
+    // Software jobs fill the remaining CPU slot only; full GPU slots do not block them.
+    assert!(state.try_claim_local_job_slot(pid(&cpu_jobs[0]), LocalJobResource::Cpu, cpu_cap));
+    assert!(!state.try_claim_local_job_slot(pid(&cpu_jobs[1]), LocalJobResource::Cpu, cpu_cap));
+
+    // When the Live TV jobs end, their CPU slots free up and GPU usage is unchanged.
+    for child in &mut live_tv {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert_eq!(
+        state.prune_and_count_local_jobs_by_resource(),
+        LocalJobCounts { gpu: 4, cpu: 1 }
+    );
+    assert!(state.try_claim_local_job_slot(pid(&cpu_jobs[1]), LocalJobResource::Cpu, cpu_cap));
+    // With no Live TV running, GPU jobs still never exceed the GPU cap.
+    assert!(!state.try_claim_local_job_slot(pid(&gpu_jobs[4]), LocalJobResource::Gpu, gpu_cap));
+
+    for child in gpu_jobs.iter_mut().chain(cpu_jobs.iter_mut()) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert_eq!(
+        state.prune_and_count_local_jobs_by_resource(),
+        LocalJobCounts::default()
+    );
+}
+
+#[test]
+fn balanced_local_score_uses_only_the_matching_resource_slots() {
+    // Mirrors the balanced dispatch path: the controller is scored against the job's own
+    // resource cap, so three Live TV (CPU) jobs leave a GPU job's score untouched.
+    let counts = LocalJobCounts { gpu: 0, cpu: 3 };
+    let caps = LocalJobCounts { gpu: 4, cpu: 3 };
+    let score_for = |resource: LocalJobResource| {
+        let active = counts.get(resource);
+        let cap = caps.get(resource);
+        if active < cap {
+            score_worker_candidate(
+                50,
+                active,
+                cap,
+                None,
+                Some(0.0),
+                resource == LocalJobResource::Gpu,
+            )
+        } else {
+            0
+        }
+    };
+    assert_eq!(
+        score_for(LocalJobResource::Gpu),
+        score_worker_candidate(50, 0, 4, None, Some(0.0), true),
+        "idle GPU must score as idle despite running Live TV jobs"
+    );
+    assert_eq!(
+        score_for(LocalJobResource::Cpu),
+        0,
+        "saturated CPU must not attract more software jobs"
+    );
 }
 
 #[test]
@@ -4867,7 +5010,7 @@ fn proc_stat_parser_and_local_pid_tracking_prune_dead_children_and_ignore_self()
 
     let state = TranscodeRuntimeState::new();
     // Must ignore self PID so in-process tests never pin the test runner.
-    state.record_local_job_pid(Some(std::process::id() as i32));
+    state.record_local_job_pid(Some(std::process::id() as i32), LocalJobResource::Cpu);
     assert_eq!(state.prune_and_count_local_jobs(), 0);
 
     // Spawn a real child process, track its PID, confirm count == 1 while alive, then 0 after exit.
@@ -4876,7 +5019,7 @@ fn proc_stat_parser_and_local_pid_tracking_prune_dead_children_and_ignore_self()
         .spawn()
         .expect("spawn sleep child");
     let child_pid = child.id() as i32;
-    state.record_local_job_pid(Some(child_pid));
+    state.record_local_job_pid(Some(child_pid), LocalJobResource::Cpu);
     assert_eq!(state.prune_and_count_local_jobs(), 1);
 
     let _ = child.kill();
@@ -5075,6 +5218,69 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
         );
     }
 
+    // GPU and CPU slots are capped separately: with every CPU slot taken by Live TV, a VA-API
+    // job still runs locally, while a software job overflows to the worker (and vice versa).
+    let vaapi_args: Vec<String> = vec![
+        "-hwaccel".into(),
+        "vaapi".into(),
+        "-c:v".into(),
+        "hevc".into(),
+        "-i".into(),
+        "movie.mkv".into(),
+        "-c:v".into(),
+        "h264_vaapi".into(),
+        "out.mkv".into(),
+    ];
+    let software_args: Vec<String> = vec![
+        "-i".into(),
+        "movie.mkv".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "out.mkv".into(),
+    ];
+    for (counts, args, expect_local, label) in [
+        (
+            LocalJobCounts { gpu: 0, cpu: 2 },
+            &vaapi_args,
+            true,
+            "GPU job with CPU slots full",
+        ),
+        (
+            LocalJobCounts { gpu: 0, cpu: 2 },
+            &software_args,
+            false,
+            "CPU job with CPU slots full",
+        ),
+        (
+            LocalJobCounts { gpu: 2, cpu: 0 },
+            &vaapi_args,
+            false,
+            "GPU job with GPU slots full",
+        ),
+        (
+            LocalJobCounts { gpu: 2, cpu: 0 },
+            &software_args,
+            true,
+            "CPU job with GPU slots full",
+        ),
+    ] {
+        rt_a.transcode_state
+            .set_local_active_jobs_by_resource_override(Some(counts));
+        let stdin_fd = make_stdin_pipe(b"");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dec =
+            run_shim_protocol(args, &shim_cfg, stdin_fd.as_raw_fd(), &mut out, &mut err).await;
+        let expected = if expect_local {
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal,
+            }
+        } else {
+            ShimDecision::RemoteExited(0)
+        };
+        assert_eq!(dec, expected, "local_first: {label}");
+    }
+
     // Even at local_active=0, if local lacks AV1 HW decode while remote has AV1, overflow to remote!
     rt_a.transcode_state.set_local_active_jobs_override(Some(0));
     {
@@ -5221,6 +5427,70 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
         )
         .await;
         assert_eq!(dec, ShimDecision::RemoteExited(0));
+    }
+
+    // Balanced scores the controller against the job's own resource: with GPU slots full,
+    // software jobs still share local CPU capacity while VA-API jobs go remote, and vice versa.
+    for (counts, local_args, remote_only_args, label) in [
+        (
+            LocalJobCounts { gpu: 2, cpu: 0 },
+            &software_args,
+            &vaapi_args,
+            "GPU slots full",
+        ),
+        (
+            LocalJobCounts { gpu: 0, cpu: 2 },
+            &vaapi_args,
+            &software_args,
+            "CPU slots full",
+        ),
+    ] {
+        rt_a.transcode_state
+            .set_local_active_jobs_by_resource_override(Some(counts));
+        let mut local_hits = 0usize;
+        let mut remote_hits = 0usize;
+        for _ in 0..40 {
+            let stdin_fd = make_stdin_pipe(b"");
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let dec = run_shim_protocol(
+                local_args,
+                &shim_cfg,
+                stdin_fd.as_raw_fd(),
+                &mut out,
+                &mut err,
+            )
+            .await;
+            match dec {
+                ShimDecision::ExecLocal {
+                    reason: LocalFallbackReason::DispatcherRunLocal,
+                } => local_hits += 1,
+                ShimDecision::RemoteExited(0) => remote_hits += 1,
+                other => panic!("unexpected balanced decision ({label}): {other:?}"),
+            }
+        }
+        assert!(
+            local_hits > 0 && remote_hits > 0,
+            "balanced with {label}: the free resource must still share local capacity (local={local_hits}, remote={remote_hits})"
+        );
+        for _ in 0..5 {
+            let stdin_fd = make_stdin_pipe(b"");
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let dec = run_shim_protocol(
+                remote_only_args,
+                &shim_cfg,
+                stdin_fd.as_raw_fd(),
+                &mut out,
+                &mut err,
+            )
+            .await;
+            assert_eq!(
+                dec,
+                ShimDecision::RemoteExited(0),
+                "balanced with {label}: jobs needing the saturated resource must go remote"
+            );
+        }
     }
 
     stop_dispatcher(&rt_a).await;
@@ -5810,7 +6080,8 @@ async fn admin_transcode_policy_roundtrip_validation_and_health_load_telemetry()
             cpu_usage_pct: Some(18.5),
             gpu_usage_pct: Some(22.0),
         }));
-    rt_a.transcode_state.set_local_active_jobs_override(Some(1));
+    rt_a.transcode_state
+        .set_local_active_jobs_by_resource_override(Some(LocalJobCounts { gpu: 1, cpu: 0 }));
 
     rt_b.transcode_state
         .set_local_capabilities_override(Some(worker_caps));
@@ -5835,7 +6106,13 @@ async fn admin_transcode_policy_roundtrip_validation_and_health_load_telemetry()
     assert_eq!(st, StatusCode::OK, "GET /transcode failed: {body}");
     assert_eq!(body["dispatch_policy"], "remote_first");
     assert_eq!(body["local_max_jobs"], 2);
+    assert_eq!(
+        body["local_max_cpu_jobs"], 2,
+        "unset CPU cap inherits local_max_jobs"
+    );
     assert_eq!(body["local_active_jobs"], 1);
+    assert_eq!(body["local_active_gpu_jobs"], 1);
+    assert_eq!(body["local_active_cpu_jobs"], 0);
     assert_eq!(body["local"]["hw_decoders"], json!(["h264", "hevc"]));
     assert_eq!(body["local"]["hw_encoders_verified"], true);
     assert_eq!(body["local"]["adapt_backend_mode"], "prefer_qsv");
@@ -5886,6 +6163,41 @@ async fn admin_transcode_policy_roundtrip_validation_and_health_load_telemetry()
     assert_eq!(st, StatusCode::OK, "PUT both failed: {p3}");
     assert_eq!(p3["dispatch_policy"], "balanced");
     assert_eq!(p3["local_max_jobs"], 3);
+    assert_eq!(
+        p3["local_max_cpu_jobs"], 3,
+        "an unset CPU cap follows local_max_jobs"
+    );
+
+    // A separate CPU cap persists independently of the GPU cap.
+    let (st, p4) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({ "local_max_cpu_jobs": 6 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "PUT local_max_cpu_jobs-only failed: {p4}"
+    );
+    assert_eq!(p4["dispatch_policy"], "balanced");
+    assert_eq!(p4["local_max_jobs"], 3);
+    assert_eq!(p4["local_max_cpu_jobs"], 6);
+
+    let (st, p5) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({ "local_max_jobs": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT GPU cap after CPU cap failed: {p5}");
+    assert_eq!(p5["local_max_jobs"], 4);
+    assert_eq!(
+        p5["local_max_cpu_jobs"], 6,
+        "a saved CPU cap must survive GPU cap updates"
+    );
 
     let audits = audit_actions_list(&db_a);
     assert_eq!(
@@ -5893,7 +6205,7 @@ async fn admin_transcode_policy_roundtrip_validation_and_health_load_telemetry()
             .iter()
             .filter(|a| a.as_str() == "peer_transcode_policy_updated")
             .count(),
-        3
+        5
     );
 
     // 4. Invalid dispatch_policy and out-of-range local_max_jobs return 400 INVALID_REQUEST
@@ -5904,6 +6216,8 @@ async fn admin_transcode_policy_roundtrip_validation_and_health_load_telemetry()
         json!({ "local_max_jobs": 0 }),
         json!({ "local_max_jobs": -2 }),
         json!({ "local_max_jobs": 65 }),
+        json!({ "local_max_cpu_jobs": 0 }),
+        json!({ "local_max_cpu_jobs": 65 }),
     ] {
         let (bad_st, bad_body) = call_admin(&rt_a, Method::PUT, "/transcode", Some(bad)).await;
         assert_eq!(bad_st, StatusCode::BAD_REQUEST, "expected 400: {bad_body}");
@@ -5912,7 +6226,8 @@ async fn admin_transcode_policy_roundtrip_validation_and_health_load_telemetry()
     let (st, after_bad) = call_admin(&rt_a, Method::GET, "/transcode", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_bad["dispatch_policy"], "balanced");
-    assert_eq!(after_bad["local_max_jobs"], 3);
+    assert_eq!(after_bad["local_max_jobs"], 4);
+    assert_eq!(after_bad["local_max_cpu_jobs"], 6);
 
     // 5. clear_link_state removes cached remote_load as well.
     rt_a.transcode_state.clear_link_state(&a_link_id);

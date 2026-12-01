@@ -935,7 +935,13 @@ fn expected_peer_table_columns() -> &'static [(&'static str, &'static [&'static 
         ),
         (
             "transcode_dispatch_settings",
-            &["id", "dispatch_policy", "local_max_jobs", "updated_at"],
+            &[
+                "id",
+                "dispatch_policy",
+                "local_max_jobs",
+                "updated_at",
+                "local_max_cpu_jobs",
+            ],
         ),
     ]
 }
@@ -2186,6 +2192,7 @@ fn migration_v28_upgrades_v27_fixture_and_persists_transcode_dispatch_settings()
     let expected = peers::TranscodeDispatchSettings {
         dispatch_policy: peers::TranscodeDispatchPolicy::Balanced,
         local_max_jobs: 4,
+        local_max_cpu_jobs: Some(3),
         updated_at: "2026-11-27T04:30:00Z".to_string(),
     };
     {

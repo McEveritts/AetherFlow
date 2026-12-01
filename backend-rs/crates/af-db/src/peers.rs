@@ -145,6 +145,14 @@ pub fn ensure_transcode_settings_schema_invariants(conn: &Connection) -> anyhow:
     for stmt in PEER_TRANSCODE_SETTINGS_MIGRATION_28_SQL {
         conn.execute_batch(stmt)?;
     }
+    // Separate controller CPU (software / Live TV) job cap. NULL inherits `local_max_jobs`, so
+    // controllers upgraded from a single shared cap keep their previous CPU sizing.
+    crate::schema::ensure_column(
+        conn,
+        "transcode_dispatch_settings",
+        "local_max_cpu_jobs",
+        "INTEGER",
+    )?;
     Ok(())
 }
 
@@ -579,7 +587,12 @@ impl TranscodeDispatchPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscodeDispatchSettings {
     pub dispatch_policy: TranscodeDispatchPolicy,
+    /// Cap on concurrent local hardware (GPU) transcode jobs on the controller.
     pub local_max_jobs: i64,
+    /// Cap on concurrent local software (CPU) transcode jobs on the controller, including
+    /// network-input (Live TV) jobs. `None` inherits `local_max_jobs`.
+    #[serde(default)]
+    pub local_max_cpu_jobs: Option<i64>,
     pub updated_at: String,
 }
 
@@ -801,7 +814,8 @@ fn map_transcode_dispatch_settings_row(
     Ok(TranscodeDispatchSettings {
         dispatch_policy,
         local_max_jobs: row.get(1)?,
-        updated_at: row.get(2)?,
+        local_max_cpu_jobs: row.get(2)?,
+        updated_at: row.get(3)?,
     })
 }
 
@@ -2021,7 +2035,7 @@ pub fn get_transcode_dispatch_settings(
 ) -> anyhow::Result<Option<TranscodeDispatchSettings>> {
     Ok(conn
         .query_row(
-            "SELECT dispatch_policy, local_max_jobs, updated_at \
+            "SELECT dispatch_policy, local_max_jobs, local_max_cpu_jobs, updated_at \
              FROM transcode_dispatch_settings WHERE id = 1",
             [],
             map_transcode_dispatch_settings_row,
@@ -2034,15 +2048,18 @@ pub fn upsert_transcode_dispatch_settings(
     settings: &TranscodeDispatchSettings,
 ) -> anyhow::Result<()> {
     conn.execute(
-        "INSERT INTO transcode_dispatch_settings (id, dispatch_policy, local_max_jobs, updated_at) \
-         VALUES (1, ?1, ?2, ?3) \
+        "INSERT INTO transcode_dispatch_settings \
+             (id, dispatch_policy, local_max_jobs, local_max_cpu_jobs, updated_at) \
+         VALUES (1, ?1, ?2, ?3, ?4) \
          ON CONFLICT(id) DO UPDATE SET \
              dispatch_policy = excluded.dispatch_policy, \
              local_max_jobs = excluded.local_max_jobs, \
+             local_max_cpu_jobs = excluded.local_max_cpu_jobs, \
              updated_at = excluded.updated_at",
         params![
             settings.dispatch_policy.as_str(),
             settings.local_max_jobs,
+            settings.local_max_cpu_jobs,
             settings.updated_at,
         ],
     )?;
@@ -2095,6 +2112,9 @@ mod tests {
             PEER_TRANSCODE_SETTINGS_MIGRATION_28_SQL,
         )
         .expect("apply migration 28");
+        // init_db() always reconciles the schema invariants after migrations (adds
+        // `local_max_cpu_jobs`), so the fixture does the same.
+        ensure_transcode_settings_schema_invariants(&conn).expect("transcode settings invariants");
         conn
     }
 
@@ -3099,6 +3119,7 @@ mod tests {
         let settings = TranscodeDispatchSettings {
             dispatch_policy: TranscodeDispatchPolicy::Balanced,
             local_max_jobs: 3,
+            local_max_cpu_jobs: None,
             updated_at: "2026-11-27T04:30:00Z".to_string(),
         };
         let json = serde_json::to_string(&settings).unwrap();
@@ -3115,6 +3136,7 @@ mod tests {
         let initial = TranscodeDispatchSettings {
             dispatch_policy: TranscodeDispatchPolicy::RemoteFirst,
             local_max_jobs: 2,
+            local_max_cpu_jobs: None,
             updated_at: "2026-11-27T04:00:00Z".to_string(),
         };
         upsert_transcode_dispatch_settings(&conn, &initial).unwrap();
@@ -3127,6 +3149,7 @@ mod tests {
         let updated = TranscodeDispatchSettings {
             dispatch_policy: TranscodeDispatchPolicy::Balanced,
             local_max_jobs: 6,
+            local_max_cpu_jobs: Some(5),
             updated_at: "2026-11-27T04:10:00Z".to_string(),
         };
         upsert_transcode_dispatch_settings(&conn, &updated).unwrap();
@@ -3185,6 +3208,7 @@ mod tests {
             Some(TranscodeDispatchSettings {
                 dispatch_policy: TranscodeDispatchPolicy::RemoteFirst,
                 local_max_jobs: 2,
+                local_max_cpu_jobs: None,
                 updated_at: "2026-11-27T04:20:00Z".to_string(),
             })
         );
@@ -3209,6 +3233,7 @@ mod tests {
         let seeded = TranscodeDispatchSettings {
             dispatch_policy: TranscodeDispatchPolicy::LocalFirst,
             local_max_jobs: 4,
+            local_max_cpu_jobs: None,
             updated_at: "2026-11-27T04:25:00Z".to_string(),
         };
         upsert_transcode_dispatch_settings(&conn, &seeded).unwrap();
@@ -3251,6 +3276,7 @@ mod tests {
         let isolated_settings = TranscodeDispatchSettings {
             dispatch_policy: TranscodeDispatchPolicy::Balanced,
             local_max_jobs: 3,
+            local_max_cpu_jobs: None,
             updated_at: "2026-11-27T04:30:00Z".to_string(),
         };
         upsert_transcode_dispatch_settings(&isolated, &isolated_settings).unwrap();

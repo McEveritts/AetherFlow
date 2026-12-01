@@ -2963,6 +2963,7 @@ fn default_transcode_env_file_is_secret_free_commented_out_and_documents_tuning_
         "# AF_TRANSCODE_HANDSHAKE_TIMEOUT_MS=2000",
         "# AF_TRANSCODE_DISPATCH_POLICY=remote_first",
         "# AF_TRANSCODE_LOCAL_MAX_JOBS=2",
+        "# AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=2",
     ] {
         assert!(
             content.contains(documented),

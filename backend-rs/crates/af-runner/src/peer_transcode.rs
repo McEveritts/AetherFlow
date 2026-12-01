@@ -1157,8 +1157,11 @@ fn render_default_transcode_env_file() -> &'static str {
      # Controller dispatch policy (remote_first, local_first, or balanced):\n\
      # AF_TRANSCODE_DISPATCH_POLICY=remote_first\n\
      #\n\
-     # Local concurrent job cap for local_first / balanced dispatch:\n\
-     # AF_TRANSCODE_LOCAL_MAX_JOBS=2\n"
+     # Local GPU (hardware) job cap for local_first / balanced dispatch:\n\
+     # AF_TRANSCODE_LOCAL_MAX_JOBS=2\n\
+     #\n\
+     # Local CPU (software and Live TV) job cap; defaults to AF_TRANSCODE_LOCAL_MAX_JOBS:\n\
+     # AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=2\n"
 }
 
 fn render_api_transcode_dropin(transcode_env_path: &str) -> String {

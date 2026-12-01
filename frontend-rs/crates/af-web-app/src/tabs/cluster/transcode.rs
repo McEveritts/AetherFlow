@@ -52,6 +52,17 @@ pub fn effective_local_max_jobs(raw: u32) -> u32 {
     }
 }
 
+/// Effective controller CPU job cap. Servers that predate separate caps omit it (`0`), and the
+/// CPU cap then follows the GPU cap (`local_max_jobs`), matching the server's own fallback.
+pub fn effective_local_max_cpu_jobs(cfg: &TranscodeConfigResponse) -> u32 {
+    if cfg.local_max_cpu_jobs == 0 {
+        effective_local_max_jobs(cfg.local_max_jobs)
+    } else {
+        cfg.local_max_cpu_jobs
+            .clamp(LOCAL_MAX_JOBS_MIN, LOCAL_MAX_JOBS_MAX)
+    }
+}
+
 fn deserialize_opt_string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -211,10 +222,19 @@ pub struct TranscodeConfigResponse {
     pub api_restart_scheduled: bool,
     #[serde(default)]
     pub dispatch_policy: String,
+    /// Cap on concurrent local GPU (hardware) jobs on this server.
     #[serde(default = "default_local_max_jobs")]
     pub local_max_jobs: u32,
+    /// Cap on concurrent local CPU jobs (software and Live TV); `0` from older servers.
+    #[serde(default)]
+    pub local_max_cpu_jobs: u32,
     #[serde(default)]
     pub local_active_jobs: u32,
+    /// Live local GPU / CPU job counts; `None` from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_active_gpu_jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_active_cpu_jobs: Option<u32>,
     pub local: LocalTranscodeInfoView,
     pub workers: Vec<TranscodeWorkerView>,
     pub recent_jobs: Vec<TranscodeJobView>,
@@ -240,6 +260,8 @@ pub struct UpdateTranscodeConfigRequest {
     pub dispatch_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_max_jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_max_cpu_jobs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<Vec<UpdateTranscodeWorkerRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,7 +319,10 @@ impl WorkerDraft {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchPolicyDraft {
     pub dispatch_policy: String,
+    /// Local GPU (hardware) job cap input.
     pub local_max_jobs_input: String,
+    /// Local CPU (software and Live TV) job cap input.
+    pub local_max_cpu_jobs_input: String,
 }
 
 impl Default for DispatchPolicyDraft {
@@ -305,6 +330,7 @@ impl Default for DispatchPolicyDraft {
         Self {
             dispatch_policy: DEFAULT_DISPATCH_POLICY.to_string(),
             local_max_jobs_input: DEFAULT_LOCAL_MAX_JOBS.to_string(),
+            local_max_cpu_jobs_input: DEFAULT_LOCAL_MAX_JOBS.to_string(),
         }
     }
 }
@@ -314,6 +340,7 @@ impl DispatchPolicyDraft {
         Self {
             dispatch_policy: normalize_dispatch_policy(&cfg.dispatch_policy).to_string(),
             local_max_jobs_input: effective_local_max_jobs(cfg.local_max_jobs).to_string(),
+            local_max_cpu_jobs_input: effective_local_max_cpu_jobs(cfg).to_string(),
         }
     }
 
@@ -321,6 +348,7 @@ impl DispatchPolicyDraft {
         self.dispatch_policy.trim() != normalize_dispatch_policy(&cfg.dispatch_policy)
             || self.local_max_jobs_input.trim()
                 != effective_local_max_jobs(cfg.local_max_jobs).to_string()
+            || self.local_max_cpu_jobs_input.trim() != effective_local_max_cpu_jobs(cfg).to_string()
     }
 }
 
@@ -460,32 +488,71 @@ pub fn parse_worker_max_jobs(raw: &str) -> Result<u32, &'static str> {
     }
 }
 
-pub fn parse_local_max_jobs(raw: &str) -> Result<u32, &'static str> {
-    let trimmed = raw.trim();
-    let value = trimmed
-        .parse::<u32>()
-        .map_err(|_| "Cluster.transcodeValidationLocalMaxJobsRange")?;
+fn parse_local_job_cap(raw: &str, error_key: &'static str) -> Result<u32, &'static str> {
+    let value = raw.trim().parse::<u32>().map_err(|_| error_key)?;
     if (LOCAL_MAX_JOBS_MIN..=LOCAL_MAX_JOBS_MAX).contains(&value) {
         Ok(value)
     } else {
-        Err("Cluster.transcodeValidationLocalMaxJobsRange")
+        Err(error_key)
     }
+}
+
+pub fn parse_local_max_jobs(raw: &str) -> Result<u32, &'static str> {
+    parse_local_job_cap(raw, "Cluster.transcodeValidationLocalMaxJobsRange")
+}
+
+pub fn parse_local_max_cpu_jobs(raw: &str) -> Result<u32, &'static str> {
+    parse_local_job_cap(raw, "Cluster.transcodeValidationLocalMaxCpuJobsRange")
 }
 
 pub fn build_update_dispatch_policy_request(
     policy: &str,
     local_max_jobs_raw: &str,
+    local_max_cpu_jobs_raw: &str,
 ) -> Result<UpdateTranscodeConfigRequest, &'static str> {
     let trimmed_policy = policy.trim();
     if !VALID_DISPATCH_POLICIES.contains(&trimmed_policy) {
         return Err("Cluster.transcodeValidationDispatchPolicyInvalid");
     }
     let local_max_jobs = parse_local_max_jobs(local_max_jobs_raw)?;
+    let local_max_cpu_jobs = parse_local_max_cpu_jobs(local_max_cpu_jobs_raw)?;
     Ok(UpdateTranscodeConfigRequest {
         dispatch_policy: Some(trimmed_policy.to_string()),
         local_max_jobs: Some(local_max_jobs),
+        local_max_cpu_jobs: Some(local_max_cpu_jobs),
         ..Default::default()
     })
+}
+
+/// Text for the local-capacity tag: per-resource counts when the server reports them, else the
+/// single total from older servers.
+pub fn local_active_jobs_tag(locale: &str, cfg: &TranscodeConfigResponse) -> String {
+    let gpu_max = effective_local_max_jobs(cfg.local_max_jobs).to_string();
+    match (cfg.local_active_gpu_jobs, cfg.local_active_cpu_jobs) {
+        (Some(gpu), Some(cpu)) => {
+            let gpu = gpu.to_string();
+            let cpu = cpu.to_string();
+            let cpu_max = effective_local_max_cpu_jobs(cfg).to_string();
+            translate_with(
+                locale,
+                "Cluster.transcodeLocalActiveJobsByResourceBadge",
+                &[
+                    ("gpu", &gpu),
+                    ("gpuMax", &gpu_max),
+                    ("cpu", &cpu),
+                    ("cpuMax", &cpu_max),
+                ],
+            )
+        }
+        _ => {
+            let active = cfg.local_active_jobs.to_string();
+            translate_with(
+                locale,
+                "Cluster.transcodeLocalActiveJobsBadge",
+                &[("active", &active), ("max", &gpu_max)],
+            )
+        }
+    }
 }
 
 pub fn format_load_summary(
@@ -1388,6 +1455,7 @@ pub fn TranscodeSection(
         let req = match build_update_dispatch_policy_request(
             &draft.dispatch_policy,
             &draft.local_max_jobs_input,
+            &draft.local_max_cpu_jobs_input,
         ) {
             Ok(req) => req,
             Err(key) => {
@@ -1702,13 +1770,8 @@ pub fn TranscodeSection(
                                     let cfg = config_memo.get()?;
                                     let selected = dispatch_draft.get().dispatch_policy;
                                     matches!(selected.as_str(), "local_first" | "balanced").then(|| {
-                                        let active_str = cfg.local_active_jobs.to_string();
-                                        let max_str = effective_local_max_jobs(cfg.local_max_jobs).to_string();
-                                        let badge_text = tt_with(
-                                            context,
-                                            "Cluster.transcodeLocalActiveJobsBadge",
-                                            &[("active", &active_str), ("max", &max_str)],
-                                        );
+                                        let locale = crate::tabs::l10n::locale(context);
+                                        let badge_text = local_active_jobs_tag(&locale, &cfg);
                                         view! {
                                             <span
                                                 data-testid="transcode-local-active-jobs-badge"
@@ -1779,6 +1842,34 @@ pub fn TranscodeSection(
                                                 state.update(|s| {
                                                     s.update_dispatch_draft(|d| {
                                                         d.local_max_jobs_input = value;
+                                                    });
+                                                });
+                                            }
+                                        />
+                                    </div>
+
+                                    <div class="space-y-1">
+                                        <label
+                                            for="cluster-transcode-local-max-cpu-jobs"
+                                            class="block text-xs text-slate-300"
+                                        >
+                                            {move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")}
+                                        </label>
+                                        <input
+                                            id="cluster-transcode-local-max-cpu-jobs"
+                                            data-testid="transcode-local-max-cpu-jobs-input"
+                                            type="number"
+                                            min=LOCAL_MAX_JOBS_MIN.to_string()
+                                            max=LOCAL_MAX_JOBS_MAX.to_string()
+                                            inputmode="numeric"
+                                            class="af-input w-24 text-sm font-mono"
+                                            disabled=move || is_mutating.get()
+                                            prop:value=move || dispatch_draft.get().local_max_cpu_jobs_input
+                                            on:input=move |event| {
+                                                let value = event_target_value(&event);
+                                                state.update(|s| {
+                                                    s.update_dispatch_draft(|d| {
+                                                        d.local_max_cpu_jobs_input = value;
                                                     });
                                                 });
                                             }
@@ -3849,6 +3940,7 @@ mod tests {
             "Cluster.transcodeValidationWeightRange",
             "Cluster.transcodeValidationMaxJobsRange",
             "Cluster.transcodeValidationLocalMaxJobsRange",
+            "Cluster.transcodeValidationLocalMaxCpuJobsRange",
             "Cluster.transcodeValidationDispatchPolicyInvalid",
             "Cluster.transcodeDispatchPolicyHeading",
             "Cluster.transcodeDispatchPolicyHint",
@@ -3857,7 +3949,9 @@ mod tests {
             "Cluster.transcodeDispatchPolicyLocalFirst",
             "Cluster.transcodeDispatchPolicyBalanced",
             "Cluster.transcodeLocalMaxJobsLabel",
+            "Cluster.transcodeLocalMaxCpuJobsLabel",
             "Cluster.transcodeLocalActiveJobsBadge",
+            "Cluster.transcodeLocalActiveJobsByResourceBadge",
             "Cluster.transcodeDispatchPolicySaveAction",
             "Cluster.transcodeDispatchPolicySaving",
             "Cluster.transcodeDispatchPolicySavedToast",
@@ -3908,7 +4002,14 @@ mod tests {
             "remote_first"
         );
         assert_eq!(legacy.local_max_jobs, DEFAULT_LOCAL_MAX_JOBS);
+        assert_eq!(legacy.local_max_cpu_jobs, 0);
+        assert_eq!(
+            effective_local_max_cpu_jobs(&legacy),
+            DEFAULT_LOCAL_MAX_JOBS
+        );
         assert_eq!(legacy.local_active_jobs, 0);
+        assert_eq!(legacy.local_active_gpu_jobs, None);
+        assert_eq!(legacy.local_active_cpu_jobs, None);
         assert!(legacy.local.hw_decoders.is_empty());
         assert!(!legacy.local.hw_encoders_verified);
         assert_eq!(legacy.local.adapt_backend_mode, None);
@@ -4008,7 +4109,10 @@ mod tests {
             "jellyfin_reported_ffmpeg": "/usr/lib/aetherflow/transcode/ffmpeg",
             "dispatch_policy": "balanced",
             "local_max_jobs": 4,
-            "local_active_jobs": 1,
+            "local_max_cpu_jobs": 6,
+            "local_active_jobs": 4,
+            "local_active_gpu_jobs": 1,
+            "local_active_cpu_jobs": 3,
             "local": extended_local,
             "workers": [extended_worker],
             "recent_jobs": []
@@ -4016,7 +4120,15 @@ mod tests {
         let extended: TranscodeConfigResponse = serde_json::from_value(extended_payload).unwrap();
         assert_eq!(extended.dispatch_policy, "balanced");
         assert_eq!(extended.local_max_jobs, 4);
-        assert_eq!(extended.local_active_jobs, 1);
+        assert_eq!(extended.local_max_cpu_jobs, 6);
+        assert_eq!(effective_local_max_cpu_jobs(&extended), 6);
+        assert_eq!(extended.local_active_jobs, 4);
+        assert_eq!(extended.local_active_gpu_jobs, Some(1));
+        assert_eq!(extended.local_active_cpu_jobs, Some(3));
+        assert_eq!(
+            local_active_jobs_tag("en", &extended),
+            "Local: GPU 1 / 4 · CPU 3 / 6"
+        );
         assert_eq!(
             extended.local.hw_decoders,
             vec!["h264", "hevc", "hevc_10bit", "vp9"]
@@ -4066,12 +4178,13 @@ mod tests {
     #[test]
     fn dispatch_policy_request_validation_enforces_policies_and_bounds() {
         for policy in VALID_DISPATCH_POLICIES {
-            let req = build_update_dispatch_policy_request(policy, "4").unwrap();
+            let req = build_update_dispatch_policy_request(policy, "4", "6").unwrap();
             assert_eq!(
                 serde_json::to_value(req).unwrap(),
                 json!({
                     "dispatch_policy": policy,
-                    "local_max_jobs": 4
+                    "local_max_jobs": 4,
+                    "local_max_cpu_jobs": 6
                 })
             );
         }
@@ -4080,7 +4193,7 @@ mod tests {
 
         for invalid_policy in ["", "round_robin", "LOCAL_FIRST", "remote"] {
             assert_eq!(
-                build_update_dispatch_policy_request(invalid_policy, "2").unwrap_err(),
+                build_update_dispatch_policy_request(invalid_policy, "2", "2").unwrap_err(),
                 "Cluster.transcodeValidationDispatchPolicyInvalid",
                 "policy={invalid_policy:?}"
             );
@@ -4092,9 +4205,19 @@ mod tests {
                 "local_max_jobs={invalid_jobs:?}"
             );
             assert_eq!(
-                build_update_dispatch_policy_request("balanced", invalid_jobs).unwrap_err(),
+                build_update_dispatch_policy_request("balanced", invalid_jobs, "2").unwrap_err(),
                 "Cluster.transcodeValidationLocalMaxJobsRange",
                 "local_max_jobs={invalid_jobs:?}"
+            );
+            assert_eq!(
+                parse_local_max_cpu_jobs(invalid_jobs).unwrap_err(),
+                "Cluster.transcodeValidationLocalMaxCpuJobsRange",
+                "local_max_cpu_jobs={invalid_jobs:?}"
+            );
+            assert_eq!(
+                build_update_dispatch_policy_request("balanced", "2", invalid_jobs).unwrap_err(),
+                "Cluster.transcodeValidationLocalMaxCpuJobsRange",
+                "local_max_cpu_jobs={invalid_jobs:?}"
             );
         }
     }
@@ -4151,11 +4274,27 @@ mod tests {
         assert_eq!(state.dispatch_draft.dispatch_policy, "balanced");
         assert_eq!(state.dispatch_draft.local_max_jobs_input, "8");
 
+        // An older server without a CPU cap: the CPU input follows the GPU cap.
+        assert_eq!(state.dispatch_draft.local_max_cpu_jobs_input, "8");
+
         // Reverting manual edits back to matching server values clears dirty flag.
         state.update_dispatch_draft(|d| d.local_max_jobs_input = "10".into());
         assert!(state.is_dispatch_dirty());
         state.update_dispatch_draft(|d| d.local_max_jobs_input = "8".into());
         assert!(!state.is_dispatch_dirty());
+
+        // The CPU cap is edited and tracked independently.
+        state.update_dispatch_draft(|d| d.local_max_cpu_jobs_input = "5".into());
+        assert!(state.is_dispatch_dirty());
+        state.apply_policy_saved(TranscodeConfigResponse {
+            dispatch_policy: "balanced".into(),
+            local_max_jobs: 8,
+            local_max_cpu_jobs: 5,
+            ..Default::default()
+        });
+        assert!(!state.is_dispatch_dirty());
+        assert_eq!(state.dispatch_draft.local_max_jobs_input, "8");
+        assert_eq!(state.dispatch_draft.local_max_cpu_jobs_input, "5");
 
         // Reset clears draft and dirty flag cleanly.
         state.update_dispatch_draft(|d| d.dispatch_policy = "local_first".into());
@@ -4163,6 +4302,29 @@ mod tests {
         state.reset();
         assert!(!state.is_dispatch_dirty());
         assert_eq!(state.dispatch_draft, DispatchPolicyDraft::default());
+    }
+
+    #[test]
+    fn local_active_jobs_tag_falls_back_to_total_for_older_servers() {
+        let legacy = TranscodeConfigResponse {
+            local_max_jobs: 5,
+            local_active_jobs: 3,
+            ..Default::default()
+        };
+        assert_eq!(local_active_jobs_tag("en", &legacy), "Local: 3 / 5 active");
+
+        let split = TranscodeConfigResponse {
+            local_max_jobs: 4,
+            local_max_cpu_jobs: 3,
+            local_active_jobs: 3,
+            local_active_gpu_jobs: Some(0),
+            local_active_cpu_jobs: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            local_active_jobs_tag("en", &split),
+            "Local: GPU 0 / 4 · CPU 3 / 3"
+        );
     }
 
     #[test]

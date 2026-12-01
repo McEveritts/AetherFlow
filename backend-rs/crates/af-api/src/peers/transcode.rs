@@ -380,6 +380,46 @@ struct CachedLocalLoad {
 struct LocalTrackedPid {
     proc_starttime: Option<u64>,
     started_at: Instant,
+    resource: LocalJobResource,
+}
+
+/// The controller resource a locally-run transcode job occupies. Hardware jobs (VA-API, QSV,
+/// NVENC, Vulkan, hardware filters or render nodes) use the GPU video engine; everything else,
+/// including network-input (Live TV) jobs without hardware acceleration, runs on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LocalJobResource {
+    Gpu,
+    Cpu,
+}
+
+impl LocalJobResource {
+    pub(crate) fn for_capability(cap: &argv::Capability) -> Self {
+        if cap.requires_hardware() {
+            Self::Gpu
+        } else {
+            Self::Cpu
+        }
+    }
+}
+
+/// Per-resource local job counts or caps on the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct LocalJobCounts {
+    pub(crate) gpu: usize,
+    pub(crate) cpu: usize,
+}
+
+impl LocalJobCounts {
+    pub(crate) fn get(&self, resource: LocalJobResource) -> usize {
+        match resource {
+            LocalJobResource::Gpu => self.gpu,
+            LocalJobResource::Cpu => self.cpu,
+        }
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.gpu.saturating_add(self.cpu)
+    }
 }
 
 /// Parses `(state, starttime)` (fields 3 and 22) from `/proc/<pid>/stat`, safely handling process
@@ -436,7 +476,7 @@ pub(crate) struct TranscodeRuntimeState {
     active_jobs: StdMutex<HashMap<String, usize>>,
     local_active_pids: StdMutex<HashMap<i32, LocalTrackedPid>>,
     #[cfg(test)]
-    local_active_jobs_override: StdMutex<Option<usize>>,
+    local_active_jobs_override: StdMutex<Option<LocalJobCounts>>,
     unhealthy_until: StdMutex<HashMap<String, DateTime<Utc>>>,
     local_caps_cache: StdMutex<Option<CachedLocalCaps>>,
     local_caps_refreshing: AtomicBool,
@@ -615,40 +655,68 @@ impl TranscodeRuntimeState {
             .cloned()
     }
 
-    pub(crate) fn prune_and_count_local_jobs(&self) -> usize {
-        #[cfg(test)]
-        if let Some(override_count) = *self
+    fn prune_local_pids(map: &mut HashMap<i32, LocalTrackedPid>) {
+        map.retain(|&pid, entry| {
+            entry.started_at.elapsed() <= LOCAL_TRACKED_PID_MAX_AGE
+                && is_local_pid_alive(pid, entry.proc_starttime)
+        });
+    }
+
+    fn count_local_pids(map: &HashMap<i32, LocalTrackedPid>) -> LocalJobCounts {
+        let mut counts = LocalJobCounts::default();
+        for entry in map.values() {
+            match entry.resource {
+                LocalJobResource::Gpu => counts.gpu += 1,
+                LocalJobResource::Cpu => counts.cpu += 1,
+            }
+        }
+        counts
+    }
+
+    #[cfg(test)]
+    fn local_active_override(&self) -> Option<LocalJobCounts> {
+        *self
             .local_active_jobs_override
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-        {
-            return override_count;
+    }
+
+    /// Prunes dead local PIDs and returns the live local job counts per controller resource.
+    pub(crate) fn prune_and_count_local_jobs_by_resource(&self) -> LocalJobCounts {
+        #[cfg(test)]
+        if let Some(counts) = self.local_active_override() {
+            return counts;
         }
         let mut map = self
             .local_active_pids
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.retain(|&pid, entry| {
-            entry.started_at.elapsed() <= LOCAL_TRACKED_PID_MAX_AGE
-                && is_local_pid_alive(pid, entry.proc_starttime)
-        });
-        map.len()
+        Self::prune_local_pids(&mut map);
+        Self::count_local_pids(&map)
     }
 
-    /// Atomically prunes dead local PIDs, checks `active < local_max_jobs`, and records `pid`
-    /// under a single mutex acquisition so concurrent local dispatches cannot overshoot
-    /// `local_max_jobs`.
-    pub(crate) fn try_claim_local_job_slot(&self, pid: Option<i32>, local_max_jobs: usize) -> bool {
-        if local_max_jobs == 0 {
+    /// Prunes dead local PIDs and returns the total live local job count across resources.
+    #[cfg(test)]
+    pub(crate) fn prune_and_count_local_jobs(&self) -> usize {
+        self.prune_and_count_local_jobs_by_resource().total()
+    }
+
+    /// Atomically prunes dead local PIDs, checks that fewer than `max_jobs` local jobs are using
+    /// `resource`, and records `pid` against that resource under a single mutex acquisition so
+    /// concurrent local dispatches cannot overshoot the per-resource cap. Jobs on the other
+    /// resource never consume this resource's slots.
+    pub(crate) fn try_claim_local_job_slot(
+        &self,
+        pid: Option<i32>,
+        resource: LocalJobResource,
+        max_jobs: usize,
+    ) -> bool {
+        if max_jobs == 0 {
             return false;
         }
         #[cfg(test)]
-        if let Some(override_count) = *self
-            .local_active_jobs_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            return override_count < local_max_jobs;
+        if let Some(counts) = self.local_active_override() {
+            return counts.get(resource) < max_jobs;
         }
         let trackable_pid = pid.filter(|&p| p > 0 && p != (std::process::id() as i32));
         let proc_starttime = trackable_pid.and_then(read_proc_starttime);
@@ -656,11 +724,8 @@ impl TranscodeRuntimeState {
             .local_active_pids
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.retain(|&existing_pid, entry| {
-            entry.started_at.elapsed() <= LOCAL_TRACKED_PID_MAX_AGE
-                && is_local_pid_alive(existing_pid, entry.proc_starttime)
-        });
-        if map.len() >= local_max_jobs {
+        Self::prune_local_pids(&mut map);
+        if Self::count_local_pids(&map).get(resource) >= max_jobs {
             return false;
         }
         if let Some(p) = trackable_pid {
@@ -669,13 +734,16 @@ impl TranscodeRuntimeState {
                 LocalTrackedPid {
                     proc_starttime,
                     started_at: Instant::now(),
+                    resource,
                 },
             );
         }
         true
     }
 
-    pub(crate) fn record_local_job_pid(&self, pid: Option<i32>) {
+    /// Records a local job that must run on the controller regardless of its cap (network-input
+    /// jobs, or the last-resort fallback when no worker accepted the job) against `resource`.
+    pub(crate) fn record_local_job_pid(&self, pid: Option<i32>, resource: LocalJobResource) {
         let Some(pid) = pid else {
             return;
         };
@@ -691,6 +759,7 @@ impl TranscodeRuntimeState {
                 LocalTrackedPid {
                     proc_starttime,
                     started_at: Instant::now(),
+                    resource,
                 },
             );
     }
@@ -758,12 +827,23 @@ impl TranscodeRuntimeState {
             .unwrap_or_else(|e| e.into_inner()) = Some(load);
     }
 
+    /// Test override: pretend `count` local jobs are active on EACH resource (GPU and CPU).
     #[cfg(test)]
     pub(crate) fn set_local_active_jobs_override(&self, count: Option<usize>) {
+        self.set_local_active_jobs_by_resource_override(
+            count.map(|n| LocalJobCounts { gpu: n, cpu: n }),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_active_jobs_by_resource_override(
+        &self,
+        counts: Option<LocalJobCounts>,
+    ) {
         *self
             .local_active_jobs_override
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = count;
+            .unwrap_or_else(|e| e.into_inner()) = counts;
     }
 
     #[cfg(test)]
@@ -4590,7 +4670,11 @@ fn local_supports_job(
     .is_some()
 }
 
-async fn effective_dispatch_settings(runtime: &PeerRuntime) -> (TranscodeDispatchPolicy, usize) {
+/// Resolves the controller's dispatch policy and per-resource local job caps. The CPU cap
+/// inherits the GPU cap (`local_max_jobs`) when no separate CPU cap is configured.
+async fn effective_dispatch_settings(
+    runtime: &PeerRuntime,
+) -> (TranscodeDispatchPolicy, LocalJobCounts) {
     let server = runtime.local_server_name();
     let db_row = runtime
         .db
@@ -4606,21 +4690,30 @@ async fn effective_dispatch_settings(runtime: &PeerRuntime) -> (TranscodeDispatc
         .ok()
         .flatten();
 
+    let clamp_cap = |n: i64| n.clamp(WORKER_MAX_JOBS_MIN, WORKER_MAX_JOBS_MAX) as usize;
+    let env_cpu_cap = || {
+        af_transcode::config::configured_local_max_cpu_jobs()
+            .map(|n| clamp_cap(i64::try_from(n).unwrap_or(WORKER_MAX_JOBS_MAX)))
+    };
+
     if let Some(row) = db_row {
-        return (
-            row.dispatch_policy,
-            row.local_max_jobs
-                .clamp(WORKER_MAX_JOBS_MIN, WORKER_MAX_JOBS_MAX) as usize,
-        );
+        let gpu = clamp_cap(row.local_max_jobs);
+        let cpu = row
+            .local_max_cpu_jobs
+            .map(clamp_cap)
+            .or_else(env_cpu_cap)
+            .unwrap_or(gpu);
+        return (row.dispatch_policy, LocalJobCounts { gpu, cpu });
     }
 
     let policy = af_transcode::config::configured_dispatch_policy_raw()
         .and_then(|s| TranscodeDispatchPolicy::parse_str(&s))
         .unwrap_or(TranscodeDispatchPolicy::RemoteFirst);
-    let local_max_jobs = af_transcode::config::configured_local_max_jobs()
+    let gpu = af_transcode::config::configured_local_max_jobs()
         .unwrap_or(2)
         .clamp(WORKER_MAX_JOBS_MIN as usize, WORKER_MAX_JOBS_MAX as usize);
-    (policy, local_max_jobs)
+    let cpu = env_cpu_cap().unwrap_or(gpu);
+    (policy, LocalJobCounts { gpu, cpu })
 }
 
 fn worker_render_nodes_for(
@@ -5124,6 +5217,9 @@ async fn handle_dispatcher_connection(
     // Isolated transcode workers run with `PrivateNetwork=yes` and a local-only protocol
     // whitelist, so network-protocol inputs or non-local `-protocol_whitelist` flags must run
     // locally on the controller without contacting any remote worker.
+    let required_cap = argv::required_capability(&start_req.args);
+    let local_resource = LocalJobResource::for_capability(&required_cap);
+
     if argv::has_network_input(&start_req.args)
         || argv::has_disallowed_protocol_whitelist(&start_req.args)
     {
@@ -5134,7 +5230,11 @@ async fn handle_dispatcher_connection(
         let job_id = Uuid::new_v4().to_string();
         let request_id = format!("tc-{}", Uuid::new_v4().simple());
         let now_rfc = runtime.now().to_rfc3339();
-        runtime.transcode_state.record_local_job_pid(peer_pid);
+        // These jobs can never run remotely, so they are recorded (not refused) against the
+        // resource they actually use: a software Live TV job only consumes a CPU slot.
+        runtime
+            .transcode_state
+            .record_local_job_pid(peer_pid, local_resource);
         let _ = tokio::time::timeout(
             DEFAULT_FRAME_WRITE_TIMEOUT,
             write_frame(&mut shim_writer, &Frame::RunLocal),
@@ -5156,20 +5256,23 @@ async fn handle_dispatcher_connection(
         return;
     }
 
-    let required_cap = argv::required_capability(&start_req.args);
     let job_id = Uuid::new_v4().to_string();
     let request_id = format!("tc-{}", Uuid::new_v4().simple());
     let started_at = runtime.now().to_rfc3339();
 
-    let (dispatch_policy, local_max_jobs) = effective_dispatch_settings(&runtime).await;
+    let (dispatch_policy, local_job_caps) = effective_dispatch_settings(&runtime).await;
+    let local_max_jobs = local_job_caps.get(local_resource);
 
-    // Local-first overflow policy: run on the local host while below `local_max_jobs` and capable,
-    // overflowing to eligible remote workers once local slots are saturated or incompatible.
+    // Local-first overflow policy: run on the local host while the job's resource (GPU or CPU) is
+    // below its local cap and the host is capable, overflowing to eligible remote workers once
+    // that resource's local slots are saturated or incompatible.
     if dispatch_policy == TranscodeDispatchPolicy::LocalFirst
         && local_supports_job(&runtime, &start_req.args, &required_cap)
-        && runtime
-            .transcode_state
-            .try_claim_local_job_slot(peer_pid, local_max_jobs)
+        && runtime.transcode_state.try_claim_local_job_slot(
+            peer_pid,
+            local_resource,
+            local_max_jobs,
+        )
     {
         let _ = tokio::time::timeout(
             DEFAULT_FRAME_WRITE_TIMEOUT,
@@ -5205,7 +5308,10 @@ async fn handle_dispatcher_connection(
         .collect();
 
     if dispatch_policy == TranscodeDispatchPolicy::Balanced {
-        let local_active = runtime.transcode_state.prune_and_count_local_jobs();
+        let local_active = runtime
+            .transcode_state
+            .prune_and_count_local_jobs_by_resource()
+            .get(local_resource);
         if local_active < local_max_jobs
             && local_supports_job(&runtime, &start_req.args, &required_cap)
         {
@@ -5231,7 +5337,9 @@ async fn handle_dispatcher_connection(
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::warn!(error = %err, "Failed encoding Start frame; falling back locally");
-            runtime.transcode_state.record_local_job_pid(peer_pid);
+            runtime
+                .transcode_state
+                .record_local_job_pid(peer_pid, local_resource);
             let _ = tokio::time::timeout(
                 KILL_SIGNAL_WRITE_TIMEOUT,
                 write_frame(&mut shim_writer, &Frame::RunLocal),
@@ -5257,10 +5365,11 @@ async fn handle_dispatcher_connection(
     while let Some(choice) = pick_weighted_choice(&mut choices) {
         let candidate = match choice {
             DispatchChoice::Local { .. } => {
-                if !runtime
-                    .transcode_state
-                    .try_claim_local_job_slot(peer_pid, local_max_jobs)
-                {
+                if !runtime.transcode_state.try_claim_local_job_slot(
+                    peer_pid,
+                    local_resource,
+                    local_max_jobs,
+                ) {
                     continue;
                 }
                 let _ = tokio::time::timeout(
@@ -5533,8 +5642,11 @@ async fn handle_dispatcher_connection(
         }
     }
 
-    // 3. Definite pre-start fallback: NO worker received a complete Frame::Start.
-    runtime.transcode_state.record_local_job_pid(peer_pid);
+    // 3. Definite pre-start fallback: NO worker received a complete Frame::Start. The job runs
+    //    locally rather than failing playback, and is tracked against its own resource.
+    runtime
+        .transcode_state
+        .record_local_job_pid(peer_pid, local_resource);
     let _ = tokio::time::timeout(
         DEFAULT_FRAME_WRITE_TIMEOUT,
         write_frame(&mut shim_writer, &Frame::RunLocal),
@@ -6367,8 +6479,14 @@ pub struct TranscodeConfigResponse {
     pub shim_access_issue: Option<String>,
     pub api_restart_scheduled: bool,
     pub dispatch_policy: String,
+    /// Cap on concurrent local hardware (GPU) jobs on the controller.
     pub local_max_jobs: i64,
+    /// Cap on concurrent local software (CPU) jobs on the controller, including Live TV.
+    pub local_max_cpu_jobs: i64,
+    /// Total live local jobs (GPU + CPU).
     pub local_active_jobs: usize,
+    pub local_active_gpu_jobs: usize,
+    pub local_active_cpu_jobs: usize,
     pub local: LocalTranscodeInfoView,
     pub workers: Vec<TranscodeWorkerView>,
     pub recent_jobs: Vec<TranscodeJobView>,
@@ -6396,6 +6514,8 @@ struct UpdateTranscodeConfigReq {
     dispatch_policy: Option<String>,
     #[serde(default)]
     local_max_jobs: Option<i64>,
+    #[serde(default)]
+    local_max_cpu_jobs: Option<i64>,
     #[serde(default)]
     workers: Option<Vec<UpdateTranscodeWorkerReq>>,
     #[serde(default)]
@@ -6466,8 +6586,10 @@ async fn build_transcode_config_response(
     let now = runtime.now();
     let local_caps = refresh_local_capabilities_if_stale(runtime).await;
     let local_load = refresh_local_load_if_stale(runtime).await;
-    let (dispatch_policy_enum, local_max_jobs_usize) = effective_dispatch_settings(runtime).await;
-    let local_active_jobs = runtime.transcode_state.prune_and_count_local_jobs();
+    let (dispatch_policy_enum, local_job_caps) = effective_dispatch_settings(runtime).await;
+    let local_active = runtime
+        .transcode_state
+        .prune_and_count_local_jobs_by_resource();
     let (paths, inspected) = inspect_jellyfin_paths_best_effort(runtime).await;
     let dispatcher_active = runtime.transcode_state.is_dispatcher_active().await;
     let dispatcher_socket = runtime
@@ -6802,8 +6924,11 @@ async fn build_transcode_config_response(
         shim_access_issue: paths.shim_access_issue,
         api_restart_scheduled: false,
         dispatch_policy: dispatch_policy_enum.as_str().to_string(),
-        local_max_jobs: local_max_jobs_usize as i64,
-        local_active_jobs,
+        local_max_jobs: local_job_caps.gpu as i64,
+        local_max_cpu_jobs: local_job_caps.cpu as i64,
+        local_active_jobs: local_active.total(),
+        local_active_gpu_jobs: local_active.gpu,
+        local_active_cpu_jobs: local_active.cpu,
         local: local_info,
         workers: worker_views,
         recent_jobs,
@@ -7243,6 +7368,20 @@ async fn put_transcode_settings_inner(
         }
     }
 
+    if let Some(local_max_cpu_jobs) = req.local_max_cpu_jobs {
+        if !(WORKER_MAX_JOBS_MIN..=WORKER_MAX_JOBS_MAX).contains(&local_max_cpu_jobs) {
+            return Err(PeerError::invalid_request(
+                &server,
+                step,
+                format!(
+                    "local_max_cpu_jobs {} must be between {WORKER_MAX_JOBS_MIN} and {WORKER_MAX_JOBS_MAX}",
+                    local_max_cpu_jobs
+                ),
+                "Choose local_max_cpu_jobs between 1 and 64",
+            ));
+        }
+    }
+
     let mut validated_workers: Vec<(PeerLink, &UpdateTranscodeWorkerReq)> = Vec::new();
     if let Some(ref updates) = req.workers {
         let mut seen = HashSet::with_capacity(updates.len());
@@ -7292,11 +7431,15 @@ async fn put_transcode_settings_inner(
     let client_ip = extract_client_ip_for_peer(headers, peer_ip);
     let mut need_api_restart = false;
 
-    // 0. Persist dispatch policy / local_max_jobs settings when requested.
-    if parsed_dispatch_policy.is_some() || req.local_max_jobs.is_some() {
-        let (fallback_policy, fallback_local_max) = effective_dispatch_settings(runtime).await;
+    // 0. Persist dispatch policy / local job cap settings when requested.
+    if parsed_dispatch_policy.is_some()
+        || req.local_max_jobs.is_some()
+        || req.local_max_cpu_jobs.is_some()
+    {
+        let (fallback_policy, fallback_local_caps) = effective_dispatch_settings(runtime).await;
         let updated_at = runtime.now().to_rfc3339();
         let requested_local_max = req.local_max_jobs;
+        let requested_local_max_cpu = req.local_max_cpu_jobs;
         let server_c = server.clone();
         let saved = runtime
             .db
@@ -7312,11 +7455,16 @@ async fn put_transcode_settings_inner(
                     .unwrap_or(fallback_policy);
                 let next_local_max_jobs = requested_local_max
                     .or_else(|| existing.as_ref().map(|e| e.local_max_jobs))
-                    .unwrap_or(fallback_local_max as i64)
+                    .unwrap_or(fallback_local_caps.gpu as i64)
                     .clamp(WORKER_MAX_JOBS_MIN, WORKER_MAX_JOBS_MAX);
+                // Keep an unset CPU cap unset (inheriting the GPU cap) until one is saved.
+                let next_local_max_cpu_jobs = requested_local_max_cpu
+                    .or_else(|| existing.as_ref().and_then(|e| e.local_max_cpu_jobs))
+                    .map(|n| n.clamp(WORKER_MAX_JOBS_MIN, WORKER_MAX_JOBS_MAX));
                 let settings = TranscodeDispatchSettings {
                     dispatch_policy: next_policy,
                     local_max_jobs: next_local_max_jobs,
+                    local_max_cpu_jobs: next_local_max_cpu_jobs,
                     updated_at,
                 };
                 db_peers::upsert_transcode_dispatch_settings(conn, &settings).map_err(|err| {
@@ -7335,9 +7483,12 @@ async fn put_transcode_settings_inner(
                 "peer_transcode".to_string(),
                 server.clone(),
                 format!(
-                    "Updated transcode dispatch policy (dispatch_policy={}, local_max_jobs={})",
+                    "Updated transcode dispatch policy (dispatch_policy={}, local_max_jobs={}, local_max_cpu_jobs={})",
                     saved.dispatch_policy.as_str(),
-                    saved.local_max_jobs
+                    saved.local_max_jobs,
+                    saved
+                        .local_max_cpu_jobs
+                        .map_or_else(|| "inherit".to_string(), |n| n.to_string())
                 ),
                 client_ip.clone(),
                 String::new(),

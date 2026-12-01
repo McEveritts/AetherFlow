@@ -73,8 +73,14 @@ pub const ENV_WORKER_VULKAN_VIDEO: &str = "AF_TRANSCODE_VULKAN_VIDEO";
 /// Environment variable configuring cluster transcode dispatch policy (consumed by dispatcher).
 pub const ENV_DISPATCH_POLICY: &str = "AF_TRANSCODE_DISPATCH_POLICY";
 
-/// Environment variable capping local concurrent transcode jobs (`1..=64`, consumed by dispatcher).
+/// Environment variable capping concurrent local hardware (GPU) transcode jobs on the controller
+/// (`1..=64`, consumed by dispatcher).
 pub const ENV_LOCAL_MAX_JOBS: &str = "AF_TRANSCODE_LOCAL_MAX_JOBS";
+
+/// Environment variable capping concurrent local software (CPU) transcode jobs on the controller,
+/// including network-input (Live TV) jobs (`1..=64`, consumed by dispatcher). Falls back to the
+/// `AF_TRANSCODE_LOCAL_MAX_JOBS` value when unset.
+pub const ENV_LOCAL_MAX_CPU_JOBS: &str = "AF_TRANSCODE_LOCAL_MAX_CPU_JOBS";
 
 /// Environment variable overriding the worker Unix socket permissions in octal (e.g. `0660`).
 pub const ENV_WORKER_SOCKET_MODE: &str = "AF_TRANSCODE_WORKER_SOCKET_MODE";
@@ -640,6 +646,27 @@ pub fn configured_local_max_jobs_with_env_file(env_file: &Path) -> Option<usize>
 /// falling back to `/etc/aetherflow/transcode.env` (clamped `1..=64`).
 pub fn configured_local_max_jobs() -> Option<usize> {
     configured_local_max_jobs_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
+}
+
+fn resolve_local_max_cpu_jobs(env_override: Option<&str>, env_file: &Path) -> Option<usize> {
+    resolve_env_or_file(env_override, env_file, ENV_LOCAL_MAX_CPU_JOBS)
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_WORKER_MAX_JOBS))
+}
+
+/// Resolves the configured local software (CPU) concurrent transcode job cap from
+/// `AF_TRANSCODE_LOCAL_MAX_CPU_JOBS`, falling back to the given dedicated transcode env file
+/// (clamped `1..=64`).
+pub fn configured_local_max_cpu_jobs_with_env_file(env_file: &Path) -> Option<usize> {
+    let env_val = env::var(ENV_LOCAL_MAX_CPU_JOBS).ok();
+    resolve_local_max_cpu_jobs(env_val.as_deref(), env_file)
+}
+
+/// Resolves the configured local software (CPU) concurrent transcode job cap from
+/// `AF_TRANSCODE_LOCAL_MAX_CPU_JOBS`, falling back to `/etc/aetherflow/transcode.env`
+/// (clamped `1..=64`).
+pub fn configured_local_max_cpu_jobs() -> Option<usize> {
+    configured_local_max_cpu_jobs_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
 
 /// Resolves the configured worker socket mode (octal, default `0o660`).
@@ -1328,6 +1355,7 @@ AF_TRANSCODE_ADAPT_BACKEND=cross_gpu
 AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP=yes
 AF_TRANSCODE_DISPATCH_POLICY="  Prefer_Remote  "
 AF_TRANSCODE_LOCAL_MAX_JOBS=3
+AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=5
 "#,
         )
         .expect("write env file");
@@ -1345,6 +1373,7 @@ AF_TRANSCODE_LOCAL_MAX_JOBS=3
             Some("prefer_remote")
         );
         assert_eq!(resolve_local_max_jobs(None, &env_path), Some(3));
+        assert_eq!(resolve_local_max_cpu_jobs(None, &env_path), Some(5));
 
         // Process env overrides & clamping
         assert_eq!(resolve_worker_ffmpeg_threads(Some("0"), &env_path), None);
@@ -1397,6 +1426,12 @@ AF_TRANSCODE_LOCAL_MAX_JOBS=3
             Some(MAX_WORKER_MAX_JOBS)
         );
         assert_eq!(resolve_local_max_jobs(Some("nope"), &env_path), None);
+        assert_eq!(resolve_local_max_cpu_jobs(Some("0"), &env_path), Some(1));
+        assert_eq!(
+            resolve_local_max_cpu_jobs(Some("200"), &env_path),
+            Some(MAX_WORKER_MAX_JOBS)
+        );
+        assert_eq!(resolve_local_max_cpu_jobs(Some("nope"), &env_path), None);
 
         // Missing file -> safe defaults
         let missing = dir.join("missing.env");
@@ -1410,6 +1445,7 @@ AF_TRANSCODE_LOCAL_MAX_JOBS=3
         assert!(!resolve_worker_vulkan_video(None, &missing));
         assert_eq!(resolve_dispatch_policy_raw(None, &missing), None);
         assert_eq!(resolve_local_max_jobs(None, &missing), None);
+        assert_eq!(resolve_local_max_cpu_jobs(None, &missing), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
