@@ -1,0 +1,17 @@
+name: "AetherFlow CodeQL Configuration"
+
+# Keep CodeQL's built-in default query suite active for all analyzed languages.
+# Note: omitting `queries:` with `disable-default-queries: false` runs the
+# default `code-scanning` suite (writing `uses: default` is rejected by CodeQL CLI).
+disable-default-queries: false
+
+# Exclude test harnesses, unit test modules, and E2E specs from CodeQL scanning.
+paths-ignore:
+  - "tests/**"
+  - "e2e/**"
+  - "**/*_tests.rs"
+  - "**/*_test.rs"
+  - "**/tests.rs"
+  - "**/unit_tests.rs"
+  - "**/tests/**"
+  - "**/version_verification_tests/**"
