@@ -1,3 +1,15 @@
+## Nightly Patch Notes — December 2, 2026 — v4.0.5
+
+- **Streaming intelligence, live sessions:** each live session card now shows its full media pipeline: video (resolution, SDR/HDR range, codec and frame rate, source → target), audio (codec, channel layout, language), subtitles, container and transcode details. A buffer-ahead meter shows how far each stream is buffered past the playhead, with a separate, calmer paused state. Audio-only sessions omit the Video row and label their container in the Audio row.
+- **Playback drawer:** **Playback details ›** opens a drawer that groups everything Jellyfin, Emby and Plex report into Video, Audio, Subtitles and Transcode, including transcode reasons, observed start time and the server identity. A sticky header and footer stay in place while the details scroll. IP address and device ID stay admin-only, including in the full playback metadata.
+- **Transcode engine tile:** hardware, software and audio-only transcodes now add up to the transcode count. The tile names the hardware engines in use (for example NVENC) and no longer reports a software CPU transcode when none is running.
+- **Music and music videos:** album artwork embedded as an image stream (MJPEG, PNG and similar) no longer makes a song look like a video or invents a transcode engine. Music videos with real video keep their Video row and hardware engine, and real Motion-JPEG videos keep their MJPEG codec. Plex songs and podcasts are reported as audio and no longer get a default `SDR` range. Live sessions, imported watch history and the session monitor all apply the same rules.
+- **Analytics:** codec, resolution and acceleration breakdowns no longer count audio codecs or cover art as video. Truncated values show their full text on hover. Distribution bars stay visible in dark mode.
+- **Accessibility:** the drawer's message input has a clearly visible border and a readable placeholder in both themes, and meter colours keep at least 3:1 contrast against their track.
+- Version files move to `4.0.5` for the nightly channel.
+
+---
+
 ## Nightly Patch Notes — December 1, 2026 — v4.0.4
 
 - **Distributed Jellyfin transcoding works again ([#14](https://github.com/McEveritts/AetherFlow/issues/14)):** enabling it now writes a managed `20-aetherflow-transcode.env` that points `JELLYFIN_FFMPEG_OPT` at the shim (Debian's `/etc/default/jellyfin` `--ffmpeg` option used to win), makes `/usr/lib/aetherflow` searchable for the `jellyfin` user, runs the shim as `jellyfin`, and checks that the running Jellyfin process uses it before reporting success. Either check failing restores the previous files. **Cluster → Jellyfin transcoding** and `af cluster diagnose <link>` show which ffmpeg Jellyfin runs and whether it can run the shim.
