@@ -91,6 +91,62 @@ pub fn boolean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Er
     let value = Value::deserialize(deserializer)?;
     Ok(value == true || value == 1 || value == "true")
 }
+/// Lenient boolean for streaming `PlaybackSession` fields, accepting booleans,
+/// 0/1, or case-insensitive "true"/"false"/"1"/"0"/"yes"/"no" (defaulting to `false`).
+pub fn lenient_boolean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(optional_boolean(deserializer)?.unwrap_or(false))
+}
+/// Lenient optional boolean accepting JSON booleans, 0/1, or "true"/"false"/"1"/"0"/"yes"/"no".
+/// Unknown or malformed values yield `None` instead of failing the enclosing payload.
+pub fn optional_boolean<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::Bool(b) => Some(b),
+        Value::Number(n) => {
+            if n.as_i64() == Some(1) || n.as_u64() == Some(1) || n.as_f64() == Some(1.0) {
+                Some(true)
+            } else if n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+/// Lenient string list accepting a JSON array, a comma-separated string, or null/malformed values.
+/// Keeps strings (and scalar numbers/bools as text) and drops null, nested arrays, and objects.
+pub fn string_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                Value::Null | Value::Array(_) | Value::Object(_) => None,
+            })
+            .collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    })
+}
 pub fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(deserializer)? {
         Value::String(s) => s,
@@ -524,7 +580,7 @@ pub struct TusUploadLookup {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct StreamingSummaryContract {
     #[serde(alias = "activeStreams", deserialize_with = "number")]
@@ -537,6 +593,16 @@ pub struct StreamingSummaryContract {
     pub transcode: Option<f64>,
     #[serde(alias = "totalBandwidthMbps", deserialize_with = "number")]
     pub total_bandwidth_mbps: Option<f64>,
+    #[serde(alias = "activeSessionBytes", deserialize_with = "number")]
+    pub active_session_bytes: Option<f64>,
+    #[serde(alias = "lanStreams", deserialize_with = "number")]
+    pub lan_streams: Option<f64>,
+    #[serde(alias = "wanStreams", deserialize_with = "number")]
+    pub wan_streams: Option<f64>,
+    #[serde(alias = "hwTranscodeCount", deserialize_with = "number")]
+    pub hw_transcode_count: Option<f64>,
+    #[serde(alias = "swTranscodeCount", deserialize_with = "number")]
+    pub sw_transcode_count: Option<f64>,
     #[serde(alias = "isDemoMode", deserialize_with = "boolean")]
     pub is_demo_mode: bool,
     #[serde(alias = "updatedAt")]

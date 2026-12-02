@@ -17,6 +17,7 @@ pub enum ChartValueFormat {
     BytesPerSec,
     Hours,
     Count,
+    Mbps,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -301,7 +302,7 @@ pub fn compute_value_scale(max_value: f64, format: ChartValueFormat) -> LinearSc
             compute_nice_byte_scale(max_value)
         }
         ChartValueFormat::Count => nice_axis_ticks(max_value, 4, true, 4.0),
-        ChartValueFormat::Number | ChartValueFormat::Hours => {
+        ChartValueFormat::Number | ChartValueFormat::Hours | ChartValueFormat::Mbps => {
             nice_axis_ticks(max_value, 4, false, 1.0)
         }
     }
@@ -359,6 +360,7 @@ pub fn format_chart_value(value: f64, format: ChartValueFormat, locale: &str) ->
             format!("{clean:.1} {unit}")
         }
         ChartValueFormat::Count => format!("{clean:.0}"),
+        ChartValueFormat::Mbps => format!("{clean:.1} Mbps"),
         ChartValueFormat::Number => {
             if clean == 0.0 {
                 "0".into()
@@ -424,6 +426,15 @@ pub fn format_chart_axis_tick(
             }
         }
         ChartValueFormat::Count => format!("{clean:.0}"),
+        ChartValueFormat::Mbps => {
+            if clean == 0.0 {
+                "0".into()
+            } else if (clean - clean.round()).abs() < 1e-4 {
+                format!("{:.0}", clean.round())
+            } else {
+                format!("{clean:.1}")
+            }
+        }
         ChartValueFormat::Number => {
             if clean == 0.0 {
                 "0".into()
@@ -1072,6 +1083,44 @@ mod tests {
             format_chart_value(42.5, ChartValueFormat::Percent, "fr"),
             "42.5 %"
         );
+        assert_eq!(
+            format_chart_value(50.4, ChartValueFormat::Mbps, "en"),
+            "50.4 Mbps"
+        );
+        assert_eq!(
+            format_chart_axis_tick(0.0, 80.0, ChartValueFormat::Mbps, "en"),
+            "0"
+        );
+        assert_eq!(
+            format_chart_axis_tick(80.0, 80.0, ChartValueFormat::Mbps, "en"),
+            "80"
+        );
+        assert_eq!(
+            format_chart_axis_tick(2.5, 10.0, ChartValueFormat::Mbps, "en"),
+            "2.5"
+        );
+        assert_eq!(
+            format_chart_axis_tick(7.5, 10.0, ChartValueFormat::Mbps, "en"),
+            "7.5"
+        );
+        assert_eq!(
+            format_chart_axis_tick(-0.0, 10.0, ChartValueFormat::Mbps, "en"),
+            "0"
+        );
+        let mbps_frac = compute_value_scale(9.0, ChartValueFormat::Mbps);
+        let mbps_frac_labels: Vec<String> = mbps_frac
+            .ticks
+            .iter()
+            .map(|&t| format_chart_axis_tick(t, mbps_frac.domain[1], ChartValueFormat::Mbps, "en"))
+            .collect();
+        assert_eq!(mbps_frac_labels, vec!["0", "2.5", "5", "7.5", "10"]);
+        let mbps_high = compute_value_scale(92.4, ChartValueFormat::Mbps);
+        let mbps_high_labels: Vec<String> = mbps_high
+            .ticks
+            .iter()
+            .map(|&t| format_chart_axis_tick(t, mbps_high.domain[1], ChartValueFormat::Mbps, "en"))
+            .collect();
+        assert_eq!(mbps_high_labels, vec!["0", "25", "50", "75", "100"]);
         assert_eq!(
             format_chart_timestamp(
                 parse_utc_timestamp_str_ms("2026-11-19 05:26:00").unwrap(),

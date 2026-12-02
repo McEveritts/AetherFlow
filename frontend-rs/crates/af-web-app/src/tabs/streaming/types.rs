@@ -1,10 +1,13 @@
 //! Version-tolerant wire records. Unknown metadata survives details and exports.
-use crate::tabs::contracts::{nullable, number, string, StreamingSummaryContract};
+use crate::tabs::contracts::{
+    lenient_boolean, nullable, number, optional_boolean, string, string_list,
+    StreamingSummaryContract,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct ProviderStatus {
     pub provider: String,
@@ -73,7 +76,7 @@ impl ProviderStatus {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct PlaybackSession {
     pub provider: String,
@@ -81,19 +84,39 @@ pub(super) struct PlaybackSession {
     #[serde(deserialize_with = "string")]
     pub server_id: String,
     pub server_name: String,
+    #[serde(deserialize_with = "string")]
+    pub user_id: String,
+    pub user_name: String,
+    #[serde(deserialize_with = "string")]
+    pub client_name: String,
+    #[serde(deserialize_with = "string")]
+    pub device_name: String,
+    #[serde(deserialize_with = "string")]
+    pub device_id: String,
+    #[serde(deserialize_with = "string")]
+    pub app_version: String,
+    #[serde(deserialize_with = "string")]
+    pub ip_address: String,
+    #[serde(
+        deserialize_with = "optional_boolean",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_lan: Option<bool>,
     pub item_name: String,
     #[serde(deserialize_with = "string")]
     pub item_type: String,
+    #[serde(deserialize_with = "lenient_boolean")]
     pub has_artwork: bool,
     #[serde(deserialize_with = "string")]
     pub artwork_item_id: String,
-    pub user_name: String,
     #[serde(deserialize_with = "string")]
     pub series_name: String,
     #[serde(deserialize_with = "string")]
     pub season_number: String,
     #[serde(deserialize_with = "string")]
     pub episode_number: String,
+    #[serde(deserialize_with = "string")]
+    pub production_year: String,
     #[serde(deserialize_with = "string")]
     pub play_method: String,
     pub state: String,
@@ -104,25 +127,82 @@ pub(super) struct PlaybackSession {
     #[serde(deserialize_with = "number")]
     pub duration_secs: Option<f64>,
     #[serde(deserialize_with = "string")]
+    pub container: String,
+    #[serde(deserialize_with = "string")]
+    pub target_container: String,
+    #[serde(deserialize_with = "string")]
     pub video_resolution: String,
     #[serde(deserialize_with = "string")]
     pub video_codec: String,
     #[serde(deserialize_with = "string")]
+    pub target_video_codec: String,
+    #[serde(deserialize_with = "string")]
+    pub video_range: String,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub video_framerate: Option<f64>,
+    #[serde(
+        deserialize_with = "optional_boolean",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_video_direct: Option<bool>,
+    #[serde(deserialize_with = "string")]
     pub audio_codec: String,
+    #[serde(deserialize_with = "string")]
+    pub target_audio_codec: String,
     #[serde(deserialize_with = "string")]
     pub audio_channels: String,
     #[serde(deserialize_with = "string")]
-    pub container: String,
+    pub audio_layout: String,
+    #[serde(deserialize_with = "string")]
+    pub audio_language: String,
+    #[serde(
+        deserialize_with = "optional_boolean",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_audio_direct: Option<bool>,
+    #[serde(deserialize_with = "string")]
+    pub subtitle_codec: String,
+    #[serde(deserialize_with = "string")]
+    pub subtitle_language: String,
+    #[serde(deserialize_with = "string")]
+    pub hw_accel: String,
+    #[serde(
+        deserialize_with = "string_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub transcode_reasons: Vec<String>,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub transcode_progress_pct: Option<f64>,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub transcode_fps: Option<f64>,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub transcode_speed: Option<f64>,
+    #[serde(
+        deserialize_with = "optional_boolean",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transcode_throttled: Option<bool>,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub buffered_secs: Option<f64>,
     #[serde(deserialize_with = "string")]
     pub bandwidth_mbps: String,
     #[serde(deserialize_with = "string")]
     pub bitrate_bps: String,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub session_data_bytes: Option<f64>,
     #[serde(deserialize_with = "string")]
-    pub client_name: String,
-    #[serde(deserialize_with = "string")]
-    pub device_name: String,
+    pub started_at: String,
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub started_at_observed: bool,
+    #[serde(deserialize_with = "lenient_boolean")]
     pub supports_media_control: bool,
+    #[serde(deserialize_with = "lenient_boolean")]
     pub can_send_message: bool,
+    #[serde(
+        deserialize_with = "string_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub supported_commands: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -132,7 +212,7 @@ impl PlaybackSession {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Dashboard {
     #[serde(deserialize_with = "nullable")]
@@ -148,7 +228,7 @@ pub(super) struct Dashboard {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct StreamTypeDistribution {
     pub direct_play_count: i64,
@@ -195,7 +275,7 @@ impl StreamTypeDistribution {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct BreakdownEntry {
     #[serde(deserialize_with = "string")]
@@ -206,7 +286,7 @@ pub(super) struct BreakdownEntry {
     pub data_used_bytes: i64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct AnalyticsTimeSeriesPoint {
     #[serde(deserialize_with = "string")]
@@ -220,7 +300,7 @@ pub(super) struct AnalyticsTimeSeriesPoint {
     pub transcode_count: i64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct StreamingUserStat {
     #[serde(deserialize_with = "string")]
@@ -242,7 +322,7 @@ pub(super) struct StreamingUserStat {
     pub last_seen_at: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct StreamingTitleStat {
     #[serde(deserialize_with = "string")]
@@ -269,7 +349,7 @@ pub(super) struct StreamingTitleStat {
     pub last_watched_at: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct DashboardAnalytics {
     pub window_days: i32,
@@ -287,6 +367,12 @@ pub(super) struct DashboardAnalytics {
     pub resolution_breakdown: Vec<BreakdownEntry>,
     #[serde(deserialize_with = "nullable")]
     pub codec_breakdown: Vec<BreakdownEntry>,
+    #[serde(deserialize_with = "nullable")]
+    pub audio_codec_breakdown: Vec<BreakdownEntry>,
+    #[serde(deserialize_with = "nullable")]
+    pub client_breakdown: Vec<BreakdownEntry>,
+    #[serde(deserialize_with = "nullable")]
+    pub hw_accel_breakdown: Vec<BreakdownEntry>,
     #[serde(deserialize_with = "string")]
     pub time_series_granularity: String,
     #[serde(deserialize_with = "nullable")]
@@ -303,7 +389,7 @@ pub(super) struct DashboardAnalytics {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct HistoryEstimate {
     pub provenance: String,
@@ -319,7 +405,7 @@ pub(super) struct HistoryEstimate {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct EstimatePoint {
     pub date: String,
@@ -329,7 +415,7 @@ pub(super) struct EstimatePoint {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct HistoryItem {
     pub id: i64,
@@ -837,5 +923,169 @@ mod tests {
         // Verify fail-closed rejection on malformed/missing-slot JSON.
         assert!(parse_dashboard_contract_fixture("{not json").is_err());
         assert!(parse_dashboard_contract_fixture(r#"{"empty":{}}"#).is_err());
+    }
+
+    #[test]
+    fn old_peer_payload_without_new_streaming_fields_decodes_cleanly() {
+        let old_payload = json!({
+            "servers": [{ "provider": "jellyfin", "name": "Old JF", "status": "connected" }],
+            "activeSessions": [{
+                "provider": "jellyfin",
+                "sessionId": "old-1",
+                "serverName": "Old JF",
+                "userName": "alice",
+                "itemName": "Classic Film",
+                "itemType": "Movie",
+                "playMethod": "DirectPlay",
+                "state": "playing",
+                "progressPct": 42.0,
+                "positionSecs": 420,
+                "durationSecs": 1000,
+                "videoCodec": "HEVC",
+                "audioCodec": "AAC",
+                "bandwidthMbps": 12.5,
+                "bitrateBps": 12500000,
+                "startedAt": "2026-11-01T09:50:00Z"
+            }],
+            "liveSummary": {
+                "activeStreams": 1,
+                "directPlayCount": 1,
+                "directStreamCount": 0,
+                "transcodeCount": 0,
+                "totalBandwidthMbps": 12.5
+            },
+            "updatedAt": "2026-11-01T10:00:00Z"
+        });
+        let old_dash = crate::tabs::contracts::decode::<Dashboard>(&old_payload);
+        assert_eq!(old_dash.servers.len(), 1);
+        assert_eq!(old_dash.active_sessions.len(), 1);
+        let s = &old_dash.active_sessions[0];
+        assert_eq!(s.item_name, "Classic Film");
+        assert_eq!(s.buffered_secs, None);
+        assert_eq!(s.transcode_speed, None);
+        assert_eq!(s.transcode_throttled, None);
+        assert_eq!(s.is_lan, None);
+        assert_eq!(s.is_video_direct, None);
+        assert_eq!(s.is_audio_direct, None);
+        assert!(!s.started_at_observed);
+        assert!(s.transcode_reasons.is_empty());
+        assert!(s.supported_commands.is_empty());
+    }
+
+    #[test]
+    fn malformed_session_payload_decodes_without_blanking_dashboard() {
+        // Lenient deserializers must handle string/numeric/null booleans, comma-separated
+        // lists, arrays, and unexpected types without collapsing Dashboard decode to default.
+        let malformed = json!({
+            "servers": [{ "provider": "plex", "name": "Plex", "status": "connected" }],
+            "activeSessions": [
+                {
+                    "provider": "plex",
+                    "sessionId": "mal-1",
+                    "itemName": "Resilient Stream",
+                    "playMethod": "Transcode",
+                    "state": "playing",
+                    "isLan": "true",
+                    "isVideoDirect": 0,
+                    "isAudioDirect": "false",
+                    "transcodeThrottled": "not-a-bool",
+                    "startedAtObserved": 1,
+                    "hasArtwork": "TRUE",
+                    "supportsMediaControl": 1,
+                    "canSendMessage": "false",
+                    "transcodeReasons": "VideoCodecNotSupported, SubtitleBurnIn , ",
+                    "supportedCommands": { "unexpected": true }
+                },
+                {
+                    "provider": "jellyfin",
+                    "sessionId": "mal-2",
+                    "itemName": "Null And Array Stream",
+                    "playMethod": "DirectStream",
+                    "state": "paused",
+                    "isLan": null,
+                    "isVideoDirect": 1,
+                    "isAudioDirect": true,
+                    "transcodeThrottled": null,
+                    "startedAtObserved": null,
+                    "transcodeReasons": [
+                        "VideoCodecNotSupported",
+                        42,
+                        true,
+                        null,
+                        { "code": "X" },
+                        ["nested"],
+                        "  "
+                    ],
+                    "supportedCommands": ["PlayPause", null, { "bad": 1 }, ["sub"], 7, false, "  Stop  "]
+                }
+            ]
+        });
+        let decoded = crate::tabs::contracts::decode::<Dashboard>(&malformed);
+        assert_eq!(decoded.servers.len(), 1);
+        assert_eq!(decoded.active_sessions.len(), 2);
+
+        let s1 = &decoded.active_sessions[0];
+        assert_eq!(s1.item_name, "Resilient Stream");
+        assert_eq!(s1.is_lan, Some(true));
+        assert_eq!(s1.is_video_direct, Some(false));
+        assert_eq!(s1.is_audio_direct, Some(false));
+        assert_eq!(s1.transcode_throttled, None);
+        assert!(s1.started_at_observed);
+        assert!(s1.has_artwork);
+        assert!(s1.supports_media_control);
+        assert!(!s1.can_send_message);
+        assert_eq!(
+            s1.transcode_reasons,
+            vec![
+                "VideoCodecNotSupported".to_string(),
+                "SubtitleBurnIn".to_string()
+            ]
+        );
+        assert!(s1.supported_commands.is_empty());
+
+        let s2 = &decoded.active_sessions[1];
+        assert_eq!(s2.is_lan, None);
+        assert_eq!(s2.is_video_direct, Some(true));
+        assert_eq!(s2.is_audio_direct, Some(true));
+        assert_eq!(s2.transcode_throttled, None);
+        assert!(!s2.started_at_observed);
+        // OR10/NR6: strings, numbers and bools are kept as text; null, objects and arrays are dropped.
+        assert_eq!(
+            s2.transcode_reasons,
+            vec![
+                "VideoCodecNotSupported".to_string(),
+                "42".to_string(),
+                "true".to_string()
+            ]
+        );
+        assert_eq!(
+            s2.supported_commands,
+            vec![
+                "PlayPause".to_string(),
+                "7".to_string(),
+                "false".to_string(),
+                "Stop".to_string()
+            ]
+        );
+
+        // Contract 11 / OR9: non-streaming `contracts::boolean` stays strict (rejects "TRUE"/"yes"/"1")
+        let strict_user = crate::tabs::contracts::decode::<crate::tabs::contracts::UserRecord>(
+            &json!({"isOauth": "TRUE", "totpEnabled": "yes"}),
+        );
+        assert!(!strict_user.is_oauth);
+        assert!(!strict_user.totp_enabled);
+        let strict_user_ok = crate::tabs::contracts::decode::<crate::tabs::contracts::UserRecord>(
+            &json!({"isOauth": true, "totpEnabled": "true"}),
+        );
+        assert!(strict_user_ok.is_oauth);
+        assert!(strict_user_ok.totp_enabled);
+        let strict_summary = crate::tabs::contracts::decode::<StreamingSummaryContract>(
+            &json!({"isDemoMode": "yes"}),
+        );
+        assert!(!strict_summary.is_demo_mode);
+        let strict_summary_ok = crate::tabs::contracts::decode::<StreamingSummaryContract>(
+            &json!({"isDemoMode": true}),
+        );
+        assert!(strict_summary_ok.is_demo_mode);
     }
 }

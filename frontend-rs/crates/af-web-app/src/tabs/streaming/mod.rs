@@ -5,8 +5,11 @@ use crate::state::{app, use_api_when, PeerArea};
 use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, TabPanel, TabsBar};
 use af_web_ui::SkeletonBox;
+use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::Value;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 mod administration;
 mod analytics;
 mod common;
@@ -22,6 +25,15 @@ use analytics::{DashboardDistributions, ImportedEstimates};
 use connections::StreamingServerSettings;
 use history::CanonicalHistory;
 use live::{ActiveSessions, DemoTelemetryBanner, ProviderCards, StreamingDetails};
+
+/// Returns `true` when a horizontal scroll strip overflows its visible width and
+/// has not yet been scrolled to the trailing edge (FC3-M4 / OC3-F1 / NC3-6).
+fn has_trailing_overflow(scroll_width: i32, client_width: i32, scroll_left: i32) -> bool {
+    client_width > 0
+        && scroll_width > client_width + 1
+        && scroll_left.saturating_add(client_width) < scroll_width - 1
+}
+
 #[component]
 pub fn StreamingTab() -> impl IntoView {
     let context = app();
@@ -69,20 +81,22 @@ pub fn StreamingTab() -> impl IntoView {
         config_open.set(false);
         detail.set(Value::Null);
     });
+    let decoded_dashboard = Memo::new(move |_| dashboard.data.with(contracts::decode::<Dashboard>));
     let inspect = Callback::new(move |row: Value| {
         let mut full = row.clone();
-        if let Some(extra) = dashboard.data.with_untracked(|d| {
-            let id = text(&row, "id");
-            contracts::decode::<Dashboard>(d)
-                .analytics
-                .recent_history
-                .into_iter()
-                .find(|record| !id.is_empty() && record.id.to_string() == id)
-                .and_then(|record| serde_json::to_value(record).ok())
-        }) {
-            full = extra;
-            if let (Some(target), Some(source)) = (full.as_object_mut(), row.as_object()) {
-                target.extend(source.clone());
+        let id = text(&row, "id");
+        if !id.is_empty() {
+            if let Some(extra) = dashboard.data.with_untracked(|data| {
+                data["analytics"]["recentHistory"]
+                    .as_array()?
+                    .iter()
+                    .find(|record| text(record, "id") == id)
+                    .cloned()
+            }) {
+                full = extra;
+                if let (Some(target), Some(source)) = (full.as_object_mut(), row.as_object()) {
+                    target.extend(source.clone());
+                }
             }
         }
         detail.set(full);
@@ -94,10 +108,72 @@ pub fn StreamingTab() -> impl IntoView {
         }
         context.history_revision.update(|n| *n += 1);
     });
-    let servers = Signal::derive(move || {
-        dashboard
-            .data
-            .with(|d| contracts::decode::<Dashboard>(d).servers)
+    let servers = Signal::derive(move || decoded_dashboard.with(|d| d.servers.clone()));
+    let tabs_wrap = NodeRef::<leptos::html::Div>::new();
+    let tabs_overflow = RwSignal::new(false);
+    let tab_listeners = StoredValue::new_local(Vec::<EventListener>::new());
+    let tab_settle = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
+    let tab_observer = StoredValue::new_local(
+        None::<(web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>)>,
+    );
+    let sync_tabs_overflow = move || {
+        let overflows = tabs_wrap
+            .get_untracked()
+            .and_then(|wrap| wrap.query_selector("[role='tablist']").ok().flatten())
+            .is_some_and(|el| {
+                has_trailing_overflow(el.scroll_width(), el.client_width(), el.scroll_left())
+            });
+        if tabs_overflow.get_untracked() != overflows {
+            tabs_overflow.set(overflows);
+        }
+    };
+    Effect::new(move |_| {
+        context.locale.track();
+        context.sidebar_pinned.track();
+        let _ = context.is_admin();
+        let Some(wrap) = tabs_wrap.get() else {
+            return;
+        };
+        sync_tabs_overflow();
+        tab_settle.set_value(Some(gloo_timers::callback::Timeout::new(0, move || {
+            sync_tabs_overflow();
+        })));
+        tab_observer.update_value(|existing| {
+            if let Some((observer, _)) = existing.take() {
+                observer.disconnect();
+            }
+        });
+        let mut listeners = Vec::new();
+        if let Ok(Some(tablist)) = wrap.query_selector("[role='tablist']") {
+            let callback =
+                Closure::<dyn FnMut(js_sys::Array)>::new(move |_entries: js_sys::Array| {
+                    sync_tabs_overflow();
+                });
+            if let Ok(observer) = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) {
+                observer.observe(&tablist);
+                observer.observe(&wrap);
+                tab_observer.set_value(Some((observer, callback)));
+            }
+            let target: web_sys::EventTarget = tablist.unchecked_into();
+            listeners.push(EventListener::new(&target, "scroll", move |_| {
+                sync_tabs_overflow();
+            }));
+        }
+        if let Some(window) = web_sys::window() {
+            listeners.push(EventListener::new(&window, "resize", move |_| {
+                sync_tabs_overflow();
+            }));
+        }
+        tab_listeners.set_value(listeners);
+    });
+    on_cleanup(move || {
+        tab_listeners.set_value(Vec::new());
+        tab_settle.set_value(None);
+        tab_observer.update_value(|existing| {
+            if let Some((observer, _)) = existing.take() {
+                observer.disconnect();
+            }
+        });
     });
     view! {
         <section class="af-page af-streaming">
@@ -130,20 +206,26 @@ pub fn StreamingTab() -> impl IntoView {
                     </button>
                 </div>
             </header>
-            <TabsBar
-                id_prefix="streaming"
-                active
-                tabs=Signal::derive(move || {
-                    let mut tabs = vec![
-                        ("live".into(), tt(context, "Active playback sessions")),
-                        ("history".into(), tt(context, "Canonical playback history")),
-                    ];
-                    if context.is_admin() {
-                        tabs.push(("administration".into(), tt(context, "History administration")));
-                    }
-                    tabs
-                })
-            />
+            <div
+                class="af-tabs-scroll"
+                node_ref=tabs_wrap
+                data-overflow=move || if tabs_overflow.get() { "true" } else { "false" }
+            >
+                <TabsBar
+                    id_prefix="streaming"
+                    active
+                    tabs=Signal::derive(move || {
+                        let mut tabs = vec![
+                            ("live".into(), tt(context, "Active playback sessions")),
+                            ("history".into(), tt(context, "Canonical playback history")),
+                        ];
+                        if context.is_admin() {
+                            tabs.push(("administration".into(), tt(context, "History administration")));
+                        }
+                        tabs
+                    })
+                />
+            </div>
             <Show when=move || !can_read_services.get()>
                 <p role="status" class="af-notice af-notice-warn">
                     {move || {
@@ -176,20 +258,33 @@ pub fn StreamingTab() -> impl IntoView {
             <TabPanel id_prefix="streaming" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "live">
                     <div class="space-y-6">
-                    <ActiveSessions dashboard servers on_inspect=inspect />
+                    <ActiveSessions dashboard decoded=decoded_dashboard servers on_inspect=inspect />
                     <Show when=move || !servers.with(Vec::is_empty)>
                         <details>
                             <summary class="af-disclosure">
-                                {move || servers.with(|servers| tt_with(context, "Provider connections · {connected}/{total} connected", &[
-                                    ("connected", &servers.iter().filter(|s| s.status == "connected").count().to_string()),
-                                    ("total", &servers.len().to_string()),
-                                ]))}
+                                <span class="af-fact-dd af-fact-dd-inline">
+                                    <span class="af-fact-line">
+                                        <span class="af-fact-token">
+                                            <span class="af-fact-token-text">
+                                                {move || tt(context, "Provider connections")}
+                                            </span>
+                                        </span>
+                                        <span class="af-fact-token">
+                                            <span class="af-fact-token-text">
+                                                {move || servers.with(|servers| tt_with(context, "{connected}/{total} connected", &[
+                                                    ("connected", &servers.iter().filter(|s| s.status == "connected").count().to_string()),
+                                                    ("total", &servers.len().to_string()),
+                                                ]))}
+                                            </span>
+                                        </span>
+                                    </span>
+                                </span>
                             </summary>
                             <ProviderCards servers config config_open />
                         </details>
                     </Show>
-                    <DemoTelemetryBanner dashboard servers on_changed=changed />
-                    <DashboardDistributions dashboard>
+                    <DemoTelemetryBanner dashboard decoded=decoded_dashboard servers on_changed=changed />
+                    <DashboardDistributions decoded=decoded_dashboard>
                         <div class="grid sm:grid-cols-3 gap-x-6 gap-y-4 mb-4" role="group" aria-label=move || tt(context, "Telemetry filters")>
                             <label class="block min-w-0 text-xs text-slate-400">
                                 <span class="block mb-1.5">{move || tt(context, "Estimate window ")}</span>
@@ -238,7 +333,7 @@ pub fn StreamingTab() -> impl IntoView {
                 <Show when=move || active.get() == "history">
                     <div class="space-y-6">
                     <CanonicalHistory on_inspect=inspect />
-                    <ImportedEstimates dashboard window />
+                    <ImportedEstimates decoded=decoded_dashboard window />
                     </div>
                 </Show>
                 <Show when=move || active.get() == "administration" && context.is_admin()>
@@ -248,6 +343,8 @@ pub fn StreamingTab() -> impl IntoView {
             <StreamingDetails
                 open=detail_open
                 session=detail
+                raw_dashboard=dashboard.data
+                decoded=decoded_dashboard
                 servers
                 on_changed=Callback::new(move |()| dashboard.refresh())
             />
@@ -255,5 +352,21 @@ pub fn StreamingTab() -> impl IntoView {
                 <StreamingServerSettings open=config_open server=config on_changed=changed />
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_trailing_overflow;
+
+    #[test]
+    fn tab_strip_trailing_overflow_tracks_scroll_position() {
+        assert!(!has_trailing_overflow(0, 0, 0));
+        assert!(!has_trailing_overflow(400, 400, 0));
+        assert!(!has_trailing_overflow(401, 400, 0));
+        assert!(has_trailing_overflow(520, 400, 0));
+        assert!(has_trailing_overflow(520, 400, 60));
+        assert!(!has_trailing_overflow(520, 400, 119));
+        assert!(!has_trailing_overflow(520, 400, 120));
     }
 }
