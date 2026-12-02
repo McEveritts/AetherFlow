@@ -192,7 +192,14 @@ class TestComboResponsiveDockScrollerContainment(TestCase):
         shell = inspector.read_file("frontend-rs/crates/af-web-app/src/shell.rs")
         has_dock = bool(shell and "af-mobile-dock" in shell and css and ".af-mobile-dock" in css)
         clean_css = re.sub(r'/\*.*?\*/', '', css or "", flags=re.DOTALL)
-        no_overflow = bool(css and not re.search(r'(html|body)\s*\{[^}]*overflow-x:\s*hidden', clean_css, re.IGNORECASE))
+        no_overflow = bool(
+            css
+            and not re.search(
+                r'(?<![\w.#-])(html|body)\s*(?:,\s*(?:html|body)\s*)*\{[^}]*(?<![\w-])overflow(?:-x)?\s*:\s*(?:hidden|clip)\b',
+                clean_css,
+                re.IGNORECASE,
+            )
+        )
         self.assert_true(has_dock and no_overflow, "Combo 12: Mobile dock and scroller containment must be satisfied")
 
 

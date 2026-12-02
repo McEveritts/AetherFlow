@@ -428,7 +428,27 @@ test.describe('WASM operator parity workflows', () => {
       'src',
       '/api/v1/auth/streaming/artwork/item-100?provider=emby&serverId=emby-2',
     );
-    await expect(page.getByText('viewer · Movie · playing')).toHaveCount(2);
+    const summary = page.getByRole('region', { name: 'Live playback summary' });
+    await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
+    const cards = page.getByTestId('live-session-card');
+    await expect(cards).toHaveCount(3);
+    const movieCards = cards
+      .filter({ has: page.getByTestId('session-user').filter({ hasText: /^viewer$/ }) })
+      .filter({ has: page.getByTestId('session-media-type').filter({ hasText: /^Movie$/ }) })
+      .filter({ has: page.getByTestId('session-state').filter({ hasText: /^Playing$/ }) });
+    await expect(movieCards).toHaveCount(2);
+    const episodeCards = cards
+      .filter({ has: page.getByTestId('session-user').filter({ hasText: /^viewer$/ }) })
+      .filter({ has: page.getByTestId('session-media-type').filter({ hasText: /^Episode$/ }) })
+      .filter({ has: page.getByTestId('session-state').filter({ hasText: /^Playing$/ }) });
+    await expect(episodeCards).toHaveCount(1);
+    // FC3-N2 / FR4C-N8 / OC4-10: unconditionally assert data-media-type alongside Contract 7 hooks.
+    await expect(movieCards.first().getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^movie$/i);
+    await expect(episodeCards.first().getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^episode$/i);
+    const firstProgress = cards.first().getByRole('progressbar');
+    await expect(firstProgress).toHaveAttribute('aria-valuemin', '0');
+    await expect(firstProgress).toHaveAttribute('aria-valuemax', '100');
+    await expect(firstProgress).toHaveAttribute('aria-valuenow', /^40(\.0+)?$/);
     await expect(page.getByText(/·\s*·\s*S\s*E\s*·/)).toHaveCount(0);
     await expect.poll(() => artworkRequests.some(url => url.includes('item-42?provider=jellyfin&serverId=srv-1'))).toBe(true);
     expect(artworkRequests.some(url => url.includes('item-99'))).toBe(false);
@@ -1303,8 +1323,8 @@ test.describe('WASM operator parity workflows', () => {
     const formatRegion = page.getByRole('region', { name: 'Media format distribution' });
     await expect(formatRegion).toContainText('Movie');
     await expect(formatRegion.getByRole('progressbar', { name: 'Movie' })).toHaveAttribute('value', '66.7');
-    await expect(page.getByRole('region', { name: 'Resolution distribution' })).toContainText('2160p');
-    await expect(page.getByRole('region', { name: 'Source codec distribution' })).toContainText('hevc');
+    await expect(page.getByRole('region', { name: 'Resolution distribution' })).toContainText('4K UHD');
+    await expect(page.getByRole('region', { name: 'Source video codec' })).toContainText('HEVC');
     await expect(page.getByRole('region', { name: 'Top watchers' })).toContainText('alice');
     await expect(page.getByRole('region', { name: 'Top titles' })).toContainText('Blade Runner 2049');
 
@@ -1313,9 +1333,1194 @@ test.describe('WASM operator parity workflows', () => {
 
     await expect.poll(() => dashboardUrls.some(s => s.includes('playMethod=Transcode') && s.includes('mediaType=Movie'))).toBe(true);
     await expect(methodRegion).toContainText('Transcode: 4 (100.0%)');
-    await expect(page.getByRole('region', { name: 'Resolution distribution' })).toContainText('1080p');
-    await expect(page.getByRole('region', { name: 'Source codec distribution' })).toContainText('h264');
+    await expect(page.getByRole('region', { name: 'Resolution distribution' })).toContainText('1080p FHD');
+    await expect(page.getByRole('region', { name: 'Source video codec' })).toContainText('H.264');
     await expect(page.getByRole('region', { name: 'Top watchers' })).toContainText('bob');
     await expect(page.getByRole('region', { name: 'Top titles' })).toContainText('Arrival');
+  });
+
+  test('renders Round 4 live transcode contracts, separator tokens, and audio-only acceleration breakdown', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route =>
+      json(route, {
+        servers: [
+          { provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' },
+          { provider: 'plex', name: 'Atlas Plex', status: 'connected', serverId: 'px-1' },
+        ],
+        liveSummary: {
+          activeStreams: 3,
+          directPlayCount: 0,
+          directStreamCount: 0,
+          transcodeCount: 3,
+          hwTranscodeCount: 1,
+          swTranscodeCount: 1,
+          totalBandwidthMbps: 34.2,
+          lanStreams: 2,
+          wanStreams: 1,
+          isDemoMode: false,
+          updatedAt: '2026-11-19T05:00:00Z',
+        },
+        activeSessions: [
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r4-audio',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'maya',
+            clientName: 'Swiftfin',
+            deviceName: 'Living Room Apple TV 4K',
+            deviceId: 'dev-audio-01',
+            itemName: 'Audio Only Concert',
+            itemType: 'Movie',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 55,
+            positionSecs: 1980,
+            durationSecs: 3600,
+            videoResolution: '4K UHD',
+            videoCodec: 'HEVC',
+            isVideoDirect: true,
+            audioCodec: 'EAC3',
+            targetAudioCodec: 'AAC',
+            isAudioDirect: false,
+            hwAccel: 'audio-only',
+            transcodeReasons: ['AudioCodecNotSupported'],
+            bufferedSecs: 180,
+            bandwidthMbps: '19.4',
+            bitrateBps: '19400000',
+            isLan: true,
+            startedAt: '2026-11-19T04:40:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'plex',
+            sessionId: 'sess-r4-plex-hw',
+            serverId: 'px-1',
+            serverName: 'Atlas Plex',
+            userName: 'sam.operator@atlas.example.com',
+            clientName: 'Plex Web',
+            deviceName: 'Firefox · Workstation',
+            deviceId: 'dev-plex-02',
+            itemName: 'The Silent Meridian',
+            itemType: 'Episode',
+            seriesName: 'Orbital Drift',
+            seasonNumber: '2',
+            episodeNumber: '7',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 38.5,
+            positionSecs: 1340,
+            durationSecs: 3480,
+            videoResolution: '1080p',
+            videoCodec: 'HEVC',
+            targetVideoCodec: 'H264',
+            isVideoDirect: false,
+            audioCodec: 'EAC3',
+            targetAudioCodec: 'AAC',
+            isAudioDirect: false,
+            hwAccel: 'HW',
+            transcodeReasons: ['VideoCodecNotSupported'],
+            transcodeSpeed: 4.2,
+            transcodeThrottled: true,
+            bufferedSecs: 540,
+            bandwidthMbps: '14.8',
+            bitrateBps: '14800000',
+            isLan: true,
+            startedAt: '2026-11-19T04:45:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r4-unknown',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'jordan',
+            clientName: 'Jellyfin Android',
+            deviceName: 'Pixel 9 Pro',
+            deviceId: 'px9-jordan',
+            itemName: 'Signal Lost',
+            itemType: 'Episode',
+            seriesName: 'Deep Relay',
+            seasonNumber: '1',
+            episodeNumber: '4',
+            playMethod: 'Transcode',
+            state: 'paused',
+            progressPct: 48,
+            positionSecs: 1440,
+            durationSecs: 3000,
+            videoResolution: '1080p',
+            videoCodec: 'AV1',
+            targetVideoCodec: 'H264',
+            isVideoDirect: false,
+            audioCodec: 'DTS',
+            targetAudioCodec: 'AAC',
+            isAudioDirect: false,
+            hwAccel: 'unknown',
+            transcodeReasons: ['ContainerBitrateExceedsLimit'],
+            transcodeFps: 31.4,
+            bufferedSecs: 134,
+            bandwidthMbps: '0.0',
+            bitrateBps: '6400000',
+            isLan: false,
+            startedAt: '2026-11-19T04:30:00Z',
+            startedAtObserved: true,
+          },
+        ],
+        updatedAt: '2026-11-19T05:00:00Z',
+        analytics: {
+          windowDays: 30,
+          totalPlays: 58,
+          totalWatchTimeSecs: 156200,
+          totalDataUsedBytes: 42949672960,
+          uniqueUsers: 3,
+          uniqueTitles: 12,
+          avgCompletionPct: 86.0,
+          peakBandwidthMbps: 42.5,
+          streamTypes: {
+            directPlayCount: 0,
+            directPlayPct: 0.0,
+            directStreamCount: 0,
+            directStreamPct: 0.0,
+            transcodeCount: 58,
+            transcodePct: 100.0,
+          },
+          hwAccelBreakdown: [
+            { label: 'NVENC', count: 36, pct: 62.1, watchTimeSecs: 96600, dataUsedBytes: 25769803776 },
+            { label: 'Software', count: 10, pct: 17.2, watchTimeSecs: 26800, dataUsedBytes: 6442450944 },
+            { label: 'audio-only', count: 6, pct: 10.3, watchTimeSecs: 16200, dataUsedBytes: 5368709120 },
+            { label: 'Unknown', count: 6, pct: 10.3, watchTimeSecs: 16600, dataUsedBytes: 5368709120 },
+          ],
+          recentHistory: [],
+          historicalEstimates: [],
+        },
+      }),
+    );
+
+    await page.goto('/?tab=streaming');
+
+    // Contract 7 + Contract 12 live summary counts (audio-only excluded from HW & SW counts).
+    const summary = page.getByRole('region', { name: 'Live playback summary' });
+    await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
+    await expect(summary).toContainText('1 HW / 1 SW');
+    // FR4-N2 / NC4-6: engine sub-line reports counted audio-only and Software CPU as separate separator tokens.
+    const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 HW$/ })).toHaveCount(1);
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 Software CPU$/ })).toHaveCount(1);
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
+    await expect(engineTile).not.toContainText('Audio transcode');
+
+    const cards = page.getByTestId('live-session-card');
+    await expect(cards).toHaveCount(3);
+
+    // Contract 12: audio-only transcode card renders "Audio transcode".
+    const audioCard = cards.filter({ hasText: 'Audio Only Concert' });
+    await expect(audioCard.getByTestId('session-user')).toHaveText('maya');
+    await expect(audioCard.getByTestId('session-state')).toHaveText('Playing');
+    await expect(audioCard).toContainText('Audio transcode');
+    await expect(audioCard).not.toContainText('HW · AUDIO-ONLY');
+
+    // Contract 13 + FS4/NC3-3 + FC3-N2 + FR4-N4: older-peer Plex literal "HW" renders "HW" (never "HW · HW"),
+    // speed multiplier uses "Encode 4.2×", and media context uses ::before separator tokens rather than literal " · ".
+    const plexCard = cards.filter({ hasText: 'The Silent Meridian' });
+    await expect(plexCard.getByTestId('session-user')).toHaveText('sam.operator@atlas.example.com');
+    await expect(plexCard.getByTestId('session-state')).toHaveText('Playing');
+    await expect(plexCard.locator('.af-fact-token').filter({ hasText: /^HW$/ })).toHaveCount(1);
+    await expect(plexCard).not.toContainText('HW · HW');
+    await expect(plexCard).not.toContainText('HWHW');
+    await expect(plexCard.locator('[title="Transcode speed"]')).toHaveText('Encode 4.2×');
+    await expect(plexCard).not.toContainText('Speed 4.2×');
+    const plexMedia = plexCard.getByTestId('session-media-type');
+    await expect(plexMedia).toContainText('Orbital Drift');
+    await expect(plexMedia).toContainText('S2 E7');
+    const plexMediaText = (await plexMedia.textContent()) ?? '';
+    expect(plexMediaText).not.toContain(' · ');
+    await expect(plexMedia).toHaveAttribute('data-media-type', /^episode$/i);
+    const playingMeter = plexCard.getByRole('progressbar');
+    await expect(playingMeter).toBeVisible();
+    await expect(playingMeter.locator('rect.af-meter-play')).toHaveCount(1);
+    await expect(playingMeter.locator('rect.af-meter-paused')).toHaveCount(0);
+
+    // Contract 13 + OC3-F6/FN5 + FS7 + R7-1/OC7-5: literal "unknown" renders "Software" (never "HW · UNKNOWN"),
+    // paused card with startedAtObserved=true shows "Started", hides encoder fps while paused, and still
+    // renders its paused meter segment alongside the buffer segment and gap separator.
+    const unknownCard = cards.filter({ hasText: 'Signal Lost' });
+    await expect(unknownCard.getByTestId('session-state')).toHaveText('Paused');
+    await expect(unknownCard).toContainText('Software');
+    await expect(unknownCard).not.toContainText('HW · UNKNOWN');
+    await expect(unknownCard).toContainText('Started');
+    await expect(unknownCard).not.toContainText('31 fps');
+    const pausedMeter = unknownCard.getByRole('progressbar');
+    await expect(pausedMeter).toBeVisible();
+    await expect(pausedMeter).toHaveAttribute('aria-valuemin', '0');
+    await expect(pausedMeter).toHaveAttribute('aria-valuemax', '100');
+    await expect(pausedMeter).toHaveAttribute('aria-valuenow', '48');
+    const pausedMeterSegment = pausedMeter.locator('rect.af-meter-paused');
+    await expect(pausedMeterSegment).toHaveCount(1);
+    await expect(pausedMeterSegment).toBeVisible();
+    await expect(pausedMeterSegment).toHaveAttribute('width', '48.00');
+    await expect(pausedMeter.locator('rect.af-meter-play')).toHaveCount(0);
+    await expect(pausedMeter.locator('rect.af-meter-buffer')).toHaveCount(1);
+    await expect(pausedMeter.locator('line.af-meter-gap')).toHaveCount(1);
+
+    // Contract 12: history Transcode acceleration breakdown maps "audio-only" -> "Audio only".
+    const accelRegion = page.getByRole('region', { name: 'Transcode acceleration' });
+    await expect(accelRegion).toContainText('NVENC');
+    await expect(accelRegion).toContainText('Software');
+    await expect(accelRegion).toContainText('Audio only');
+    await expect(accelRegion).toContainText('Unknown');
+  });
+
+  test('keeps Playback details drawer actions sticky at 1440x1125 and marks disappeared sessions Ended', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1125 });
+    await page.clock.install();
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+    let phase: 'playing' | 'paused' | 'ended' = 'playing';
+    const buildSignalLostSession = (state: 'playing' | 'paused', positionSecs: number) => ({
+      provider: 'jellyfin',
+      sessionId: 'sess-drawer-1',
+      serverId: 'jf-1',
+      serverName: 'Atlas Jellyfin',
+      userName: 'jordan',
+      clientName: 'Jellyfin Android',
+      deviceName: 'Pixel 9 Pro',
+      deviceId: 'px9-jordan',
+      appVersion: '2.6.3',
+      ipAddress: '198.51.100.89',
+      isLan: false,
+      itemName: 'Signal Lost',
+      itemType: 'Episode',
+      seriesName: 'Deep Relay',
+      seasonNumber: '1',
+      episodeNumber: '4',
+      playMethod: 'Transcode',
+      state,
+      progressPct: Math.round((positionSecs / 3000) * 100),
+      positionSecs,
+      durationSecs: 3000,
+      container: 'MKV',
+      targetContainer: 'TS',
+      videoResolution: '1080p',
+      videoCodec: 'HEVC',
+      targetVideoCodec: '',
+      videoRange: 'SDR',
+      videoFramerate: 24.0,
+      isVideoDirect: true,
+      audioCodec: 'DTS',
+      targetAudioCodec: 'AAC',
+      audioChannels: 2,
+      audioLayout: 'Stereo',
+      audioLanguage: 'JPN',
+      isAudioDirect: false,
+      subtitleCodec: 'ASS',
+      subtitleLanguage: 'ENG',
+      hwAccel: 'audio-only',
+      transcodeReasons: ['AudioCodecNotSupported', 'ContainerBitrateExceedsLimit'],
+      transcodeProgressPct: 52.5,
+      bufferedSecs: 134,
+      bandwidthMbps: state === 'paused' ? '0.0' : '6.4',
+      bitrateBps: '6400000',
+      sessionDataBytes: 1152000000,
+      startedAt: '2026-11-19T04:30:00Z',
+      startedAtObserved: true,
+      supportsMediaControl: true,
+      canSendMessage: true,
+    });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route =>
+      json(route, {
+        servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+        liveSummary: {
+          activeStreams: phase === 'ended' ? 0 : 1,
+          directPlayCount: 0,
+          directStreamCount: 0,
+          transcodeCount: phase === 'ended' ? 0 : 1,
+          hwTranscodeCount: 0,
+          swTranscodeCount: 0,
+          totalBandwidthMbps: phase === 'playing' ? 6.4 : 0.0,
+          lanStreams: 0,
+          wanStreams: phase === 'ended' ? 0 : 1,
+          isDemoMode: false,
+          updatedAt: '2026-11-19T05:00:00Z',
+        },
+        activeSessions:
+          phase === 'ended'
+            ? []
+            : [buildSignalLostSession(phase, phase === 'playing' ? 1440 : 1500)],
+        updatedAt: '2026-11-19T05:00:00Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      }),
+    );
+
+    await page.goto('/?tab=streaming');
+    const card = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' }).first();
+    await card.getByRole('button', { name: /Playback details/i }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Playback session details' });
+    await expect(dialog).toBeVisible();
+
+    // Contract 12 drawer display & Contract 14 admin Device ID (visible outside collapsed metadata).
+    await expect(dialog).toContainText('Audio only');
+    await expect(dialog.locator('details')).not.toHaveAttribute('open', '');
+    await expect(dialog.locator('dl dt').filter({ hasText: /^Device ID$/ })).toBeVisible();
+    await expect(dialog.locator('dl dd').filter({ hasText: 'px9-jordan' }).first()).toBeVisible();
+
+    const pauseBtn = dialog.getByRole('button', { name: 'Pause', exact: true });
+    const resumeBtn = dialog.getByRole('button', { name: 'Resume', exact: true });
+    const stopBtn = dialog.getByRole('button', { name: 'Stop', exact: true });
+
+    const expectActionRowInViewport = async () => {
+      for (const btn of [pauseBtn, resumeBtn, stopBtn]) {
+        await expect(btn).toBeVisible();
+        const box = await btn.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.y).toBeGreaterThanOrEqual(0);
+        expect(box!.y + box!.height).toBeLessThanOrEqual(1125);
+      }
+    };
+
+    // FS2: sticky action row visible at 1440x1125 without scrolling.
+    await expectActionRowInViewport();
+    await expect(pauseBtn).toBeEnabled();
+    await expect(resumeBtn).toBeDisabled();
+    await expect(stopBtn).toBeEnabled();
+    await expect(dialog).toContainText('24:00');
+
+    // FS2: body scrolls to the bottom while sticky footer stays visible in the viewport.
+    await dialog.evaluate(dlg => {
+      const scrollables = [dlg, ...dlg.querySelectorAll('*')].filter(el => {
+        const style = getComputedStyle(el);
+        return (
+          (style.overflowY === 'auto' || style.overflowY === 'scroll')
+          && el.scrollHeight > el.clientHeight + 1
+        );
+      });
+      for (const el of scrollables) {
+        el.scrollTop = el.scrollHeight;
+      }
+      if (scrollables.length === 0) {
+        dlg.scrollTop = dlg.scrollHeight;
+      }
+    });
+    await expect(dialog.getByText('Full playback metadata', { exact: true })).toBeVisible();
+    await expectActionRowInViewport();
+
+    const messageInput = dialog.getByLabel('Message viewer');
+    // FR5-N7: accessible name stays "Send on-screen message" via aria-label while visible text is "Send".
+    const sendMessageBtn = dialog.getByRole('button', { name: 'Send on-screen message', exact: true });
+    await expect(sendMessageBtn).toHaveText('Send');
+    await expect(messageInput).toBeEnabled();
+    await expect(sendMessageBtn).toBeDisabled();
+    await messageInput.fill('Maintenance in 5 minutes');
+    await expect(sendMessageBtn).toBeEnabled();
+
+    // Live poll updates the open drawer from playing (24:00) -> paused (25:00).
+    phase = 'paused';
+    await page.clock.fastForward('00:06');
+    await expect(dialog).toContainText('25:00');
+    await expect(pauseBtn).toBeDisabled();
+    await expect(resumeBtn).toBeEnabled();
+
+    // FC5-F6 + OC5-8: open the Stop confirmation before the session ends, then verify the
+    // confirmation dialog closes automatically and focus returns to the drawer close button.
+    await stopBtn.click();
+    const stopConfirmDialog = page.getByRole('dialog', { name: 'Stop this playback session?' });
+    await expect(stopConfirmDialog).toBeVisible();
+
+    // NC3-5 + FR4C-N8 + OC4-10 + NC4-8: when the session disappears from activeSessions, keep the last-seen
+    // live row (25:00, not the click-time 24:00 snapshot), display "Ended", and disable all controls unconditionally.
+    phase = 'ended';
+    await page.clock.fastForward('00:06');
+    await expect(stopConfirmDialog).toBeHidden();
+    await expect(dialog.getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused();
+    await expect(dialog).toContainText('Signal Lost');
+    await expect(dialog).toContainText('25:00');
+    await expect(dialog).toContainText('Ended');
+    await expect(pauseBtn).toBeDisabled();
+    await expect(resumeBtn).toBeDisabled();
+    await expect(stopBtn).toBeDisabled();
+    await expect(messageInput).toBeDisabled();
+    await expect(sendMessageBtn).toBeDisabled();
+  });
+
+  test('computes live summary HW/SW/audio-only fallback when summary omits counts and renders Contract 15 music transcode and remux', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route =>
+      json(route, {
+        servers: [
+          { provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' },
+          { provider: 'plex', name: 'Atlas Plex', status: 'connected', serverId: 'px-1' },
+        ],
+        liveSummary: {
+          activeStreams: 5,
+          directPlayCount: 0,
+          directStreamCount: 1,
+          transcodeCount: 4,
+          // OC4-10: intentionally omit hwTranscodeCount and swTranscodeCount so the frontend
+          // fallback path in compute_live_summary_stats computes HW, SW, and audio-only counts.
+          totalBandwidthMbps: 44.3,
+          lanStreams: 4,
+          wanStreams: 1,
+          isDemoMode: false,
+          updatedAt: '2026-11-19T05:00:00Z',
+        },
+        activeSessions: [
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r5-nvenc',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'sam',
+            clientName: 'Jellyfin Web',
+            deviceName: 'Firefox',
+            itemName: 'Orbital Drift',
+            itemType: 'Movie',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 38.5,
+            positionSecs: 1340,
+            durationSecs: 3480,
+            videoResolution: '1080p',
+            videoCodec: 'HEVC',
+            targetVideoCodec: 'H264',
+            isVideoDirect: false,
+            audioCodec: 'EAC3',
+            targetAudioCodec: 'AAC',
+            isAudioDirect: false,
+            hwAccel: 'NVENC',
+            transcodeReasons: ['VideoCodecNotSupported'],
+            transcodeSpeed: 4.2,
+            bufferedSecs: 540,
+            bandwidthMbps: '14.8',
+            bitrateBps: '14800000',
+            isLan: true,
+            startedAt: '2026-11-19T04:45:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'plex',
+            sessionId: 'sess-r5-plex-hw',
+            serverId: 'px-1',
+            serverName: 'Atlas Plex',
+            userName: 'elena',
+            clientName: 'Plex for Android TV',
+            deviceName: 'Shield TV Pro',
+            itemName: 'Cartographer Atlas',
+            itemType: 'Movie',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 31,
+            positionSecs: 1000,
+            durationSecs: 3200,
+            videoResolution: '1080p',
+            videoCodec: 'HEVC',
+            targetVideoCodec: 'H264',
+            isVideoDirect: false,
+            audioCodec: 'TRUEHD',
+            targetAudioCodec: 'AAC',
+            isAudioDirect: false,
+            hwAccel: 'HW',
+            transcodeReasons: ['VideoCodecNotSupported'],
+            bufferedSecs: 180,
+            bandwidthMbps: '10.6',
+            bitrateBps: '10600000',
+            isLan: false,
+            startedAt: '2026-11-19T04:40:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r5-sw',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'jordan',
+            clientName: 'Jellyfin Android',
+            deviceName: 'Pixel 9 Pro',
+            itemName: 'Signal Lost',
+            itemType: 'Episode',
+            seriesName: 'Deep Relay',
+            seasonNumber: '1',
+            episodeNumber: '4',
+            playMethod: 'Transcode',
+            state: 'paused',
+            progressPct: 48,
+            positionSecs: 1440,
+            durationSecs: 3000,
+            videoResolution: '1080p',
+            videoCodec: 'AV1',
+            targetVideoCodec: 'H264',
+            isVideoDirect: false,
+            audioCodec: 'DTS',
+            targetAudioCodec: 'AAC',
+            isAudioDirect: false,
+            hwAccel: 'software',
+            transcodeReasons: ['SubtitleCodecNotSupported'],
+            bufferedSecs: 134,
+            bandwidthMbps: '0.0',
+            bitrateBps: '6400000',
+            isLan: true,
+            startedAt: '2026-11-19T04:30:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r5-music',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'maya',
+            clientName: 'Finamp',
+            deviceName: 'iPhone 16 Pro',
+            itemName: 'Midnight Nocturne (Live at Kestrel Hall)',
+            itemType: 'Audio',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 42,
+            positionSecs: 168,
+            durationSecs: 400,
+            container: 'FLAC',
+            targetContainer: 'M4A',
+            videoResolution: '',
+            videoCodec: '',
+            targetVideoCodec: '',
+            isVideoDirect: true,
+            audioCodec: 'FLAC',
+            targetAudioCodec: 'AAC',
+            audioChannels: 2,
+            audioLayout: 'Stereo',
+            isAudioDirect: false,
+            hwAccel: 'audio-only',
+            transcodeReasons: ['AudioCodecNotSupported'],
+            bufferedSecs: 45,
+            bandwidthMbps: '0.3',
+            bitrateBps: '320000',
+            isLan: true,
+            startedAt: '2026-11-19T04:57:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r5-remux',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'alex',
+            clientName: 'Jellyfin Web',
+            deviceName: 'Safari',
+            itemName: 'Glass Archive',
+            itemType: 'Movie',
+            playMethod: 'DirectStream',
+            state: 'playing',
+            progressPct: 64,
+            positionSecs: 3840,
+            durationSecs: 6000,
+            container: 'MKV',
+            targetContainer: 'MP4',
+            videoResolution: '4K UHD',
+            videoCodec: 'HEVC',
+            targetVideoCodec: '',
+            isVideoDirect: true,
+            audioCodec: 'AAC',
+            targetAudioCodec: '',
+            isAudioDirect: true,
+            hwAccel: '',
+            transcodeReasons: ['ContainerNotSupported'],
+            bufferedSecs: 110,
+            bandwidthMbps: '18.6',
+            bitrateBps: '18600000',
+            isLan: true,
+            startedAt: '2026-11-19T04:10:00Z',
+            startedAtObserved: true,
+          },
+        ],
+        updatedAt: '2026-11-19T05:00:00Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      }),
+    );
+
+    await page.goto('/?tab=streaming');
+
+    const summary = page.getByRole('region', { name: 'Live playback summary' });
+    await expect(summary.getByTestId('live-summary-active')).toHaveText('5');
+    await expect(summary).toContainText('1 Direct stream');
+    await expect(summary).toContainText('4 Transcode');
+    await expect(summary).toContainText('2 HW / 1 SW');
+
+    // FR4-N2 / FR4C-N5 / NC4-6: engine sub-line folds literal "HW" into "+ 1 other HW",
+    // reconciles Software CPU and counted audio-only, and never prints "NVENC, HW".
+    const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC \+ 1 other HW$/ })).toHaveCount(1);
+    await expect(engineTile).not.toContainText('NVENC, HW');
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 Software CPU$/ })).toHaveCount(1);
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
+    await expect(engineTile).not.toContainText('Audio transcode');
+
+    const cards = page.getByTestId('live-session-card');
+    await expect(cards).toHaveCount(5);
+
+    // FR4-N4: multiplier speed uses "Encode 4.2×".
+    const nvencCard = cards.filter({ hasText: 'Orbital Drift' });
+    await expect(nvencCard.locator('[title="Transcode speed"]')).toHaveText('Encode 4.2×');
+    await expect(nvencCard).not.toContainText('Speed 4.2×');
+
+    // Contract 15 + FR5-N1 / OC5-1 / FC5-F2 / FR6-N2: Jellyfin music transcode renders as Audio transcode,
+    // omits the VIDEO fact row completely, and moves the container token into the AUDIO row with a
+    // visible muted "Container" label ahead of the audio codec pipeline.
+    const musicCard = cards.filter({ hasText: 'Midnight Nocturne (Live at Kestrel Hall)' });
+    await expect(musicCard.getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^audio$/i);
+    await expect(musicCard).toContainText('Audio transcode');
+    await expect(musicCard).not.toContainText('Software');
+    await expect(musicCard.locator('.af-session-fact-video')).toHaveCount(0);
+    await expect(musicCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(0);
+    const musicAudioFact = musicCard.locator('.af-session-fact-audio');
+    await expect(musicAudioFact).toBeVisible();
+    const musicAudioTokens = musicAudioFact.locator('.af-fact-token');
+    await expect(musicAudioTokens).toHaveCount(3);
+    await expect(musicAudioTokens.nth(0)).toHaveText(/^Container\s*FLAC → M4A$/);
+    await expect(musicAudioTokens.nth(0).getByText('Container', { exact: true })).toBeVisible();
+    await expect(musicAudioTokens.nth(0).locator('.af-fact-token-text')).toHaveText('FLAC → M4A');
+    await expect(musicAudioTokens.nth(1)).toHaveText('FLAC → AAC');
+    await expect(musicAudioTokens.nth(1).locator('.af-fact-token-text')).toHaveText('FLAC → AAC');
+    await expect(musicAudioTokens.nth(2)).toHaveText('Stereo (2ch)');
+
+    // Contract 15: Jellyfin container remux renders as Direct stream with Conversion & buffer.
+    const remuxCard = cards.filter({ hasText: 'Glass Archive' });
+    await expect(remuxCard.getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^movie$/i);
+    await expect(remuxCard).toContainText('Direct stream');
+    await expect(remuxCard).toContainText('Conversion');
+    await expect(remuxCard).toContainText('MKV → MP4');
+    await expect(remuxCard).toContainText('Buffer ');
+    await expect(remuxCard).not.toContainText('Audio transcode');
+
+    // FR5-N1 / FC5-F2: music drawer omits the empty Video group and puts container pipeline under Audio.
+    await musicCard.getByRole('button', { name: /Playback details/i }).click();
+    const musicDialog = page.getByRole('dialog', { name: 'Playback session details' });
+    await expect(musicDialog).toBeVisible();
+    await expect(musicDialog.locator('h4').filter({ hasText: /^Video$/i })).toHaveCount(0);
+    const musicAudioGroup = musicDialog.locator('section.af-drawer-group').filter({
+      has: page.locator('h4', { hasText: /^Audio$/i }),
+    });
+    await expect(musicAudioGroup).toBeVisible();
+    await expect(musicAudioGroup).toContainText('FLAC → M4A');
+    await expect(musicAudioGroup).toContainText('FLAC → AAC');
+  });
+
+  test('hides Device ID and IP address in Playback details drawer for non-admins while keeping device name visible', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, userRole: 'user' });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route =>
+      json(route, {
+        servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+        liveSummary: {
+          activeStreams: 1,
+          directPlayCount: 1,
+          directStreamCount: 0,
+          transcodeCount: 0,
+          totalBandwidthMbps: 12.4,
+          lanStreams: 1,
+          wanStreams: 0,
+          isDemoMode: false,
+          updatedAt: '2026-11-19T05:00:00Z',
+        },
+        activeSessions: [
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r5-nonadmin',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'viewer',
+            clientName: 'Roku',
+            deviceName: '100012587 (G000X)',
+            deviceId: 'px9-secret-device-id',
+            ipAddress: '198.51.100.89',
+            isLan: true,
+            itemName: 'Signal Lost',
+            itemType: 'Movie',
+            playMethod: 'DirectPlay',
+            state: 'playing',
+            progressPct: 35,
+            positionSecs: 1050,
+            durationSecs: 3000,
+            bandwidthMbps: '12.4',
+            startedAt: '2026-11-19T04:40:00Z',
+            startedAtObserved: true,
+            supportsMediaControl: true,
+            canSendMessage: true,
+          },
+        ],
+        updatedAt: '2026-11-19T05:00:00Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      }),
+    );
+
+    await page.goto('/?tab=streaming');
+
+    // Contract 14: device NAME stays visible to non-admins on the card and in the drawer,
+    // while Device ID and IP address rows are admin-only in the drawer.
+    const card = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' }).first();
+    await expect(card).toContainText('100012587 (G000X)');
+    await card.getByRole('button', { name: /Playback details/i }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Playback session details' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('dl dd').filter({ hasText: '100012587 (G000X)' }).first()).toBeVisible();
+    await expect(dialog.locator('dl dt').filter({ hasText: /^Device ID$/ })).toHaveCount(0);
+    await expect(dialog.locator('dl dd').filter({ hasText: 'px9-secret-device-id' })).toHaveCount(0);
+    await expect(dialog.locator('dl dt').filter({ hasText: /^IP address$/ })).toHaveCount(0);
+    await expect(dialog.locator('dl dd').filter({ hasText: '198.51.100.89' })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Pause', exact: true })).toHaveCount(0);
+
+    // OC6-8 / NC6-7: expand "Full playback metadata" and verify the raw JSON <pre>
+    // keeps non-sensitive fields while redacting ipAddress and deviceId for non-admins.
+    const metadataDetails = dialog.locator('details').filter({ hasText: 'Full playback metadata' });
+    await metadataDetails.locator('summary').click();
+    await expect(metadataDetails).toHaveAttribute('open', '');
+    const metadataPre = metadataDetails.locator('pre');
+    await expect(metadataPre).toBeVisible();
+    await expect(metadataPre).toContainText('100012587 (G000X)');
+    await expect(metadataPre).not.toContainText('ipAddress');
+    await expect(metadataPre).not.toContainText('deviceId');
+    await expect(metadataPre).not.toContainText('px9-secret-device-id');
+    await expect(metadataPre).not.toContainText('198.51.100.89');
+  });
+
+  test('keeps live session card artwork <img> DOM node intact across dashboard polls', async ({ page }) => {
+    await page.clock.install();
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+    const artworkRequests: string[] = [];
+    let pollCount = 0;
+
+    await page.route('**/api/v1/auth/streaming/artwork/**', route => {
+      artworkRequests.push(route.request().url());
+      return route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: ONE_BY_ONE_PNG,
+      });
+    });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route => {
+      pollCount += 1;
+      const step = pollCount - 1;
+      return json(route, {
+        servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+        liveSummary: {
+          activeStreams: 1,
+          directPlayCount: 1,
+          directStreamCount: 0,
+          transcodeCount: 0,
+          totalBandwidthMbps: step === 0 ? 18.2 : 19.6,
+          lanStreams: 1,
+          wanStreams: 0,
+          isDemoMode: false,
+          updatedAt: step === 0 ? '2026-11-19T05:00:00Z' : '2026-11-19T05:00:05Z',
+        },
+        activeSessions: [
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r5-img-persist',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'maya',
+            clientName: 'Swiftfin',
+            deviceName: 'Apple TV 4K',
+            itemName: 'Orbital Drift Pilot',
+            itemType: 'Movie',
+            hasArtwork: true,
+            artworkItemId: 'art-persist-1',
+            playMethod: 'DirectPlay',
+            state: 'playing',
+            progressPct: Math.min(99, 40 + step * 5),
+            positionSecs: 1200 + step * 5,
+            durationSecs: 3000,
+            bandwidthMbps: step === 0 ? '18.2' : '19.6',
+            isLan: true,
+            startedAt: '2026-11-19T04:40:00Z',
+            startedAtObserved: true,
+          },
+        ],
+        updatedAt: step === 0 ? '2026-11-19T05:00:00Z' : '2026-11-19T05:00:05Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      });
+    });
+
+    await page.goto('/?tab=streaming');
+
+    const card = page.getByTestId('live-session-card').filter({ hasText: 'Orbital Drift Pilot' }).first();
+    const img = card.locator('img');
+    await expect(img).toBeVisible();
+    await expect(img).toHaveAttribute('src', /art-persist-1/);
+    await expect(card).toContainText('20:00');
+    await expect(card).toContainText('18.2 Mbps');
+
+    // NC4-8: tag the exact <img> DOM node and confirm the same instance survives the next live poll.
+    const identityToken = 'af-r5-artwork-node-identity';
+    await img.evaluate((node, token) => {
+      (node as HTMLImageElement & { __afArtworkIdentity?: string }).__afArtworkIdentity = token;
+    }, identityToken);
+
+    await page.clock.fastForward('00:06');
+    await expect.poll(() => pollCount).toBeGreaterThanOrEqual(2);
+    await expect(card).toContainText('20:05');
+    await expect(card).toContainText('19.6 Mbps');
+
+    const survivingToken = await card
+      .locator('img')
+      .evaluate(node => (node as HTMLImageElement & { __afArtworkIdentity?: string }).__afArtworkIdentity ?? null);
+    expect(survivingToken).toBe(identityToken);
+    expect(artworkRequests).toHaveLength(1);
+  });
+
+  test('reconciles Transcode engine tile on server under-count (NC5-4) and renders 0 HW / 0 SW for all audio-only (FR5-N4)', async ({ page }) => {
+    await page.clock.install();
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+    let mode: 'undercount' | 'all-audio-only' = 'undercount';
+
+    const nvencSession = {
+      provider: 'jellyfin',
+      sessionId: 'sess-r6-nvenc',
+      serverId: 'jf-1',
+      serverName: 'Atlas Jellyfin',
+      userName: 'sam',
+      clientName: 'Jellyfin Web',
+      deviceName: 'Firefox',
+      itemName: 'Orbital Drift',
+      itemType: 'Movie',
+      playMethod: 'Transcode',
+      state: 'playing',
+      progressPct: 38.5,
+      positionSecs: 1340,
+      durationSecs: 3480,
+      videoResolution: '1080p',
+      videoCodec: 'HEVC',
+      targetVideoCodec: 'H264',
+      isVideoDirect: false,
+      audioCodec: 'EAC3',
+      targetAudioCodec: 'AAC',
+      isAudioDirect: false,
+      hwAccel: 'NVENC',
+      transcodeReasons: ['VideoCodecNotSupported'],
+      bufferedSecs: 240,
+      bandwidthMbps: '14.8',
+      bitrateBps: '14800000',
+      isLan: true,
+      startedAt: '2026-11-19T04:45:00Z',
+      startedAtObserved: true,
+    };
+
+    const audioOnlySession = {
+      provider: 'jellyfin',
+      sessionId: 'sess-r6-audio',
+      serverId: 'jf-1',
+      serverName: 'Atlas Jellyfin',
+      userName: 'maya',
+      clientName: 'Finamp',
+      deviceName: 'iPhone 16 Pro',
+      itemName: 'Midnight Nocturne (Live at Kestrel Hall)',
+      itemType: 'Audio',
+      playMethod: 'Transcode',
+      state: 'playing',
+      progressPct: 42,
+      positionSecs: 168,
+      durationSecs: 400,
+      container: 'FLAC',
+      targetContainer: 'M4A',
+      videoResolution: '',
+      videoCodec: '',
+      targetVideoCodec: '',
+      isVideoDirect: true,
+      audioCodec: 'FLAC',
+      targetAudioCodec: 'AAC',
+      audioChannels: 2,
+      audioLayout: 'Stereo',
+      isAudioDirect: false,
+      hwAccel: 'audio-only',
+      transcodeReasons: ['AudioCodecNotSupported'],
+      bufferedSecs: 45,
+      bandwidthMbps: '0.3',
+      bitrateBps: '320000',
+      isLan: true,
+      startedAt: '2026-11-19T04:57:00Z',
+      startedAtObserved: true,
+    };
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route => {
+      const isUndercount = mode === 'undercount';
+      return json(route, {
+        servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+        liveSummary: {
+          activeStreams: isUndercount ? 2 : 1,
+          directPlayCount: 0,
+          directStreamCount: 0,
+          transcodeCount: isUndercount ? 2 : 1,
+          hwTranscodeCount: 0,
+          swTranscodeCount: 0,
+          totalBandwidthMbps: isUndercount ? 15.1 : 0.3,
+          lanStreams: isUndercount ? 2 : 1,
+          wanStreams: 0,
+          isDemoMode: false,
+          updatedAt: isUndercount ? '2026-11-19T05:00:00Z' : '2026-11-19T05:00:05Z',
+        },
+        activeSessions: isUndercount ? [nvencSession, audioOnlySession] : [audioOnlySession],
+        updatedAt: isUndercount ? '2026-11-19T05:00:00Z' : '2026-11-19T05:00:05Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      });
+    });
+
+    await page.goto('/?tab=streaming');
+
+    // NC5-4: server reports transcodeCount=2, hwTranscodeCount=0, swTranscodeCount=0 while
+    // visible sessions have 1 NVENC + 1 audio-only -> reconcile to "1 HW / 0 SW" with "NVENC" + "1 audio-only".
+    const summary = page.getByRole('region', { name: 'Live playback summary' });
+    await expect(summary.getByTestId('live-summary-active')).toHaveText('2');
+    const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
+    await expect(engineTile).toContainText('1 HW / 0 SW');
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC$/ })).toHaveCount(1);
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
+
+    // FR5-N4: when all active transcodes are audio-only, headline reads "0 HW / 0 SW"
+    // with sub-line "1 audio-only" (never redundant "Audio only" + "1 audio-only").
+    mode = 'all-audio-only';
+    await page.clock.fastForward('00:06');
+    await expect(summary.getByTestId('live-summary-active')).toHaveText('1');
+    await expect(engineTile).toContainText('0 HW / 0 SW');
+    await expect(engineTile).not.toContainText('Audio only');
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC$/ })).toHaveCount(0);
+  });
+
+  test('enforces Contract 17 video-row classification for MusicVideo with video, mjpeg cover art, and sparse Movie', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route =>
+      json(route, {
+        servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+        liveSummary: {
+          activeStreams: 3,
+          directPlayCount: 0,
+          directStreamCount: 1,
+          transcodeCount: 2,
+          hwTranscodeCount: 1,
+          swTranscodeCount: 0,
+          totalBandwidthMbps: 17.9,
+          lanStreams: 3,
+          wanStreams: 0,
+          isDemoMode: false,
+          updatedAt: '2026-11-19T05:00:00Z',
+        },
+        activeSessions: [
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r7-musicvideo',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'maya',
+            clientName: 'Jellyfin Web',
+            deviceName: 'Chrome Desktop',
+            itemName: 'Solaris Overdrive (Official Music Video)',
+            itemType: 'Audio',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 36,
+            positionSecs: 90,
+            durationSecs: 250,
+            container: 'MKV',
+            targetContainer: 'TS',
+            videoResolution: '1080p',
+            videoCodec: 'HEVC',
+            targetVideoCodec: 'H264',
+            videoRange: 'SDR',
+            videoFramerate: 24.0,
+            isVideoDirect: false,
+            audioCodec: 'FLAC',
+            targetAudioCodec: 'AAC',
+            audioChannels: 2,
+            audioLayout: 'Stereo',
+            isAudioDirect: false,
+            hwAccel: 'NVENC',
+            transcodeReasons: ['VideoCodecNotSupported'],
+            bufferedSecs: 90,
+            bandwidthMbps: '9.4',
+            bitrateBps: '9400000',
+            isLan: true,
+            startedAt: '2026-11-19T04:58:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r7-mjpeg-cover',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'sam',
+            clientName: 'Finamp',
+            deviceName: 'iPhone 16 Pro',
+            itemName: 'Velvet Rain (Acoustic Cover)',
+            itemType: 'Audio',
+            playMethod: 'Transcode',
+            state: 'playing',
+            progressPct: 50,
+            positionSecs: 150,
+            durationSecs: 300,
+            container: 'FLAC',
+            targetContainer: 'M4A',
+            videoResolution: '1080p',
+            videoCodec: 'mjpeg',
+            targetVideoCodec: '',
+            videoRange: 'SDR',
+            isVideoDirect: true,
+            audioCodec: 'FLAC',
+            targetAudioCodec: 'AAC',
+            audioChannels: 2,
+            audioLayout: 'Stereo',
+            isAudioDirect: false,
+            hwAccel: 'audio-only',
+            transcodeReasons: ['AudioCodecNotSupported'],
+            bufferedSecs: 40,
+            bandwidthMbps: '0.3',
+            bitrateBps: '320000',
+            isLan: true,
+            startedAt: '2026-11-19T04:57:00Z',
+            startedAtObserved: true,
+          },
+          {
+            provider: 'jellyfin',
+            sessionId: 'sess-r7-sparse-movie',
+            serverId: 'jf-1',
+            serverName: 'Atlas Jellyfin',
+            userName: 'alex',
+            clientName: 'Jellyfin Web',
+            deviceName: 'Safari',
+            itemName: 'Silent Horizon (Sparse Metadata)',
+            itemType: 'Movie',
+            playMethod: 'DirectStream',
+            state: 'playing',
+            progressPct: 22,
+            positionSecs: 1320,
+            durationSecs: 6000,
+            container: 'MKV',
+            targetContainer: 'TS',
+            videoResolution: '',
+            videoCodec: '',
+            targetVideoCodec: '',
+            videoRange: '',
+            isVideoDirect: true,
+            audioCodec: 'AAC',
+            targetAudioCodec: '',
+            audioChannels: 2,
+            audioLayout: 'Stereo',
+            isAudioDirect: true,
+            hwAccel: '',
+            transcodeReasons: ['ContainerNotSupported'],
+            bufferedSecs: 60,
+            bandwidthMbps: '8.2',
+            bitrateBps: '8200000',
+            isLan: true,
+            startedAt: '2026-11-19T04:38:00Z',
+            startedAtObserved: true,
+          },
+        ],
+        updatedAt: '2026-11-19T05:00:00Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      }),
+    );
+
+    await page.goto('/?tab=streaming');
+
+    const summary = page.getByRole('region', { name: 'Live playback summary' });
+    await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
+    const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
+    await expect(engineTile).toContainText('1 HW / 0 SW');
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC$/ })).toHaveCount(1);
+    await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
+
+    const cards = page.getByTestId('live-session-card');
+    await expect(cards).toHaveCount(3);
+
+    // Contract 17 (OC6-1 / NC6-1): Jellyfin MusicVideo reported as itemType "Audio" with real
+    // HEVC -> H.264 video at 1080p keeps its VIDEO row and drawer Video group.
+    const musicVideoCard = cards.filter({ hasText: 'Solaris Overdrive (Official Music Video)' });
+    await expect(musicVideoCard.getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^audio$/i);
+    await expect(musicVideoCard).toContainText('NVENC');
+    await expect(musicVideoCard).not.toContainText('Audio transcode');
+    const musicVideoFact = musicVideoCard.locator('.af-session-fact-video');
+    await expect(musicVideoFact).toBeVisible();
+    await expect(musicVideoCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(1);
+    await expect(musicVideoFact.locator('.af-fact-token').filter({ hasText: /^1080p FHD$/ })).toHaveCount(1);
+    await expect(musicVideoFact.locator('.af-fact-token').filter({ hasText: /^HEVC → H\.264$/ })).toHaveCount(1);
+    await expect(musicVideoFact.locator('.af-fact-token').filter({ hasText: /^MKV → TS$/ })).toHaveCount(1);
+    const musicVideoAudioFact = musicVideoCard.locator('.af-session-fact-audio');
+    await expect(musicVideoAudioFact.locator('.af-fact-token').filter({ hasText: /^FLAC → AAC$/ })).toHaveCount(1);
+    await expect(musicVideoAudioFact).not.toContainText('MKV → TS');
+    await expect(musicVideoAudioFact).not.toContainText('Container');
+
+    await musicVideoCard.getByRole('button', { name: /Playback details/i }).click();
+    const musicVideoDialog = page.getByRole('dialog', { name: 'Playback session details' });
+    await expect(musicVideoDialog).toBeVisible();
+    const musicVideoGroup = musicVideoDialog.locator('section.af-drawer-group').filter({
+      has: page.locator('h4', { hasText: /^Video$/i }),
+    });
+    await expect(musicVideoGroup).toBeVisible();
+    await expect(musicVideoGroup).toContainText('1080p FHD');
+    await expect(musicVideoGroup).toContainText('HEVC → H.264');
+    await expect(musicVideoGroup).toContainText('MKV → TS');
+    await musicVideoDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    await expect(musicVideoDialog).toBeHidden();
+
+    // Contract 17: Audio session with only mjpeg cover art has NO VIDEO row and NO drawer Video group,
+    // and keeps the labeled Container token ahead of the audio codec pipeline.
+    const coverArtCard = cards.filter({ hasText: 'Velvet Rain (Acoustic Cover)' });
+    await expect(coverArtCard).toContainText('Audio transcode');
+    await expect(coverArtCard.locator('.af-session-fact-video')).toHaveCount(0);
+    await expect(coverArtCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(0);
+    const coverArtAudioTokens = coverArtCard.locator('.af-session-fact-audio .af-fact-token');
+    await expect(coverArtAudioTokens).toHaveCount(3);
+    await expect(coverArtAudioTokens.nth(0)).toHaveText(/^Container\s*FLAC → M4A$/);
+    await expect(coverArtAudioTokens.nth(0).getByText('Container', { exact: true })).toBeVisible();
+    await expect(coverArtAudioTokens.nth(0).locator('.af-fact-token-text')).toHaveText('FLAC → M4A');
+    await expect(coverArtAudioTokens.nth(1)).toHaveText('FLAC → AAC');
+    await expect(coverArtAudioTokens.nth(2)).toHaveText('Stereo (2ch)');
+
+    await coverArtCard.getByRole('button', { name: /Playback details/i }).click();
+    const coverArtDialog = page.getByRole('dialog', { name: 'Playback session details' });
+    await expect(coverArtDialog).toBeVisible();
+    await expect(coverArtDialog.locator('h4').filter({ hasText: /^Video$/i })).toHaveCount(0);
+    const coverArtAudioGroup = coverArtDialog.locator('section.af-drawer-group').filter({
+      has: page.locator('h4', { hasText: /^Audio$/i }),
+    });
+    await expect(coverArtAudioGroup).toBeVisible();
+    await expect(coverArtAudioGroup).toContainText('FLAC → M4A');
+    await expect(coverArtAudioGroup).toContainText('FLAC → AAC');
+    await coverArtDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    await expect(coverArtDialog).toBeHidden();
+
+    // Contract 17 (OC6-5 / NC6-5 / OC7-5): Sparse Movie with container only keeps VIDEO row with container
+    // in VIDEO on the card AND keeps its Video group (with container) in the Playback details drawer.
+    const sparseMovieCard = cards.filter({ hasText: 'Silent Horizon (Sparse Metadata)' });
+    await expect(sparseMovieCard.getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^movie$/i);
+    const sparseMovieVideoFact = sparseMovieCard.locator('.af-session-fact-video');
+    await expect(sparseMovieVideoFact).toBeVisible();
+    await expect(sparseMovieCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(1);
+    await expect(sparseMovieVideoFact.locator('.af-fact-token').filter({ hasText: /^MKV → TS$/ })).toHaveCount(1);
+    await expect(sparseMovieCard.locator('.af-session-fact-audio')).not.toContainText('MKV → TS');
+    await expect(sparseMovieCard.locator('.af-session-fact-audio')).not.toContainText('Container');
+
+    await sparseMovieCard.getByRole('button', { name: /Playback details/i }).click();
+    const sparseMovieDialog = page.getByRole('dialog', { name: 'Playback session details' });
+    await expect(sparseMovieDialog).toBeVisible();
+    const sparseMovieVideoGroup = sparseMovieDialog.locator('section.af-drawer-group').filter({
+      has: page.locator('h4', { hasText: /^Video$/i }),
+    });
+    await expect(sparseMovieVideoGroup).toBeVisible();
+    await expect(sparseMovieVideoGroup).toContainText('MKV → TS');
+    const sparseMovieAudioGroup = sparseMovieDialog.locator('section.af-drawer-group').filter({
+      has: page.locator('h4', { hasText: /^Audio$/i }),
+    });
+    await expect(sparseMovieAudioGroup).toBeVisible();
+    await expect(sparseMovieAudioGroup).toContainText('AAC');
+    await expect(sparseMovieAudioGroup).not.toContainText('MKV → TS');
+    await sparseMovieDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    await expect(sparseMovieDialog).toBeHidden();
   });
 });

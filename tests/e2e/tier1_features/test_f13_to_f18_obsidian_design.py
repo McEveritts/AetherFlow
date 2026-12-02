@@ -272,7 +272,10 @@ class TestF16ZeroBlanketOverflowHidden(TestCase):
         css = inspector.read_file(INPUT_CSS)
         self.assert_true(bool(css), "F16: input.css must be readable")
         clean_css = _strip_css_comments(css or "")
-        pattern = re.compile(r'(html|body)\s*\{[^}]*overflow-x:\s*hidden', re.IGNORECASE)
+        pattern = re.compile(
+            r'(?<![\w.#-])(html|body)\s*(?:,\s*(?:html|body)\s*)*\{[^}]*(?<![\w-])overflow(?:-x)?\s*:\s*(?:hidden|clip)\b',
+            re.IGNORECASE,
+        )
         self.assert_false(bool(pattern.search(clean_css)), "F16: input.css must not violate scroller containment with overflow-x: hidden on html/body")
 
 

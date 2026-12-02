@@ -119,7 +119,10 @@ test('live sessions and failed providers precede the historical filters on a pho
   const title = tab.getByRole('heading', { name: titles[0], exact: true });
   await expectAboveDock(page, title);
   await expectAboveDock(page, tab.getByText('Archive · Disconnected', { exact: true }));
-  await expect(tab.getByText('3 active', { exact: true })).toBeVisible();
+  const summary = tab.getByRole('region', { name: 'Live playback summary' });
+  await expect(summary).toBeVisible();
+  await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
+  await expect(tab.getByTestId('live-session-card')).toHaveCount(3);
   const disclosure = tab.locator('summary').filter({ hasText: 'Provider connections' });
   await expect(tab.getByRole('button', { name: 'Connection & identity' })).toHaveCount(0);
   await disclosure.press('Enter');
@@ -130,6 +133,7 @@ test('live sessions and failed providers precede the historical filters on a pho
   await page.getByRole('button', { name: 'Refresh live sessions' }).click();
   await expect(tab.getByRole('heading', { name: 'No active playback sessions' })).toBeVisible();
   await expect(title).toHaveCount(0);
+  await expect(tab.getByTestId('live-session-card')).toHaveCount(0);
 });
 
 test('MediaFlow puts a stalled downloader and a pending transcode on the opening phone screen', async ({ page }) => {

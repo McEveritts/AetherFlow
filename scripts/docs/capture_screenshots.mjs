@@ -35,6 +35,14 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const VIEWPORT = { width: 2560, height: 1440 };
 const SOCIAL_CROP = { width: 1280, height: 640 };
 
+// FR4-N1: compute ONE capture-time clock anchor at startup so every fixture
+// (default, single, four, six, music, dark, light, drawer, 1280) derives
+// identical `startedAt` and relative timestamps without crossing a minute boundary.
+const parsedCaptureNowMs = Number(process.env.AETHERFLOW_CAPTURE_NOW_MS);
+const CAPTURE_NOW_MS = Number.isFinite(parsedCaptureNowMs) && parsedCaptureNowMs > 0
+  ? parsedCaptureNowMs
+  : Date.now();
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -53,6 +61,16 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+function normalizeStreamingVariant(value) {
+  const normalized = String(value || 'default').trim().toLowerCase();
+  if (normalized === 'default' || normalized === '3' || normalized === 'three') return 'default';
+  if (normalized === 'single' || normalized === '1' || normalized === 'one') return 'single';
+  if (normalized === 'four' || normalized === '4' || normalized === 'quad') return 'four';
+  if (normalized === 'six' || normalized === '6' || normalized === 'hex') return 'six';
+  if (normalized === 'music' || normalized === 'audio' || normalized === 'remux') return 'music';
+  throw new Error(`Invalid streaming variant "${value}". Expected default, single, four, six, or music.`);
+}
+
 function parseArgs(argv) {
   const opts = {
     dist: process.env.AETHERFLOW_WEB_DIST || '',
@@ -60,6 +78,7 @@ function parseArgs(argv) {
     release: 'v4.0.1',
     theme: 'both',
     tabs: null,
+    streamingVariant: normalizeStreamingVariant(process.env.AETHERFLOW_STREAMING_VARIANT || 'default'),
     guides: false,
     guidesFilter: null,
     optimize: true,
@@ -81,6 +100,8 @@ function parseArgs(argv) {
       opts.theme = value;
     } else if (arg === '--tabs' && argv[i + 1]) {
       opts.tabs = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg === '--streaming-variant' && argv[i + 1]) {
+      opts.streamingVariant = normalizeStreamingVariant(argv[++i]);
     } else if (arg === '--guides') {
       opts.guides = true;
       if (argv[i + 1] && !argv[i + 1].startsWith('--')) {
@@ -94,14 +115,15 @@ function parseArgs(argv) {
       console.log(`Usage: node scripts/docs/capture_screenshots.mjs [options]
 
 Options:
-  --dist <dir>       Path to compiled web/dist directory (default: web/dist or download release)
-  --out <dir>        Output directory (default: docs/assets/screenshots)
-  --release <tag>    GitHub release tag to download if web/dist is not present (default: v4.0.1)
-  --theme <mode>     Theme mode: dark, light, or both (default: both)
-  --tabs <list>      Comma-separated shot names to capture (default: all 21 views)
-  --guides [list]    Run annotated guide captures via scripts/docs/capture_guides.mjs
-  --no-optimize      Skip PNG optimization step
-  --help             Show this message
+  --dist <dir>                 Path to compiled web/dist directory (default: web/dist or download release)
+  --out <dir>                  Output directory (default: docs/assets/screenshots)
+  --release <tag>              GitHub release tag to download if web/dist is not present (default: v4.0.1)
+  --theme <mode>               Theme mode: dark, light, or both (default: both)
+  --tabs <list>                Comma-separated shot names to capture (default: all 21 views; also supports streaming-single, streaming-four, streaming-six, streaming-music, streaming-drawer, streaming-drawer-scrolled, streaming-mobile, streaming-focus-tabs, streaming-focus-details, streaming-1280)
+  --streaming-variant <mode>   Streaming session fixture variant: default (3), single (1), four (4), six (6), or music (2: Jellyfin music transcode + remux)
+  --guides [list]              Run annotated guide captures via scripts/docs/capture_guides.mjs
+  --no-optimize                Skip PNG optimization step
+  --help                       Show this message
 `);
       process.exit(0);
     }
@@ -351,8 +373,9 @@ function buildAvatarSvg() {
 </svg>`;
 }
 
-function buildFixtures() {
-  const nowMs = Date.now();
+function buildFixtures(options = {}) {
+  const streamingVariant = normalizeStreamingVariant(options.streamingVariant || 'default');
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : CAPTURE_NOW_MS;
   const isoAgo = (ms) => new Date(nowMs - ms).toISOString();
   const sqlUtc = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
   const dateDay = (daysAgo) => {
@@ -1182,6 +1205,568 @@ function buildFixtures() {
     });
   }
 
+  const defaultStreamingSessions = [
+      {
+        provider: 'jellyfin',
+        sessionId: 'sess-jf-101',
+        serverId: 'jf-atlas-01',
+        serverName: 'Atlas Jellyfin',
+        userId: 'u-maya',
+        userName: 'maya',
+        clientName: 'Swiftfin',
+        deviceName: 'Living Room Apple TV 4K',
+        deviceId: 'atv-lr-01',
+        appVersion: '1.3.2',
+        ipAddress: '192.0.2.42',
+        isLan: true,
+        itemName: 'Interstellar Horizon',
+        itemType: 'Movie',
+        productionYear: 2025,
+        hasArtwork: true,
+        artworkItemId: 'art-horizon',
+        seriesName: '',
+        seasonNumber: '',
+        episodeNumber: '',
+        playMethod: 'DirectPlay',
+        state: 'playing',
+        progressPct: 62.4,
+        positionSecs: 5240,
+        durationSecs: 8400,
+        container: 'MKV',
+        targetContainer: '',
+        videoResolution: '4K UHD',
+        videoCodec: 'HEVC',
+        targetVideoCodec: '',
+        videoRange: 'HDR10 / Dolby Vision',
+        videoFramerate: 23.98,
+        isVideoDirect: true,
+        audioCodec: 'TRUEHD',
+        targetAudioCodec: '',
+        audioChannels: 8,
+        audioLayout: '7.1 Atmos',
+        audioLanguage: 'ENG',
+        isAudioDirect: true,
+        subtitleCodec: 'SRT',
+        subtitleLanguage: 'ENG',
+        hwAccel: '',
+        transcodeReasons: [],
+        bandwidthMbps: '48.2',
+        bitrateBps: '48200000',
+        sessionDataBytes: 18_420_000_000,
+        startedAt: isoAgo(5240_000),
+        startedAtObserved: true,
+        supportsMediaControl: true,
+        canSendMessage: true,
+      },
+      {
+        provider: 'plex',
+        sessionId: 'sess-px-102',
+        serverId: 'px-atlas-01',
+        serverName: 'Atlas Plex',
+        userId: 'u-sam',
+        userName: 'sam',
+        clientName: 'Plex Web',
+        deviceName: 'Firefox · Workstation',
+        deviceId: 'ff-ws-02',
+        appVersion: '4.142.1',
+        ipAddress: '192.0.2.88',
+        isLan: true,
+        itemName: 'The Silent Meridian',
+        itemType: 'Episode',
+        productionYear: 2026,
+        hasArtwork: true,
+        artworkItemId: 'art-meridian',
+        seriesName: 'Orbital Drift',
+        seasonNumber: '2',
+        episodeNumber: '7',
+        playMethod: 'Transcode',
+        state: 'playing',
+        progressPct: 38.5,
+        positionSecs: 1340,
+        durationSecs: 3480,
+        container: 'MKV',
+        targetContainer: 'MP4',
+        videoResolution: '1080p FHD',
+        videoCodec: 'HEVC',
+        targetVideoCodec: 'H264',
+        videoRange: 'HDR10',
+        videoFramerate: 23.98,
+        isVideoDirect: false,
+        audioCodec: 'EAC3',
+        targetAudioCodec: 'AAC',
+        audioChannels: 6,
+        audioLayout: '5.1',
+        audioLanguage: 'ENG',
+        isAudioDirect: false,
+        subtitleCodec: '',
+        subtitleLanguage: '',
+        hwAccel: 'NVENC',
+        transcodeReasons: ['VideoCodecNotSupported', 'ContainerBitrateExceedsLimit'],
+        transcodeProgressPct: 54.0,
+        transcodeSpeed: 4.2,
+        transcodeThrottled: true,
+        bufferedSecs: 540,
+        bandwidthMbps: '14.8',
+        bitrateBps: '14800000',
+        sessionDataBytes: 2_480_000_000,
+        startedAt: isoAgo(1340_000),
+        startedAtObserved: true,
+        supportsMediaControl: false,
+        canSendMessage: false,
+      },
+      {
+        provider: 'jellyfin',
+        sessionId: 'sess-jf-204',
+        serverId: 'jf-atlas-01',
+        serverName: 'Atlas Jellyfin',
+        userId: 'u-jordan',
+        userName: 'jordan',
+        clientName: 'Jellyfin Android',
+        deviceName: 'Pixel 9 Pro',
+        deviceId: 'px9-jordan',
+        appVersion: '2.6.3',
+        ipAddress: '198.51.100.89',
+        isLan: false,
+        itemName: 'Signal Lost',
+        itemType: 'Episode',
+        productionYear: 2025,
+        hasArtwork: true,
+        artworkItemId: 'art-relay',
+        seriesName: 'Deep Relay',
+        seasonNumber: '1',
+        episodeNumber: '4',
+        playMethod: 'Transcode',
+        state: 'paused',
+        progressPct: 48.0,
+        positionSecs: 1440,
+        durationSecs: 3000,
+        container: 'MKV',
+        targetContainer: 'TS',
+        videoResolution: '1080p FHD',
+        videoCodec: 'AV1',
+        targetVideoCodec: 'H264',
+        videoRange: 'SDR',
+        videoFramerate: 24.0,
+        isVideoDirect: false,
+        audioCodec: 'DTS',
+        targetAudioCodec: 'AAC',
+        audioChannels: 2,
+        audioLayout: 'Stereo',
+        audioLanguage: 'JPN',
+        isAudioDirect: false,
+        subtitleCodec: 'ASS',
+        subtitleLanguage: 'ENG',
+        hwAccel: 'software',
+        transcodeReasons: ['SubtitleCodecNotSupported', 'ContainerBitrateExceedsLimit'],
+        transcodeProgressPct: 52.5,
+        transcodeFps: 31.4,
+        bufferedSecs: 134,
+        bandwidthMbps: '0.0',
+        bitrateBps: '6400000',
+        sessionDataBytes: 1_152_000_000,
+        startedAt: isoAgo(1920_000),
+        startedAtObserved: true,
+        supportsMediaControl: true,
+        canSendMessage: true,
+      },
+  ];
+  const fourthStreamingSession = {
+    provider: 'emby',
+    sessionId: 'sess-em-305',
+    serverId: 'em-nova-01',
+    serverName: 'Nova Emby',
+    userId: 'u-alex',
+    userName: 'alex',
+    clientName: 'Emby Theater',
+    deviceName: 'Shield TV Pro',
+    deviceId: 'shield-alex-04',
+    appVersion: '3.0.20',
+    ipAddress: '192.0.2.61',
+    isLan: true,
+    itemName: 'Glass Archive',
+    itemType: 'Movie',
+    productionYear: 2024,
+    hasArtwork: true,
+    artworkItemId: 'art-solaris',
+    seriesName: '',
+    seasonNumber: '',
+    episodeNumber: '',
+    playMethod: 'DirectStream',
+    state: 'playing',
+    progressPct: 71.0,
+    positionSecs: 4260,
+    durationSecs: 6000,
+    container: 'MKV',
+    targetContainer: 'MP4',
+    videoResolution: '4K UHD',
+    videoCodec: 'HEVC',
+    targetVideoCodec: '',
+    videoRange: 'HDR10',
+    videoFramerate: 23.98,
+    isVideoDirect: true,
+    audioCodec: 'EAC3',
+    targetAudioCodec: 'AAC',
+    audioChannels: 6,
+    audioLayout: '5.1',
+    audioLanguage: 'ENG',
+    isAudioDirect: false,
+    subtitleCodec: '',
+    subtitleLanguage: '',
+    hwAccel: '',
+    transcodeReasons: ['AudioCodecNotSupported'],
+    bufferedSecs: 92,
+    bandwidthMbps: '22.4',
+    bitrateBps: '22400000',
+    sessionDataBytes: 11_800_000_000,
+    startedAt: isoAgo(4260_000),
+    startedAtObserved: true,
+    supportsMediaControl: true,
+    canSendMessage: true,
+  };
+  const fifthStreamingSession = {
+    provider: 'plex',
+    sessionId: 'sess-px-406',
+    serverId: 'px-atlas-01',
+    serverName: 'Atlas Plex',
+    userId: 'u-elena',
+    userName: 'elena.cartographer@atlas-media.example.com',
+    clientName: 'Plex for Android TV',
+    deviceName: 'NVIDIA Shield Android TV Pro (2019) — Upstairs Home Theater Room',
+    deviceId: 'shield-elena-theater-05',
+    appVersion: '10.24.0.2148-beta.20261130+arm64-v8a-exo2',
+    ipAddress: '203.0.113.54',
+    isLan: false,
+    itemName: "The Extraordinary Chronicles of the Intergalactic Cartographer's Atlas: Extended Director's Cut",
+    itemType: 'Movie',
+    productionYear: 2026,
+    hasArtwork: true,
+    artworkItemId: 'art-atlas',
+    seriesName: '',
+    seasonNumber: '',
+    episodeNumber: '',
+    playMethod: 'Transcode',
+    state: 'playing',
+    progressPct: 31.2,
+    positionSecs: 2184,
+    durationSecs: 7000,
+    container: 'MKV',
+    targetContainer: 'MP4',
+    videoResolution: '1080p',
+    videoCodec: 'HEVC',
+    targetVideoCodec: 'H264',
+    videoRange: 'HDR10',
+    videoFramerate: 23.98,
+    isVideoDirect: false,
+    audioCodec: 'TRUEHD',
+    targetAudioCodec: 'AAC',
+    audioChannels: 6,
+    audioLayout: '5.1',
+    audioLanguage: 'ENG',
+    isAudioDirect: false,
+    subtitleCodec: 'PGS',
+    subtitleLanguage: 'ENG',
+    hwAccel: 'HW',
+    transcodeReasons: ['VideoCodecNotSupported', 'AudioCodecNotSupported', 'ContainerNotSupported'],
+    transcodeProgressPct: 44.0,
+    transcodeSpeed: 1.4,
+    transcodeThrottled: false,
+    bufferedSecs: 185,
+    bandwidthMbps: '11.6',
+    bitrateBps: '11600000',
+    sessionDataBytes: 3_120_000_000,
+    startedAt: isoAgo(2184_000),
+    startedAtObserved: true,
+    supportsMediaControl: true,
+    canSendMessage: true,
+  };
+  const sixthStreamingSession = {
+    provider: 'jellyfin',
+    sessionId: 'sess-jf-507',
+    serverId: 'jf-atlas-01',
+    serverName: 'Atlas Jellyfin',
+    userId: 'u-priya',
+    userName: 'priya',
+    clientName: 'Jellyfin Android TV',
+    deviceName: 'Sony Bravia XR A95L OLED 65-inch Living Room Google TV',
+    deviceId: 'bravia-priya-lr-06',
+    appVersion: '0.18.4-nightly.20261201.rev9842',
+    ipAddress: '192.0.2.95',
+    isLan: true,
+    itemName: 'Transmission Through the Gravitational Singularity Horizon (Part II)',
+    itemType: 'Episode',
+    productionYear: 2026,
+    hasArtwork: true,
+    artworkItemId: 'art-singularity',
+    seriesName: 'Chronicles of the Outer Rim Research Collective',
+    seasonNumber: '3',
+    episodeNumber: '12',
+    playMethod: 'Transcode',
+    state: 'playing',
+    progressPct: 82.0,
+    positionSecs: 2952,
+    durationSecs: 3600,
+    container: 'MKV',
+    targetContainer: 'MP4',
+    videoResolution: '4K UHD',
+    videoCodec: 'HEVC',
+    targetVideoCodec: '',
+    videoRange: 'Dolby Vision',
+    videoFramerate: 23.98,
+    isVideoDirect: true,
+    audioCodec: 'EAC3',
+    targetAudioCodec: 'AAC',
+    audioChannels: 6,
+    audioLayout: '5.1',
+    audioLanguage: 'ENG',
+    isAudioDirect: false,
+    subtitleCodec: 'SRT',
+    subtitleLanguage: 'ENG',
+    hwAccel: 'audio-only',
+    transcodeReasons: ['AudioCodecNotSupported'],
+    bufferedSecs: 210,
+    bandwidthMbps: '19.4',
+    bitrateBps: '19400000',
+    sessionDataBytes: 6_940_000_000,
+    startedAt: isoAgo(3420_000),
+    startedAtObserved: true,
+    supportsMediaControl: true,
+    canSendMessage: false,
+  };
+  // Contract 15 fixtures (--streaming-variant music):
+  // 1) Jellyfin music transcode (itemType Audio, no video codecs -> Audio transcode)
+  // 2) Jellyfin container remux (video+audio direct -> DirectStream, empty hwAccel)
+  const jellyfinMusicTranscodeSession = {
+    provider: 'jellyfin',
+    sessionId: 'sess-jf-608',
+    serverId: 'jf-atlas-01',
+    serverName: 'Atlas Jellyfin',
+    userId: 'u-maya',
+    userName: 'maya',
+    clientName: 'Finamp',
+    deviceName: 'iPhone 16 Pro',
+    deviceId: 'iphone-maya-07',
+    appVersion: '0.9.14',
+    ipAddress: '192.0.2.47',
+    isLan: true,
+    itemName: 'Midnight Nocturne (Live at Kestrel Hall)',
+    itemType: 'Audio',
+    productionYear: 2025,
+    hasArtwork: true,
+    artworkItemId: 'art-nocturne',
+    seriesName: '',
+    seasonNumber: '',
+    episodeNumber: '',
+    playMethod: 'Transcode',
+    state: 'playing',
+    progressPct: 42.0,
+    positionSecs: 168,
+    durationSecs: 400,
+    container: 'FLAC',
+    targetContainer: 'M4A',
+    videoResolution: '',
+    videoCodec: '',
+    targetVideoCodec: '',
+    videoRange: '',
+    videoFramerate: 0,
+    isVideoDirect: true,
+    audioCodec: 'FLAC',
+    targetAudioCodec: 'AAC',
+    audioChannels: 2,
+    audioLayout: 'Stereo',
+    audioLanguage: 'ENG',
+    isAudioDirect: false,
+    subtitleCodec: '',
+    subtitleLanguage: '',
+    hwAccel: 'audio-only',
+    transcodeReasons: ['AudioCodecNotSupported'],
+    bufferedSecs: 45,
+    bandwidthMbps: '0.3',
+    bitrateBps: '320000',
+    sessionDataBytes: 6_720_000,
+    startedAt: isoAgo(168_000),
+    startedAtObserved: true,
+    supportsMediaControl: true,
+    canSendMessage: false,
+  };
+  const jellyfinRemuxSession = {
+    provider: 'jellyfin',
+    sessionId: 'sess-jf-609',
+    serverId: 'jf-atlas-01',
+    serverName: 'Atlas Jellyfin',
+    userId: 'u-alex',
+    userName: 'alex',
+    clientName: 'Jellyfin Web',
+    deviceName: 'Safari · Studio Display',
+    deviceId: 'safari-studio-08',
+    appVersion: '12.4.0',
+    ipAddress: '192.0.2.62',
+    isLan: true,
+    itemName: 'Glass Archive',
+    itemType: 'Movie',
+    productionYear: 2024,
+    hasArtwork: true,
+    artworkItemId: 'art-solaris',
+    seriesName: '',
+    seasonNumber: '',
+    episodeNumber: '',
+    playMethod: 'DirectStream',
+    state: 'playing',
+    progressPct: 64.0,
+    positionSecs: 3840,
+    durationSecs: 6000,
+    container: 'MKV',
+    targetContainer: 'MP4',
+    videoResolution: '4K UHD',
+    videoCodec: 'HEVC',
+    targetVideoCodec: '',
+    videoRange: 'HDR10',
+    videoFramerate: 23.98,
+    isVideoDirect: true,
+    audioCodec: 'AAC',
+    targetAudioCodec: '',
+    audioChannels: 6,
+    audioLayout: '5.1',
+    audioLanguage: 'ENG',
+    isAudioDirect: true,
+    subtitleCodec: '',
+    subtitleLanguage: '',
+    hwAccel: '',
+    transcodeReasons: ['ContainerNotSupported'],
+    bufferedSecs: 110,
+    bandwidthMbps: '18.6',
+    bitrateBps: '18600000',
+    sessionDataBytes: 8_920_000_000,
+    startedAt: isoAgo(3840_000),
+    startedAtObserved: true,
+    supportsMediaControl: true,
+    canSendMessage: true,
+  };
+  const IMAGE_CODECS = new Set(['mjpeg', 'mjpg', 'png', 'jpeg', 'jpg', 'bmp', 'gif', 'webp']);
+  const AUDIO_LIKE_ITEM_TYPES = new Set([
+    'audio',
+    'audiobook',
+    'track',
+    'podcast',
+    'musicvideo',
+    'music_video',
+    'music video',
+  ]);
+  const isImageCodec = (codec) => IMAGE_CODECS.has(String(codec || '').trim().toLowerCase());
+  const isRealVideoCodec = (codec) => {
+    const norm = String(codec || '').trim().toLowerCase();
+    return norm !== '' && !IMAGE_CODECS.has(norm);
+  };
+  const hasRealVideoResolution = (res) => {
+    const norm = String(res || '').trim().toLowerCase();
+    if (!norm || norm === 'unknown') return false;
+    const tokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
+    return tokens.length > 0 && tokens[0] !== 'audio';
+  };
+  const sessionHasVideo = (session) => {
+    const hasRealCodec = isRealVideoCodec(session.videoCodec);
+    const hasRealTargetCodec = isRealVideoCodec(session.targetVideoCodec);
+    const kind = String(session.itemType || '').trim().toLowerCase();
+    if (AUDIO_LIKE_ITEM_TYPES.has(kind)) {
+      return hasRealCodec || hasRealTargetCodec;
+    }
+    if (kind !== '' && kind !== 'unknown') {
+      return true;
+    }
+    if (hasRealCodec || hasRealTargetCodec) {
+      return true;
+    }
+    if (isImageCodec(session.videoCodec)) {
+      return false;
+    }
+    const fps = Number(session.videoFramerate);
+    const hasFps = Number.isFinite(fps) && fps > 0;
+    const width = Number(session.videoWidth);
+    const height = Number(session.videoHeight);
+    const hasDims = (Number.isFinite(width) && width > 0) || (Number.isFinite(height) && height > 0);
+    return hasRealVideoResolution(session.videoResolution) || hasDims || hasFps;
+  };
+  const isAudioOnlyTranscode = (session) => {
+    const hw = String(session.hwAccel || '').trim().toLowerCase();
+    if (
+      hw === 'audio-only'
+      || hw === 'audio only'
+      || hw === 'audio_only'
+      || (session.isVideoDirect === true && session.isAudioDirect !== true)
+    ) {
+      return true;
+    }
+    return !sessionHasVideo(session);
+  };
+  const isSoftwareHwAccel = (hw) => {
+    const norm = String(hw || '').trim().toLowerCase();
+    return (
+      norm === ''
+      || norm === 'none'
+      || norm === 'software'
+      || norm === 'sw'
+      || norm === 'cpu'
+      || norm === 'software cpu'
+      || norm === 'unknown'
+    );
+  };
+  const summarizeStreamingSessions = (sessions, updatedAt) => {
+    let directPlayCount = 0;
+    let directStreamCount = 0;
+    let transcodeCount = 0;
+    let totalBandwidthMbps = 0;
+    let activeSessionBytes = 0;
+    let lanStreams = 0;
+    let wanStreams = 0;
+    let hwTranscodeCount = 0;
+    let swTranscodeCount = 0;
+    for (const s of sessions) {
+      const method = String(s.playMethod || '').trim().toLowerCase();
+      if (method === 'directplay' || method === 'direct play' || method === 'direct_play') directPlayCount += 1;
+      else if (method === 'directstream' || method === 'direct stream' || method === 'direct_stream') directStreamCount += 1;
+      else if (method === 'transcode' || method === 'transcoding') {
+        transcodeCount += 1;
+        if (!isAudioOnlyTranscode(s)) {
+          if (isSoftwareHwAccel(s.hwAccel)) swTranscodeCount += 1;
+          else hwTranscodeCount += 1;
+        }
+      }
+      totalBandwidthMbps += Number(s.bandwidthMbps || 0);
+      activeSessionBytes += Number(s.sessionDataBytes || 0);
+      if (s.isLan) lanStreams += 1;
+      else wanStreams += 1;
+    }
+    return {
+      activeStreams: sessions.length,
+      directPlayCount,
+      directStreamCount,
+      transcodeCount,
+      totalBandwidthMbps: Number(totalBandwidthMbps.toFixed(1)),
+      activeSessionBytes,
+      lanStreams,
+      wanStreams,
+      hwTranscodeCount,
+      swTranscodeCount,
+      isDemoMode: false,
+      updatedAt,
+    };
+  };
+  const activeStreamingSessions =
+    streamingVariant === 'single'
+      ? [defaultStreamingSessions[1]]
+      : streamingVariant === 'four'
+        ? [...defaultStreamingSessions, fourthStreamingSession]
+        : streamingVariant === 'six'
+          ? [
+              ...defaultStreamingSessions,
+              fourthStreamingSession,
+              fifthStreamingSession,
+              sixthStreamingSession,
+            ]
+          : streamingVariant === 'music'
+            ? [jellyfinMusicTranscodeSession, jellyfinRemuxSession]
+            : defaultStreamingSessions;
+  const streamingUpdatedAt = isoAgo(2_000);
+
   const streamingDashboard = {
     servers: [
       {
@@ -1212,108 +1797,9 @@ function buildFixtures() {
         enabled: true,
       },
     ],
-    activeSessions: [
-      {
-        provider: 'jellyfin',
-        sessionId: 'sess-jf-101',
-        serverId: 'jf-atlas-01',
-        serverName: 'Atlas Jellyfin',
-        itemName: 'Interstellar Horizon',
-        itemType: 'Movie',
-        hasArtwork: true,
-        artworkItemId: 'art-horizon',
-        userName: 'maya',
-        seriesName: '',
-        seasonNumber: '',
-        episodeNumber: '',
-        playMethod: 'DirectPlay',
-        state: 'Playing',
-        progressPct: 62.4,
-        positionSecs: 5240,
-        durationSecs: 8400,
-        videoResolution: '4K HDR',
-        videoCodec: 'HEVC',
-        audioCodec: 'TrueHD Atmos',
-        audioChannels: '7.1',
-        container: 'mkv',
-        bandwidthMbps: '48.2',
-        bitrateBps: '48200000',
-        clientName: 'Swiftfin',
-        deviceName: 'Living Room Apple TV 4K',
-        supportsMediaControl: true,
-        canSendMessage: true,
-      },
-      {
-        provider: 'jellyfin',
-        sessionId: 'sess-jf-102',
-        serverId: 'jf-atlas-01',
-        serverName: 'Atlas Jellyfin',
-        itemName: 'The Silent Meridian',
-        itemType: 'Episode',
-        hasArtwork: true,
-        artworkItemId: 'art-meridian',
-        userName: 'sam',
-        seriesName: 'Orbital Drift',
-        seasonNumber: '2',
-        episodeNumber: '7',
-        playMethod: 'Transcode',
-        state: 'Playing',
-        progressPct: 38.5,
-        positionSecs: 1340,
-        durationSecs: 3480,
-        videoResolution: '1080p',
-        videoCodec: 'HEVC → H.264 (NVENC · vega)',
-        audioCodec: 'AAC',
-        audioChannels: '5.1',
-        container: 'hls',
-        bandwidthMbps: '14.8',
-        bitrateBps: '14800000',
-        clientName: 'Jellyfin Web',
-        deviceName: 'Firefox · Workstation',
-        supportsMediaControl: true,
-        canSendMessage: true,
-      },
-      {
-        provider: 'plex',
-        sessionId: 'sess-px-204',
-        serverId: 'px-atlas-01',
-        serverName: 'Atlas Plex',
-        itemName: 'Nocturne in Glass',
-        itemType: 'Audio',
-        hasArtwork: true,
-        artworkItemId: 'art-nocturne',
-        userName: 'jordan',
-        seriesName: 'Midnight Symphony',
-        seasonNumber: '',
-        episodeNumber: '',
-        playMethod: 'DirectStream',
-        state: 'Playing',
-        progressPct: 74.0,
-        positionSecs: 266,
-        durationSecs: 360,
-        videoResolution: 'Lossless',
-        videoCodec: 'Audio',
-        audioCodec: 'FLAC 24-bit',
-        audioChannels: '2.0',
-        container: 'flac',
-        bandwidthMbps: '2.4',
-        bitrateBps: '2400000',
-        clientName: 'Plexamp',
-        deviceName: 'Studio Desktop',
-        supportsMediaControl: false,
-        canSendMessage: false,
-      },
-    ],
-    liveSummary: {
-      activeStreams: 3,
-      directPlayCount: 1,
-      directStreamCount: 1,
-      transcodeCount: 1,
-      totalBandwidthMbps: 65.4,
-      isDemoMode: false,
-      updatedAt: isoAgo(2_000),
-    },
-    updatedAt: isoAgo(2_000),
+    activeSessions: activeStreamingSessions,
+    liveSummary: summarizeStreamingSessions(activeStreamingSessions, streamingUpdatedAt),
+    updatedAt: streamingUpdatedAt,
     analytics: {
       windowDays: 30,
       totalPlays: 418,
@@ -1337,8 +1823,8 @@ function buildFixtures() {
         { label: 'Audio', count: 52, pct: 12.5, watchTimeSecs: 44800, dataUsedBytes: Math.round(0.07 * 1024 ** 4) },
       ],
       resolutionBreakdown: [
-        { label: '4K HDR', count: 164, pct: 39.2, watchTimeSecs: 512000, dataUsedBytes: Math.round(1.58 * 1024 ** 4) },
         { label: '1080p', count: 202, pct: 48.3, watchTimeSecs: 568000, dataUsedBytes: Math.round(0.83 * 1024 ** 4) },
+        { label: '4K HDR', count: 164, pct: 39.2, watchTimeSecs: 512000, dataUsedBytes: Math.round(1.58 * 1024 ** 4) },
         { label: 'Audio / FLAC', count: 52, pct: 12.5, watchTimeSecs: 44800, dataUsedBytes: Math.round(0.07 * 1024 ** 4) },
       ],
       codecBreakdown: [
@@ -1346,6 +1832,24 @@ function buildFixtures() {
         { label: 'AV1', count: 84, pct: 20.1, watchTimeSecs: 248000, dataUsedBytes: Math.round(0.49 * 1024 ** 4) },
         { label: 'H.264 / AVC', count: 54, pct: 12.9, watchTimeSecs: 190000, dataUsedBytes: Math.round(0.38 * 1024 ** 4) },
         { label: 'FLAC', count: 52, pct: 12.5, watchTimeSecs: 44800, dataUsedBytes: Math.round(0.07 * 1024 ** 4) },
+      ],
+      audioCodecBreakdown: [
+        { label: 'EAC3', count: 168, pct: 40.2, watchTimeSecs: 462000, dataUsedBytes: Math.round(0.92 * 1024 ** 4) },
+        { label: 'TRUEHD', count: 112, pct: 26.8, watchTimeSecs: 396000, dataUsedBytes: Math.round(1.08 * 1024 ** 4) },
+        { label: 'AAC', count: 86, pct: 20.6, watchTimeSecs: 222000, dataUsedBytes: Math.round(0.41 * 1024 ** 4) },
+        { label: 'FLAC', count: 52, pct: 12.4, watchTimeSecs: 44800, dataUsedBytes: Math.round(0.07 * 1024 ** 4) },
+      ],
+      clientBreakdown: [
+        { label: 'Swiftfin', count: 164, pct: 39.2, watchTimeSecs: 486000, dataUsedBytes: Math.round(1.18 * 1024 ** 4) },
+        { label: 'Jellyfin Web', count: 112, pct: 26.8, watchTimeSecs: 288000, dataUsedBytes: Math.round(0.56 * 1024 ** 4) },
+        { label: 'Plex Web', count: 90, pct: 21.5, watchTimeSecs: 242000, dataUsedBytes: Math.round(0.51 * 1024 ** 4) },
+        { label: 'Jellyfin Android', count: 52, pct: 12.4, watchTimeSecs: 108800, dataUsedBytes: Math.round(0.23 * 1024 ** 4) },
+      ],
+      hwAccelBreakdown: [
+        { label: 'NVENC', count: 36, pct: 62.1, watchTimeSecs: 96600, dataUsedBytes: Math.round(0.24 * 1024 ** 4) },
+        { label: 'Software', count: 10, pct: 17.2, watchTimeSecs: 26800, dataUsedBytes: Math.round(0.06 * 1024 ** 4) },
+        { label: 'audio-only', count: 6, pct: 10.3, watchTimeSecs: 16200, dataUsedBytes: Math.round(0.04 * 1024 ** 4) },
+        { label: 'Unknown', count: 6, pct: 10.3, watchTimeSecs: 16600, dataUsedBytes: Math.round(0.04 * 1024 ** 4) },
       ],
       timeSeriesGranularity: 'day',
       timeSeries: streamingTimeSeries,
@@ -1441,6 +1945,24 @@ function buildFixtures() {
           lastWatchedAt: isoAgo(60_000),
         },
         {
+          itemId: 'art-friends',
+          // F8: seriesName intentionally equals itemName ("Friends"/"Friends") with high plays
+          // so Top titles screenshots unmistakably prove deduplication ("Friends", never "Friends — Friends").
+          itemName: 'Friends',
+          itemType: 'Episode',
+          seriesName: 'Friends',
+          productionYear: 1994,
+          provider: 'emby',
+          videoResolution: '1080p',
+          videoCodec: 'HEVC',
+          totalPlays: 10,
+          uniqueViewers: 4,
+          totalWatchSecs: 34200,
+          totalDataBytes: Math.round(0.11 * 1024 ** 4),
+          avgCompletionPct: 93.4,
+          lastWatchedAt: isoAgo(14 * 3600_000),
+        },
+        {
           itemId: 'art-solaris',
           itemName: 'Glass Archive',
           itemType: 'Movie',
@@ -1456,24 +1978,31 @@ function buildFixtures() {
           avgCompletionPct: 89.2,
           lastWatchedAt: isoAgo(18 * 3600_000),
         },
+      ],
+      recentHistory: [
         {
-          itemId: 'art-chronicle',
-          itemName: 'Signal Lost',
-          itemType: 'Episode',
-          seriesName: 'Deep Relay',
-          productionYear: 2025,
-          provider: 'emby',
+          id: 901,
+          provider: 'plex',
+          serverId: 'px-atlas-01',
+          userId: 'u-jordan',
+          userName: 'jordan',
+          itemId: 'art-solaris',
+          itemName: 'Glass Archive',
+          itemType: 'Movie',
+          playMethod: 'Transcode',
+          hwAccel: '',
           videoResolution: '1080p',
-          videoCodec: 'HEVC',
-          totalPlays: 8,
-          uniqueViewers: 3,
-          totalWatchSecs: 29400,
-          totalDataBytes: Math.round(0.09 * 1024 ** 4),
-          avgCompletionPct: 91.5,
-          lastWatchedAt: isoAgo(28 * 3600_000),
+          videoCodec: 'H264',
+          audioCodec: 'AAC',
+          startedAt: isoAgo(5 * 3600_000),
+          endedAt: isoAgo(4 * 3600_000),
+          lastSeenAt: isoAgo(4 * 3600_000),
+          provenance: 'import',
+          policyStatus: 'included',
+          watchedSecs: 3540,
+          included: true,
         },
       ],
-      recentHistory: [],
       historicalEstimates: [],
     },
   };
@@ -2477,6 +3006,10 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     'art-horizon': buildPosterSvg('Interstellar', '4K HDR · HEVC · 7.1', '#1e1b4b', '#0891b2', '4K HDR'),
     'art-meridian': buildPosterSvg('Orbital Drift', 'S2 E7 · NVENC', '#3b0764', '#4f46e5', '1080p'),
     'art-nocturne': buildPosterSvg('Midnight', 'FLAC 24-bit · Lossless', '#064e3b', '#0f172a', 'FLAC'),
+    'art-relay': buildPosterSvg('Deep Relay', 'S1 E4 · AV1 · ASS', '#451a03', '#b45309', '1080p'),
+    'art-solaris': buildPosterSvg('Glass Archive', '4K HDR · DirectStream', '#0f172a', '#0284c7', '4K HDR'),
+    'art-atlas': buildPosterSvg('Cartographer', '1080p · SW CPU', '#312e81', '#be185d', '1080p'),
+    'art-singularity': buildPosterSvg('Outer Rim', 'S3 E12 · Dolby Vision', '#134e4a', '#0369a1', '4K DV'),
   };
   await page.route(/\/api\/v1\/auth\/streaming\/artwork\/([^?]+)/, (route) => {
     const m = new URL(route.request().url()).pathname.match(/\/artwork\/([^/]+)/);
@@ -2705,7 +3238,7 @@ const SHOTS = [
     name: 'streaming',
     url: '/?tab=streaming',
     ready: async (page) => {
-      await page.getByText('Interstellar Horizon').first().waitFor({ timeout: 20_000 });
+      await page.getByText('The Silent Meridian').first().waitFor({ timeout: 20_000 });
       await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
     },
   },
@@ -2886,6 +3419,223 @@ const SHOTS = [
   },
 ];
 
+// Opt-in streaming layout, responsive, drawer, and focus-state captures (selected explicitly via
+// --tabs streaming-single,streaming-four,streaming-six,streaming-music,streaming-drawer,streaming-drawer-scrolled,streaming-mobile,streaming-focus-tabs,streaming-focus-details,streaming-1280
+// or --streaming-variant single|four|six|music). Kept separate from SHOTS so default runs still emit the 21 doc views.
+async function parkPointerOffCards(page) {
+  // FS10: move pointer to a neutral top-left edge outside session cards/tabs and wait two frames
+  // so no stray :hover state from a prior click leaks into focus or drawer captures.
+  await page.mouse.move(0, 0);
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+}
+
+async function openSignalLostDrawer(page) {
+  await page.getByText('Signal Lost').first().waitFor({ timeout: 20_000 });
+  await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+  await page.evaluate(() => {
+    const main = document.querySelector('#main-content');
+    if (main) main.scrollTop = 0;
+    window.scrollTo(0, 0);
+  });
+  const card = page.locator('[data-testid="live-session-card"]').filter({ hasText: 'Signal Lost' }).first();
+  await card.getByRole('button', { name: /Playback details/i }).click();
+  const dialog = page.getByRole('dialog', { name: 'Playback session details' });
+  await dialog.waitFor({ state: 'visible', timeout: 15_000 });
+  await dialog.getByRole('button', { name: 'Pause', exact: true }).waitFor({ state: 'visible', timeout: 15_000 });
+  await dialog.getByRole('button', { name: 'Resume', exact: true }).waitFor({ state: 'visible', timeout: 15_000 });
+  await dialog.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'visible', timeout: 15_000 });
+  await parkPointerOffCards(page);
+  return dialog;
+}
+
+const STREAMING_VARIANT_SHOTS = [
+  {
+    name: 'streaming-single',
+    url: '/?tab=streaming',
+    streamingVariant: 'single',
+    ready: async (page) => {
+      await page.getByText('The Silent Meridian').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'streaming-four',
+    url: '/?tab=streaming',
+    streamingVariant: 'four',
+    ready: async (page) => {
+      await page.getByText('Interstellar Horizon').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Glass Archive').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'streaming-six',
+    url: '/?tab=streaming',
+    streamingVariant: 'six',
+    ready: async (page) => {
+      await page.getByText('Interstellar Horizon').first().waitFor({ timeout: 20_000 });
+      await page.getByText(/Intergalactic Cartographer's Atlas/).first().waitFor({ timeout: 20_000 });
+      await page.getByText(/Gravitational Singularity Horizon/).first().waitFor({ timeout: 20_000 });
+      await page.locator('[data-testid="live-session-card"]').nth(5).waitFor({ state: 'visible', timeout: 15_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'streaming-music',
+    url: '/?tab=streaming',
+    streamingVariant: 'music',
+    ready: async (page) => {
+      await page.getByText('Midnight Nocturne (Live at Kestrel Hall)').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Glass Archive').first().waitFor({ timeout: 20_000 });
+      await page.locator('[data-testid="live-session-card"]').nth(1).waitFor({ state: 'visible', timeout: 15_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'streaming-drawer',
+    url: '/?tab=streaming',
+    viewport: { width: 1440, height: 1125 },
+    deviceScaleFactor: 1,
+    fullPage: false,
+    preserveScroll: true,
+    ready: async (page) => {
+      const dialog = await openSignalLostDrawer(page);
+      await dialog.evaluate((dlg) => {
+        dlg.scrollTop = 0;
+        for (const el of dlg.querySelectorAll('*')) {
+          if (el.scrollTop > 0) el.scrollTop = 0;
+        }
+      });
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+    },
+  },
+  {
+    name: 'streaming-drawer-scrolled',
+    url: '/?tab=streaming',
+    viewport: { width: 1440, height: 1125 },
+    deviceScaleFactor: 1,
+    fullPage: false,
+    preserveScroll: true,
+    ready: async (page) => {
+      const dialog = await openSignalLostDrawer(page);
+      await dialog.evaluate((dlg) => {
+        const scrollables = [dlg, ...dlg.querySelectorAll('*')].filter((el) => {
+          const style = getComputedStyle(el);
+          return (
+            (style.overflowY === 'auto' || style.overflowY === 'scroll')
+            && el.scrollHeight > el.clientHeight + 1
+          );
+        });
+        for (const el of scrollables) {
+          el.scrollTop = el.scrollHeight;
+        }
+        if (scrollables.length === 0) {
+          dlg.scrollTop = dlg.scrollHeight;
+        }
+      });
+      await dialog.getByText('Full playback metadata', { exact: true }).waitFor({ state: 'visible', timeout: 15_000 });
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+    },
+  },
+  {
+    name: 'streaming-mobile',
+    url: '/?tab=streaming',
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    fullPage: true,
+    ready: async (page) => {
+      await page.getByText('The Silent Meridian').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+      await page.getByText('Friends').first().waitFor({ timeout: 15_000 });
+      await page.locator('.af-chart svg').first().waitFor({ state: 'visible', timeout: 15_000 });
+      await waitForSettle(page);
+      const fullHeight = await page.evaluate(() => {
+        const main = document.querySelector('#main-content');
+        const header = document.querySelector('header.af-header');
+        const dock = document.querySelector('.af-mobile-dock, nav.af-bottom-nav, [data-testid="mobile-dock"]');
+        const headerH = header ? header.getBoundingClientRect().height : 0;
+        const dockH = dock ? dock.getBoundingClientRect().height : 0;
+        const mainScroll = main ? main.scrollHeight : 0;
+        const docScroll = document.documentElement ? document.documentElement.scrollHeight : 0;
+        return Math.max(844, Math.ceil(Math.max(docScroll, headerH + mainScroll + dockH + 32)));
+      });
+      await page.setViewportSize({ width: 390, height: fullHeight });
+    },
+  },
+  {
+    name: 'streaming-focus-tabs',
+    url: '/?tab=streaming',
+    preserveScroll: true,
+    ready: async (page) => {
+      await page.getByText('The Silent Meridian').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+      await page.evaluate(() => {
+        const main = document.querySelector('#main-content');
+        if (main) main.scrollTop = 0;
+        window.scrollTo(0, 0);
+      });
+      await waitForSettle(page);
+      await parkPointerOffCards(page);
+      const refreshBtn = page.getByRole('button', { name: 'Refresh live sessions', exact: true });
+      const liveTab = page.getByRole('tab', { name: 'Active playback sessions', exact: true });
+      await refreshBtn.focus();
+      await page.keyboard.press('Tab');
+      const ok = await liveTab.evaluate((el) => document.activeElement === el && el.matches(':focus-visible'));
+      if (!ok) {
+        throw new Error('streaming-focus-tabs: Active playback sessions tab did not acquire :focus-visible');
+      }
+    },
+  },
+  {
+    name: 'streaming-focus-details',
+    url: '/?tab=streaming',
+    preserveScroll: true,
+    ready: async (page) => {
+      await page.getByText('The Silent Meridian').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+      await page.evaluate(() => {
+        const main = document.querySelector('#main-content');
+        if (main) main.scrollTop = 0;
+        window.scrollTo(0, 0);
+      });
+      await waitForSettle(page);
+      await parkPointerOffCards(page);
+      const firstDetails = page
+        .locator('[data-testid="live-session-card"]')
+        .first()
+        .getByRole('button', { name: /Playback details/i });
+      await firstDetails.focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Shift+Tab');
+      const ok = await firstDetails.evaluate((el) => document.activeElement === el && el.matches(':focus-visible'));
+      if (!ok) {
+        throw new Error('streaming-focus-details: Playback details button did not acquire :focus-visible');
+      }
+    },
+  },
+  {
+    name: 'streaming-1280',
+    url: '/?tab=streaming',
+    viewport: { width: 1280, height: 1080 },
+    deviceScaleFactor: 1,
+    fullPage: false,
+    ready: async (page) => {
+      await page.getByText('The Silent Meridian').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Distribution & trends').waitFor({ timeout: 15_000 });
+      await page.locator('#desktop-sidebar-navigation.af-sidebar-expanded').waitFor({
+        state: 'visible',
+        timeout: 15_000,
+      });
+    },
+  },
+];
+
 function commandExists(cmd) {
   return spawnSync('which', [cmd], { stdio: 'ignore' }).status === 0;
 }
@@ -3021,13 +3771,14 @@ async function main() {
 
   const { distDir, tempDir } = resolveWebDist(opts);
   const { server, baseUrl } = await startStaticServer(distDir);
-  const fixtures = buildFixtures();
+  const fixtures = buildFixtures({ streamingVariant: opts.streamingVariant, nowMs: CAPTURE_NOW_MS });
+  const allShots = [...SHOTS, ...STREAMING_VARIANT_SHOTS];
   const selectedShots = opts.tabs
-    ? SHOTS.filter((s) => opts.tabs.includes(s.name))
+    ? allShots.filter((s) => opts.tabs.includes(s.name))
     : SHOTS;
 
   if (selectedShots.length === 0) {
-    throw new Error(`No matching shots for --tabs. Valid names: ${SHOTS.map((s) => s.name).join(', ')}`);
+    throw new Error(`No matching shots for --tabs. Valid names: ${allShots.map((s) => s.name).join(', ')}`);
   }
 
   const themes = opts.theme === 'both' ? ['dark', 'light'] : [opts.theme];
@@ -3069,8 +3820,8 @@ async function main() {
 
         if (shot.unauthenticated) {
           const unauthContext = await browser.newContext({
-            viewport: VIEWPORT,
-            deviceScaleFactor: 1,
+            viewport: shot.viewport || VIEWPORT,
+            deviceScaleFactor: shot.deviceScaleFactor ?? 1,
             colorScheme: theme,
             reducedMotion: 'no-preference',
             serviceWorkers: 'block',
@@ -3113,25 +3864,68 @@ async function main() {
             await shot.ready(unauthPage);
             await waitForSettle(unauthPage);
             await unauthPage.waitForTimeout(150);
-            await unauthPage.screenshot({ path: outPath, type: 'png', fullPage: false });
+            await unauthPage.screenshot({ path: outPath, type: 'png', fullPage: Boolean(shot.fullPage) });
           } finally {
             await unauthContext.close();
           }
         } else {
-          await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-          await page.locator(`html[data-theme="${theme}"]`).waitFor({ timeout: 15_000 });
-          await shot.ready(page);
-          await waitForSettle(page);
-          if (!shot.preserveScroll) {
-            // Scroll main dashboard container to top to guarantee consistent framing.
-            await page.evaluate(() => {
-              const main = document.querySelector('#main-content');
-              if (main) main.scrollTop = 0;
-              window.scrollTo(0, 0);
+          const needsCustomContext = Boolean(shot.viewport || shot.deviceScaleFactor);
+          const shotContext = needsCustomContext
+            ? await browser.newContext({
+                viewport: shot.viewport || VIEWPORT,
+                deviceScaleFactor: shot.deviceScaleFactor ?? 1,
+                colorScheme: theme,
+                reducedMotion: 'no-preference',
+                serviceWorkers: 'block',
+              })
+            : null;
+          const activePage = shotContext ? await shotContext.newPage() : page;
+          if (shotContext) {
+            activePage.on('console', (msg) => {
+              if (msg.type() === 'error') {
+                consoleErrors.push(`[${theme}] ${msg.text()}`);
+              }
             });
+            activePage.on('pageerror', (err) => {
+              consoleErrors.push(`[${theme}] PAGEERROR: ${err.message}`);
+            });
+            await installMocks(activePage, fixtures, unmockedLog, { theme });
           }
-          await page.waitForTimeout(150);
-          await page.screenshot({ path: outPath, type: 'png', fullPage: false });
+          const variantRoutePattern = /\/api\/v1\/auth\/streaming\/dashboard(?:\?.*)?$/;
+          let variantHandler = null;
+          if (shot.streamingVariant) {
+            const variantFixtures = buildFixtures({ streamingVariant: shot.streamingVariant, nowMs: CAPTURE_NOW_MS });
+            variantHandler = (route) =>
+              route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify(variantFixtures.streamingDashboard),
+              });
+            await activePage.route(variantRoutePattern, variantHandler);
+          }
+          try {
+            await activePage.goto(targetUrl, { waitUntil: 'domcontentloaded' });
+            await activePage.locator(`html[data-theme="${theme}"]`).waitFor({ timeout: 15_000 });
+            await shot.ready(activePage);
+            await waitForSettle(activePage);
+            if (!shot.preserveScroll) {
+              // Scroll main dashboard container to top to guarantee consistent framing.
+              await activePage.evaluate(() => {
+                const main = document.querySelector('#main-content');
+                if (main) main.scrollTop = 0;
+                window.scrollTo(0, 0);
+              });
+            }
+            await activePage.waitForTimeout(150);
+            await activePage.screenshot({ path: outPath, type: 'png', fullPage: Boolean(shot.fullPage) });
+          } finally {
+            if (variantHandler && !shotContext) {
+              await activePage.unroute(variantRoutePattern, variantHandler);
+            }
+            if (shotContext) {
+              await shotContext.close();
+            }
+          }
         }
 
         const optimizer = opts.optimize ? optimizePng(outPath) : 'skipped';
@@ -3184,7 +3978,9 @@ async function main() {
 export {
   REPO_ROOT,
   VIEWPORT,
+  CAPTURE_NOW_MS,
   SHOTS,
+  STREAMING_VARIANT_SHOTS,
   loadPlaywright,
   resolveWebDist,
   startStaticServer,
