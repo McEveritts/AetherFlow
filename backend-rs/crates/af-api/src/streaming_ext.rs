@@ -37,6 +37,7 @@ pub use jellyfin::{
 pub use models::{
     JellyfinSummarySyncOutcome, PlexServerConfig, SessionCommandReq, TestStreamingServerReq,
 };
+pub(crate) use monitor::enrich_sessions_with_observed_metrics;
 pub use monitor::{
     close_disabled_provider, format_observed_session_key, record_live_sessions_snapshot,
     start_streaming_monitor,

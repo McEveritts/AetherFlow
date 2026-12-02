@@ -7,8 +7,8 @@ use super::config::{
 use super::demo::{get_synthetic_demo_sessions, is_demo_mode_active, seed_streaming_demo_data};
 use super::jellyfin::{fetch_jellyfin_live_sessions_for_server, test_jellyfin_connection};
 use super::models::mask_api_key;
-use super::monitor::enrich_sessions_with_observed_metrics;
-use super::plex::{fetch_plex_live_sessions, test_plex_connection};
+use super::monitor::enrich_all_sessions_with_observed_metrics;
+use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
 use af_services::{
     ActiveStreamSession, StreamingDashboardResponse, StreamingLibraryCounts, StreamingLiveSummary,
     StreamingServerStatus,
@@ -66,12 +66,12 @@ pub(super) async fn cached_provider_telemetry(
             status.server_id.eq_ignore_ascii_case(&server_id),
             "Provider server identity changed"
         );
-        let mut sessions = if provider == "jellyfin" {
+        let sessions = if provider == "jellyfin" {
             fetch_jellyfin_live_sessions_for_server(&name, &url, &key, Some(&server_id)).await?
         } else if provider == "plex" {
-            fetch_plex_live_sessions(&name, &url, &key, Some(&server_id)).await?
+            fetch_plex_live_sessions_raw(&name, &url, &key, Some(&server_id)).await?
         } else {
-            crate::streaming_emby::fetch_emby_live_sessions(&name, &url, &key, Some(&server_id))
+            crate::streaming_emby::fetch_emby_live_sessions_raw(&name, &url, &key, Some(&server_id))
                 .await?
         };
         let (_, current_url, current_key, current_enabled) =
@@ -87,14 +87,6 @@ pub(super) async fn cached_provider_telemetry(
                 && current_server_id == server_id,
             "Provider source changed during telemetry read"
         );
-        if provider == crate::streaming_emby::EMBY_PROVIDER_ID {
-            enrich_sessions_with_observed_metrics(
-                crate::streaming_emby::EMBY_PROVIDER_ID,
-                &mut sessions,
-            );
-        } else if provider == "plex" {
-            enrich_sessions_with_observed_metrics("plex", &mut sessions);
-        }
         status.name = name;
         Ok((status, sessions))
     }
@@ -287,58 +279,25 @@ pub(super) async fn try_build_streaming_dashboard(
         }
     }
 
+    if !use_demo {
+        enrich_all_sessions_with_observed_metrics(&mut active_sessions);
+    }
+
     if !is_admin {
         jf_status.api_key_masked.clear();
         plex_status.api_key_masked.clear();
         emby_status.api_key_masked.clear();
         for s in &mut active_sessions {
             s.ip_address.clear();
+            s.device_id.clear();
         }
     }
 
     let servers = vec![jf_status, plex_status, emby_status];
 
     // Live summary calculations
-    let active_streams = active_sessions.len() as i32;
-    let mut direct_play_count = 0i32;
-    let mut direct_stream_count = 0i32;
-    let mut transcode_count = 0i32;
-    let mut total_bitrate_bps = 0i64;
-    let mut active_session_bytes = 0i64;
-    let mut lan_streams = 0i32;
-    let mut wan_streams = 0i32;
-
-    for s in &active_sessions {
-        match s.play_method.as_str() {
-            "Transcode" => transcode_count += 1,
-            "DirectStream" => direct_stream_count += 1,
-            _ => direct_play_count += 1,
-        }
-        if s.state == "playing" {
-            total_bitrate_bps += s.bitrate_bps;
-        }
-        active_session_bytes += s.session_data_bytes;
-        if s.is_lan {
-            lan_streams += 1;
-        } else {
-            wan_streams += 1;
-        }
-    }
-
-    let total_bandwidth_mbps = ((total_bitrate_bps as f64 / 1_000_000.0) * 100.0).round() / 100.0;
-
-    let live_summary = StreamingLiveSummary {
-        active_streams,
-        direct_play_count,
-        direct_stream_count,
-        transcode_count,
-        total_bitrate_bps,
-        total_bandwidth_mbps,
-        active_session_bytes,
-        lan_streams,
-        wan_streams,
-        is_demo_mode: use_demo,
-    };
+    let live_summary = summarize_live_sessions(&active_sessions, use_demo);
+    let total_bandwidth_mbps = live_summary.total_bandwidth_mbps;
 
     let analytics = try_query_streaming_analytics(
         window_days,
@@ -356,6 +315,65 @@ pub(super) async fn try_build_streaming_dashboard(
         analytics,
         updated_at: Utc::now().to_rfc3339(),
     })
+}
+
+pub(super) fn summarize_live_sessions(
+    active_sessions: &[af_services::ActiveStreamSession],
+    is_demo_mode: bool,
+) -> StreamingLiveSummary {
+    let active_streams = active_sessions.len() as i32;
+    let mut direct_play_count = 0i32;
+    let mut direct_stream_count = 0i32;
+    let mut transcode_count = 0i32;
+    let mut total_bitrate_bps = 0i64;
+    let mut active_session_bytes = 0i64;
+    let mut lan_streams = 0i32;
+    let mut wan_streams = 0i32;
+    let mut hw_transcode_count = 0i32;
+    let mut sw_transcode_count = 0i32;
+
+    for s in active_sessions {
+        match s.play_method.trim().to_ascii_lowercase().as_str() {
+            "transcode" | "transcoding" => {
+                transcode_count += 1;
+                if s.is_video_direct || af_services::is_audio_only_hw_accel(&s.hw_accel) {
+                    // Audio-only transcode: counted in transcode_count, neither hw nor sw video encode.
+                } else if af_services::is_hardware_accel(&s.hw_accel) {
+                    hw_transcode_count += 1;
+                } else {
+                    sw_transcode_count += 1;
+                }
+            }
+            "directstream" | "direct_stream" | "direct stream" => direct_stream_count += 1,
+            _ => direct_play_count += 1,
+        }
+        if s.state.trim().eq_ignore_ascii_case("playing") {
+            total_bitrate_bps += s.bitrate_bps;
+        }
+        active_session_bytes += s.session_data_bytes;
+        if s.is_lan {
+            lan_streams += 1;
+        } else {
+            wan_streams += 1;
+        }
+    }
+
+    let total_bandwidth_mbps = ((total_bitrate_bps as f64 / 1_000_000.0) * 100.0).round() / 100.0;
+
+    StreamingLiveSummary {
+        active_streams,
+        direct_play_count,
+        direct_stream_count,
+        transcode_count,
+        total_bitrate_bps,
+        total_bandwidth_mbps,
+        active_session_bytes,
+        lan_streams,
+        wan_streams,
+        hw_transcode_count,
+        sw_transcode_count,
+        is_demo_mode,
+    }
 }
 
 pub async fn build_streaming_dashboard(

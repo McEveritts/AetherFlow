@@ -446,7 +446,63 @@ fn plex_val_str(obj: &serde_json::Value, key: &str) -> String {
     }
 }
 
+fn plex_val_i64(obj: &serde_json::Value, key: &str) -> Option<i64> {
+    match obj.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|v| v.is_finite())
+                .map(|v| v.round() as i64)
+        }),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed.parse::<i64>().ok().or_else(|| {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.round() as i64)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn plex_val_f64(obj: &serde_json::Value, key: &str) -> Option<f64> {
+    match obj.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
+        Some(serde_json::Value::String(s)) => {
+            s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+        _ => None,
+    }
+}
+
+fn plex_val_bool(obj: &serde_json::Value, key: &str) -> Option<bool> {
+    match obj.get(key) {
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(serde_json::Value::Number(n)) => n.as_i64().map(|v| v != 0),
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub async fn fetch_plex_live_sessions(
+    server_name: &str,
+    server_url: &str,
+    api_key: &str,
+    expected_server_id: Option<&str>,
+) -> anyhow::Result<Vec<ActiveStreamSession>> {
+    let mut sessions =
+        fetch_plex_live_sessions_raw(server_name, server_url, api_key, expected_server_id).await?;
+    super::monitor::enrich_sessions_with_observed_metrics("plex", &mut sessions);
+    Ok(sessions)
+}
+
+pub(super) async fn fetch_plex_live_sessions_raw(
     server_name: &str,
     server_url: &str,
     api_key: &str,
@@ -564,29 +620,18 @@ pub async fn fetch_plex_live_sessions(
         let series_name = plex_val_str(item, "grandparentTitle");
         let series_id = plex_val_str(item, "grandparentRatingKey");
         let raw_type = plex_val_str(item, "type").to_ascii_lowercase();
+        let is_audio_like = matches!(raw_type.as_str(), "track" | "audio" | "podcast");
         let item_type = match raw_type.as_str() {
             "movie" => "Movie",
             "episode" => "Episode",
-            "track" => "Audio",
+            "track" | "audio" | "podcast" => "Audio",
             _ => "Video",
         }
         .to_string();
 
-        let season_number = item
-            .get("parentIndex")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as i32;
-        let episode_number = item
-            .get("index")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as i32;
-        let production_year = item
-            .get("year")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as i32;
+        let season_number = plex_val_i64(item, "parentIndex").unwrap_or(0).max(0) as i32;
+        let episode_number = plex_val_i64(item, "index").unwrap_or(0).max(0) as i32;
+        let production_year = plex_val_i64(item, "year").unwrap_or(0).max(0) as i32;
 
         let client_name = {
             let prod = plex_val_str(player_obj, "product");
@@ -625,9 +670,7 @@ pub async fn fetch_plex_live_sessions(
         } else if loc == "wan" {
             false
         } else {
-            player_obj
-                .get("local")
-                .and_then(|v| v.as_bool())
+            plex_val_bool(player_obj, "local")
                 .unwrap_or_else(|| is_private_or_local_ip(&ip_address))
         };
 
@@ -639,16 +682,8 @@ pub async fn fetch_plex_live_sessions(
         }
         .to_string();
 
-        let duration_ms = item
-            .get("duration")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0);
-        let offset_ms = item
-            .get("viewOffset")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0);
+        let duration_ms = plex_val_i64(item, "duration").unwrap_or(0).max(0);
+        let offset_ms = plex_val_i64(item, "viewOffset").unwrap_or(0).max(0);
         let duration_secs = duration_ms / 1000;
         let position_secs = offset_ms / 1000;
         let progress_pct = if duration_ms > 0 {
@@ -661,16 +696,32 @@ pub async fn fetch_plex_live_sessions(
             .get("Media")
             .and_then(|m| m.as_array())
             .and_then(|a| a.first());
+        let part_streams = first_media
+            .and_then(|m| m.get("Part"))
+            .and_then(|p| p.as_array())
+            .and_then(|a| a.first())
+            .and_then(|part| part.get("Stream"))
+            .and_then(|s| s.as_array());
+        let has_non_image_video_stream = part_streams.is_some_and(|streams| {
+            streams.iter().any(|st| {
+                let codec = plex_val_str(st, "codec");
+                plex_val_i64(st, "streamType").unwrap_or(0) == 1
+                    && !codec.is_empty()
+                    && !af_services::is_image_codec(&codec)
+            })
+        });
+        let skip_image_video_stream = is_audio_like || has_non_image_video_stream;
         let mut container = first_media
             .map(|m| plex_val_str(m, "container").to_uppercase())
             .unwrap_or_default();
         let mut video_codec = first_media
             .map(|m| plex_val_str(m, "videoCodec").to_uppercase())
+            .filter(|c| !skip_image_video_stream || !af_services::is_image_codec(c))
             .unwrap_or_default();
         let raw_res = first_media
             .map(|m| plex_val_str(m, "videoResolution"))
             .unwrap_or_default();
-        let video_resolution = match raw_res.to_ascii_lowercase().as_str() {
+        let mut video_resolution = match raw_res.to_ascii_lowercase().as_str() {
             "4k" | "2160" | "2160p" => "4K".to_string(),
             "1080" | "1080p" => "1080p".to_string(),
             "720" | "720p" => "720p".to_string(),
@@ -682,37 +733,35 @@ pub async fn fetch_plex_live_sessions(
             .map(|m| plex_val_str(m, "audioCodec").to_uppercase())
             .unwrap_or_default();
         let mut audio_channels = first_media
-            .and_then(|m| m.get("audioChannels"))
-            .and_then(|v| v.as_i64())
+            .and_then(|m| plex_val_i64(m, "audioChannels"))
             .unwrap_or(0)
             .max(0) as i32;
         let media_bitrate_kbps = first_media
-            .and_then(|m| m.get("bitrate"))
-            .and_then(|v| v.as_i64())
+            .and_then(|m| plex_val_i64(m, "bitrate"))
             .unwrap_or(0)
             .max(0);
 
         let mut subtitle_codec = String::new();
         let mut subtitle_language = String::new();
+        let mut subtitle_burn = false;
         let mut audio_language = String::new();
-        let mut video_range = "SDR".to_string();
-        if let Some(streams) = first_media
-            .and_then(|m| m.get("Part"))
-            .and_then(|p| p.as_array())
-            .and_then(|a| a.first())
-            .and_then(|part| part.get("Stream"))
-            .and_then(|s| s.as_array())
-        {
+        let mut video_range = String::new();
+        let mut has_video_stream = false;
+        if let Some(streams) = part_streams {
             for st in streams {
-                let st_type = st.get("streamType").and_then(|v| v.as_i64()).unwrap_or(0);
+                let st_type = plex_val_i64(st, "streamType").unwrap_or(0);
                 if st_type == 1 {
-                    if video_codec.is_empty() {
-                        video_codec = plex_val_str(st, "codec").to_uppercase();
+                    let st_codec = plex_val_str(st, "codec");
+                    if skip_image_video_stream && af_services::is_image_codec(&st_codec) {
+                        continue;
                     }
-                    let dovi = st
-                        .get("DOVIPresent")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    if !st_codec.trim().is_empty() {
+                        has_video_stream = true;
+                    }
+                    if video_codec.is_empty() && !st_codec.trim().is_empty() {
+                        video_codec = st_codec.trim().to_uppercase();
+                    }
+                    let dovi = plex_val_bool(st, "DOVIPresent").unwrap_or(false);
                     let cs = plex_val_str(st, "colorTrc").to_ascii_lowercase();
                     if dovi {
                         video_range = "Dolby Vision".to_string();
@@ -724,24 +773,30 @@ pub async fn fetch_plex_live_sessions(
                         audio_codec = plex_val_str(st, "codec").to_uppercase();
                     }
                     if audio_channels == 0 {
-                        audio_channels =
-                            st.get("channels").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        audio_channels = plex_val_i64(st, "channels").unwrap_or(0).max(0) as i32;
                     }
                     if audio_language.is_empty() {
                         audio_language = plex_val_str(st, "languageCode");
                     }
-                } else if st_type == 3
-                    && st
-                        .get("selected")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                {
+                } else if st_type == 3 && plex_val_bool(st, "selected").unwrap_or(false) {
                     subtitle_codec = plex_val_str(st, "codec").to_uppercase();
                     subtitle_language = plex_val_str(st, "languageCode");
+                    if plex_val_str(st, "decision").eq_ignore_ascii_case("burn") {
+                        subtitle_burn = true;
+                    }
                 }
             }
         }
-        if container.is_empty() {
+        if is_audio_like && !has_video_stream && video_codec.is_empty() {
+            video_resolution.clear();
+            video_range.clear();
+        }
+        if video_range.is_empty()
+            && (has_video_stream || !video_codec.is_empty() || !video_resolution.is_empty())
+        {
+            video_range = "SDR".to_string();
+        }
+        if container.is_empty() && !is_audio_like {
             container = "MKV".to_string();
         }
 
@@ -752,8 +807,12 @@ pub async fn fetch_plex_live_sessions(
         let mut target_video_codec = String::new();
         let mut target_audio_codec = String::new();
         let mut hw_accel = String::new();
+        let mut transcode_reasons = Vec::new();
         let mut transcode_progress_pct = 0.0;
         let mut transcode_fps = 0.0;
+        let mut transcode_speed: Option<f64> = None;
+        let mut transcode_throttled: Option<bool> = None;
+        let mut buffered_secs: Option<i64> = None;
         let mut play_session_id = plex_val_str(session_obj, "id");
 
         if let Some(ts) = transcode_obj.filter(|v| v.is_object()) {
@@ -767,34 +826,59 @@ pub async fn fetch_plex_live_sessions(
                 play_method = "DirectStream".to_string();
             }
             target_container = plex_val_str(ts, "container").to_uppercase();
-            target_video_codec = plex_val_str(ts, "videoCodec").to_uppercase();
+            let raw_target_vc = plex_val_str(ts, "videoCodec");
+            if !raw_target_vc.is_empty() && !af_services::is_image_codec(&raw_target_vc) {
+                target_video_codec = raw_target_vc.to_uppercase();
+            }
             target_audio_codec = plex_val_str(ts, "audioCodec").to_uppercase();
             let hw_enc = plex_val_str(ts, "transcodeHwEncoding");
             let hw_dec = plex_val_str(ts, "transcodeHwDecoding");
-            if !hw_enc.is_empty() {
-                hw_accel = hw_enc.to_uppercase();
-            } else if !hw_dec.is_empty() {
-                hw_accel = hw_dec.to_uppercase();
-            } else if ts
-                .get("transcodeHwRequested")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                hw_accel = "HW".to_string();
+            if play_method == "Transcode" {
+                if is_video_direct {
+                    hw_accel = "audio-only".to_string();
+                } else if af_services::is_hardware_accel(&hw_enc) {
+                    hw_accel = hw_enc.trim().to_uppercase();
+                } else if af_services::is_hardware_accel(&hw_dec) {
+                    hw_accel = hw_dec.trim().to_uppercase();
+                } else if hw_enc.trim().eq_ignore_ascii_case("unknown")
+                    || hw_dec.trim().eq_ignore_ascii_case("unknown")
+                {
+                    hw_accel.clear();
+                } else {
+                    hw_accel = "software".to_string();
+                }
             }
-            transcode_progress_pct = ts.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            transcode_fps = ts.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_progress = plex_val_f64(ts, "progress");
+            let max_offset = plex_val_f64(ts, "maxOffsetAvailable");
+            let raw_speed = plex_val_f64(ts, "speed");
+            transcode_progress_pct = raw_progress
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 10.0).round() / 10.0)
+                .unwrap_or(0.0);
+            // Plex reports a realtime speed multiplier (e.g. 4.2x), not frames/sec.
+            transcode_fps = 0.0;
+            transcode_speed = raw_speed
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (v * 10.0).round() / 10.0)
+                .filter(|v| *v > 0.0);
+            transcode_throttled = plex_val_bool(ts, "throttled");
+            buffered_secs = af_services::compute_buffered_secs_plex(
+                &play_method,
+                max_offset,
+                raw_progress,
+                position_secs,
+                duration_secs,
+            );
+            if subtitle_burn {
+                transcode_reasons.push("SubtitleBurnIn".to_string());
+            }
             let ts_key = plex_val_str(ts, "key");
             if !ts_key.is_empty() {
                 play_session_id = ts_key;
             }
         }
 
-        let sess_bw_kbps = session_obj
-            .get("bandwidth")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0);
+        let sess_bw_kbps = plex_val_i64(session_obj, "bandwidth").unwrap_or(0).max(0);
         let bitrate_bps = if sess_bw_kbps > 0 {
             sess_bw_kbps.saturating_mul(1000)
         } else {
@@ -863,13 +947,17 @@ pub async fn fetch_plex_live_sessions(
             subtitle_codec,
             subtitle_language,
             hw_accel,
-            transcode_reasons: Vec::new(),
+            transcode_reasons,
             transcode_progress_pct,
             transcode_fps,
+            transcode_speed,
+            transcode_throttled,
+            buffered_secs,
             bitrate_bps,
             bandwidth_mbps,
             session_data_bytes: 0,
             started_at: Utc::now().to_rfc3339(),
+            started_at_observed: false,
             play_session_id,
             media_source_id: item_id,
             supports_media_control: false,

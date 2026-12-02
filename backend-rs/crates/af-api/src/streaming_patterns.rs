@@ -1,7 +1,7 @@
 use crate::auth::{api_error, AuthUser};
 use crate::streaming_history::{
-    bounds, inclusion_predicate, query_filters, resolve_query_scope, scope_filters, HistoryError,
-    HistoryQuery,
+    bounds, inclusion_predicate, normalized_play_method_sql, query_filters, resolve_query_scope,
+    scope_filters, HistoryError, HistoryQuery,
 };
 use axum::extract::{Extension, Query};
 use axum::http::{header, StatusCode};
@@ -779,6 +779,7 @@ fn query_drilldown_impl(
         ))
     })?;
 
+    let pm_expr = normalized_play_method_sql("h.play_method");
     let users_sql = format!(
         "SELECT h.provider, h.server_id, h.user_id, \
          COALESCE(NULLIF(trim(h.user_name), ''), 'Unknown') AS u_name, \
@@ -787,16 +788,15 @@ fn query_drilldown_impl(
          COALESCE(SUM(CASE WHEN h.byte_accuracy = 'estimated' THEN MAX(COALESCE(h.data_used_bytes, 0), 0) ELSE 0 END), 0) AS bytes, \
          COUNT(DISTINCT (h.provider || char(0) || h.server_id || char(0) || h.item_id)) AS distinct_items, \
          MAX(h.event_unix) AS last_played, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) = 'directplay' THEN 1 ELSE 0 END) AS dp, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) = 'directstream' THEN 1 ELSE 0 END) AS ds, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) = 'transcode' THEN 1 ELSE 0 END) AS tc, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) NOT IN ('directplay','directstream','transcode') THEN 1 ELSE 0 END) AS unk \
+         SUM(CASE WHEN ({pm_expr}) = 'directplay' THEN 1 ELSE 0 END) AS dp, \
+         SUM(CASE WHEN ({pm_expr}) = 'directstream' THEN 1 ELSE 0 END) AS ds, \
+         SUM(CASE WHEN ({pm_expr}) = 'transcode' THEN 1 ELSE 0 END) AS tc, \
+         SUM(CASE WHEN ({pm_expr}) = 'unknown' THEN 1 ELSE 0 END) AS unk \
          FROM streaming_history h CROSS JOIN streaming_tracking_policies p \
-         WHERE {} \
+         WHERE {where_clause} \
          GROUP BY h.provider, h.server_id, h.user_id \
          ORDER BY play_count DESC, watch_time DESC, h.server_id ASC, h.user_id ASC \
-         LIMIT ?",
-        where_clause
+         LIMIT ?"
     );
 
     let mut user_values = values.clone();
@@ -836,16 +836,15 @@ fn query_drilldown_impl(
          COALESCE(SUM(MAX(COALESCE(h.watched_secs, 0), 0)), 0) AS watch_time, \
          COALESCE(SUM(CASE WHEN h.byte_accuracy = 'estimated' THEN MAX(COALESCE(h.data_used_bytes, 0), 0) ELSE 0 END), 0) AS bytes, \
          COUNT(DISTINCT (h.provider || char(0) || h.server_id || char(0) || h.user_id)) AS distinct_users, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) = 'directplay' THEN 1 ELSE 0 END) AS dp, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) = 'directstream' THEN 1 ELSE 0 END) AS ds, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) = 'transcode' THEN 1 ELSE 0 END) AS tc, \
-         SUM(CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) NOT IN ('directplay','directstream','transcode') THEN 1 ELSE 0 END) AS unk \
+         SUM(CASE WHEN ({pm_expr}) = 'directplay' THEN 1 ELSE 0 END) AS dp, \
+         SUM(CASE WHEN ({pm_expr}) = 'directstream' THEN 1 ELSE 0 END) AS ds, \
+         SUM(CASE WHEN ({pm_expr}) = 'transcode' THEN 1 ELSE 0 END) AS tc, \
+         SUM(CASE WHEN ({pm_expr}) = 'unknown' THEN 1 ELSE 0 END) AS unk \
          FROM streaming_history h CROSS JOIN streaming_tracking_policies p \
-         WHERE {} \
+         WHERE {where_clause} \
          GROUP BY c_name, d_name \
          ORDER BY play_count DESC, watch_time DESC \
-         LIMIT ?",
-        where_clause
+         LIMIT ?"
     );
 
     let mut client_values = values.clone();

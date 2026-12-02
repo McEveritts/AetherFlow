@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub(crate) static TEST_STREAMING_DB_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
-fn init_isolated_streaming_db(name: &str) -> std::path::PathBuf {
+pub(crate) fn init_isolated_streaming_db(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "af_streaming_test_{}_{}_{}",
         name,

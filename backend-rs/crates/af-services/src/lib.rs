@@ -95,8 +95,10 @@ use service_status::{
 };
 
 pub use streaming::{
-    forbidden_streaming_ip, is_streaming_demo_mode, set_streaming_demo_mode,
-    streaming_http_client_builder, validate_server_url, ActiveStreamSession, BreakdownEntry,
+    compute_buffered_secs_from_pct, compute_buffered_secs_plex, forbidden_streaming_ip,
+    is_audio_like_item_type, is_audio_only_hw_accel, is_hardware_accel, is_image_codec,
+    is_streaming_demo_mode, set_streaming_demo_mode, streaming_http_client_builder,
+    supports_server_buffer_method, validate_server_url, ActiveStreamSession, BreakdownEntry,
     StreamTypeDistribution, StreamingAnalytics, StreamingDashboardResponse,
     StreamingHistoryEstimate, StreamingHistoryItem, StreamingLibraryCounts, StreamingLiveSummary,
     StreamingServerStatus, StreamingTimeSeriesPoint, StreamingTitleStat, StreamingUserStat,

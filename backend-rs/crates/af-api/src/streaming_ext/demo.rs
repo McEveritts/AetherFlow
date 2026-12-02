@@ -1,7 +1,41 @@
 use af_services::ActiveStreamSession;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use once_cell::sync::Lazy;
 use rusqlite::params;
 use std::env;
+use std::sync::Mutex;
+
+static DEMO_SESSION_EPOCH: Lazy<Mutex<Option<DateTime<Utc>>>> = Lazy::new(|| Mutex::new(None));
+
+/// Longest synthetic demo item runtime (`Dune: Part Two`, 9960s).
+const DEMO_MAX_ITEM_DURATION_SECS: i64 = 9_960;
+/// Synthetic demo sessions report `started_at` 24 minutes before the anchored demo epoch.
+const DEMO_START_OFFSET_SECS: i64 = 24 * 60;
+/// Re-anchor threshold lowered by the 24-minute start offset so "Started" never exceeds
+/// the longest demo item's runtime while staying stable across polls.
+const DEMO_EPOCH_MAX_AGE_SECS: i64 = DEMO_MAX_ITEM_DURATION_SECS - DEMO_START_OFFSET_SECS;
+
+fn resolve_demo_session_epoch_in(
+    slot: &mut Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let max_age = chrono::Duration::seconds(DEMO_EPOCH_MAX_AGE_SECS);
+    let stale = match *slot {
+        Some(epoch) => now.signed_duration_since(epoch) > max_age || epoch > now,
+        None => true,
+    };
+    if stale {
+        *slot = Some(now);
+    }
+    slot.unwrap_or(now)
+}
+
+fn demo_session_epoch() -> DateTime<Utc> {
+    let mut guard = DEMO_SESSION_EPOCH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    resolve_demo_session_epoch_in(&mut guard, Utc::now())
+}
 
 pub fn is_demo_mode_active() -> bool {
     if af_services::is_streaming_demo_mode() {
@@ -14,7 +48,11 @@ pub fn is_demo_mode_active() -> bool {
 }
 
 pub fn get_synthetic_demo_sessions() -> Vec<ActiveStreamSession> {
-    let started = (Utc::now() - chrono::Duration::minutes(24)).to_rfc3339();
+    build_synthetic_demo_sessions(demo_session_epoch())
+}
+
+fn build_synthetic_demo_sessions(epoch: DateTime<Utc>) -> Vec<ActiveStreamSession> {
+    let started = (epoch - chrono::Duration::seconds(DEMO_START_OFFSET_SECS)).to_rfc3339();
     vec![
         ActiveStreamSession {
             session_id: "demo-sess-01".to_string(),
@@ -63,10 +101,14 @@ pub fn get_synthetic_demo_sessions() -> Vec<ActiveStreamSession> {
             transcode_reasons: Vec::new(),
             transcode_progress_pct: 0.0,
             transcode_fps: 0.0,
+            transcode_speed: None,
+            transcode_throttled: None,
+            buffered_secs: None,
             bitrate_bps: 28_400_000,
             bandwidth_mbps: 28.4,
             session_data_bytes: 16_401_000_000,
             started_at: started.clone(),
+            started_at_observed: true,
             play_session_id: String::new(),
             media_source_id: String::new(),
             supports_media_control: true,
@@ -124,10 +166,19 @@ pub fn get_synthetic_demo_sessions() -> Vec<ActiveStreamSession> {
             ],
             transcode_progress_pct: 74.2,
             transcode_fps: 118.4,
+            transcode_speed: None,
+            transcode_throttled: None,
+            buffered_secs: af_services::compute_buffered_secs_from_pct(
+                "Transcode",
+                Some(74.2),
+                1890,
+                3120,
+            ),
             bitrate_bps: 8_200_000,
             bandwidth_mbps: 8.2,
             session_data_bytes: 1_937_250_000,
             started_at: started.clone(),
+            started_at_observed: true,
             play_session_id: String::new(),
             media_source_id: String::new(),
             supports_media_control: true,
@@ -182,10 +233,14 @@ pub fn get_synthetic_demo_sessions() -> Vec<ActiveStreamSession> {
             transcode_reasons: vec!["AudioCodecNotSupported".to_string()],
             transcode_progress_pct: 0.0,
             transcode_fps: 0.0,
+            transcode_speed: None,
+            transcode_throttled: None,
+            buffered_secs: None,
             bitrate_bps: 18_600_000,
             bandwidth_mbps: 0.0,
             session_data_bytes: 14_903_250_000,
             started_at: started,
+            started_at_observed: true,
             play_session_id: String::new(),
             media_source_id: String::new(),
             supports_media_control: true,
@@ -584,6 +639,12 @@ pub fn seed_streaming_demo_data() -> anyhow::Result<usize> {
     }
 
     tx.commit()?;
+    {
+        let mut guard = DEMO_SESSION_EPOCH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(now);
+    }
     af_services::set_streaming_demo_mode(true);
     Ok(entries.len())
 }
@@ -600,6 +661,73 @@ pub fn clear_streaming_demo_data() -> anyhow::Result<()> {
         [],
     )?;
     tx.commit()?;
+    {
+        let mut guard = DEMO_SESSION_EPOCH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
     af_services::set_streaming_demo_mode(false);
     Ok(())
+}
+
+#[cfg(test)]
+mod demo_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn demo_epoch_stays_stable_within_runtime_and_reanchors_when_stale() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sessions = build_synthetic_demo_sessions(t0);
+        let max_demo_duration = sessions.iter().map(|s| s.duration_secs).max().unwrap_or(0);
+        assert_eq!(max_demo_duration, DEMO_MAX_ITEM_DURATION_SECS);
+        let started_t0 = DateTime::parse_from_rfc3339(&sessions[0].started_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            t0.signed_duration_since(started_t0).num_seconds(),
+            DEMO_START_OFFSET_SECS
+        );
+
+        let mut slot = None;
+        let anchored = resolve_demo_session_epoch_in(&mut slot, t0);
+        assert_eq!(anchored, t0);
+
+        // Polls within the lowered threshold keep the same epoch and never let
+        // "Started" (epoch - 24m) exceed the longest item runtime.
+        let t_poll = t0 + chrono::Duration::minutes(5);
+        assert_eq!(resolve_demo_session_epoch_in(&mut slot, t_poll), t0);
+        let t_boundary = t0 + chrono::Duration::seconds(DEMO_EPOCH_MAX_AGE_SECS);
+        assert_eq!(resolve_demo_session_epoch_in(&mut slot, t_boundary), t0);
+        assert_eq!(
+            t_boundary.signed_duration_since(started_t0).num_seconds(),
+            DEMO_MAX_ITEM_DURATION_SECS
+        );
+
+        // One second past the lowered threshold re-anchors so "Started" stays <= max runtime.
+        let t_past_boundary = t_boundary + chrono::Duration::seconds(1);
+        assert_eq!(
+            resolve_demo_session_epoch_in(&mut slot, t_past_boundary),
+            t_past_boundary
+        );
+
+        // Once older than the longest demo item's runtime (e.g. 3 days later), re-anchor.
+        let t_three_days = t_past_boundary + chrono::Duration::days(3);
+        let reanchored = resolve_demo_session_epoch_in(&mut slot, t_three_days);
+        assert_eq!(reanchored, t_three_days);
+        // Subsequent polls stay anchored to the refreshed epoch.
+        assert_eq!(
+            resolve_demo_session_epoch_in(&mut slot, t_three_days + chrono::Duration::seconds(30)),
+            t_three_days
+        );
+
+        // Clock moving backwards also re-anchors so started_at is never in the future.
+        let t_backward = t_three_days - chrono::Duration::minutes(10);
+        assert_eq!(
+            resolve_demo_session_epoch_in(&mut slot, t_backward),
+            t_backward
+        );
+    }
 }

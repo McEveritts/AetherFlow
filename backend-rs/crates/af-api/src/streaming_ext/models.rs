@@ -207,7 +207,7 @@ pub(super) struct JellyfinTranscodingInfoRaw {
     #[serde(default)]
     pub(super) framerate: f64,
     #[serde(default)]
-    pub(super) completion_percentage: f64,
+    pub(super) completion_percentage: Option<f64>,
     #[serde(default)]
     pub(super) hardware_acceleration_type: String,
     #[serde(default)]
@@ -405,13 +405,18 @@ pub(super) fn build_artwork_http_response(bytes: Vec<u8>, content_type: &'static
 }
 
 pub(super) fn format_resolution_label(width: i32, height: i32) -> String {
-    if width >= 3800 || height >= 2100 {
+    let (long_edge, short_edge) = if width > 0 && height > 0 {
+        (width.max(height), width.min(height))
+    } else {
+        (width, height)
+    };
+    if long_edge >= 3800 || short_edge >= 2100 {
         "4K UHD".to_string()
-    } else if width >= 2500 || height >= 1400 {
+    } else if long_edge >= 2500 || short_edge >= 1400 {
         "1440p QHD".to_string()
-    } else if width >= 1900 || height >= 1000 {
+    } else if long_edge >= 1900 || short_edge >= 1000 {
         "1080p FHD".to_string()
-    } else if width >= 1200 || height >= 700 {
+    } else if long_edge >= 1200 || short_edge >= 700 {
         "720p HD".to_string()
     } else if width > 0 || height > 0 {
         "480p SD".to_string()

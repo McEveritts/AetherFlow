@@ -4,17 +4,21 @@ use super::models::{
 use super::{EMBY_DEFAULT_NAME, EMBY_PROVIDER_ID, EMBY_TICKS_PER_SECOND};
 use af_services::ActiveStreamSession;
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 
 pub(super) fn format_resolution_label(width: i32, height: i32) -> String {
-    if width >= 3800 || height >= 2100 {
+    let (long_edge, short_edge) = if width > 0 && height > 0 {
+        (width.max(height), width.min(height))
+    } else {
+        (width, height)
+    };
+    if long_edge >= 3800 || short_edge >= 2100 {
         "4K UHD".to_string()
-    } else if width >= 2500 || height >= 1400 {
+    } else if long_edge >= 2500 || short_edge >= 1400 {
         "1440p QHD".to_string()
-    } else if width >= 1900 || height >= 1000 {
+    } else if long_edge >= 1900 || short_edge >= 1000 {
         "1080p FHD".to_string()
-    } else if width >= 1200 || height >= 700 {
+    } else if long_edge >= 1200 || short_edge >= 700 {
         "720p HD".to_string()
     } else if width > 0 || height > 0 {
         "480p SD".to_string()
@@ -116,7 +120,7 @@ fn extract_emby_hw_accel(ti: &EmbyTranscodingInfoRaw) -> String {
         ti.video_decoder_hw_accel.trim(),
         ti.hardware_acceleration_type.trim(),
     ] {
-        if !candidate.is_empty() && !candidate.eq_ignore_ascii_case("none") {
+        if af_services::is_hardware_accel(candidate) {
             return candidate.to_uppercase();
         }
     }
@@ -251,6 +255,16 @@ pub fn normalize_emby_session(
         0.0
     };
 
+    let raw_item_type_lower = item.item_type.trim().to_ascii_lowercase();
+    let is_audio_like_type = af_services::is_audio_like_item_type(&raw_item_type_lower);
+    let has_non_image_video_stream = item.media_streams.iter().any(|ms| {
+        ms.stream_type.trim() == "Video"
+            && !ms.codec.trim().is_empty()
+            && !af_services::is_image_codec(&ms.codec)
+    });
+    let skip_image_video_stream = is_audio_like_type || has_non_image_video_stream;
+
+    let mut has_real_video_stream = false;
     let mut video_codec = String::new();
     let mut video_width = item.width.max(0);
     let mut video_height = item.height.max(0);
@@ -271,6 +285,12 @@ pub fn normalize_emby_session(
     for ms in &item.media_streams {
         match ms.stream_type.trim() {
             "Video" => {
+                if skip_image_video_stream && af_services::is_image_codec(&ms.codec) {
+                    continue;
+                }
+                if !ms.codec.trim().is_empty() && !af_services::is_image_codec(&ms.codec) {
+                    has_real_video_stream = true;
+                }
                 if video_codec.is_empty() {
                     video_codec = ms.codec.trim().to_uppercase();
                     if ms.width > 0 {
@@ -328,7 +348,9 @@ pub fn normalize_emby_session(
         }
     }
 
-    let mut is_video_direct = true;
+    let has_image_video_codec = af_services::is_image_codec(&video_codec);
+    let has_real_video_codec = !video_codec.is_empty() && !has_image_video_codec;
+    let mut is_video_direct = !play_method.eq_ignore_ascii_case("Transcode");
     let mut is_audio_direct = true;
     let mut target_container = String::new();
     let mut target_video_codec = String::new();
@@ -337,6 +359,7 @@ pub fn normalize_emby_session(
     let mut transcode_reasons = Vec::new();
     let mut transcode_progress_pct = 0.0f64;
     let mut transcode_fps = 0.0f64;
+    let mut raw_completion_pct: Option<f64> = None;
     let mut active_bitrate = if item.bitrate > 0 {
         item.bitrate
     } else {
@@ -347,29 +370,147 @@ pub fn normalize_emby_session(
         is_video_direct = ti.is_video_direct;
         is_audio_direct = ti.is_audio_direct;
         target_container = ti.container.trim().to_uppercase();
-        if !ti.video_codec.trim().is_empty() {
+        if !ti.video_codec.trim().is_empty() && !af_services::is_image_codec(&ti.video_codec) {
             target_video_codec = ti.video_codec.trim().to_uppercase();
         }
         if !ti.audio_codec.trim().is_empty() {
             target_audio_codec = ti.audio_codec.trim().to_uppercase();
         }
-        hw_accel = extract_emby_hw_accel(ti);
         if !ti.transcode_reasons.is_empty() {
             transcode_reasons = ti.transcode_reasons.clone();
         }
-        transcode_progress_pct = (ti.completion_percentage.max(0.0) * 10.0).round() / 10.0;
+        raw_completion_pct = ti.completion_percentage;
+        transcode_progress_pct = ti
+            .completion_percentage
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 10.0).round() / 10.0)
+            .unwrap_or(0.0);
         transcode_fps = (ti.framerate.max(0.0) * 10.0).round() / 10.0;
         if ti.bitrate > 0 {
             active_bitrate = ti.bitrate;
         }
-        if !ti.is_video_direct {
+        let has_target_video_codec = !target_video_codec.is_empty();
+        let item_has_no_video = if is_audio_like_type {
+            !has_real_video_stream && !has_real_video_codec && !has_target_video_codec
+        } else if raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown" {
+            let has_non_cover_dimensions =
+                !has_image_video_codec && (video_width > 0 || video_height > 0);
+            let has_non_cover_fps =
+                !has_image_video_codec && video_framerate.is_finite() && video_framerate > 0.0;
+            let has_audio_codec = !audio_codec.is_empty() || !target_audio_codec.is_empty();
+            !has_real_video_stream
+                && !has_real_video_codec
+                && !has_target_video_codec
+                && !has_non_cover_dimensions
+                && !has_non_cover_fps
+                && has_audio_codec
+        } else {
+            false
+        };
+        if ti.is_video_direct && ti.is_audio_direct {
+            if play_method.eq_ignore_ascii_case("Transcode")
+                || ((play_method.is_empty() || play_method == "DirectPlay")
+                    && !target_container.is_empty())
+            {
+                play_method = "DirectStream".to_string();
+            }
+        } else if item_has_no_video && ti.is_audio_direct {
+            is_video_direct = true;
+            if play_method.eq_ignore_ascii_case("Transcode")
+                || ((play_method.is_empty() || play_method == "DirectPlay")
+                    && !target_container.is_empty())
+            {
+                play_method = "DirectStream".to_string();
+            }
+        } else if !ti.is_video_direct {
             play_method = "Transcode".to_string();
         } else if (play_method.is_empty() || play_method == "DirectPlay")
             && (!ti.is_audio_direct || !target_container.is_empty())
         {
             play_method = "DirectStream".to_string();
         }
+        if !play_method.eq_ignore_ascii_case("Transcode") {
+            hw_accel.clear();
+        } else if (ti.is_video_direct && !ti.is_audio_direct)
+            || item_has_no_video
+            || [
+                ti.video_encoder_hw_accel.trim(),
+                ti.video_decoder_hw_accel.trim(),
+                ti.hardware_acceleration_type.trim(),
+            ]
+            .iter()
+            .any(|c| af_services::is_audio_only_hw_accel(c))
+        {
+            is_video_direct = true;
+            hw_accel = "audio-only".to_string();
+        } else {
+            let extracted = extract_emby_hw_accel(ti);
+            if !extracted.is_empty() {
+                hw_accel = extracted;
+            } else if [
+                ti.video_encoder_hw_accel.trim(),
+                ti.video_decoder_hw_accel.trim(),
+                ti.hardware_acceleration_type.trim(),
+            ]
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("unknown"))
+            {
+                hw_accel.clear();
+            } else {
+                hw_accel = "software".to_string();
+            }
+        }
+    } else if play_method.eq_ignore_ascii_case("Transcode") {
+        let item_is_audio_only_without_ti = if is_audio_like_type {
+            !has_real_video_stream && !has_real_video_codec
+        } else if raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown" {
+            let has_non_cover_dimensions =
+                !has_image_video_codec && (video_width > 0 || video_height > 0);
+            let has_non_cover_fps =
+                !has_image_video_codec && video_framerate.is_finite() && video_framerate > 0.0;
+            !has_real_video_stream
+                && !has_real_video_codec
+                && !has_non_cover_dimensions
+                && !has_non_cover_fps
+                && !audio_codec.is_empty()
+        } else {
+            false
+        };
+        if item_is_audio_only_without_ti {
+            is_video_direct = true;
+            is_audio_direct = false;
+            hw_accel = "audio-only".to_string();
+        }
     }
+
+    if is_audio_like_type
+        && !has_real_video_stream
+        && !has_real_video_codec
+        && target_video_codec.is_empty()
+    {
+        video_width = 0;
+        video_height = 0;
+        video_framerate = 0.0;
+        video_range.clear();
+    } else if (raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown")
+        && has_image_video_codec
+        && !has_real_video_stream
+        && !has_real_video_codec
+        && target_video_codec.is_empty()
+    {
+        video_codec.clear();
+        video_width = 0;
+        video_height = 0;
+        video_framerate = 0.0;
+        video_range.clear();
+    }
+
+    let buffered_secs = af_services::compute_buffered_secs_from_pct(
+        &play_method,
+        raw_completion_pct,
+        pos_secs,
+        dur_secs,
+    );
 
     active_bitrate = active_bitrate.max(0);
     let bandwidth_mbps = if is_paused {
@@ -410,32 +551,14 @@ pub fn normalize_emby_session(
     );
     let mut session_data_bytes = 0i64;
     let mut started_at = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut started_at_observed = false;
 
     if let Some(map) = tracked_lookup {
         if let Some((tracked_bytes, tracked_start)) = map.get(&session_key) {
             session_data_bytes = (*tracked_bytes).max(0);
             if !tracked_start.trim().is_empty() {
                 started_at = tracked_start.clone();
-            }
-        }
-    } else if let Ok(conn) = af_db::get_conn() {
-        match conn
-            .query_row(
-                "SELECT data_used_bytes, COALESCE(started_at, '') FROM streaming_history WHERE session_key = ?1",
-                params![session_key],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-        {
-            Ok(Some((tracked, tracked_start))) => {
-                session_data_bytes = tracked.max(0);
-                if !tracked_start.trim().is_empty() {
-                    started_at = tracked_start;
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, session_key = %session_key, "failed to load tracked Emby session history");
+                started_at_observed = true;
             }
         }
     }
@@ -497,10 +620,14 @@ pub fn normalize_emby_session(
         transcode_reasons,
         transcode_progress_pct,
         transcode_fps,
+        transcode_speed: None,
+        transcode_throttled: None,
+        buffered_secs,
         bitrate_bps: active_bitrate,
         bandwidth_mbps,
         session_data_bytes,
         started_at,
+        started_at_observed,
         play_session_id,
         media_source_id,
         supports_media_control: cap.supports_media_control,

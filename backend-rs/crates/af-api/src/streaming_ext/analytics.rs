@@ -27,48 +27,180 @@ pub fn parse_window_days(raw: &str) -> (i32, &'static str) {
     }
 }
 
-fn query_breakdown(
+struct StreamingBreakdowns {
+    media_type: Vec<BreakdownEntry>,
+    resolution: Vec<BreakdownEntry>,
+    video_codec: Vec<BreakdownEntry>,
+    audio_codec: Vec<BreakdownEntry>,
+    client: Vec<BreakdownEntry>,
+    hw_accel: Vec<BreakdownEntry>,
+}
+
+fn query_all_breakdowns(
     conn: &rusqlite::Connection,
-    column: &str,
     where_sql: &str,
     args: &[String],
     total_plays: i32,
-) -> rusqlite::Result<Vec<BreakdownEntry>> {
-    if !matches!(column, "item_type" | "video_resolution" | "video_codec") || total_plays <= 0 {
-        return Ok(Vec::new());
+    tc_count: i32,
+) -> rusqlite::Result<StreamingBreakdowns> {
+    let mut out = StreamingBreakdowns {
+        media_type: Vec::new(),
+        resolution: Vec::new(),
+        video_codec: Vec::new(),
+        audio_codec: Vec::new(),
+        client: Vec::new(),
+        hw_accel: Vec::new(),
+    };
+    if total_plays <= 0 {
+        return Ok(out);
     }
+
+    let pm_expr = crate::streaming_history::normalized_play_method_sql("play_method");
+    let hw_branch = if tc_count > 0 {
+        format!(
+            r#"
+        UNION ALL
+        SELECT
+            'hw_accel' AS kind,
+            CASE
+                WHEN TRIM(COALESCE(hw_accel, '')) = '' OR LOWER(TRIM(hw_accel)) = 'unknown' THEN 'Unknown'
+                WHEN LOWER(TRIM(hw_accel)) IN ('audio-only', 'audio only', 'audio_only') THEN 'Audio only'
+                WHEN LOWER(TRIM(hw_accel)) IN ('none', 'software', 'sw', 'cpu', 'software cpu') THEN 'Software'
+                ELSE UPPER(TRIM(hw_accel))
+            END AS label,
+            COUNT(*) AS cnt,
+            COALESCE(SUM(watched_secs), 0) AS watch_secs,
+            COALESCE(SUM(data_used_bytes), 0) AS data_bytes
+        FROM filtered
+        WHERE ({pm_expr}) = 'transcode'
+        GROUP BY label
+        "#
+        )
+    } else {
+        String::new()
+    };
 
     let sql = format!(
         r#"
-        SELECT
-            COALESCE(NULLIF({col}, ''), 'Unknown') AS label,
-            COUNT(*) AS cnt,
-            COALESCE(SUM(watched_secs), 0),
-            COALESCE(SUM(data_used_bytes), 0)
-        FROM streaming_history
-        {where_sql}
-        GROUP BY label
-        ORDER BY cnt DESC
-        "#,
-        col = column,
-        where_sql = where_sql
+        WITH filtered AS MATERIALIZED (
+            SELECT
+                item_type,
+                video_resolution,
+                video_codec,
+                audio_codec,
+                client_name,
+                play_method,
+                hw_accel,
+                watched_secs,
+                data_used_bytes
+            FROM streaming_history
+            {where_sql}
+        )
+        SELECT kind, label, cnt, watch_secs, data_bytes
+        FROM (
+            SELECT
+                'media_type' AS kind,
+                CASE
+                    WHEN TRIM(COALESCE(item_type, '')) = '' OR LOWER(TRIM(item_type)) = 'unknown' THEN 'Unknown'
+                    ELSE TRIM(item_type)
+                END AS label,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(watched_secs), 0) AS watch_secs,
+                COALESCE(SUM(data_used_bytes), 0) AS data_bytes
+            FROM filtered
+            GROUP BY label
+            UNION ALL
+            SELECT
+                'resolution' AS kind,
+                CASE
+                    WHEN TRIM(COALESCE(video_resolution, '')) = '' OR LOWER(TRIM(video_resolution)) = 'unknown' THEN 'Unknown'
+                    ELSE TRIM(video_resolution)
+                END AS label,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(watched_secs), 0) AS watch_secs,
+                COALESCE(SUM(data_used_bytes), 0) AS data_bytes
+            FROM filtered
+            GROUP BY label
+            UNION ALL
+            SELECT
+                'video_codec' AS kind,
+                CASE
+                    WHEN TRIM(COALESCE(video_codec, '')) = '' OR LOWER(TRIM(video_codec)) = 'unknown' THEN 'Unknown'
+                    ELSE UPPER(TRIM(video_codec))
+                END AS label,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(watched_secs), 0) AS watch_secs,
+                COALESCE(SUM(data_used_bytes), 0) AS data_bytes
+            FROM filtered
+            GROUP BY label
+            UNION ALL
+            SELECT
+                'audio_codec' AS kind,
+                CASE
+                    WHEN TRIM(COALESCE(audio_codec, '')) = '' OR LOWER(TRIM(audio_codec)) = 'unknown' THEN 'Unknown'
+                    ELSE UPPER(TRIM(audio_codec))
+                END AS label,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(watched_secs), 0) AS watch_secs,
+                COALESCE(SUM(data_used_bytes), 0) AS data_bytes
+            FROM filtered
+            GROUP BY label
+            UNION ALL
+            SELECT
+                'client' AS kind,
+                CASE
+                    WHEN TRIM(COALESCE(client_name, '')) = '' OR LOWER(TRIM(client_name)) = 'unknown' THEN 'Unknown'
+                    ELSE TRIM(client_name)
+                END AS label,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(watched_secs), 0) AS watch_secs,
+                COALESCE(SUM(data_used_bytes), 0) AS data_bytes
+            FROM filtered
+            GROUP BY label
+            {hw_branch}
+        )
+        ORDER BY kind ASC, cnt DESC, label ASC
+        "#
     );
 
-    let mut out = Vec::new();
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
-        let count: i32 = r.get(1)?;
-        let pct = ((count as f64 / total_plays as f64) * 1000.0).round() / 10.0;
-        Ok(BreakdownEntry {
-            label: r.get(0)?,
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i32>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (kind, label, count, watch_time_secs, data_used_bytes) = row?;
+        let denom = if kind == "hw_accel" {
+            tc_count
+        } else {
+            total_plays
+        };
+        let pct = if denom > 0 {
+            ((count as f64 / denom as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let entry = BreakdownEntry {
+            label,
             count,
             pct,
-            watch_time_secs: r.get(2)?,
-            data_used_bytes: r.get(3)?,
-        })
-    })?;
-    for item in rows {
-        out.push(item?);
+            watch_time_secs,
+            data_used_bytes,
+        };
+        match kind.as_str() {
+            "media_type" => out.media_type.push(entry),
+            "resolution" => out.resolution.push(entry),
+            "video_codec" => out.video_codec.push(entry),
+            "audio_codec" => out.audio_codec.push(entry),
+            "client" => out.client.push(entry),
+            "hw_accel" => out.hw_accel.push(entry),
+            _ => {}
+        }
     }
     Ok(out)
 }
@@ -261,16 +393,22 @@ pub(super) fn try_query_streaming_analytics(
         where_clauses.push("event_unix >= CAST(? AS INTEGER)".to_string());
         args.push(cutoff);
     }
+    let pm_expr = crate::streaming_history::normalized_play_method_sql("play_method");
     let pm_trimmed = play_method_filter.trim();
     if !pm_trimmed.is_empty() && !pm_trimmed.eq_ignore_ascii_case("all") {
-        if pm_trimmed.eq_ignore_ascii_case("unknown") {
-            where_clauses.push(
-                "LOWER(TRIM(COALESCE(play_method, ''))) NOT IN ('directplay', 'directstream', 'transcode')".to_string(),
-            );
+        let target_pm = match pm_trimmed.to_ascii_lowercase().as_str() {
+            "directplay" | "direct_play" | "direct play" => "directplay",
+            "directstream" | "direct_stream" | "direct stream" => "directstream",
+            "transcode" | "transcoding" => "transcode",
+            "unknown" => "unknown",
+            _ => "",
+        };
+        if !target_pm.is_empty() {
+            where_clauses.push(format!("({pm_expr}) = ?"));
+            args.push(target_pm.to_string());
         } else {
-            let normalized_pm = normalize_play_method(pm_trimmed);
             where_clauses.push("LOWER(TRIM(play_method)) = LOWER(?)".to_string());
-            args.push(normalized_pm);
+            args.push(normalize_play_method(pm_trimmed));
         }
     }
     let mt_trimmed = media_type_filter.trim();
@@ -343,13 +481,12 @@ pub(super) fn try_query_streaming_analytics(
             COUNT(DISTINCT item_name),
             COALESCE(AVG(completion_pct), 0),
             COALESCE(MAX(bitrate_bps), 0),
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'directplay' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'directstream' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'transcode' THEN 1 ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'directplay' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'directstream' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'transcode' THEN 1 ELSE 0 END), 0)
         FROM streaming_history
-        {}
-        "#,
-        where_sql
+        {where_sql}
+        "#
     );
 
     let (
@@ -441,18 +578,15 @@ pub(super) fn try_query_streaming_analytics(
         }
     }
 
-    // 2. Breakdowns: Media Type, Resolution, Video Codec
-    result.media_type_breakdown =
-        query_breakdown(&conn, "item_type", &where_sql, &args, result.total_plays)?;
-    result.resolution_breakdown = query_breakdown(
-        &conn,
-        "video_resolution",
-        &where_sql,
-        &args,
-        result.total_plays,
-    )?;
-    result.codec_breakdown =
-        query_breakdown(&conn, "video_codec", &where_sql, &args, result.total_plays)?;
+    // 2. Breakdowns: Media Type, Resolution, Video Codec, Audio Codec, Client, Transcode Accel
+    // Computed in a single materialized scan of streaming_history.
+    let breakdowns = query_all_breakdowns(&conn, &where_sql, &args, result.total_plays, tc_count)?;
+    result.media_type_breakdown = breakdowns.media_type;
+    result.resolution_breakdown = breakdowns.resolution;
+    result.codec_breakdown = breakdowns.video_codec;
+    result.audio_codec_breakdown = breakdowns.audio_codec;
+    result.client_breakdown = breakdowns.client;
+    result.hw_accel_breakdown = breakdowns.hw_accel;
 
     // 3. Time Series (Daily Plays, Watch Time, Data Usage, Stream Types)
     let ts_sql = format!(
@@ -463,15 +597,14 @@ pub(super) fn try_query_streaming_analytics(
             COALESCE(SUM(watched_secs), 0),
             COALESCE(SUM(data_used_bytes), 0),
             COALESCE(MAX(bitrate_bps), 0),
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'directplay' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'directstream' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'transcode' THEN 1 ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'directplay' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'directstream' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'transcode' THEN 1 ELSE 0 END), 0)
         FROM streaming_history
-        {} AND event_unix IS NOT NULL
+        {where_sql} AND event_unix IS NOT NULL
         GROUP BY day
         ORDER BY day ASC
-        "#,
-        where_sql
+        "#
     );
     {
         let mut stmt = conn.prepare(&ts_sql)?;
@@ -540,8 +673,8 @@ pub(super) fn try_query_streaming_analytics(
             COALESCE(SUM(watched_secs), 0) AS watch_secs,
             COALESCE(SUM(data_used_bytes), 0) AS data_bytes,
             COUNT(DISTINCT item_name) AS unique_items,
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'directplay' THEN 1 ELSE 0 END), 0) AS dp_count,
-            COALESCE(SUM(CASE WHEN LOWER(TRIM(play_method)) = 'transcode' THEN 1 ELSE 0 END), 0) AS tc_count,
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'directplay' THEN 1 ELSE 0 END), 0) AS dp_count,
+            COALESCE(SUM(CASE WHEN ({pm_expr}) = 'transcode' THEN 1 ELSE 0 END), 0) AS tc_count,
             COALESCE(AVG(completion_pct), 0) AS avg_comp,
             COALESCE(
                 (

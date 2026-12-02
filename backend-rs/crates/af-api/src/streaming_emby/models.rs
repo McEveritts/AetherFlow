@@ -384,7 +384,7 @@ pub(super) struct EmbyTranscodingInfoRaw {
     #[serde(default)]
     pub(super) framerate: f64,
     #[serde(default)]
-    pub(super) completion_percentage: f64,
+    pub(super) completion_percentage: Option<f64>,
     #[serde(default)]
     pub(super) video_encoder_hw_accel: String,
     #[serde(default)]

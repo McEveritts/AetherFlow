@@ -151,10 +151,23 @@ async fn sync_jellyfin_summary_batch() -> anyhow::Result<JellyfinSummarySyncOutc
                     let mut h = item.height.max(0);
                     let mut stream_bitrate = 0i64;
 
+                    let raw_item_type_lower = item.item_type.trim().to_ascii_lowercase();
+                    let is_audio_like_type =
+                        af_services::is_audio_like_item_type(&raw_item_type_lower);
+                    let has_non_image_video_stream = item.media_streams.iter().any(|ms| {
+                        ms.stream_type.trim() == "Video"
+                            && !ms.codec.trim().is_empty()
+                            && !af_services::is_image_codec(&ms.codec)
+                    });
+                    let skip_image_video_stream = is_audio_like_type || has_non_image_video_stream;
+
                     for ms in &item.media_streams {
-                        if ms.stream_type == "Video" {
-                            if v_codec.is_empty() && !ms.codec.is_empty() {
-                                v_codec = ms.codec.to_uppercase();
+                        if ms.stream_type.trim() == "Video" {
+                            if skip_image_video_stream && af_services::is_image_codec(&ms.codec) {
+                                continue;
+                            }
+                            if v_codec.is_empty() && !ms.codec.trim().is_empty() {
+                                v_codec = ms.codec.trim().to_uppercase();
                             }
                             if ms.width > 0 {
                                 w = ms.width;
@@ -176,6 +189,18 @@ async fn sync_jellyfin_summary_batch() -> anyhow::Result<JellyfinSummarySyncOutc
                                 stream_bitrate += ms.bit_rate;
                             }
                         }
+                    }
+
+                    if is_audio_like_type && !has_non_image_video_stream {
+                        w = 0;
+                        h = 0;
+                    } else if (raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown")
+                        && af_services::is_image_codec(&v_codec)
+                        && !has_non_image_video_stream
+                    {
+                        v_codec.clear();
+                        w = 0;
+                        h = 0;
                     }
 
                     let mut bitrate = item.bitrate.max(0);

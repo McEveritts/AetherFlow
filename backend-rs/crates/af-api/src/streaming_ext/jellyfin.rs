@@ -2,9 +2,10 @@ use super::config::try_get_stored_jellyfin_config;
 use super::models::{
     build_artwork_http_response, format_audio_layout, format_resolution_label,
     is_private_or_local_ip, mask_api_key, normalize_artwork_content_type, normalize_media_type,
-    read_bounded_streaming_body, resolve_session_capabilities, sanitize_emby_token,
-    JellyfinItemCounts, JellyfinSessionRaw, JellyfinSystemInfo, JELLYFIN_CLIENT,
-    JELLYFIN_TICKS_PER_SECOND, MAX_ARTWORK_PAYLOAD_SIZE, MAX_UPSTREAM_PAYLOAD_SIZE,
+    normalize_play_method, read_bounded_streaming_body, resolve_session_capabilities,
+    sanitize_emby_token, JellyfinItemCounts, JellyfinSessionRaw, JellyfinSystemInfo,
+    JELLYFIN_CLIENT, JELLYFIN_TICKS_PER_SECOND, MAX_ARTWORK_PAYLOAD_SIZE,
+    MAX_UPSTREAM_PAYLOAD_SIZE,
 };
 use super::monitor::enrich_sessions_with_observed_metrics;
 use af_services::{ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus};
@@ -320,7 +321,7 @@ pub async fn send_jellyfin_session_command(
         || ts
             .play_state
             .as_ref()
-            .map(|ps| ps.play_method.eq_ignore_ascii_case("Transcode"))
+            .map(|ps| normalize_play_method(&ps.play_method).eq_ignore_ascii_case("Transcode"))
             .unwrap_or(false);
 
     if !supports_media_ctrl {
@@ -412,7 +413,10 @@ pub async fn fetch_jellyfin_live_sessions(
     server_url: &str,
     api_key: &str,
 ) -> anyhow::Result<Vec<ActiveStreamSession>> {
-    fetch_jellyfin_live_sessions_for_server(server_name, server_url, api_key, None).await
+    let mut active =
+        fetch_jellyfin_live_sessions_for_server(server_name, server_url, api_key, None).await?;
+    enrich_sessions_with_observed_metrics("jellyfin", &mut active);
+    Ok(active)
 }
 
 pub(super) async fn fetch_jellyfin_live_sessions_for_server(
@@ -464,8 +468,9 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
         if let Some(ref ps) = s.play_state {
             pos_secs = ps.position_ticks / JELLYFIN_TICKS_PER_SECOND;
             is_paused = ps.is_paused;
-            if !ps.play_method.is_empty() {
-                play_method = ps.play_method.clone();
+            let normalized_pm = normalize_play_method(&ps.play_method);
+            if !normalized_pm.is_empty() {
+                play_method = normalized_pm;
             }
             play_session_id = ps.play_session_id.trim().to_string();
             media_source_id = ps.media_source_id.trim().to_string();
@@ -481,6 +486,16 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
             0.0
         };
 
+        let raw_item_type_lower = item.item_type.trim().to_ascii_lowercase();
+        let is_audio_like_type = af_services::is_audio_like_item_type(&raw_item_type_lower);
+        let has_non_image_video_stream = item.media_streams.iter().any(|ms| {
+            ms.stream_type.trim() == "Video"
+                && !ms.codec.trim().is_empty()
+                && !af_services::is_image_codec(&ms.codec)
+        });
+        let skip_image_video_stream = is_audio_like_type || has_non_image_video_stream;
+
+        let mut has_real_video_stream = false;
         let mut video_codec = String::new();
         let mut video_width = item.width.max(0);
         let mut video_height = item.height.max(0);
@@ -499,10 +514,16 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
         let mut subtitle_language = String::new();
 
         for ms in &item.media_streams {
-            match ms.stream_type.as_str() {
+            match ms.stream_type.trim() {
                 "Video" => {
+                    if skip_image_video_stream && af_services::is_image_codec(&ms.codec) {
+                        continue;
+                    }
+                    if !ms.codec.trim().is_empty() && !af_services::is_image_codec(&ms.codec) {
+                        has_real_video_stream = true;
+                    }
                     if video_codec.is_empty() {
-                        video_codec = ms.codec.to_uppercase();
+                        video_codec = ms.codec.trim().to_uppercase();
                         if ms.width > 0 {
                             video_width = ms.width;
                         }
@@ -555,7 +576,9 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
             }
         }
 
-        let mut is_video_direct = true;
+        let has_image_video_codec = af_services::is_image_codec(&video_codec);
+        let has_real_video_codec = !video_codec.is_empty() && !has_image_video_codec;
+        let mut is_video_direct = !play_method.eq_ignore_ascii_case("Transcode");
         let mut is_audio_direct = true;
         let mut target_container = String::new();
         let mut target_video_codec = String::new();
@@ -564,6 +587,7 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
         let mut transcode_reasons = Vec::new();
         let mut transcode_progress_pct = 0.0f64;
         let mut transcode_fps = 0.0f64;
+        let mut raw_completion_pct: Option<f64> = None;
         let mut active_bitrate = if item.bitrate > 0 {
             item.bitrate
         } else {
@@ -574,33 +598,133 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
             is_video_direct = ti.is_video_direct;
             is_audio_direct = ti.is_audio_direct;
             target_container = ti.container.to_uppercase();
-            if !ti.video_codec.is_empty() {
-                target_video_codec = ti.video_codec.to_uppercase();
+            if !ti.video_codec.trim().is_empty() && !af_services::is_image_codec(&ti.video_codec) {
+                target_video_codec = ti.video_codec.trim().to_uppercase();
             }
             if !ti.audio_codec.is_empty() {
                 target_audio_codec = ti.audio_codec.to_uppercase();
             }
-            if !ti.hardware_acceleration_type.is_empty()
-                && !ti.hardware_acceleration_type.eq_ignore_ascii_case("none")
-            {
-                hw_accel = ti.hardware_acceleration_type.to_uppercase();
-            }
             if !ti.transcode_reasons.is_empty() {
                 transcode_reasons = ti.transcode_reasons.clone();
             }
-            transcode_progress_pct = (ti.completion_percentage * 10.0).round() / 10.0;
-            transcode_fps = (ti.framerate * 10.0).round() / 10.0;
+            raw_completion_pct = ti.completion_percentage;
+            transcode_progress_pct = ti
+                .completion_percentage
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 10.0).round() / 10.0)
+                .unwrap_or(0.0);
+            transcode_fps = (ti.framerate.max(0.0) * 10.0).round() / 10.0;
             if ti.bitrate > 0 {
                 active_bitrate = ti.bitrate;
             }
-            if !ti.is_video_direct {
+            let has_target_video_codec = !target_video_codec.is_empty();
+            let item_has_no_video = if is_audio_like_type {
+                !has_real_video_stream && !has_real_video_codec && !has_target_video_codec
+            } else if raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown" {
+                let has_non_cover_dimensions =
+                    !has_image_video_codec && (video_width > 0 || video_height > 0);
+                let has_non_cover_fps =
+                    !has_image_video_codec && video_framerate.is_finite() && video_framerate > 0.0;
+                let has_audio_codec = !audio_codec.is_empty() || !target_audio_codec.is_empty();
+                !has_real_video_stream
+                    && !has_real_video_codec
+                    && !has_target_video_codec
+                    && !has_non_cover_dimensions
+                    && !has_non_cover_fps
+                    && has_audio_codec
+            } else {
+                false
+            };
+            if ti.is_video_direct && ti.is_audio_direct {
+                if play_method.eq_ignore_ascii_case("Transcode")
+                    || (play_method == "DirectPlay" && !ti.container.is_empty())
+                {
+                    play_method = "DirectStream".to_string();
+                }
+            } else if item_has_no_video && ti.is_audio_direct {
+                is_video_direct = true;
+                if play_method.eq_ignore_ascii_case("Transcode")
+                    || (play_method == "DirectPlay" && !ti.container.is_empty())
+                {
+                    play_method = "DirectStream".to_string();
+                }
+            } else if !ti.is_video_direct {
                 play_method = "Transcode".to_string();
             } else if play_method == "DirectPlay"
                 && (!ti.is_audio_direct || !ti.container.is_empty())
             {
                 play_method = "DirectStream".to_string();
             }
+            if !play_method.eq_ignore_ascii_case("Transcode") {
+                hw_accel.clear();
+            } else if (ti.is_video_direct && !ti.is_audio_direct)
+                || item_has_no_video
+                || af_services::is_audio_only_hw_accel(&ti.hardware_acceleration_type)
+            {
+                is_video_direct = true;
+                hw_accel = "audio-only".to_string();
+            } else if ti
+                .hardware_acceleration_type
+                .trim()
+                .eq_ignore_ascii_case("unknown")
+            {
+                hw_accel.clear();
+            } else if af_services::is_hardware_accel(&ti.hardware_acceleration_type) {
+                hw_accel = ti.hardware_acceleration_type.trim().to_uppercase();
+            } else {
+                hw_accel = "software".to_string();
+            }
+        } else if play_method.eq_ignore_ascii_case("Transcode") {
+            let item_is_audio_only_without_ti = if is_audio_like_type {
+                !has_real_video_stream && !has_real_video_codec
+            } else if raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown" {
+                let has_non_cover_dimensions =
+                    !has_image_video_codec && (video_width > 0 || video_height > 0);
+                let has_non_cover_fps =
+                    !has_image_video_codec && video_framerate.is_finite() && video_framerate > 0.0;
+                !has_real_video_stream
+                    && !has_real_video_codec
+                    && !has_non_cover_dimensions
+                    && !has_non_cover_fps
+                    && !audio_codec.is_empty()
+            } else {
+                false
+            };
+            if item_is_audio_only_without_ti {
+                is_video_direct = true;
+                is_audio_direct = false;
+                hw_accel = "audio-only".to_string();
+            }
         }
+
+        if is_audio_like_type
+            && !has_real_video_stream
+            && !has_real_video_codec
+            && target_video_codec.is_empty()
+        {
+            video_width = 0;
+            video_height = 0;
+            video_framerate = 0.0;
+            video_range.clear();
+        } else if (raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown")
+            && has_image_video_codec
+            && !has_real_video_stream
+            && !has_real_video_codec
+            && target_video_codec.is_empty()
+        {
+            video_codec.clear();
+            video_width = 0;
+            video_height = 0;
+            video_framerate = 0.0;
+            video_range.clear();
+        }
+
+        let buffered_secs = af_services::compute_buffered_secs_from_pct(
+            &play_method,
+            raw_completion_pct,
+            pos_secs,
+            dur_secs,
+        );
 
         active_bitrate = active_bitrate.max(0);
 
@@ -673,10 +797,14 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
             transcode_reasons,
             transcode_progress_pct,
             transcode_fps,
+            transcode_speed: None,
+            transcode_throttled: None,
+            buffered_secs,
             bitrate_bps: active_bitrate,
             bandwidth_mbps,
             session_data_bytes: 0,
             started_at: default_started_at.clone(),
+            started_at_observed: false,
             play_session_id,
             media_source_id,
             supports_media_control,
@@ -686,6 +814,5 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
         });
     }
 
-    enrich_sessions_with_observed_metrics("jellyfin", &mut active);
     Ok(active)
 }

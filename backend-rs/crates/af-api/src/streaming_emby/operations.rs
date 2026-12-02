@@ -186,6 +186,18 @@ pub async fn fetch_emby_live_sessions(
     api_key: &str,
     expected_server_id: Option<&str>,
 ) -> Result<Vec<ActiveStreamSession>, EmbyAdapterError> {
+    let mut active =
+        fetch_emby_live_sessions_raw(server_name, server_url, api_key, expected_server_id).await?;
+    crate::streaming_ext::enrich_sessions_with_observed_metrics(EMBY_PROVIDER_ID, &mut active);
+    Ok(active)
+}
+
+pub(crate) async fn fetch_emby_live_sessions_raw(
+    server_name: &str,
+    server_url: &str,
+    api_key: &str,
+    expected_server_id: Option<&str>,
+) -> Result<Vec<ActiveStreamSession>, EmbyAdapterError> {
     let clean_key = sanitize_emby_token(api_key);
     if clean_key.is_empty() {
         return Err(EmbyAdapterError::Unconfigured(
@@ -805,8 +817,21 @@ pub async fn fetch_emby_item_summaries(
                     let mut h = item.height.max(0);
                     let mut stream_bitrate = 0i64;
 
+                    let raw_item_type_lower = item.item_type.trim().to_ascii_lowercase();
+                    let is_audio_like_type =
+                        af_services::is_audio_like_item_type(&raw_item_type_lower);
+                    let has_non_image_video_stream = item.media_streams.iter().any(|ms| {
+                        ms.stream_type.trim() == "Video"
+                            && !ms.codec.trim().is_empty()
+                            && !af_services::is_image_codec(&ms.codec)
+                    });
+                    let skip_image_video_stream = is_audio_like_type || has_non_image_video_stream;
+
                     for ms in &item.media_streams {
-                        if ms.stream_type == "Video" {
+                        if ms.stream_type.trim() == "Video" {
+                            if skip_image_video_stream && af_services::is_image_codec(&ms.codec) {
+                                continue;
+                            }
                             if v_codec.is_empty() && !ms.codec.trim().is_empty() {
                                 v_codec = ms.codec.trim().to_uppercase();
                             }
@@ -830,6 +855,18 @@ pub async fn fetch_emby_item_summaries(
                                 stream_bitrate += ms.bit_rate;
                             }
                         }
+                    }
+
+                    if is_audio_like_type && !has_non_image_video_stream {
+                        w = 0;
+                        h = 0;
+                    } else if (raw_item_type_lower.is_empty() || raw_item_type_lower == "unknown")
+                        && af_services::is_image_codec(&v_codec)
+                        && !has_non_image_video_stream
+                    {
+                        v_codec.clear();
+                        w = 0;
+                        h = 0;
                     }
 
                     let mut bitrate = item.bitrate.max(0);

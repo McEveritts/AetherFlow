@@ -4,12 +4,12 @@ use super::config::{
 };
 use super::jellyfin::fetch_jellyfin_live_sessions_for_server;
 use super::models::{JellyfinSystemInfo, JELLYFIN_CLIENT};
-use super::plex::{fetch_plex_live_sessions, test_plex_connection};
+use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
 use super::summary_sync::sync_jellyfin_watch_history;
 use af_services::ActiveStreamSession;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,13 +75,13 @@ pub(super) fn parse_observed_session_key(session_key: &str) -> Option<ParsedObse
 fn lookup_active_observed_session_metrics(
     conn: &rusqlite::Connection,
     provider: &str,
+    stored_server_id: &str,
     session_id: &str,
     play_session_id: &str,
     item_id: &str,
 ) -> rusqlite::Result<Option<(i64, String)>> {
-    let stored_server_id = query_stored_provider_server_id(conn, provider)?;
     let norm_prov = sanitize_session_key_part(provider, 32);
-    let norm_srv = sanitize_session_key_part(&stored_server_id, 64);
+    let norm_srv = sanitize_session_key_part(stored_server_id, 64);
     let norm_sess = sanitize_session_key_part(session_id, 96);
     let norm_ps = sanitize_session_key_part(play_session_id, 96);
     let norm_item = sanitize_session_key_part(item_id, 96);
@@ -134,7 +134,7 @@ fn lookup_active_observed_session_metrics(
     Ok(None)
 }
 
-pub(super) fn enrich_sessions_with_observed_metrics(
+pub(crate) fn enrich_sessions_with_observed_metrics(
     provider: &str,
     sessions: &mut [ActiveStreamSession],
 ) {
@@ -148,26 +148,153 @@ pub(super) fn enrich_sessions_with_observed_metrics(
             return;
         }
     };
+    let stored_server_id = match query_stored_provider_server_id(&conn, provider) {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!(%error, provider, "failed to load stored server identity while enriching live sessions");
+            return;
+        }
+    };
     for s in sessions.iter_mut() {
         match lookup_active_observed_session_metrics(
             &conn,
             provider,
+            &stored_server_id,
             &s.session_id,
             &s.play_session_id,
             &s.item_id,
         ) {
             Ok(Some((tracked_bytes, tracked_start))) => {
                 s.session_data_bytes = tracked_bytes.max(0);
-                if !tracked_start.is_empty() {
+                if !tracked_start.trim().is_empty() {
                     s.started_at = tracked_start;
+                    s.started_at_observed = true;
                 }
             }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, provider, session_id = %s.session_id, "failed to query observed session metrics");
-                break;
+                continue;
             }
         }
+    }
+}
+
+pub(super) fn enrich_all_sessions_with_observed_metrics(sessions: &mut [ActiveStreamSession]) {
+    if sessions.is_empty() {
+        return;
+    }
+    let conn = match af_db::get_conn() {
+        Ok(conn) => conn,
+        Err(error) => {
+            tracing::warn!(%error, "failed to open DB while enriching dashboard live sessions");
+            return;
+        }
+    };
+    let mut server_ids: HashMap<String, String> = HashMap::new();
+    for s in sessions.iter_mut() {
+        let provider = s.provider.trim().to_string();
+        if provider.is_empty() {
+            continue;
+        }
+        let stored_server_id = if let Some(id) = server_ids.get(&provider) {
+            id.as_str()
+        } else {
+            match query_stored_provider_server_id(&conn, &provider) {
+                Ok(id) => {
+                    server_ids.insert(provider.clone(), id);
+                    server_ids.get(&provider).map(String::as_str).unwrap_or("")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, provider = %provider, "failed to load stored server identity while enriching live sessions");
+                    continue;
+                }
+            }
+        };
+        match lookup_active_observed_session_metrics(
+            &conn,
+            &provider,
+            stored_server_id,
+            &s.session_id,
+            &s.play_session_id,
+            &s.item_id,
+        ) {
+            Ok(Some((tracked_bytes, tracked_start))) => {
+                s.session_data_bytes = tracked_bytes.max(0);
+                if !tracked_start.trim().is_empty() {
+                    s.started_at = tracked_start;
+                    s.started_at_observed = true;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, provider = %provider, session_id = %s.session_id, "failed to query observed session metrics");
+                continue;
+            }
+        }
+    }
+}
+
+fn is_audio_only_session(s: &ActiveStreamSession) -> bool {
+    if af_services::is_audio_only_hw_accel(&s.hw_accel) {
+        return true;
+    }
+    if s.is_video_direct && !s.is_audio_direct {
+        return true;
+    }
+    let item_type = s.item_type.trim().to_ascii_lowercase();
+    let vc = s.video_codec.trim();
+    let tvc = s.target_video_codec.trim();
+    let has_image_video_codec = af_services::is_image_codec(vc);
+    let has_real_video_codec = !vc.is_empty() && !has_image_video_codec;
+    let has_target_video_codec = !tvc.is_empty() && !af_services::is_image_codec(tvc);
+    if af_services::is_audio_like_item_type(&item_type) {
+        return !has_real_video_codec && !has_target_video_codec;
+    }
+    if item_type.is_empty() || item_type == "unknown" {
+        let res = s.video_resolution.trim();
+        let has_res = !has_image_video_codec
+            && !res.is_empty()
+            && !res.eq_ignore_ascii_case("audio only")
+            && !res.eq_ignore_ascii_case("unknown");
+        let has_fps =
+            !has_image_video_codec && s.video_framerate.is_finite() && s.video_framerate > 0.0;
+        let has_no_video = !has_real_video_codec && !has_target_video_codec && !has_res && !has_fps;
+        let has_audio_codec =
+            !s.audio_codec.trim().is_empty() || !s.target_audio_codec.trim().is_empty();
+        return has_no_video && has_audio_codec;
+    }
+    false
+}
+
+fn canonicalize_persisted_play_method(s: &ActiveStreamSession) -> String {
+    let normalized = super::models::normalize_play_method(&s.play_method);
+    if normalized.eq_ignore_ascii_case("Transcode") && s.is_video_direct && s.is_audio_direct {
+        return "DirectStream".to_string();
+    }
+    if normalized.is_empty() {
+        s.play_method.clone()
+    } else {
+        normalized
+    }
+}
+
+fn canonicalize_persisted_hw_accel(s: &ActiveStreamSession) -> String {
+    let play_method = canonicalize_persisted_play_method(s);
+    if !play_method.eq_ignore_ascii_case("Transcode") {
+        return String::new();
+    }
+    if is_audio_only_session(s) {
+        return "audio-only".to_string();
+    }
+    let trimmed = s.hw_accel.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return String::new();
+    }
+    if af_services::is_hardware_accel(trimmed) {
+        trimmed.to_uppercase()
+    } else {
+        "software".to_string()
     }
 }
 
@@ -409,7 +536,8 @@ pub(super) fn record_live_sessions_snapshot_for_source_inner(
         )?;
         active_keys.insert(session_key.clone());
 
-        match s.play_method.as_str() {
+        let persisted_play_method = canonicalize_persisted_play_method(s);
+        match persisted_play_method.as_str() {
             "Transcode" => transcode_count += 1,
             "DirectStream" => direct_stream_count += 1,
             _ => direct_play_count += 1,
@@ -443,6 +571,7 @@ pub(super) fn record_live_sessions_snapshot_for_source_inner(
         }
 
         let reasons_str = s.transcode_reasons.join(",");
+        let persisted_hw_accel = canonicalize_persisted_hw_accel(s);
 
         conn.execute(
             r#"
@@ -472,7 +601,11 @@ pub(super) fn record_live_sessions_snapshot_for_source_inner(
                 server_name = CASE WHEN excluded.server_name != '' THEN excluded.server_name ELSE streaming_history.server_name END,
                 server_id = CASE WHEN excluded.server_id != '' THEN excluded.server_id ELSE streaming_history.server_id END,
                 play_method = excluded.play_method,
-                hw_accel = CASE WHEN excluded.hw_accel != '' THEN excluded.hw_accel ELSE streaming_history.hw_accel END,
+                hw_accel = CASE
+                    WHEN LOWER(TRIM(excluded.play_method)) NOT IN ('transcode', 'transcoding') THEN ''
+                    WHEN excluded.hw_accel != '' THEN excluded.hw_accel
+                    ELSE streaming_history.hw_accel
+                END,
                 transcode_reasons = CASE WHEN excluded.transcode_reasons != '' THEN excluded.transcode_reasons ELSE streaming_history.transcode_reasons END,
                 bitrate_bps = excluded.bitrate_bps,
                 duration_secs = CASE WHEN excluded.duration_secs > 0 THEN excluded.duration_secs ELSE streaming_history.duration_secs END,
@@ -502,13 +635,13 @@ pub(super) fn record_live_sessions_snapshot_for_source_inner(
                 s.season_number,
                 s.episode_number,
                 s.production_year,
-                s.play_method,
+                persisted_play_method,
                 s.container,
                 s.video_codec,
                 s.video_resolution,
                 s.audio_codec,
                 s.audio_channels,
-                s.hw_accel,
+                persisted_hw_accel,
                 reasons_str,
                 s.bitrate_bps.max(0),
                 s.duration_secs,
@@ -702,9 +835,9 @@ pub fn start_streaming_monitor() {
                         fetch_jellyfin_live_sessions_for_server(&name, &url, &key, Some(&server_id))
                             .await
                     } else if provider == "plex" {
-                        fetch_plex_live_sessions(&name, &url, &key, Some(&server_id)).await
+                        fetch_plex_live_sessions_raw(&name, &url, &key, Some(&server_id)).await
                     } else {
-                        crate::streaming_emby::fetch_emby_live_sessions(
+                        crate::streaming_emby::fetch_emby_live_sessions_raw(
                             &name,
                             &url,
                             &key,

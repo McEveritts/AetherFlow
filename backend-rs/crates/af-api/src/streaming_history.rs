@@ -289,11 +289,14 @@ pub fn normalize(mut query: HistoryQuery, admin: bool) -> HistoryResult<HistoryQ
     }
     query.provider = query.provider.to_ascii_lowercase();
     query.media_type = query.media_type.trim().to_ascii_lowercase();
-    query.play_method = query
-        .play_method
-        .trim()
-        .to_ascii_lowercase()
-        .replace([' ', '_'], "");
+    query.play_method = match query.play_method.trim().to_ascii_lowercase().as_str() {
+        "all" => "all".into(),
+        "directplay" | "direct_play" | "direct play" => "directplay".into(),
+        "directstream" | "direct_stream" | "direct stream" => "directstream".into(),
+        "transcode" | "transcoding" => "transcode".into(),
+        "unknown" => "unknown".into(),
+        _ => return Err(HistoryError::invalid("Unsupported delivery method")),
+    };
     if !["all", "jellyfin", "emby", "plex"].contains(&query.provider.as_str()) {
         return Err(HistoryError::invalid("Unsupported history provider"));
     }
@@ -301,11 +304,6 @@ pub fn normalize(mut query: HistoryQuery, admin: bool) -> HistoryResult<HistoryQ
         .contains(&query.media_type.as_str())
     {
         return Err(HistoryError::invalid("Unsupported media type"));
-    }
-    if !["all", "directplay", "directstream", "transcode", "unknown"]
-        .contains(&query.play_method.as_str())
-    {
-        return Err(HistoryError::invalid("Unsupported delivery method"));
     }
     if ![
         "all",
@@ -441,6 +439,24 @@ pub(crate) fn inclusion_predicate() -> &'static str {
     INCLUDED
 }
 
+/// Shared SQL play-method normalizer (Contract 16): maps all known aliases into
+/// `'transcode'`, `'directplay'`, `'directstream'`, or `'unknown'`.
+pub(crate) fn normalized_play_method_sql(column: &str) -> String {
+    format!(
+        "CASE lower(trim(COALESCE({column}, ''))) \
+         WHEN 'transcode' THEN 'transcode' \
+         WHEN 'transcoding' THEN 'transcode' \
+         WHEN 'directplay' THEN 'directplay' \
+         WHEN 'direct_play' THEN 'directplay' \
+         WHEN 'direct play' THEN 'directplay' \
+         WHEN 'directstream' THEN 'directstream' \
+         WHEN 'direct_stream' THEN 'directstream' \
+         WHEN 'direct stream' THEN 'directstream' \
+         ELSE 'unknown' \
+         END"
+    )
+}
+
 fn read_revision(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT revision FROM streaming_history_read_revision WHERE id=1",
@@ -520,7 +536,10 @@ pub(crate) fn query_filters(
         values.push(Value::Text(query.media_type.clone()));
     }
     if query.play_method != "all" {
-        clauses.push("CASE WHEN lower(replace(replace(trim(COALESCE(h.play_method,'')), ' ', ''), '_', '')) IN ('directplay','directstream','transcode') THEN lower(replace(replace(trim(h.play_method), ' ', ''), '_', '')) ELSE 'unknown' END = ?".into());
+        clauses.push(format!(
+            "({}) = ?",
+            normalized_play_method_sql("h.play_method")
+        ));
         values.push(Value::Text(query.play_method.clone()));
     }
     for (value, kind) in [(&query.library_id, "library"), (&query.genre, "genre")] {
@@ -592,19 +611,13 @@ fn read_item(row: &Row<'_>, admin: bool) -> rusqlite::Result<HistoryItem> {
     };
     let provenance: String = row.get(4)?;
     let byte_accuracy: String = row.get(6)?;
-    let method = optional_text(17)?.and_then(|value| {
-        match value
-            .trim()
-            .to_ascii_lowercase()
-            .replace(['_', ' '], "")
-            .as_str()
-        {
-            "directplay" => Some("DirectPlay".into()),
-            "directstream" => Some("DirectStream".into()),
-            "transcode" => Some("Transcode".into()),
+    let method =
+        optional_text(17)?.and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "directplay" | "direct_play" | "direct play" => Some("DirectPlay".into()),
+            "directstream" | "direct_stream" | "direct stream" => Some("DirectStream".into()),
+            "transcode" | "transcoding" => Some("Transcode".into()),
             _ => None,
-        }
-    });
+        });
     let watched_secs = if provenance == "item_summary" {
         None
     } else {

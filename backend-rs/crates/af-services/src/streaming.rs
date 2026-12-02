@@ -98,10 +98,18 @@ pub struct ActiveStreamSession {
     pub transcode_progress_pct: f64,
     #[serde(skip_serializing_if = "is_zero_f64", default)]
     pub transcode_fps: f64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub transcode_speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub transcode_throttled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub buffered_secs: Option<i64>,
     pub bitrate_bps: i64,
     pub bandwidth_mbps: f64,
     pub session_data_bytes: i64,
     pub started_at: String,
+    #[serde(default)]
+    pub started_at_observed: bool,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub play_session_id: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
@@ -129,6 +137,10 @@ pub struct StreamingLiveSummary {
     pub active_session_bytes: i64,
     pub lan_streams: i32,
     pub wan_streams: i32,
+    #[serde(default)]
+    pub hw_transcode_count: i32,
+    #[serde(default)]
+    pub sw_transcode_count: i32,
     pub is_demo_mode: bool,
 }
 
@@ -270,6 +282,12 @@ pub struct StreamingAnalytics {
     pub media_type_breakdown: Vec<BreakdownEntry>,
     pub resolution_breakdown: Vec<BreakdownEntry>,
     pub codec_breakdown: Vec<BreakdownEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_codec_breakdown: Vec<BreakdownEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_breakdown: Vec<BreakdownEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hw_accel_breakdown: Vec<BreakdownEntry>,
     #[serde(default)]
     pub time_series_granularity: String,
     pub time_series: Vec<StreamingTimeSeriesPoint>,
@@ -412,4 +430,385 @@ pub fn streaming_http_client_builder() -> reqwest::ClientBuilder {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(StreamingResolver))
+}
+
+/// Returns `true` when `play_method` represents a server-buffered stream
+/// (Transcode or DirectStream). DirectPlay, empty, and unknown methods return `false`.
+pub fn supports_server_buffer_method(play_method: &str) -> bool {
+    matches!(
+        play_method.trim().to_ascii_lowercase().as_str(),
+        "transcode" | "transcoding" | "directstream" | "direct_stream" | "direct stream"
+    )
+}
+
+/// Returns `true` when `raw` names a still-image codec commonly used for
+/// embedded cover art rather than video (`mjpeg`, `mjpg`, `png`, `jpeg`, `jpg`,
+/// `bmp`, `gif`, `webp`; case-insensitive, trimmed).
+pub fn is_image_codec(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "mjpeg" | "mjpg" | "png" | "jpeg" | "jpg" | "bmp" | "gif" | "webp"
+    )
+}
+
+/// Returns `true` when `raw` names an audio-like item type under Contract 17
+/// (`audio`, `audiobook`, `track`, `podcast`, `musicvideo`, `music_video`,
+/// `music video`; case-insensitive, trimmed).
+pub fn is_audio_like_item_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "audio" | "audiobook" | "track" | "podcast" | "musicvideo" | "music_video" | "music video"
+    )
+}
+
+/// Returns `true` when `raw` names the audio-only transcode sentinel
+/// (`"audio-only"`, `"audio only"`, or `"audio_only"`, case-insensitive, trimmed).
+pub fn is_audio_only_hw_accel(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "audio-only" | "audio only" | "audio_only"
+    )
+}
+
+/// Returns `true` when `raw` names a real hardware acceleration engine rather
+/// than an empty, unknown, audio-only, or software/CPU sentinel
+/// (`""`, `"none"`, `"software"`, `"sw"`, `"cpu"`, `"software cpu"`, `"unknown"`,
+/// `"audio-only"`, `"audio only"`, `"audio_only"`).
+pub fn is_hardware_accel(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_audio_only_hw_accel(trimmed) {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "none" | "software" | "sw" | "cpu" | "software cpu" | "unknown"
+    )
+}
+
+/// Computes seconds buffered ahead of `position_secs` from a transcoder
+/// completion percentage (`0.0..=100.0`, e.g. Jellyfin/Emby
+/// `TranscodingInfo.CompletionPercentage` or Plex `TranscodeSession.progress`).
+///
+/// Returns `None` for Direct Play, unknown play methods, or when inputs are missing/invalid.
+/// Clamps the result to `0..=remaining_duration`.
+pub fn compute_buffered_secs_from_pct(
+    play_method: &str,
+    completion_pct: Option<f64>,
+    position_secs: i64,
+    duration_secs: i64,
+) -> Option<i64> {
+    if !supports_server_buffer_method(play_method) || duration_secs <= 0 {
+        return None;
+    }
+    let pct = completion_pct?;
+    if !pct.is_finite() || pct < 0.0 {
+        return None;
+    }
+    let clamped_pct = pct.clamp(0.0, 100.0);
+    let pos = position_secs.clamp(0, duration_secs);
+    let remaining = (duration_secs - pos).max(0);
+    let buffered_pos = ((clamped_pct / 100.0) * duration_secs as f64).round() as i64;
+    Some((buffered_pos - pos).clamp(0, remaining))
+}
+
+/// Computes seconds buffered ahead of `position_secs` for a Plex session.
+///
+/// Prefers `TranscodeSession.maxOffsetAvailable` when strictly positive (`> 0`),
+/// falls back to `TranscodeSession.progress` (percentage) when absent, zero, or negative,
+/// and returns `Some(0)` only if `maxOffsetAvailable == 0` with no valid progress fallback.
+/// Returns `None` for Direct Play / unknown play methods or when neither source is available.
+pub fn compute_buffered_secs_plex(
+    play_method: &str,
+    max_offset_available: Option<f64>,
+    progress_pct: Option<f64>,
+    position_secs: i64,
+    duration_secs: i64,
+) -> Option<i64> {
+    if !supports_server_buffer_method(play_method) || duration_secs <= 0 {
+        return None;
+    }
+    if let Some(max_offset) = max_offset_available.filter(|v| v.is_finite() && *v > 0.0) {
+        let pos = position_secs.clamp(0, duration_secs);
+        let remaining = (duration_secs - pos).max(0);
+        let buffered_pos = max_offset.round() as i64;
+        return Some((buffered_pos - pos).clamp(0, remaining));
+    }
+    if let Some(from_pct) =
+        compute_buffered_secs_from_pct(play_method, progress_pct, position_secs, duration_secs)
+    {
+        return Some(from_pct);
+    }
+    if max_offset_available.is_some_and(|v| v.is_finite() && v == 0.0) {
+        return Some(0);
+    }
+    None
+}
+
+#[cfg(test)]
+mod buffer_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn jellyfin_emby_pct_buffer_computes_and_clamps() {
+        // 74.2% of 3120s = 2315s; position 1890s => 425s buffered ahead
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", Some(74.2), 1890, 3120),
+            Some(425)
+        );
+        // DirectStream and allowlist variants support server-side remux buffer
+        assert_eq!(
+            compute_buffered_secs_from_pct("DirectStream", Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("transcoding", Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("direct_stream", Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("Direct Stream", Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        // Behind playhead clamps to 0
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", Some(20.0), 1000, 2000),
+            Some(0)
+        );
+        // Beyond 100% clamps to remaining duration
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", Some(125.0), 2500, 3000),
+            Some(500)
+        );
+        // DirectPlay never invents a buffer
+        assert_eq!(
+            compute_buffered_secs_from_pct("DirectPlay", Some(80.0), 1000, 3000),
+            None
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("direct_play", Some(80.0), 1000, 3000),
+            None
+        );
+        // Empty or unknown play methods never invent a buffer
+        assert_eq!(
+            compute_buffered_secs_from_pct("", Some(80.0), 1000, 3000),
+            None
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("Unknown", Some(80.0), 1000, 3000),
+            None
+        );
+        // Missing / invalid inputs return None
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", None, 1000, 3000),
+            None
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", Some(f64::NAN), 1000, 3000),
+            None
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", Some(-5.0), 1000, 3000),
+            None
+        );
+        assert_eq!(
+            compute_buffered_secs_from_pct("Transcode", Some(50.0), 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn plex_prefers_max_offset_available_then_falls_back_to_progress() {
+        // Prefers maxOffsetAvailable over progress
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(1474.2), Some(80.0), 1340, 3480),
+            Some(134)
+        );
+        // Clamps maxOffsetAvailable to remaining duration
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(5000.0), None, 3000, 3480),
+            Some(480)
+        );
+        // Clamps behind-playhead maxOffsetAvailable to 0
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(1200.0), None, 1340, 3480),
+            Some(0)
+        );
+        // Falls back to progress when maxOffsetAvailable is absent
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", None, Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        // maxOffsetAvailable == 0 falls back to progress when progress is valid
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(0.0), Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        // maxOffsetAvailable == 0 with no progress returns Some(0)
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(0.0), None, 1000, 3000),
+            Some(0)
+        );
+        // Negative maxOffsetAvailable falls back to progress, or None if no progress
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(-1.0), Some(50.0), 1000, 3000),
+            Some(500)
+        );
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", Some(-1.0), None, 1000, 3000),
+            None
+        );
+        // Plex DirectStream supports buffer ahead
+        assert_eq!(
+            compute_buffered_secs_plex("DirectStream", Some(1600.0), None, 1000, 3000),
+            Some(600)
+        );
+        // DirectPlay and unknown play methods return None even with maxOffsetAvailable
+        assert_eq!(
+            compute_buffered_secs_plex("DirectPlay", Some(2000.0), Some(75.0), 1000, 3000),
+            None
+        );
+        assert_eq!(
+            compute_buffered_secs_plex("", Some(2000.0), Some(75.0), 1000, 3000),
+            None
+        );
+        // Missing both returns None
+        assert_eq!(
+            compute_buffered_secs_plex("Transcode", None, None, 1000, 3000),
+            None
+        );
+    }
+
+    #[test]
+    fn hardware_accel_classifier_rejects_software_sentinels() {
+        for sw in [
+            "",
+            "  ",
+            "none",
+            "None",
+            "software",
+            "Software",
+            "SW",
+            "cpu",
+            "CPU",
+            "Software CPU",
+            "unknown",
+            " UNKNOWN ",
+            "audio-only",
+            " Audio-Only ",
+            "audio only",
+            " Audio Only ",
+            "audio_only",
+            "AUDIO_ONLY",
+        ] {
+            assert!(!is_hardware_accel(sw), "expected non-hardware for {sw:?}");
+        }
+        for ao in [
+            "audio-only",
+            " Audio-Only ",
+            "audio only",
+            " Audio Only ",
+            "audio_only",
+            "AUDIO_ONLY",
+        ] {
+            assert!(
+                is_audio_only_hw_accel(ao),
+                "expected audio-only sentinel for {ao:?}"
+            );
+        }
+        for non_ao in ["", "software", "NVENC", "unknown"] {
+            assert!(
+                !is_audio_only_hw_accel(non_ao),
+                "expected non-audio-only for {non_ao:?}"
+            );
+        }
+        for hw in ["NVENC", "vaapi", "QSV", "VideoToolbox", "HW"] {
+            assert!(is_hardware_accel(hw), "expected hardware for {hw:?}");
+        }
+    }
+
+    #[test]
+    fn image_codec_classifier_identifies_cover_art_codecs() {
+        for img in [
+            "mjpeg", "MJPEG", " mjpg ", "png", "PNG", "jpeg", "jpg", "JPG", "bmp", "gif", "webp",
+            " WebP ",
+        ] {
+            assert!(is_image_codec(img), "expected image codec for {img:?}");
+        }
+        for non_img in [
+            "", "  ", "hevc", "h264", "av1", "vp9", "mpeg4", "flac", "aac",
+        ] {
+            assert!(
+                !is_image_codec(non_img),
+                "expected non-image codec for {non_img:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_like_item_type_classifier_matches_contract_17() {
+        for audio_like in [
+            "audio",
+            "Audio",
+            " AudioBook ",
+            "track",
+            "Podcast",
+            "MusicVideo",
+            "music_video",
+            "music video",
+        ] {
+            assert!(
+                is_audio_like_item_type(audio_like),
+                "expected audio-like item type for {audio_like:?}"
+            );
+        }
+        for not_audio_like in [
+            "",
+            "  ",
+            "unknown",
+            "Movie",
+            "Episode",
+            "Video",
+            "LiveTV",
+            "TvChannel",
+            "Trailer",
+            "Clip",
+        ] {
+            assert!(
+                !is_audio_like_item_type(not_audio_like),
+                "expected non-audio-like item type for {not_audio_like:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn additive_session_and_summary_fields_deserialize_with_defaults() {
+        let session: ActiveStreamSession = serde_json::from_str(
+            r#"{"sessionId":"s1","provider":"jellyfin","serverName":"srv","userId":"u1","userName":"alice","clientName":"Web","deviceName":"Chrome","deviceId":"d1","appVersion":"1.0","ipAddress":"10.0.0.1","isLan":true,"itemId":"i1","itemName":"Movie","itemType":"Movie","hasArtwork":false,"state":"playing","positionSecs":100,"durationSecs":1000,"progressPct":10.0,"playMethod":"DirectPlay","container":"MKV","videoCodec":"HEVC","videoResolution":"1080p","videoRange":"SDR","isVideoDirect":true,"audioCodec":"AAC","audioChannels":2,"audioLayout":"Stereo","isAudioDirect":true,"bitrateBps":5000000,"bandwidthMbps":5.0,"sessionDataBytes":0,"startedAt":"","supportsMediaControl":false,"supportsRemoteControl":false,"canSendMessage":false}"#,
+        )
+        .expect("legacy payload without new fields must deserialize");
+        assert_eq!(session.buffered_secs, None);
+        assert_eq!(session.transcode_throttled, None);
+        assert_eq!(session.transcode_speed, None);
+        assert!(!session.started_at_observed);
+
+        let observed_json = serde_json::to_value(ActiveStreamSession {
+            started_at_observed: true,
+            ..session.clone()
+        })
+        .expect("serialize session");
+        assert_eq!(observed_json["startedAtObserved"], serde_json::json!(true));
+        let observed: ActiveStreamSession =
+            serde_json::from_value(observed_json).expect("deserialize observed session");
+        assert!(observed.started_at_observed);
+
+        let summary: StreamingLiveSummary = serde_json::from_str(
+            r#"{"activeStreams":1,"directPlayCount":1,"directStreamCount":0,"transcodeCount":0,"totalBitrateBps":5000000,"totalBandwidthMbps":5.0,"activeSessionBytes":0,"lanStreams":1,"wanStreams":0,"isDemoMode":false}"#,
+        )
+        .expect("legacy summary without hw/sw counts must deserialize");
+        assert_eq!(summary.hw_transcode_count, 0);
+        assert_eq!(summary.sw_transcode_count, 0);
+    }
 }

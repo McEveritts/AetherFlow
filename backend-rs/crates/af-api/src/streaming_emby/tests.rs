@@ -969,3 +969,1247 @@ fn test_get_stored_emby_config_preserves_existing_operator_url_without_rewriting
         .unwrap();
     assert_eq!(stored_url, "http://127.0.0.1:8096");
 }
+
+#[test]
+fn test_emby_normalize_computes_buffer_ahead_and_omits_for_direct_play() {
+    use super::models::EmbySessionRaw;
+    use super::normalize::normalize_emby_session;
+
+    let transcode_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-tc-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "maya",
+        "Client": "Emby Web",
+        "DeviceName": "Firefox",
+        "RemoteEndPoint": "192.168.1.50",
+        "NowPlayingItem": {
+            "Id": "item-1",
+            "Name": "Severance",
+            "Type": "Episode",
+            "RunTimeTicks": 30_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "VideoCodec": "h264",
+            "AudioCodec": "aac",
+            "CompletionPercentage": 50.0,
+            "Framerate": 95.0,
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let sess = normalize_emby_session(
+        transcode_raw,
+        "Emby",
+        Some("srv-emby-1"),
+        Some(&Default::default()),
+    )
+    .unwrap()
+    .unwrap();
+    // 50% of 3000s = 1500s; position 1000s => 500s buffered ahead
+    assert_eq!(sess.buffered_secs, Some(500));
+    assert_eq!(sess.hw_accel, "NVENC");
+    assert!(!sess.started_at_observed);
+
+    // Tracked Emby session sets started_at_observed = true
+    let mut tracked = std::collections::HashMap::new();
+    tracked.insert(
+        "emby:em-tc-1:item-1".to_string(),
+        (42_000_i64, "2026-11-30 12:00:00".to_string()),
+    );
+    let tracked_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-tc-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "maya",
+        "NowPlayingItem": {
+            "Id": "item-1",
+            "Name": "Severance",
+            "Type": "Episode",
+            "RunTimeTicks": 30_000_000_000_i64,
+            "Container": "mkv",
+            "Bitrate": 8_000_000
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": true,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "VideoCodec": "h264",
+            "CompletionPercentage": 60.0,
+            "Framerate": 42.0,
+            "VideoEncoderHwAccel": "software"
+        }
+    }))
+    .unwrap();
+    let paused_tracked =
+        normalize_emby_session(tracked_raw, "Emby", Some("srv-emby-1"), Some(&tracked))
+            .unwrap()
+            .unwrap();
+    // Paused Emby transcode keeps its buffer (60% of 3000s - 1000s = 800s); persists "software" sentinel
+    assert_eq!(paused_tracked.state, "paused");
+    assert_eq!(paused_tracked.bandwidth_mbps, 0.0);
+    assert_eq!(paused_tracked.buffered_secs, Some(800));
+    assert_eq!(paused_tracked.hw_accel, "software");
+    assert!(paused_tracked.started_at_observed);
+    assert_eq!(paused_tracked.started_at, "2026-11-30 12:00:00");
+
+    // Audio-only Emby transcode (PlayMethod: Transcode, IsVideoDirect: true) persists "audio-only"
+    let audio_only_tc_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-audio-tc-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "erin",
+        "NowPlayingItem": {
+            "Id": "item-audio-tc",
+            "Name": "Audio Only Emby",
+            "Type": "Movie",
+            "RunTimeTicks": 30_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": true,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "CompletionPercentage": 50.0,
+            "VideoEncoderIsHardware": true,
+            "HardwareAccelerationType": "vaapi"
+        }
+    }))
+    .unwrap();
+    let audio_only_tc = normalize_emby_session(
+        audio_only_tc_raw,
+        "Emby",
+        Some("srv-emby-1"),
+        Some(&Default::default()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(audio_only_tc.play_method, "Transcode");
+    assert!(audio_only_tc.is_video_direct);
+    assert_eq!(audio_only_tc.hw_accel, "audio-only");
+    assert!(!af_services::is_hardware_accel(&audio_only_tc.hw_accel));
+
+    // Emby CompletionPercentage: null yields None; DirectStream clears server-level HW accel
+    let null_pct_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-null-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "casey",
+        "NowPlayingItem": {
+            "Id": "item-null",
+            "Name": "Null Completion",
+            "Type": "Movie",
+            "RunTimeTicks": 30_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "DirectStream"
+        },
+        "TranscodingInfo": {
+            "Container": "mp4",
+            "IsVideoDirect": true,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "CompletionPercentage": null,
+            "HardwareAccelerationType": "vaapi"
+        }
+    }))
+    .unwrap();
+    let null_pct = normalize_emby_session(
+        null_pct_raw,
+        "Emby",
+        Some("srv-emby-1"),
+        Some(&Default::default()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(null_pct.play_method, "DirectStream");
+    assert_eq!(null_pct.buffered_secs, None);
+    assert_eq!(null_pct.transcode_progress_pct, 0.0);
+    assert_eq!(null_pct.hw_accel, "");
+    assert!(!null_pct.started_at_observed);
+
+    let direct_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-dp-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "alex",
+        "NowPlayingItem": {
+            "Id": "item-2",
+            "Name": "Dune",
+            "Type": "Movie",
+            "RunTimeTicks": 60_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "DirectPlay"
+        }
+    }))
+    .unwrap();
+    let dp = normalize_emby_session(
+        direct_raw,
+        "Emby",
+        Some("srv-emby-1"),
+        Some(&Default::default()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(dp.buffered_secs, None);
+    assert!(!dp.started_at_observed);
+}
+
+#[test]
+fn test_emby_normalize_ignores_legacy_inactive_db_row_when_tracked_lookup_is_none() {
+    use super::models::EmbySessionRaw;
+    use super::normalize::normalize_emby_session;
+    use crate::streaming_ext::tests::{init_isolated_streaming_db, TEST_STREAMING_DB_LOCK};
+
+    let _guard = TEST_STREAMING_DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let db_path = init_isolated_streaming_db("emby_fc5_legacy_isolation");
+
+    {
+        let conn = af_db::get_conn().unwrap();
+        conn.execute(
+            "INSERT INTO streaming_history (session_key, provider, user_name, item_id, item_name, data_used_bytes, started_at, last_seen_at, ended_at, is_active, provenance)
+             VALUES ('emby:em-legacy-1:item-legacy', 'emby', 'alex', 'item-legacy', 'Old Movie', 999999, '2025-01-01 00:00:00', '2025-01-01 01:00:00', '2025-01-01 01:00:00', 0, 'legacy_unverified')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-legacy-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "alex",
+        "NowPlayingItem": {
+            "Id": "item-legacy",
+            "Name": "Old Movie",
+            "Type": "Movie",
+            "RunTimeTicks": 30_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "DirectPlay"
+        }
+    }))
+    .unwrap();
+
+    let sess = normalize_emby_session(raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert!(!sess.started_at_observed);
+    assert_eq!(sess.session_data_bytes, 0);
+    assert_ne!(sess.started_at, "2025-01-01 00:00:00");
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[test]
+fn test_emby_remux_music_transcode_missing_ti_and_portrait_resolution() {
+    use super::models::EmbySessionRaw;
+    use super::normalize::{format_resolution_label, normalize_emby_session};
+
+    // NC4-10: portrait and landscape resolution classification by long/short edge
+    assert_eq!(format_resolution_label(3840, 2160), "4K UHD");
+    assert_eq!(format_resolution_label(2160, 3840), "4K UHD");
+    assert_eq!(format_resolution_label(2560, 1440), "1440p QHD");
+    assert_eq!(format_resolution_label(1440, 2560), "1440p QHD");
+    assert_eq!(format_resolution_label(1920, 1080), "1080p FHD");
+    assert_eq!(format_resolution_label(1080, 1920), "1080p FHD");
+    assert_eq!(format_resolution_label(1280, 720), "720p HD");
+    assert_eq!(format_resolution_label(720, 1280), "720p HD");
+    assert_eq!(format_resolution_label(720, 480), "480p SD");
+    assert_eq!(format_resolution_label(480, 720), "480p SD");
+    assert_eq!(format_resolution_label(0, 1080), "1080p FHD");
+    assert_eq!(format_resolution_label(1920, 0), "1080p FHD");
+    assert_eq!(format_resolution_label(0, 0), "");
+
+    // 1. Emby container remux: PlayMethod=Transcode with IsVideoDirect && IsAudioDirect -> DirectStream, empty hw, keeps buffer
+    let remux_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-remux-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u1",
+        "UserName": "alex",
+        "NowPlayingItem": {
+            "Id": "item-remux",
+            "Name": "Remux Movie",
+            "Type": "Movie",
+            "RunTimeTicks": 30_000_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "hevc", "Width": 1080, "Height": 1920 },
+                { "Type": "Audio", "Codec": "aac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 10_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": true,
+            "IsAudioDirect": true,
+            "CompletionPercentage": 60.0,
+            "VideoEncoderIsHardware": true,
+            "HardwareAccelerationType": "nvenc"
+        }
+    }))
+    .unwrap();
+    let remux = normalize_emby_session(remux_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(remux.play_method, "DirectStream");
+    assert_eq!(remux.hw_accel, "");
+    assert!(remux.is_video_direct);
+    assert!(remux.is_audio_direct);
+    assert_eq!(remux.buffered_secs, Some(800));
+    assert_eq!(remux.video_resolution, "1080p FHD");
+
+    // 2. Emby music transcode (Audio): IsVideoDirect=false, server reports VAAPI + HW encoder -> audio-only
+    let music_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-music-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u2",
+        "UserName": "bob",
+        "NowPlayingItem": {
+            "Id": "item-music",
+            "Name": "FLAC Track",
+            "Type": "Audio",
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "flac",
+            "MediaStreams": [
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "mp3",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "mp3",
+            "VideoEncoderIsHardware": true,
+            "VideoEncoderHwAccel": "nvenc",
+            "HardwareAccelerationType": "vaapi"
+        }
+    }))
+    .unwrap();
+    let music = normalize_emby_session(music_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(music.play_method, "Transcode");
+    assert_eq!(music.hw_accel, "audio-only");
+    assert!(music.is_video_direct);
+
+    // 3. Emby AudioBook transcode -> audio-only even with VAAPI
+    let book_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-book-1",
+        "ServerId": "srv-emby-1",
+        "UserId": "u3",
+        "UserName": "carol",
+        "NowPlayingItem": {
+            "Id": "item-book",
+            "Name": "Chapter 1",
+            "Type": "AudioBook",
+            "RunTimeTicks": 10_000_000_000_i64,
+            "Container": "m4b"
+        },
+        "PlayState": {
+            "PositionTicks": 1_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "aac",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "HardwareAccelerationType": "vaapi"
+        }
+    }))
+    .unwrap();
+    let book = normalize_emby_session(book_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.play_method, "Transcode");
+    assert_eq!(book.hw_accel, "audio-only");
+    assert!(book.is_video_direct);
+
+    // 4. Emby MusicVideo without video -> audio-only; with video -> NVENC
+    let mv_audio_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-mv-a",
+        "ServerId": "srv-emby-1",
+        "UserId": "u4",
+        "UserName": "dan",
+        "NowPlayingItem": {
+            "Id": "item-mv-a",
+            "Name": "MV Audio Only",
+            "Type": "MusicVideo",
+            "RunTimeTicks": 3_000_000_000_i64,
+            "Container": "flac"
+        },
+        "PlayState": {
+            "PositionTicks": 500_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "aac",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "HardwareAccelerationType": "nvenc"
+        }
+    }))
+    .unwrap();
+    let mv_audio = normalize_emby_session(mv_audio_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mv_audio.hw_accel, "audio-only");
+    assert!(mv_audio.is_video_direct);
+
+    let mv_video_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-mv-v",
+        "ServerId": "srv-emby-1",
+        "UserId": "u5",
+        "UserName": "erin",
+        "NowPlayingItem": {
+            "Id": "item-mv-v",
+            "Name": "MV With Video",
+            "Type": "MusicVideo",
+            "RunTimeTicks": 3_000_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080 }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 500_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "VideoCodec": "h264",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let mv_video = normalize_emby_session(mv_video_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mv_video.hw_accel, "NVENC");
+    assert!(!mv_video.is_video_direct);
+
+    // 5. Emby Transcode with NO TranscodingInfo -> pins round-4 is_video_direct=false default
+    let no_ti_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-no-ti",
+        "ServerId": "srv-emby-1",
+        "UserId": "u6",
+        "UserName": "frank",
+        "NowPlayingItem": {
+            "Id": "item-no-ti",
+            "Name": "Movie Without TranscodingInfo",
+            "Type": "Movie",
+            "RunTimeTicks": 36_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 6_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcoding"
+        }
+    }))
+    .unwrap();
+    let no_ti = normalize_emby_session(no_ti_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(no_ti.play_method, "Transcode");
+    assert!(!no_ti.is_video_direct);
+    assert_eq!(no_ti.hw_accel, "");
+
+    // 6. NC5-3 / OC5-4: Metadata-sparse Movie with Width/Height and no MediaStreams/VideoCodec
+    // must remain Transcode with its HW engine (not reclassified as DirectStream/audio-only).
+    let sparse_movie_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-sparse-movie",
+        "ServerId": "srv-emby-1",
+        "UserId": "u7",
+        "UserName": "grace",
+        "NowPlayingItem": {
+            "Id": "item-sparse-movie",
+            "Name": "Sparse Movie",
+            "Type": "Movie",
+            "Width": 1920,
+            "Height": 1080,
+            "RunTimeTicks": 36_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 6_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let sparse_movie = normalize_emby_session(sparse_movie_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sparse_movie.play_method, "Transcode");
+    assert_eq!(sparse_movie.hw_accel, "NVENC");
+    assert!(!sparse_movie.is_video_direct);
+    assert_eq!(sparse_movie.video_resolution, "1080p FHD");
+
+    // 7. NC5-3: Metadata-sparse Movie with 0x0 and no audio codec stays Transcode with HW engine
+    let sparse_no_audio_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-sparse-no-audio",
+        "ServerId": "srv-emby-1",
+        "UserId": "u8",
+        "UserName": "heidi",
+        "NowPlayingItem": {
+            "Id": "item-sparse-no-audio",
+            "Name": "Sparse Movie No Audio",
+            "Type": "Movie",
+            "RunTimeTicks": 36_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 6_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let sparse_no_audio =
+        normalize_emby_session(sparse_no_audio_raw, "Emby", Some("srv-emby-1"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(sparse_no_audio.play_method, "Transcode");
+    assert_eq!(sparse_no_audio.hw_accel, "NVENC");
+    assert!(!sparse_no_audio.is_video_direct);
+
+    // 8. OC5-4: Audio item with IsAudioDirect=true remuxes to DirectStream with empty hw_accel
+    let audio_remux_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-audio-remux",
+        "ServerId": "srv-emby-1",
+        "UserId": "u9",
+        "UserName": "ivan",
+        "NowPlayingItem": {
+            "Id": "item-audio-remux",
+            "Name": "Audio Container Remux",
+            "Type": "Audio",
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "m4a",
+            "MediaStreams": [
+                { "Type": "Audio", "Codec": "aac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "mp4",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let audio_remux = normalize_emby_session(audio_remux_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(audio_remux.play_method, "DirectStream");
+    assert_eq!(audio_remux.hw_accel, "");
+    assert!(audio_remux.is_video_direct);
+    assert!(audio_remux.is_audio_direct);
+
+    // 9. Contract 17: Audio item with mjpeg "Video" stream + EmbeddedImage PNG ignores cover art
+    let audio_mjpeg_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-audio-mjpeg",
+        "ServerId": "srv-emby-1",
+        "UserId": "u10",
+        "UserName": "judy",
+        "NowPlayingItem": {
+            "Id": "item-audio-mjpeg",
+            "Name": "Track With Cover Art",
+            "Type": "Audio",
+            "Width": 600,
+            "Height": 600,
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "flac",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "mjpeg", "Width": 600, "Height": 600, "RealFrameRate": 90000.0 },
+                { "Type": "EmbeddedImage", "Codec": "png", "Width": 600, "Height": 600 },
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "mp3",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "mp3",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let audio_mjpeg = normalize_emby_session(audio_mjpeg_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(audio_mjpeg.item_type, "Audio");
+    assert_eq!(audio_mjpeg.video_codec, "");
+    assert_eq!(audio_mjpeg.video_resolution, "");
+    assert_eq!(audio_mjpeg.video_framerate, 0.0);
+    assert_eq!(audio_mjpeg.play_method, "Transcode");
+    assert_eq!(audio_mjpeg.hw_accel, "audio-only");
+    assert!(audio_mjpeg.is_video_direct);
+
+    // 10. Contract 17: MusicVideo with mjpeg cover stream before HEVC still picks up HEVC & NVENC
+    let mv_art_hevc_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-mv-art-hevc",
+        "ServerId": "srv-emby-1",
+        "UserId": "u11",
+        "UserName": "karl",
+        "NowPlayingItem": {
+            "Id": "item-mv-art-hevc",
+            "Name": "MV Cover Plus Video",
+            "Type": "MusicVideo",
+            "RunTimeTicks": 3_000_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "mjpeg", "Width": 500, "Height": 500 },
+                { "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080 }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 500_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "VideoCodec": "h264",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let mv_art_hevc = normalize_emby_session(mv_art_hevc_raw, "Emby", Some("srv-emby-1"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mv_art_hevc.video_codec, "HEVC");
+    assert_eq!(mv_art_hevc.video_resolution, "1080p FHD");
+    assert_eq!(mv_art_hevc.hw_accel, "NVENC");
+    assert!(!mv_art_hevc.is_video_direct);
+}
+
+#[test]
+fn test_emby_round8_mjpeg_video_and_contract17_parity() {
+    // 1. OC7-1 / FC7-1: Emby Video item whose only Video stream is mjpeg keeps MJPEG, fps, res, bitrate
+    let mjpeg_video_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-mjpeg-video",
+        "ServerId": "srv-emby-r8",
+        "UserId": "u1",
+        "UserName": "alice",
+        "NowPlayingItem": {
+            "Id": "item-mjpeg-video",
+            "Name": "Digicam Clip",
+            "Type": "Video",
+            "RunTimeTicks": 1_200_000_000_i64,
+            "Container": "avi",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "mjpeg", "Width": 1280, "Height": 720, "RealFrameRate": 29.97, "BitRate": 8_000_000 },
+                { "Type": "Audio", "Codec": "pcm_s16le", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 100_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "DirectPlay"
+        }
+    }))
+    .unwrap();
+    let mjpeg_video = normalize_emby_session(mjpeg_video_raw, "Emby", Some("srv-emby-r8"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mjpeg_video.item_type, "Video");
+    assert_eq!(mjpeg_video.video_codec, "MJPEG");
+    assert_eq!(mjpeg_video.video_resolution, "720p HD");
+    assert_eq!(mjpeg_video.video_framerate, 29.97);
+    assert_eq!(mjpeg_video.bitrate_bps, 8_000_000);
+
+    // 2. NC7-2: Sparse Movie + aac + nvenc (0x0, IsAudioDirect=true) keeps Transcode + NVENC
+    let sparse_movie_aac_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-sparse-movie-aac",
+        "ServerId": "srv-emby-r8",
+        "UserId": "u2",
+        "UserName": "bob",
+        "NowPlayingItem": {
+            "Id": "item-sparse-movie-aac",
+            "Name": "Sparse Movie With AAC",
+            "Type": "Movie",
+            "RunTimeTicks": 54_000_000_000_i64,
+            "Container": "mkv"
+        },
+        "PlayState": {
+            "PositionTicks": 6_000_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": true,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let sparse_movie_aac =
+        normalize_emby_session(sparse_movie_aac_raw, "Emby", Some("srv-emby-r8"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(sparse_movie_aac.item_type, "Movie");
+    assert_eq!(sparse_movie_aac.play_method, "Transcode");
+    assert_eq!(sparse_movie_aac.hw_accel, "NVENC");
+    assert!(!sparse_movie_aac.is_video_direct);
+
+    // 3. NC7-1 / FC7-3 / OC7-3: Audio-like MusicVideo with resolution only is audio-only
+    let mv_res_only_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-mv-res-only",
+        "ServerId": "srv-emby-r8",
+        "UserId": "u3",
+        "UserName": "carol",
+        "NowPlayingItem": {
+            "Id": "item-mv-res-only",
+            "Name": "MusicVideo Cover Dims Only",
+            "Type": "MusicVideo",
+            "Width": 600,
+            "Height": 600,
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "flac",
+            "MediaStreams": [
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "aac",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let mv_res_only = normalize_emby_session(mv_res_only_raw, "Emby", Some("srv-emby-r8"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mv_res_only.item_type, "Audio");
+    assert_eq!(mv_res_only.video_resolution, "");
+    assert_eq!(mv_res_only.play_method, "Transcode");
+    assert_eq!(mv_res_only.hw_accel, "audio-only");
+    assert!(mv_res_only.is_video_direct);
+
+    // 4. FC7-4: Raw Audio with real HEVC stream keeps video & NVENC
+    let raw_audio_hevc_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-raw-audio-hevc",
+        "ServerId": "srv-emby-r8",
+        "UserId": "u4",
+        "UserName": "dan",
+        "NowPlayingItem": {
+            "Id": "item-raw-audio-hevc",
+            "Name": "Audio With Real HEVC",
+            "Type": "Audio",
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080, "RealFrameRate": 24.0 },
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "VideoCodec": "h264",
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let raw_audio_hevc =
+        normalize_emby_session(raw_audio_hevc_raw, "Emby", Some("srv-emby-r8"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(raw_audio_hevc.item_type, "Audio");
+    assert_eq!(raw_audio_hevc.video_codec, "HEVC");
+    assert_eq!(raw_audio_hevc.video_resolution, "1080p FHD");
+    assert_eq!(raw_audio_hevc.play_method, "Transcode");
+    assert_eq!(raw_audio_hevc.hw_accel, "NVENC");
+    assert!(!raw_audio_hevc.is_video_direct);
+
+    // 5. Empty item type with mjpeg + 600x600 is audio-only
+    let empty_mjpeg_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-empty-mjpeg",
+        "ServerId": "srv-emby-r8",
+        "UserId": "u5",
+        "UserName": "erin",
+        "NowPlayingItem": {
+            "Id": "item-empty-mjpeg",
+            "Name": "Unknown Type Cover Art",
+            "Type": "",
+            "Width": 600,
+            "Height": 600,
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "flac",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "mjpeg", "Width": 600, "Height": 600, "RealFrameRate": 90000.0 },
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "mp3",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "mp3",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let empty_mjpeg = normalize_emby_session(empty_mjpeg_raw, "Emby", Some("srv-emby-r8"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_mjpeg.item_type, "");
+    assert_eq!(empty_mjpeg.video_codec, "");
+    assert_eq!(empty_mjpeg.video_resolution, "");
+    assert_eq!(empty_mjpeg.video_framerate, 0.0);
+    assert_eq!(empty_mjpeg.play_method, "Transcode");
+    assert_eq!(empty_mjpeg.hw_accel, "audio-only");
+    assert!(empty_mjpeg.is_video_direct);
+
+    // 6. Empty item type with fps only has video & keeps NVENC
+    let empty_fps_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-empty-fps",
+        "ServerId": "srv-emby-r8",
+        "UserId": "u6",
+        "UserName": "frank",
+        "NowPlayingItem": {
+            "Id": "item-empty-fps",
+            "Name": "Unknown Type Fps Only",
+            "Type": "",
+            "RunTimeTicks": 3_600_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "", "RealFrameRate": 24.0 },
+                { "Type": "Audio", "Codec": "aac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let empty_fps = normalize_emby_session(empty_fps_raw, "Emby", Some("srv-emby-r8"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_fps.item_type, "");
+    assert_eq!(empty_fps.video_framerate, 24.0);
+    assert_eq!(empty_fps.play_method, "Transcode");
+    assert_eq!(empty_fps.hw_accel, "NVENC");
+    assert!(!empty_fps.is_video_direct);
+}
+
+#[test]
+fn test_emby_round9_empty_codec_streams_and_no_ti_parity() {
+    // 1. NC8-2: Audio-like item with {Type: Video, Codec: ""} + cover dims + NVENC -> audio-only & dims cleared
+    let audio_empty_codec_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-r9-audio-empty-codec",
+        "ServerId": "srv-emby-r9",
+        "UserId": "u1",
+        "UserName": "alice",
+        "NowPlayingItem": {
+            "Id": "item-r9-audio-empty-codec",
+            "Name": "Audio Empty Codec",
+            "Type": "Audio",
+            "Width": 600,
+            "Height": 600,
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "flac",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "", "Width": 600, "Height": 600, "RealFrameRate": 90000.0, "VideoRange": "SDR" },
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "aac",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let audio_empty_codec =
+        normalize_emby_session(audio_empty_codec_raw, "Emby", Some("srv-emby-r9"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(audio_empty_codec.item_type, "Audio");
+    assert_eq!(audio_empty_codec.video_codec, "");
+    assert_eq!(audio_empty_codec.video_resolution, "");
+    assert_eq!(audio_empty_codec.video_framerate, 0.0);
+    assert_eq!(audio_empty_codec.video_range, "");
+    assert_eq!(audio_empty_codec.play_method, "Transcode");
+    assert_eq!(audio_empty_codec.hw_accel, "audio-only");
+    assert!(audio_empty_codec.is_video_direct);
+
+    // 2. NC8-2: Empty-type item with {Type: Video, Codec: "", VideoRange: "SDR"} only (no dims, no fps) -> audio-only
+    let empty_range_only_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-r9-empty-range-only",
+        "ServerId": "srv-emby-r9",
+        "UserId": "u2",
+        "UserName": "bob",
+        "NowPlayingItem": {
+            "Id": "item-r9-empty-range-only",
+            "Name": "Empty Type Range Only",
+            "Type": "",
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "", "VideoRange": "SDR" },
+                { "Type": "Audio", "Codec": "aac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        },
+        "TranscodingInfo": {
+            "Container": "ts",
+            "IsVideoDirect": false,
+            "IsAudioDirect": false,
+            "AudioCodec": "aac",
+            "VideoEncoderHwAccel": "nvenc"
+        }
+    }))
+    .unwrap();
+    let empty_range_only =
+        normalize_emby_session(empty_range_only_raw, "Emby", Some("srv-emby-r9"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(empty_range_only.item_type, "");
+    assert_eq!(empty_range_only.video_codec, "");
+    assert_eq!(empty_range_only.video_resolution, "");
+    assert_eq!(empty_range_only.video_framerate, 0.0);
+    assert_eq!(empty_range_only.play_method, "Transcode");
+    assert_eq!(empty_range_only.hw_accel, "audio-only");
+    assert!(empty_range_only.is_video_direct);
+
+    // 3. NC8-3: No-TranscodingInfo Transcode: empty type with mjpeg + 600x600 -> audio-only & cleared cover-art fields
+    let no_ti_empty_mjpeg_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-r9-no-ti-empty-mjpeg",
+        "ServerId": "srv-emby-r9",
+        "UserId": "u3",
+        "UserName": "carol",
+        "NowPlayingItem": {
+            "Id": "item-r9-no-ti-empty-mjpeg",
+            "Name": "No TI Empty MJPEG",
+            "Type": "",
+            "Width": 600,
+            "Height": 600,
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "flac",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "mjpeg", "Width": 600, "Height": 600, "RealFrameRate": 90000.0 },
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        }
+    }))
+    .unwrap();
+    let no_ti_empty_mjpeg =
+        normalize_emby_session(no_ti_empty_mjpeg_raw, "Emby", Some("srv-emby-r9"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(no_ti_empty_mjpeg.item_type, "");
+    assert_eq!(no_ti_empty_mjpeg.video_codec, "");
+    assert_eq!(no_ti_empty_mjpeg.video_resolution, "");
+    assert_eq!(no_ti_empty_mjpeg.video_framerate, 0.0);
+    assert_eq!(no_ti_empty_mjpeg.play_method, "Transcode");
+    assert_eq!(no_ti_empty_mjpeg.hw_accel, "audio-only");
+    assert!(no_ti_empty_mjpeg.is_video_direct);
+    assert!(!no_ti_empty_mjpeg.is_audio_direct);
+
+    // 4. NC8-3: No-TranscodingInfo Transcode: raw Audio with HEVC -> keeps video
+    let no_ti_audio_hevc_raw: EmbySessionRaw = serde_json::from_value(serde_json::json!({
+        "Id": "em-r9-no-ti-audio-hevc",
+        "ServerId": "srv-emby-r9",
+        "UserId": "u4",
+        "UserName": "dan",
+        "NowPlayingItem": {
+            "Id": "item-r9-no-ti-audio-hevc",
+            "Name": "No TI Audio With HEVC",
+            "Type": "Audio",
+            "RunTimeTicks": 2_400_000_000_i64,
+            "Container": "mkv",
+            "MediaStreams": [
+                { "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080, "RealFrameRate": 24.0 },
+                { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+            ]
+        },
+        "PlayState": {
+            "PositionTicks": 600_000_000_i64,
+            "IsPaused": false,
+            "PlayMethod": "Transcode"
+        }
+    }))
+    .unwrap();
+    let no_ti_audio_hevc =
+        normalize_emby_session(no_ti_audio_hevc_raw, "Emby", Some("srv-emby-r9"), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(no_ti_audio_hevc.item_type, "Audio");
+    assert_eq!(no_ti_audio_hevc.video_codec, "HEVC");
+    assert_eq!(no_ti_audio_hevc.video_resolution, "1080p FHD");
+    assert_eq!(no_ti_audio_hevc.play_method, "Transcode");
+    assert!(!no_ti_audio_hevc.is_video_direct);
+    assert_ne!(no_ti_audio_hevc.hw_accel, "audio-only");
+}
+
+#[tokio::test]
+async fn test_emby_round9_item_summary_import_mjpeg_and_cover_art_parity() {
+    let app = Router::new()
+        .route(
+            "/System/Info",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "emby-srv-r9-hist",
+                    "ServerName": "Emby R9",
+                    "Version": "4.8.10"
+                }))
+            }),
+        )
+        .route(
+            "/Users",
+            get(|| async { Json(serde_json::json!([{ "Id": "usr-r9", "Name": "alice" }])) }),
+        )
+        .route(
+            "/Users/usr-r9/Items",
+            get(
+                |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| async move {
+                    if params.get("Filters").map(String::as_str) == Some("IsPlayed") {
+                        Json(serde_json::json!({
+                            "TotalRecordCount": 4,
+                            "Items": [
+                                // 1. Movie whose only Video stream is mjpeg keeps MJPEG, resolution & bitrate
+                                {
+                                    "Id": "em-hist-mjpeg-movie",
+                                    "Name": "Digicam Movie",
+                                    "Type": "Movie",
+                                    "RunTimeTicks": 1_200_000_000_i64,
+                                    "Container": "avi",
+                                    "MediaStreams": [
+                                        { "Type": "Video", "Codec": "mjpeg", "Width": 1280, "Height": 720, "RealFrameRate": 29.97, "BitRate": 8_000_000 },
+                                        { "Type": "Audio", "Codec": "pcm_s16le", "Channels": 2, "IsDefault": true }
+                                    ],
+                                    "UserData": {
+                                        "Played": true,
+                                        "LastPlayedDate": "2026-10-20T12:00:00Z"
+                                    }
+                                },
+                                // 2. Audio with mjpeg stream + item Width/Height 600 persists empty codec & no resolution
+                                {
+                                    "Id": "em-hist-audio-cover",
+                                    "Name": "Album Track",
+                                    "Type": "Audio",
+                                    "Width": 600,
+                                    "Height": 600,
+                                    "RunTimeTicks": 2_400_000_000_i64,
+                                    "Container": "flac",
+                                    "MediaStreams": [
+                                        { "Type": "Video", "Codec": "mjpeg", "Width": 600, "Height": 600 },
+                                        { "Type": "Audio", "Codec": "flac", "Channels": 2, "IsDefault": true }
+                                    ],
+                                    "UserData": {
+                                        "Played": true,
+                                        "LastPlayedDate": "2026-10-20T12:05:00Z"
+                                    }
+                                },
+                                // 3. Movie with mjpeg poster before HEVC persists HEVC
+                                {
+                                    "Id": "em-hist-movie-poster-hevc",
+                                    "Name": "Poster Before HEVC",
+                                    "Type": "Movie",
+                                    "RunTimeTicks": 7_200_000_000_i64,
+                                    "Container": "mkv",
+                                    "MediaStreams": [
+                                        { "Type": "Video", "Codec": "mjpeg", "Width": 600, "Height": 900 },
+                                        { "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080, "BitRate": 12_000_000 },
+                                        { "Type": "Audio", "Codec": "eac3", "Channels": 6, "IsDefault": true }
+                                    ],
+                                    "UserData": {
+                                        "Played": true,
+                                        "LastPlayedDate": "2026-10-20T12:10:00Z"
+                                    }
+                                },
+                                // 4. Empty-type item whose only video evidence is an mjpeg stream clears codec & resolution
+                                {
+                                    "Id": "em-hist-empty-mjpeg",
+                                    "Name": "Empty Type Cover Art",
+                                    "Type": "",
+                                    "Width": 600,
+                                    "Height": 600,
+                                    "RunTimeTicks": 1_800_000_000_i64,
+                                    "Container": "mp3",
+                                    "MediaStreams": [
+                                        { "Type": "Video", "Codec": "mjpeg", "Width": 600, "Height": 600 },
+                                        { "Type": "Audio", "Codec": "mp3", "Channels": 2, "IsDefault": true }
+                                    ],
+                                    "UserData": {
+                                        "Played": true,
+                                        "LastPlayedDate": "2026-10-20T12:15:00Z"
+                                    }
+                                }
+                            ]
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "TotalRecordCount": 0,
+                            "Items": []
+                        }))
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let summaries = fetch_emby_item_summaries(
+        "Emby R9",
+        &server_url,
+        "emby-r9-token",
+        Some("emby-srv-r9-hist"),
+    )
+    .await
+    .expect("emby r9 item summaries");
+    assert_eq!(summaries.len(), 4);
+
+    let by_id = |id: &str| {
+        summaries
+            .iter()
+            .find(|r| r.item_id == id)
+            .expect("summary record")
+    };
+
+    let mjpeg_movie = by_id("em-hist-mjpeg-movie");
+    assert_eq!(mjpeg_movie.video_codec, "MJPEG");
+    assert_eq!(mjpeg_movie.video_resolution, "720p HD");
+    assert_eq!(mjpeg_movie.bitrate_bps, 8_000_000);
+
+    let audio_cover = by_id("em-hist-audio-cover");
+    assert_eq!(audio_cover.video_codec, "");
+    assert_eq!(audio_cover.video_resolution, "");
+
+    let poster_hevc = by_id("em-hist-movie-poster-hevc");
+    assert_eq!(poster_hevc.video_codec, "HEVC");
+    assert_eq!(poster_hevc.video_resolution, "1080p FHD");
+    assert_eq!(poster_hevc.bitrate_bps, 12_000_000);
+
+    let empty_mjpeg = by_id("em-hist-empty-mjpeg");
+    assert_eq!(empty_mjpeg.video_codec, "");
+    assert_eq!(empty_mjpeg.video_resolution, "");
+
+    server.abort();
+}
