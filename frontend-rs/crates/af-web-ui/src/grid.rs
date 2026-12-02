@@ -27,6 +27,20 @@ pub fn use_worker_rows(
     })
 }
 
+/// Worker-backed filtering that indexes each column's raw and displayed text,
+/// exactly as `DataGrid` does, so grids built outside this crate search the
+/// same values the user sees (for example "1.2 MiB").
+pub fn use_grid_rows(
+    rows: Signal<Vec<Value>>,
+    query: Signal<String>,
+    columns: Signal<Vec<GridColumn>>,
+) -> RwSignal<Vec<Value>> {
+    let locale = crate::primitives::ui_locale();
+    use_worker_rows_indexed(rows, query, move |row| {
+        columns.with(|cols| grid_search_text(row, cols, &locale.get()))
+    })
+}
+
 fn use_worker_rows_indexed(
     rows: Signal<Vec<Value>>,
     query: Signal<String>,
@@ -383,9 +397,7 @@ pub fn DataGrid(
     let query = RwSignal::new(String::new());
     let grid_id = NEXT_GRID.fetch_add(1, Ordering::Relaxed);
     let locale = crate::primitives::ui_locale();
-    let filtered = use_worker_rows_indexed(rows, query.into(), move |row| {
-        columns.with(|cols| grid_search_text(row, cols, &locale.get()))
-    });
+    let filtered = use_grid_rows(rows, query.into(), columns);
     let has_rows = Memo::new(move |_| rows.with(|rows| !rows.is_empty()));
     let cell_open = RwSignal::new(false);
     let cell_detail = RwSignal::new((String::new(), String::new()));

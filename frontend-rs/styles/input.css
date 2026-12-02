@@ -4663,3 +4663,500 @@ html[data-touch-mode="true"] :is(.af-release-link, .af-mediaflow .af-disclosure,
     line-height: 1.25;
   }
 }
+
+/* === network: tailscale & external access (B3) === */
+@layer components {
+  .af-net-title-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .af-net-section-heading {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  .af-net-facts {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem 1.5rem;
+    min-width: 0;
+  }
+
+  @container dashboard (min-width: 36rem) {
+    .af-net-facts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .af-net-fact-wide {
+      grid-column: 1 / -1;
+    }
+  }
+
+  @container dashboard (min-width: 56rem) {
+    .af-net-facts {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .af-net-fact-wide {
+      grid-column: span 2;
+    }
+  }
+
+  .af-net-daemon-dd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.75rem 0.75rem;
+    min-width: 0;
+  }
+
+  .af-net-daemon-dd .af-actions {
+    margin-block: -0.625rem;
+    margin-inline-start: 0;
+  }
+
+  .af-net-base-domain-dd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.75rem 1rem;
+    min-width: 0;
+  }
+
+  .af-net-base-domain-dd .af-net-inline-btn {
+    margin-block: -0.625rem;
+    white-space: nowrap;
+  }
+
+  .af-net-routing-dd {
+    min-width: 0;
+    overflow-x: clip;
+  }
+
+  .af-network .af-subsection .af-actions > [role="status"] {
+    padding-inline-start: 0.75rem;
+    white-space: nowrap;
+  }
+
+  .af-net-route-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+  }
+
+  .af-net-ingress-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.75rem 1.5rem;
+    align-items: start;
+    min-width: 0;
+  }
+
+  .af-net-ingress-row .af-row {
+    padding-block: 0.25rem;
+    border-top: 0;
+  }
+
+  .af-net-ingress-toggles {
+    width: max-content;
+    max-width: 100%;
+  }
+
+  .af-net-ingress-toggles .af-setting-row {
+    gap: 0.375rem 1rem;
+  }
+
+  .af-net-ingress-toggles .af-setting-text {
+    flex: 1 1 auto;
+  }
+
+  .af-net-ingress-save .af-actions > [role="status"] {
+    padding-inline-start: 0.75rem;
+    white-space: nowrap;
+  }
+
+  @container dashboard (min-width: 44rem) {
+    .af-net-ingress-row {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .af-net-ingress-save {
+      grid-column: 1 / -1;
+      justify-self: end;
+    }
+
+    .af-net-ingress-save .af-actions {
+      margin-inline: 0;
+      flex-wrap: nowrap;
+      justify-content: flex-end;
+    }
+
+    .af-net-ingress-save .af-actions > .af-btn {
+      white-space: nowrap;
+    }
+
+    .af-net-ingress-save .af-actions > [role="status"] {
+      padding-inline-start: 0.5rem;
+    }
+  }
+
+  @container dashboard (min-width: 54rem) {
+    .af-net-ingress-row {
+      grid-template-columns: minmax(11rem, 1fr) minmax(13rem, 1.2fr) auto;
+      align-items: end;
+    }
+
+    .af-net-ingress-identity {
+      align-self: start;
+    }
+  }
+
+  @container dashboard (min-width: 74rem) {
+    .af-net-ingress-row {
+      grid-template-columns: minmax(11rem, 1fr) minmax(13rem, 1.15fr) auto auto;
+      align-items: end;
+    }
+
+    .af-net-ingress-save {
+      grid-column: auto;
+      align-self: end;
+      justify-self: end;
+    }
+  }
+}
+
+.af-net-ingress-save .af-actions {
+  margin-top: 0.25rem;
+}
+
+.af-net-ingress-save .af-actions > [role="status"],
+.af-network .af-subsection .af-actions > [role="status"] {
+  margin-inline-start: 0;
+}
+
+@container dashboard (min-width: 44rem) {
+  .af-net-ingress-save .af-actions {
+    margin-top: 0;
+  }
+}
+/* === end network B3 === */
+
+/* === network: shell, summary, wireguard, diagnostics (B2) === */
+@layer components {
+  .af-network .af-tabs-scroll {
+    isolation: isolate;
+  }
+
+  .af-tabs-scroll::before {
+    content: none;
+  }
+
+  .af-tabs-scroll[data-overflow-start="true"]::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 1px;
+    width: 1.5rem;
+    z-index: 1;
+    pointer-events: none;
+    background: linear-gradient(to left, transparent, var(--af-bg-canvas));
+  }
+
+  .af-network .af-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-inline-end: 2.5rem;
+  }
+
+  @media (max-width: 639px) {
+    .af-network .af-tabs {
+      gap: 0 1rem;
+    }
+  }
+
+  .af-network .af-tabs > * {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .af-network .af-tabs > .af-tab {
+    margin-bottom: 0;
+    padding-inline: 0.375rem;
+    border-radius: var(--obs-radius-control);
+  }
+
+  .af-network .af-tabs > .af-tab:focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 0;
+  }
+
+  .af-network .af-tabs > .af-tab:focus-visible::before {
+    content: "";
+    position: absolute;
+    top: 4px;
+    right: 0;
+    bottom: 5px;
+    left: 0;
+    border: 2px solid var(--af-focus-ring);
+    border-radius: var(--obs-radius-control);
+    pointer-events: none;
+  }
+
+  .af-network .af-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .af-net-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-top: 1px solid var(--af-border-hairline);
+  }
+
+  .af-net-summary-tile {
+    padding: 0.75rem 1rem;
+  }
+
+  @container dashboard (max-width: 41.999rem) {
+    .af-net-summary-grid > .af-net-summary-tile:nth-child(odd) {
+      padding-left: 0;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:nth-child(even) {
+      padding-right: 0;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+      padding-inline: 0;
+    }
+  }
+
+  @container dashboard (max-width: 29.999rem) {
+    .af-net-summary-tile {
+      padding-block: 0.5rem;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:nth-child(odd) {
+      padding-left: 0;
+      padding-right: 0.75rem;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:nth-child(even) {
+      padding-left: 0.75rem;
+      padding-right: 0;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:last-child:nth-child(odd) {
+      padding-inline: 0;
+    }
+  }
+
+  @container dashboard (min-width: 42rem) and (max-width: 71.999rem) {
+    .af-net-summary-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:nth-child(3n + 1) {
+      padding-left: 0;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:nth-child(3n) {
+      padding-right: 0;
+    }
+
+    .af-net-summary-grid-remote > .af-net-summary-tile:nth-child(5) {
+      grid-column: span 2;
+      padding-right: 0;
+    }
+  }
+
+  @container dashboard (min-width: 72rem) {
+    .af-net-summary-grid {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+
+    .af-net-summary-grid-remote {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:first-child {
+      padding-left: 0;
+    }
+
+    .af-net-summary-grid > .af-net-summary-tile:last-child {
+      padding-right: 0;
+    }
+  }
+
+  .af-net-tile-value {
+    margin-top: 0.25rem;
+    font-size: 1.0625rem;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+    min-width: 0;
+  }
+
+  .af-net-tile-value > :is(.af-status, .af-tag) {
+    font-size: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+  }
+
+  .af-net-tile-sub {
+    margin-top: 0.125rem;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    color: var(--af-fg-muted);
+    min-width: 0;
+    overflow-x: clip;
+  }
+
+  .af-net-sub-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    row-gap: 0.125rem;
+    margin-inline-start: -0.75rem;
+    width: calc(100% + 0.75rem);
+  }
+
+  .af-net-sub-seg {
+    display: inline-flex;
+    align-items: baseline;
+    white-space: nowrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .af-net-sub-seg::before {
+    content: "·";
+    content: "·" / "";
+    display: inline-block;
+    width: 0.75rem;
+    text-align: center;
+    flex-shrink: 0;
+    font-family: var(--font-sans, inherit);
+    color: var(--af-fg-muted);
+    user-select: none;
+  }
+
+  .af-net-tile-warn {
+    color: var(--af-status-warn);
+    font-weight: 500;
+  }
+
+  .af-net-tile-bad {
+    color: var(--af-status-bad);
+    font-weight: 500;
+  }
+
+  .af-net-section-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem 0.75rem;
+    min-width: 0;
+  }
+
+  .af-net-section-title > h2 {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  .af-net-fact {
+    min-width: 0;
+  }
+
+  .af-net-fact-full {
+    grid-column: 1 / -1;
+  }
+
+  .af-net-fact-val {
+    margin-top: 0.25rem;
+    font-size: 0.875rem;
+    line-height: 1.4;
+    color: var(--af-fg-primary);
+    min-width: 0;
+  }
+
+  .af-net-fact-inline {
+    margin-top: 0.25rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.75rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.4;
+    color: var(--af-fg-primary);
+    min-width: 0;
+  }
+
+  .af-net-copy-btn {
+    flex-shrink: 0;
+    margin-block: -0.625rem;
+  }
+
+  .af-net-diag-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1.25rem;
+    min-width: 0;
+  }
+
+  .af-net-diag-provider {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.75rem;
+    min-width: 0;
+  }
+
+  .af-net-checks {
+    min-width: 0;
+  }
+
+  .af-net-check-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 1rem;
+    padding-block: 0.625rem;
+  }
+
+  .af-net-check-status {
+    min-width: 4.5rem;
+    flex-shrink: 0;
+  }
+}
+
+html[data-touch-mode="true"] .af-network .af-disclosure {
+  min-inline-size: 44px;
+  min-block-size: 44px;
+}
+
+@media (pointer: coarse) {
+  html:not([data-touch-mode="false"]) .af-network .af-disclosure {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+/* === end network B2 === */
+
+/* === D5: global defensive modal centering (beats @layer utilities space-y-*) === */
+:not(.af-drawer):not(.af-editor-host) > dialog.af-modal {
+  margin: auto;
+}
+/* === end D5 === */

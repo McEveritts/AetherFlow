@@ -464,11 +464,79 @@ pub struct SharePolicyRecord {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+fn lenient_network_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
+}
+fn lenient_address_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AddressList, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Array(items) => AddressList::List(
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Value::String(s) => AddressList::Text(s),
+        _ => AddressList::default(),
+    })
+}
+fn optional_string_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Array(items) => Some(
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Value::String(s) => Some(
+            s.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+fn lenient_i32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    Ok(integer_opt(deserializer)?
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct NetworkStatus {
+    #[serde(deserialize_with = "optional_boolean")]
     pub runner_available: Option<bool>,
+    #[serde(deserialize_with = "optional_boolean")]
+    pub wireguard_available: Option<bool>,
+    #[serde(deserialize_with = "optional_boolean")]
+    pub tailscale_available: Option<bool>,
+    #[serde(deserialize_with = "lenient_network_text")]
     pub platform: String,
+    #[serde(deserialize_with = "lenient_network_text")]
     pub checked_at: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -476,12 +544,62 @@ pub struct NetworkStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WireGuardStatus {
-    #[serde(deserialize_with = "string")]
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub installed: bool,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub state: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub interface: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub service_state: String,
+    #[serde(deserialize_with = "lenient_network_text")]
     pub listen_port: String,
-    #[serde(alias = "address")]
+    #[serde(alias = "address", deserialize_with = "lenient_address_list")]
     pub addresses: AddressList,
+    #[serde(deserialize_with = "lenient_network_text")]
     pub public_key: String,
+    #[serde(deserialize_with = "lenient_network_text")]
     pub next_ip: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub error: String,
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub config_available: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TailscaleStatus {
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub installed: bool,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub state: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub backend_state: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub service_state: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub tailnet_name: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub version: String,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub magic_dns_suffix: String,
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub magic_dns: bool,
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub accept_routes: bool,
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub advertise_exit_node: bool,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub exit_node: String,
+    #[serde(deserialize_with = "lenient_boolean")]
+    pub exit_node_allow_lan_access: bool,
+    #[serde(deserialize_with = "lenient_network_text")]
+    pub error: String,
+    #[serde(deserialize_with = "string_list")]
+    pub advertised_routes: Vec<String>,
+    #[serde(default, deserialize_with = "optional_string_list")]
+    pub approved_routes: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -497,31 +615,43 @@ impl Default for AddressList {
     }
 }
 impl AddressList {
-    pub fn joined(&self) -> String {
+    pub fn items(&self) -> Vec<String> {
         match self {
             Self::List(items) => items
                 .iter()
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", "),
-            Self::Text(s) if s.trim() != "[]" => s.trim().into(),
-            _ => String::new(),
+                .map(str::to_string)
+                .collect(),
+            Self::Text(s) if s.trim() != "[]" => s
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
         }
+    }
+
+    pub fn joined(&self) -> String {
+        self.items().join(", ")
     }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IngressConfig {
-    #[serde(alias = "app_name")]
+    #[serde(alias = "app_name", deserialize_with = "lenient_network_text")]
     pub app_name: String,
-    #[serde(alias = "public_domain")]
+    #[serde(alias = "public_domain", deserialize_with = "lenient_network_text")]
     pub public_domain: String,
-    #[serde(alias = "external_access_enabled")]
+    #[serde(
+        alias = "external_access_enabled",
+        deserialize_with = "lenient_boolean"
+    )]
     pub external_access_enabled: bool,
-    #[serde(alias = "tls_enabled")]
+    #[serde(alias = "tls_enabled", deserialize_with = "lenient_boolean")]
     pub tls_enabled: bool,
-    #[serde(alias = "listen_port")]
+    #[serde(alias = "listen_port", deserialize_with = "lenient_i32")]
     pub listen_port: i32,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

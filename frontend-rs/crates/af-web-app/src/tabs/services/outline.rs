@@ -20,9 +20,9 @@ pub(super) fn is_outline_service(service: &Value) -> bool {
         .any(|key| service[key] == "outlinevpn")
 }
 
-/// Body of the Services card's "Outline Manager access" dialog.
+/// Body of the Services card's "Outline Manager access" dialog (also reused on Network → Outline).
 #[component]
-pub(super) fn OutlineManagerAccess() -> impl IntoView {
+pub(crate) fn OutlineManagerAccess() -> impl IntoView {
     let context = app();
     let config = RwSignal::new(None::<String>);
     let shown = RwSignal::new(false);

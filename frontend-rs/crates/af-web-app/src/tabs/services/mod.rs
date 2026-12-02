@@ -14,7 +14,8 @@ pub(crate) use self::helpers::{
 };
 pub(crate) use self::launch::launch_app;
 pub(crate) use self::logs::ServiceLogsModal;
-use self::outline::{is_outline_service, OutlineManagerAccess};
+use self::outline::is_outline_service;
+pub(crate) use self::outline::OutlineManagerAccess;
 use self::restart::{CoreRestartPhase, CoreRestartTracker};
 use crate::state::{app, run_resource_read, ApiResource, PeerArea, ResourceReads, TabId};
 use crate::tabs::l10n::{

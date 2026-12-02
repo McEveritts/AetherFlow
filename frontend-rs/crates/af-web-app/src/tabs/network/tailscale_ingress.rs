@@ -66,42 +66,49 @@ pub(super) fn filter_ingress_names(rows: &[Value], focused: Option<&str>) -> Vec
 pub(super) fn ingress_rows(value: &Value) -> Vec<Value> {
     crate::tabs::contracts::grid_rows::<crate::tabs::contracts::IngressConfig>(&value["configs"])
 }
+
 pub(super) fn ingress_form(value: &Value) -> Value {
     let config: AppIngressConfig =
         crate::tabs::contracts::decode::<crate::tabs::contracts::IngressConfig>(value).config();
-    json!({"publicDomain":config.public_domain,"externalAccessEnabled":config.external_access_enabled,"tlsEnabled":config.tls_enabled})
+    json!({
+        "publicDomain": config.public_domain,
+        "externalAccessEnabled": config.external_access_enabled,
+        "tlsEnabled": config.tls_enabled
+    })
+}
+
+pub(super) fn ingress_service_meta(state: &str) -> (&'static str, &'static str) {
+    let normalized = match state.trim().to_ascii_lowercase().as_str() {
+        "running" => "active",
+        "stopped" => "inactive",
+        "error" => "failed",
+        _ => state,
+    };
+    service_state_meta(normalized)
+}
+
+pub(super) fn ingress_access_tag(value: &Value) -> (&'static str, &'static str) {
+    if value["externalAccessEnabled"].as_bool() == Some(true) {
+        ("Public", "af-status af-status-ok")
+    } else {
+        ("LAN only", "af-tag")
+    }
 }
 
 #[component]
-pub(super) fn ExternalAccessSettings() -> impl IntoView {
+pub(super) fn ExternalAccessSettings(
+    configs: ApiResource,
+    focused_app: RwSignal<Option<String>>,
+) -> impl IntoView {
     let context = app();
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
-    let can_read_network = Signal::derive(move || context.can_read_area(PeerArea::Network));
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
     let settings = use_api_when(can_read_settings, "/api/v1/auth/settings".to_string());
-    let configs = use_api_when(
-        can_read_network,
-        "/api/v1/admin/ingress/configs".to_string(),
-    );
     let services = use_api_when(can_read_services, "/api/v1/admin/services".to_string());
-    poll_resource_when(configs, 15_000, move || {
-        context.can_read_area_untracked(PeerArea::Network)
-    });
     poll_resource_when(services, 15_000, move || {
         context.can_read_area_untracked(PeerArea::Services)
     });
     let sync = IngressWrite::new(context);
-    let focused_app = RwSignal::new(
-        context
-            .take_pending_subtab(crate::state::TabId::Network)
-            .and_then(normalize_ingress_target),
-    );
-    Effect::new(move |_| {
-        context.pending_subtab.track();
-        if let Some(target) = context.take_pending_subtab(crate::state::TabId::Network) {
-            focused_app.set(normalize_ingress_target(target));
-        }
-    });
     // Settings → General is the only editor; this view just reports the value.
     let base_domain = Memo::new(move |_| {
         if !can_read_settings.get() {
@@ -122,84 +129,17 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     .any(|key| text(v, key) == name)
             })
             .map(|v| text(&v, "status"))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "Not reported".into())
+            .unwrap_or_default()
     };
     view! {
-        <Section title="Automatic subdomain ingress & TLS">
-            <div class="grid lg:grid-cols-2 gap-x-10 gap-y-6">
-                <div class="space-y-3 min-w-0">
-                    <div class="min-w-0">
-                        <p class="af-caps">{move || tt(context, "Server base domain")}</p>
-                        <p class="text-sm font-mono break-all mt-1" data-testid="ingress-base-domain">
-                            {move || {
-                                base_domain
-                                    .get()
-                                    .filter(|domain| !domain.is_empty())
-                                    .unwrap_or_else(|| "—".into())
-                            }}
-                        </p>
-                    </div>
-                    <Show when=move || !can_read_settings.get()>
-                        <p role="status" class="af-notice af-notice-warn text-xs">
-                            {move || {
-                                context
-                                    .area_block_reason(PeerArea::Settings, false)
-                                    .unwrap_or_default()
-                            }}
-                        </p>
-                    </Show>
-                    <Show when=move || base_domain.get().is_some_and(|domain| domain.is_empty())>
-                        <p role="status" class="af-notice af-notice-warn text-sm">
-                            {move || tt(context, "Settings.ingressNoBaseDomain")}
-                        </p>
-                    </Show>
-                    <Show when=move || base_domain.get().is_some_and(|domain| !domain.is_empty())>
-                        <p class="text-sm text-[var(--af-fg-muted)] break-words">
-                            {move || {
-                                tt_with(
-                                    context,
-                                    "Public routing: <app>.{domain} · LAN routing: <app>.aether.local",
-                                    &[("domain", &base_domain.get().unwrap_or_default())],
-                                )
-                            }}
-                        </p>
-                    </Show>
+        <section class="af-section min-w-0 max-w-full">
+            <div class="af-section-head">
+                <h2>{move || tt(context, "External access")}</h2>
+                <div class="af-actions">
                     <button
                         type="button"
-                        class="af-btn af-flush-start"
+                        class="af-btn"
                         data-tone="accent"
-                        on:click=move |_| {
-                            context.navigate_to_subtab(crate::state::TabId::Settings, "general")
-                        }
-                    >
-                        {move || tt(context, "Settings.changeInSettings")}
-                    </button>
-                </div>
-                <div class="text-sm space-y-3">
-                    <p>
-                        {move || {
-                            tt_with(context, "Apache2 gateway: {gateway} · af-certbot-sync: {certbot}", &[("gateway", &(tt(context, &(service_state("apache2")).to_string())).to_string()), ("certbot", &(tt(context, &(service_state("af-certbot-sync")).to_string())).to_string())])
-                        }}
-                    </p>
-                    <Show when=move || !can_read_services.get()>
-                        <p role="status" class="text-xs text-amber-300">
-                            {move || {
-                                context
-                                    .area_block_reason(PeerArea::Services, false)
-                                    .unwrap_or_default()
-                            }}
-                        </p>
-                    </Show>
-                    <p class="text-slate-400">
-                        {move || tt(
-                            context,
-                            "Saving ingress synchronizes Apache2, LAN split-horizon DNS, and VPN DNS providers. TLS-enabled apps trigger Let's Encrypt SAN synchronization. Certificate issuance and resolver readiness are not reported by this API.",
-                        )}
-                    </p>
-                    <button
-                        type="button"
-                        class="af-btn af-flush-start"
                         disabled=move || {
                             sync.busy.get() || !context.can_write_area(PeerArea::Network)
                         }
@@ -244,7 +184,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                                         .map_err(|e| e.message)?;
                                     Ok::<(), String>(())
                                 }
-                                    .await;
+                                .await;
                                 if !is_current() {
                                     return;
                                 }
@@ -254,11 +194,13 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                                             services.refresh();
                                         }
                                         configs.refresh();
-                                        context
-                                            .toast(
-                                                tt(context, "Let's Encrypt SAN synchronization requested"),
-                                                false,
-                                            );
+                                        context.toast(
+                                            tt(
+                                                context,
+                                                "Let's Encrypt SAN synchronization requested",
+                                            ),
+                                            false,
+                                        );
                                     }
                                     Err(error) => context.toast(tt(context, &error), true),
                                 }
@@ -269,9 +211,130 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     </button>
                 </div>
             </div>
+
+            <dl class="af-net-facts mb-4">
+                <div class="min-w-0">
+                    <dt class="af-caps">{move || tt(context, "Base domain")}</dt>
+                    <dd class="af-net-base-domain-dd mt-1 min-w-0">
+                        <span
+                            class=move || {
+                                if base_domain.get().is_some_and(|domain| !domain.is_empty()) {
+                                    "text-sm font-mono break-all"
+                                } else {
+                                    "text-sm"
+                                }
+                            }
+                            data-testid="ingress-base-domain"
+                        >
+                            {move || {
+                                base_domain
+                                    .get()
+                                    .filter(|domain| !domain.is_empty())
+                                    .unwrap_or_else(|| fmt_or_dash(""))
+                            }}
+                        </span>
+                        <button
+                            type="button"
+                            class="af-btn af-flush-start af-net-inline-btn"
+                            data-tone="accent"
+                            on:click=move |_| {
+                                context
+                                    .navigate_to_subtab(crate::state::TabId::Settings, "general")
+                            }
+                        >
+                            {move || tt(context, "Settings.changeInSettings")}
+                        </button>
+                    </dd>
+                </div>
+                <div class="min-w-0">
+                    <dt class="af-caps">{move || tt(context, "Routing")}</dt>
+                    <dd class="af-net-routing-dd text-sm text-[var(--af-fg-secondary)] mt-1">
+                        <span class="af-net-sub-line">
+                            {move || {
+                                base_domain
+                                    .get()
+                                    .filter(|domain| !domain.is_empty())
+                                    .map(|domain| {
+                                        view! {
+                                            <span class="af-net-sub-seg">
+                                                {tt_with(
+                                                    context,
+                                                    "<app>.{domain} public",
+                                                    &[("domain", &domain)],
+                                                )}
+                                            </span>
+                                        }
+                                    })
+                            }}
+                            <span class="af-net-sub-seg">
+                                {move || tt(context, "<app>.aether.local LAN")}
+                            </span>
+                        </span>
+                    </dd>
+                </div>
+                <div class="min-w-0">
+                    <dt class="af-caps">{move || tt(context, "Apache2 gateway")}</dt>
+                    <dd class="mt-1">
+                        {move || {
+                            let (label, tone_cls) = ingress_service_meta(&service_state("apache2"));
+                            view! { <span class=tone_cls>{tt(context, label)}</span> }
+                        }}
+                    </dd>
+                </div>
+                <div class="min-w-0">
+                    <dt class="af-caps">{move || tt(context, "af-certbot-sync")}</dt>
+                    <dd class="mt-1">
+                        {move || {
+                            let (label, tone_cls) =
+                                ingress_service_meta(&service_state("af-certbot-sync"));
+                            view! { <span class=tone_cls>{tt(context, label)}</span> }
+                        }}
+                    </dd>
+                </div>
+            </dl>
+
+            <Show when=move || !can_read_settings.get()>
+                <p role="status" class="af-notice af-notice-warn text-xs mb-3">
+                    {move || {
+                        context
+                            .area_block_reason(PeerArea::Settings, false)
+                            .unwrap_or_default()
+                    }}
+                </p>
+            </Show>
+            <Show when=move || base_domain.get().is_some_and(|domain| domain.is_empty())>
+                <p role="status" class="af-notice af-notice-warn text-sm mb-3">
+                    {move || tt(context, "Settings.ingressNoBaseDomain")}
+                </p>
+            </Show>
+            <Show when=move || !can_read_services.get()>
+                <p role="status" class="af-notice af-notice-warn text-xs mb-3">
+                    {move || {
+                        context
+                            .area_block_reason(PeerArea::Services, false)
+                            .unwrap_or_default()
+                    }}
+                </p>
+            </Show>
+
+            <details class="mb-4">
+                <summary class="af-disclosure">
+                    {move || tt(context, "How external access works")}
+                </summary>
+                <p class="text-sm text-[var(--af-fg-muted)] mt-2 max-w-[76ch]">
+                    {move || {
+                        tt(
+                            context,
+                            "Saving ingress synchronizes Apache2, LAN split-horizon DNS, and VPN DNS providers. TLS-enabled apps trigger Let's Encrypt SAN synchronization. Certificate issuance and resolver readiness are not reported by this API.",
+                        )
+                    }}
+                </p>
+            </details>
+
             <ResourceFeedback resource=settings />
             <ResourceFeedback resource=services />
             <ResourceFeedback resource=configs />
+
             <Show when=move || focused_app.get().is_some()>
                 <div class="af-notice af-notice-info mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
                     <span>
@@ -286,43 +349,45 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     </span>
                     <button
                         type="button"
-                        class="af-btn"
+                        class="af-btn af-flush-end"
                         on:click=move |_| focused_app.set(None)
                     >
                         {move || tt(context, "Show all applications")}
                     </button>
                 </div>
             </Show>
+
             <Show when=move || {
                 let rows = ingress_rows(&configs.data.get());
                 let focused = focused_app.get();
                 !filter_ingress_names(&rows, focused.as_deref()).is_empty()
             }>
-            <div
-                role="table"
-                aria-label=move || tt(context, "Application external access")
-                class="divide-y divide-[var(--af-rule-soft)] mt-5"
-            >
-                <For
-                    each=move || {
-                        let rows = ingress_rows(&configs.data.get());
-                        let focused = focused_app.get();
-                        filter_ingress_names(&rows, focused.as_deref())
-                    }
-                    key=|name| name.clone()
-                    children=move |name| {
-                        let key = StoredValue::new(name.clone());
-                        let value = Signal::derive(move || {
-                            ingress_rows(&configs.data.get())
-                                .into_iter()
-                                .find(|v| text(v, "appName") == key.get_value())
-                                .unwrap_or(Value::Null)
-                        });
-                        view! { <IngressRow name value configs /> }
-                    }
-                />
-            </div>
+                <div
+                    role="table"
+                    aria-label=move || tt(context, "Application external access")
+                    class="divide-y divide-[var(--af-rule-soft)] mt-5"
+                >
+                    <For
+                        each=move || {
+                            let rows = ingress_rows(&configs.data.get());
+                            let focused = focused_app.get();
+                            filter_ingress_names(&rows, focused.as_deref())
+                        }
+                        key=|name| name.clone()
+                        children=move |name| {
+                            let key = StoredValue::new(name.clone());
+                            let value = Signal::derive(move || {
+                                ingress_rows(&configs.data.get())
+                                    .into_iter()
+                                    .find(|v| text(v, "appName") == key.get_value())
+                                    .unwrap_or(Value::Null)
+                            });
+                            view! { <IngressRow name value configs /> }
+                        }
+                    />
+                </div>
             </Show>
+
             <Show when=move || {
                 let rows = ingress_rows(&configs.data.get());
                 focused_app.get().is_some_and(|target| {
@@ -331,7 +396,7 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                         && filter_ingress_names(&rows, Some(&target)).is_empty()
                 })
             }>
-                <p role="status" class="text-sm text-slate-400 mt-4">
+                <p role="status" class="text-sm text-[var(--af-fg-muted)] mt-4">
                     {move || {
                         focused_app
                             .get()
@@ -346,18 +411,22 @@ pub(super) fn ExternalAccessSettings() -> impl IntoView {
                     }}
                 </p>
             </Show>
+
             <Show when=move || {
                 !configs.loading.get()
-                    && configs.data.get()["configs"].as_array().is_some_and(Vec::is_empty)
+                    && configs.data.get()["configs"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
             }>
                 <EmptyState
                     title="No ingress configurations"
                     description="Install an application to configure its external access."
                 />
             </Show>
-        </Section>
+        </section>
     }
 }
+
 #[component]
 pub(super) fn IngressRow(
     name: String,
@@ -419,25 +488,46 @@ pub(super) fn IngressRow(
         });
     });
     view! {
-        <div role="row" class="py-5 grid lg:grid-cols-2 gap-x-10 gap-y-5 min-w-0">
-            <div role="cell" class="space-y-3">
-                <h3 class="af-item-title break-all">{name.get_value()}</h3>
-                <p class="text-xs text-slate-400">
-                    {move || tt_with(context, "LAN: {app}.aether.local", &[("app", &(name.get_value()).to_string())])}
-                </p>
-                <DraftInput draft field="publicDomain" label="Public domain" />
-                <p class="text-xs text-slate-400">
+        <div role="row" class="af-net-ingress-row py-4 min-w-0">
+            <div role="cell" class="af-net-ingress-identity min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                    <h3 class="af-item-title break-all">{name.get_value()}</h3>
+                    <span class=move || value.with(|v| ingress_access_tag(v).1)>
+                        {move || value.with(|v| tt(context, ingress_access_tag(v).0))}
+                    </span>
+                    <Show when=move || value.with(|v| v["tlsEnabled"].as_bool() == Some(true))>
+                        <span class="af-tag">{move || tt(context, "TLS")}</span>
+                    </Show>
+                </div>
+                <p class="text-xs font-mono text-[var(--af-fg-muted)] break-all">
                     {move || {
-                        value
-                            .with(|v| {
-                                tt_with(context, "Host binding: 127.0.0.1:{port} · TLS configured: {tls}", &[("port", &fmt_or_dash(&text(v, "listenPort"))), ("tls", &yes_no(context, &v["tlsEnabled"]))])
-                            })
+                        tt_with(
+                            context,
+                            "LAN: {app}.aether.local",
+                            &[("app", &name.get_value())],
+                        )
+                    }}
+                </p>
+                <p class="text-xs font-mono text-[var(--af-fg-muted)] break-all">
+                    {move || {
+                        value.with(|v| {
+                            tt_with(
+                                context,
+                                "Host binding 127.0.0.1:{port}",
+                                &[("port", &fmt_or_dash(&text(v, "listenPort")))],
+                            )
+                        })
                     }}
                 </p>
             </div>
-            <div role="cell">
+            <div role="cell" class="af-net-ingress-domain min-w-0">
+                <DraftInput draft field="publicDomain" label="Public domain" />
+            </div>
+            <div role="cell" class="af-net-ingress-toggles min-w-0">
                 <DraftCheck draft field="externalAccessEnabled" label="Enable external access" />
                 <DraftCheck draft field="tlsEnabled" label="Enable automatic TLS" />
+            </div>
+            <div role="cell" class="af-net-ingress-save min-w-0">
                 <DraftButtons
                     draft
                     busy
@@ -464,7 +554,7 @@ mod tests {
 
     #[test]
     fn filters_ingress_rows_by_targeted_application_case_insensitively() {
-        let rows = vec![
+        let rows = [
             json!({ "appName": "sonarr" }),
             json!({ "appName": "radarr" }),
         ];
@@ -475,5 +565,58 @@ mod tests {
             vec!["sonarr", "radarr"]
         );
         assert!(filter_ingress_names(&rows, Some("bazarr")).is_empty());
+    }
+
+    #[test]
+    fn ingress_service_meta_maps_systemd_and_service_states() {
+        assert_eq!(
+            ingress_service_meta("active"),
+            ("Active", "af-status af-status-ok")
+        );
+        assert_eq!(
+            ingress_service_meta("running"),
+            ("Active", "af-status af-status-ok")
+        );
+        assert_eq!(
+            ingress_service_meta("activating"),
+            ("Starting", "af-status af-status-warn")
+        );
+        assert_eq!(
+            ingress_service_meta("reloading"),
+            ("Starting", "af-status af-status-warn")
+        );
+        assert_eq!(ingress_service_meta("inactive"), ("Inactive", "af-tag"));
+        assert_eq!(ingress_service_meta("stopped"), ("Inactive", "af-tag"));
+        assert_eq!(
+            ingress_service_meta("failed"),
+            ("Failed", "af-status af-status-bad")
+        );
+        assert_eq!(
+            ingress_service_meta("error"),
+            ("Failed", "af-status af-status-bad")
+        );
+        assert_eq!(
+            ingress_service_meta("not_installed"),
+            ("Not installed", "af-tag")
+        );
+        assert_eq!(
+            ingress_service_meta("not-found"),
+            ("Not installed", "af-tag")
+        );
+        assert_eq!(ingress_service_meta(""), ("Unknown", "af-tag"));
+        assert_eq!(ingress_service_meta("unexpected"), ("Unknown", "af-tag"));
+    }
+
+    #[test]
+    fn ingress_access_tag_reports_public_or_lan_only() {
+        assert_eq!(
+            ingress_access_tag(&json!({ "externalAccessEnabled": true })),
+            ("Public", "af-status af-status-ok")
+        );
+        assert_eq!(
+            ingress_access_tag(&json!({ "externalAccessEnabled": false })),
+            ("LAN only", "af-tag")
+        );
+        assert_eq!(ingress_access_tag(&json!({})), ("LAN only", "af-tag"));
     }
 }
