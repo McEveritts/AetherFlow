@@ -204,18 +204,21 @@ test('Network replaces held diagnostics on provider and status refresh and cance
     return (await reads(page, diagnosticsPath)).attempts.map(attempt => attempt.outcome);
   }
   try {
+    await page.goto('/?tab=network');
     await Promise.all([
       page.waitForRequest(request => new URL(request.url()).pathname === diagnosticsPath),
-      page.goto('/?tab=network'),
+      page.getByRole('tab', { name: 'Diagnostics', exact: true }).click(),
     ]);
     await expect.poll(outcomes).toEqual(['pending']);
-    await page.getByLabel('VPN diagnostic provider').selectOption('tailscale');
+    const providerGroup = page.getByRole('group', { name: 'VPN diagnostic provider', exact: true });
+    await providerGroup.getByRole('button', { name: 'Tailscale', exact: true }).click();
     await expect.poll(outcomes).toEqual(['aborted', 'pending']);
     expect((await reads(page, diagnosticsPath)).attempts[1].url).toContain('provider=tailscale');
     await page.getByRole('button', { name: 'Refresh network', exact: true }).click();
-    await expect(page.getByText('Diagnostics 3', { exact: true })).toBeVisible();
     await expect.poll(outcomes).toEqual(['aborted', 'aborted', 'finished']);
-    await page.getByLabel('VPN diagnostic provider').selectOption('wireguard');
+    await page.getByText('Daemon log', { exact: true }).click();
+    await expect(page.getByText('Diagnostics 3', { exact: true })).toBeVisible();
+    await providerGroup.getByRole('button', { name: 'WireGuard', exact: true }).click();
     await expect.poll(outcomes).toEqual(['aborted', 'aborted', 'finished', 'pending']);
     await page.locator('#desktop-sidebar-navigation').getByRole('button', { name: 'Overview', exact: true }).click();
     await expect.poll(outcomes).toEqual(['aborted', 'aborted', 'finished', 'aborted']);

@@ -359,6 +359,29 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     await json(route, { platform: 'linux', runner_available: false });
   });
 
+  await page.route(/\/api\/v1\/admin\/network\/outline\/status(?:\?.*)?$/, async (route: Route) => {
+    if (route.request().method() !== 'GET') {
+      await route.fallback();
+      return;
+    }
+    await json(route, {
+      installed: false,
+      service_state: 'not_installed',
+      configured: false,
+      server: null,
+      key_count: null,
+      transfer_30d_bytes: null,
+    });
+  });
+
+  await page.route(/\/api\/v1\/admin\/network\/outline\/keys(?:\?.*)?$/, async (route: Route) => {
+    if (route.request().method() !== 'GET') {
+      await route.fallback();
+      return;
+    }
+    await json(route, { keys: [] });
+  });
+
   await page.route(/\/api\/v1\/admin\/ingress\/configs(?:\?.*)?$/, async (route: Route) => {
     if (route.request().method() !== 'GET') {
       await route.fallback();
@@ -585,6 +608,480 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     }
     await json(route, mcbrowserPrefs);
   });
+}
+
+export interface MockOutlineKey {
+  id: string;
+  name: string;
+  port: number;
+  method: string;
+  data_limit_bytes: number | null;
+  transfer_30d_bytes: number | null;
+}
+
+export interface MockOutlineStatus {
+  installed: boolean;
+  service_state: string;
+  configured: boolean;
+  server: {
+    name: string;
+    server_id: string;
+    version: string;
+    created_at: string;
+    hostname_for_access_keys: string;
+    port_for_new_access_keys: number;
+    metrics_enabled: boolean;
+    access_key_data_limit_bytes: number | null;
+  } | null;
+  key_count: number | null;
+  transfer_30d_bytes: number | null;
+  error?: string;
+}
+
+export type OutlineFixtureState =
+  | 'running'
+  | 'single_key'
+  | 'not_installed'
+  | 'inactive'
+  | 'unconfigured'
+  | 'error';
+
+export function makeSyntheticOutlineAccessUrl(id: string, name = ''): string {
+  const fragment = encodeURIComponent(name.trim() || `Key ${id}`);
+  return `ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpleGFtcGxlLWRlbW8ta2V5-${encodeURIComponent(id)}@vpn.atlas.example.com:28442/?outline=1#${fragment}`;
+}
+
+export function buildOutlineFixtures(
+  variant: OutlineFixtureState = 'running',
+): { status: MockOutlineStatus; keys: MockOutlineKey[] } {
+  const baseServer = {
+    name: 'Atlas Outline',
+    server_id: 'srv-outline-atlas-01',
+    version: '1.12.3',
+    created_at: '2026-01-15T10:30:00Z',
+    hostname_for_access_keys: 'vpn.atlas.example.com',
+    port_for_new_access_keys: 28442,
+    metrics_enabled: false,
+    access_key_data_limit_bytes: 50_000_000_000,
+  };
+
+  if (variant === 'not_installed') {
+    return {
+      status: {
+        installed: false,
+        service_state: 'not_installed',
+        configured: false,
+        server: null,
+        key_count: null,
+        transfer_30d_bytes: null,
+      },
+      keys: [],
+    };
+  }
+  if (variant === 'inactive') {
+    return {
+      status: {
+        installed: true,
+        service_state: 'inactive',
+        configured: true,
+        server: null,
+        key_count: null,
+        transfer_30d_bytes: null,
+      },
+      keys: [],
+    };
+  }
+  if (variant === 'unconfigured') {
+    return {
+      status: {
+        installed: true,
+        service_state: 'inactive',
+        configured: false,
+        server: null,
+        key_count: null,
+        transfer_30d_bytes: null,
+      },
+      keys: [],
+    };
+  }
+  if (variant === 'error') {
+    return {
+      status: {
+        installed: true,
+        service_state: 'active',
+        configured: true,
+        server: null,
+        key_count: null,
+        transfer_30d_bytes: null,
+        error: 'Outline management API is unreachable at 198.51.100.10:28441',
+      },
+      keys: [],
+    };
+  }
+  if (variant === 'single_key') {
+    const keys: MockOutlineKey[] = [
+      {
+        id: '0',
+        name: 'alex-laptop',
+        port: 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: 50_000_000_000,
+        transfer_30d_bytes: 1_200_000_000,
+      },
+    ];
+    return {
+      status: {
+        installed: true,
+        service_state: 'active',
+        configured: true,
+        server: baseServer,
+        key_count: 1,
+        transfer_30d_bytes: 1_200_000_000,
+      },
+      keys,
+    };
+  }
+
+  const keys: MockOutlineKey[] = [
+    {
+      id: '0',
+      name: 'alex-laptop',
+      port: 28442,
+      method: 'chacha20-ietf-poly1305',
+      data_limit_bytes: 50_000_000_000,
+      transfer_30d_bytes: 46_200_000_000,
+    },
+    {
+      id: '1',
+      name: 'maya-phone',
+      port: 28442,
+      method: 'chacha20-ietf-poly1305',
+      data_limit_bytes: 25_000_000_000,
+      transfer_30d_bytes: 8_420_000_000,
+    },
+    {
+      id: '2',
+      name: 'studio-tablet',
+      port: 28442,
+      method: 'chacha20-ietf-poly1305',
+      data_limit_bytes: null,
+      transfer_30d_bytes: 3_150_000_000,
+    },
+    {
+      id: '3',
+      name: '',
+      port: 28442,
+      method: 'chacha20-ietf-poly1305',
+      data_limit_bytes: null,
+      transfer_30d_bytes: 0,
+    },
+  ];
+  return {
+    status: {
+      installed: true,
+      service_state: 'active',
+      configured: true,
+      server: baseServer,
+      key_count: keys.length,
+      transfer_30d_bytes: 57_770_000_000,
+    },
+    keys,
+  };
+}
+
+export function buildRunnerUnavailableNetworkStatus(
+  nowMs = Date.now(),
+  errorDetail = 'connect /run/aetherflow/runner.sock: no such file or directory',
+): Record<string, unknown> {
+  const message = `Privileged VPN runner is unavailable: ${errorDetail}. Check aetherflow-runner in Services.`;
+  return {
+    platform: 'linux',
+    runner_available: false,
+    checked_at: new Date(nowMs).toISOString(),
+    wireguard_available: false,
+    tailscale_available: false,
+    wireguard: {
+      installed: false,
+      state: 'error',
+      error: message,
+      interface: 'wg0',
+      public_key: '',
+      listen_port: '',
+      address: [],
+      peers: [],
+      service_state: 'unknown',
+      config_available: false,
+    },
+    tailscale: {
+      installed: false,
+      state: 'error',
+      error: message,
+      backend_state: 'Unknown',
+      self: null,
+      peers: [],
+      health: [],
+      advertised_routes: [],
+      accept_routes: false,
+      advertise_exit_node: false,
+      exit_node: '',
+      exit_node_allow_lan_access: false,
+      magic_dns: false,
+      route_approval: 'managed_in_admin_console',
+      service_state: 'unknown',
+    },
+  };
+}
+
+export interface OutlineMockHttpError {
+  status: number;
+  code: string;
+  message: string;
+}
+
+export interface OutlineMockRecorder {
+  statusCalls: number;
+  keysGetCalls: number;
+  createdRequests: Array<Record<string, unknown>>;
+  updatedRequests: Array<{ id: string; body: Record<string, unknown> }>;
+  deletedIds: string[];
+  revealedIds: string[];
+  managerConfigCalls: number;
+  keys: MockOutlineKey[];
+  setStatus: (next: MockOutlineStatus) => void;
+  setStatusHttpError: (error: OutlineMockHttpError | null) => void;
+  setCreateWarning: (warning: string | null) => void;
+  setCreateGate: (gate: (() => Promise<void>) | null) => void;
+  setRevealGate: (gate: (() => Promise<void>) | null) => void;
+  setKeysGetGate: (gate: (() => Promise<void>) | null) => void;
+  setUpdateResponseOverride: (
+    override:
+      | ((
+          id: string,
+          body: Record<string, unknown>,
+          current: MockOutlineKey,
+        ) => { status?: number; payload: Record<string, unknown> })
+      | null,
+  ) => void;
+}
+
+export async function installOutlineMocks(
+  page: Page,
+  options: {
+    variant?: OutlineFixtureState;
+    status?: MockOutlineStatus;
+    keys?: MockOutlineKey[];
+    statusHttpError?: OutlineMockHttpError | null;
+    createWarning?: string | null;
+  } = {},
+): Promise<OutlineMockRecorder> {
+  const built = buildOutlineFixtures(options.variant ?? 'running');
+  let currentStatus: MockOutlineStatus = options.status ?? built.status;
+  let statusHttpError: OutlineMockHttpError | null = options.statusHttpError ?? null;
+  let createWarning: string | null = options.createWarning ?? null;
+  let createGate: (() => Promise<void>) | null = null;
+  let revealGate: (() => Promise<void>) | null = null;
+  let keysGetGate: (() => Promise<void>) | null = null;
+  let updateResponseOverride:
+    | ((
+        id: string,
+        body: Record<string, unknown>,
+        current: MockOutlineKey,
+      ) => { status?: number; payload: Record<string, unknown> })
+    | null = null;
+  const keys: MockOutlineKey[] = (options.keys ?? built.keys).map((key) => ({ ...key }));
+  let nextId = keys.reduce(
+    (max, key) => Math.max(max, Number.isFinite(Number(key.id)) ? Number(key.id) + 1 : 0),
+    keys.length,
+  );
+
+  const recorder: OutlineMockRecorder = {
+    statusCalls: 0,
+    keysGetCalls: 0,
+    createdRequests: [],
+    updatedRequests: [],
+    deletedIds: [],
+    revealedIds: [],
+    managerConfigCalls: 0,
+    keys,
+    setStatus: (next: MockOutlineStatus) => {
+      currentStatus = next;
+    },
+    setStatusHttpError: (error: OutlineMockHttpError | null) => {
+      statusHttpError = error;
+    },
+    setCreateWarning: (warning: string | null) => {
+      createWarning = warning;
+    },
+    setCreateGate: (gate: (() => Promise<void>) | null) => {
+      createGate = gate;
+    },
+    setRevealGate: (gate: (() => Promise<void>) | null) => {
+      revealGate = gate;
+    },
+    setKeysGetGate: (gate: (() => Promise<void>) | null) => {
+      keysGetGate = gate;
+    },
+    setUpdateResponseOverride: (override) => {
+      updateResponseOverride = override;
+    },
+  };
+
+  await page.route(/\/api\/v1\/admin\/network\/outline\/status(?:\?.*)?$/, async (route: Route) => {
+    if (route.request().method() !== 'GET') {
+      await route.fallback();
+      return;
+    }
+    recorder.statusCalls += 1;
+    if (statusHttpError) {
+      await json(
+        route,
+        {
+          code: statusHttpError.code,
+          error: statusHttpError.message,
+          message: statusHttpError.message,
+        },
+        statusHttpError.status,
+      );
+      return;
+    }
+    if (
+      currentStatus.installed &&
+      currentStatus.configured &&
+      currentStatus.service_state === 'active' &&
+      currentStatus.server &&
+      !currentStatus.error
+    ) {
+      await json(route, { ...currentStatus, key_count: keys.length });
+      return;
+    }
+    await json(route, currentStatus);
+  });
+
+  await page.route(/\/api\/v1\/admin\/network\/outline\/keys(?:\?.*)?$/, async (route: Route) => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      recorder.keysGetCalls += 1;
+      if (keysGetGate) {
+        await keysGetGate();
+      }
+      await json(route, { keys });
+      return;
+    }
+    if (method === 'POST') {
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+      recorder.createdRequests.push(body);
+      if (createGate) {
+        await createGate();
+      }
+      const id = String(nextId++);
+      const name = createWarning === 'OUTLINE_RENAME_FAILED'
+        ? ''
+        : typeof body.name === 'string'
+          ? body.name.trim()
+          : '';
+      const key: MockOutlineKey = {
+        id,
+        name,
+        port: currentStatus.server?.port_for_new_access_keys ?? 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: null,
+        transfer_30d_bytes: 0,
+      };
+      keys.push(key);
+      const payload: Record<string, unknown> = {
+        key,
+        access_url: makeSyntheticOutlineAccessUrl(id, name),
+      };
+      if (createWarning) {
+        payload.warning = createWarning;
+      }
+      await json(route, payload, 201);
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.route(
+    /\/api\/v1\/admin\/network\/outline\/keys\/([^/?]+)\/access-url(?:\?.*)?$/,
+    async (route: Route) => {
+      if (route.request().method() !== 'POST') {
+        await route.fallback();
+        return;
+      }
+      const match = new URL(route.request().url()).pathname.match(/\/keys\/([^/]+)\/access-url$/);
+      const id = match ? decodeURIComponent(match[1]) : '0';
+      recorder.revealedIds.push(id);
+      if (revealGate) {
+        await revealGate();
+      }
+      const found = keys.find((k) => k.id === id);
+      await json(route, {
+        access_url: makeSyntheticOutlineAccessUrl(id, found?.name ?? ''),
+      });
+    },
+  );
+
+  await page.route(
+    /\/api\/v1\/admin\/network\/outline\/keys\/([^/?]+)(?:\?.*)?$/,
+    async (route: Route) => {
+      const method = route.request().method();
+      const match = new URL(route.request().url()).pathname.match(/\/keys\/([^/]+)$/);
+      const id = match ? decodeURIComponent(match[1]) : '';
+      const idx = keys.findIndex((k) => k.id === id);
+      if (idx < 0) {
+        await json(
+          route,
+          { code: 'OUTLINE_KEY_NOT_FOUND', message: 'Outline access key not found' },
+          404,
+        );
+        return;
+      }
+      if (method === 'PUT') {
+        const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+        recorder.updatedRequests.push({ id, body });
+        const prev = { ...keys[idx] };
+        const next: MockOutlineKey = { ...prev };
+        if (Object.hasOwn(body, 'name') && typeof body.name === 'string') {
+          next.name = body.name.trim();
+        }
+        if (Object.hasOwn(body, 'data_limit_bytes')) {
+          next.data_limit_bytes =
+            body.data_limit_bytes === null ? null : Number(body.data_limit_bytes);
+        }
+        keys[idx] = next;
+        if (updateResponseOverride) {
+          const custom = updateResponseOverride(id, body, prev);
+          await json(route, custom.payload, custom.status ?? 200);
+          return;
+        }
+        await json(route, { key: next });
+        return;
+      }
+      if (method === 'DELETE') {
+        recorder.deletedIds.push(id);
+        keys.splice(idx, 1);
+        await json(route, { message: 'Outline access key revoked' });
+        return;
+      }
+      await route.fallback();
+    },
+  );
+
+  await page.route(/\/api\/v1\/admin\/services\/outlinevpn\/manager-config(?:\?.*)?$/, async (route: Route) => {
+    if (route.request().method() !== 'POST') {
+      await route.fallback();
+      return;
+    }
+    recorder.managerConfigCalls += 1;
+    await json(route, {
+      manager_config: JSON.stringify({
+        apiUrl: 'https://vpn.atlas.example.com:28441/ExampleSyntheticPath01',
+        certSha256: '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF',
+      }),
+    });
+  });
+
+  return recorder;
 }
 
 export async function stabilizeVisuals(page: Page) {

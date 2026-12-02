@@ -1289,6 +1289,7 @@ test('disposes server-owned tabs, aborts/fences active loaders and drawers on sw
     });
   });
   await page.getByRole('button', { name: 'Network', exact: true }).first().click();
+  await page.getByRole('tab', { name: 'Diagnostics', exact: true }).click();
   await page.getByRole('button', { name: /Run diagnostics/i }).click();
   await diagHeld.promise;
   await page.getByTestId('server-switcher').selectOption('peer-beta');
@@ -1598,9 +1599,14 @@ test('enforces least-privilege settings and network fetches, McBrowser checksums
   await expect(page.getByRole('button', { name: /Analyze capacity/i })).toBeDisabled();
   await expect(page.getByRole('button', { name: /Analyze bandwidth/i })).toBeDisabled();
 
-  // Network ExternalAccessSettings reads ingress configs (Network:Read) but skips settings (Settings:None) & admin/services (Services:None).
+  // Network reads ingress configs on load (Network:Read); opening External access still skips settings (Settings:None) & admin/services (Services:None).
   await page.getByRole('button', { name: 'Network', exact: true }).first().click();
   await expect.poll(() => leastPaths.includes('/api/v1/peers/peer-least/admin/ingress/configs')).toBe(true);
+  await page.getByRole('tab', { name: 'External access', exact: true }).click();
+  await expect(page.getByRole('tab', { name: 'External access', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tabpanel', { name: 'External access', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'No ingress configurations', exact: true })).toBeVisible();
+  await page.waitForLoadState('networkidle');
   expect(leastPaths.some((p) => p.endsWith('/auth/settings'))).toBe(false);
   expect(leastPaths.some((p) => p.endsWith('/admin/services'))).toBe(false);
   expect(leastPaths.some((p) => p.endsWith('/admin/ai/predictions'))).toBe(false);
@@ -2941,6 +2947,16 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   const tsConnectHeld = deferred();
   const releaseTsConnect = deferred();
   let tsConnectOutcome: 'pending' | 'fulfilled' | 'aborted' = 'pending';
+  await page.route('**/api/v1/peers/peer-xarea/admin/network/status', (route) =>
+    json(route, {
+      platform: 'linux',
+      runner_available: true,
+      wireguard_available: false,
+      tailscale_available: true,
+      wireguard: { installed: false, state: 'not_installed', service_state: 'not_installed', peers: [] },
+      tailscale: { installed: true, state: 'stopped', backend_state: 'Stopped', service_state: 'active', peers: [] },
+    }),
+  );
   await page.route('**/api/v1/peers/peer-xarea/admin/network/tailscale/connect', async (route) => {
     tsConnectHeld.resolve();
     await releaseTsConnect.promise;
@@ -3111,7 +3127,8 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
 
   // --- 7. Network Tailscale connect: Network Write -> Read -> Write releases busy and drops stale auth URL/toast ---
   await page.getByRole('button', { name: 'Network', exact: true }).first().click();
-  const tsConnectBtn = page.getByRole('button', { name: 'Up / interactive login', exact: true });
+  await page.getByRole('tab', { name: 'Tailscale', exact: true }).click();
+  const tsConnectBtn = page.getByRole('button', { name: 'Connect', exact: true });
   await expect(tsConnectBtn).toBeEnabled();
   await tsConnectBtn.click();
   await tsConnectHeld.promise;
@@ -3168,6 +3185,7 @@ test('P6 ingress certificate sync fences its second request on Network downgrade
   await page.goto('/?tab=cluster');
   await page.getByTestId('server-switcher').selectOption(id);
   await page.getByRole('button', { name: 'Network', exact: true }).first().click();
+  await page.getByRole('tab', { name: 'External access', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'sonarr', exact: true })).toBeVisible();
   const sync = page.getByRole('button', { name: /Sync Let's Encrypt SANs/ });
   holdNextRead = true;

@@ -2107,19 +2107,23 @@ function buildFixtures(options = {}) {
     },
   ];
 
-  // Network tab status
+  // Network tab status (aligned with real af-runner contract + C5 fields)
   const networkStatus = {
-    platform: 'Linux 6.12 (Debian 13)',
+    platform: 'linux',
     runner_available: true,
     checked_at: isoAgo(5_000),
+    wireguard_available: true,
+    tailscale_available: true,
     wireguard: {
+      installed: true,
+      config_available: true,
       interface: 'wg0',
       state: 'running',
       service_state: 'active',
       listen_port: '51820',
-      addresses: ['10.66.66.1/24', 'fd42:42:42::1/64'],
+      address: ['10.66.66.1/24', 'fd42:42:42::1/64'],
       public_key: fakePubKey(91),
-      next_ip: '10.66.66.6/32',
+      next_ip: '10.66.66.7/32',
       peers: [
         {
           name: 'alex-workstation',
@@ -2130,6 +2134,8 @@ function buildFixtures(options = {}) {
           transfer_rx: String(48_318_382_080),
           transfer_tx: String(192_414_534_860),
           persistent_keepalive: 25,
+          persistent: true,
+          active: true,
         },
         {
           name: 'maya-mobile',
@@ -2140,68 +2146,174 @@ function buildFixtures(options = {}) {
           transfer_rx: String(12_884_901_888),
           transfer_tx: String(64_424_509_440),
           persistent_keepalive: 25,
+          persistent: true,
+          active: true,
+        },
+        {
+          name: 'ephemeral-debug',
+          public_key: fakePubKey(105),
+          allowed_ips: '10.66.66.6/32',
+          endpoint: '198.51.100.77:51820',
+          latest_handshake: Math.floor((nowMs - 65_000) / 1000),
+          transfer_rx: String(314_572_800),
+          transfer_tx: String(125_829_120),
+          persistent_keepalive: 25,
+          persistent: false,
+          active: true,
         },
         {
           name: 'studio-gateway',
           public_key: fakePubKey(103),
           allowed_ips: '10.66.66.4/32, 192.0.2.0/24',
           endpoint: '192.0.2.19:51820',
-          latest_handshake: Math.floor((nowMs - 78_000) / 1000),
+          latest_handshake: Math.floor((nowMs - 2 * 3600_000) / 1000),
           transfer_rx: String(214_748_364_800),
           transfer_tx: String(310_421_123_456),
           persistent_keepalive: 25,
+          persistent: true,
+          active: false,
         },
         {
-          name: 'offsite-backup-nas',
+          name: '',
           public_key: fakePubKey(104),
           allowed_ips: '10.66.66.5/32',
-          endpoint: '203.0.113.19:51820',
-          latest_handshake: Math.floor((nowMs - 165_000) / 1000),
-          transfer_rx: String(1_412_884_901_888),
-          transfer_tx: String(82_142_614_200),
+          endpoint: '',
+          latest_handshake: 0,
+          transfer_rx: '0',
+          transfer_tx: '0',
           persistent_keepalive: 25,
+          persistent: true,
+          active: false,
         },
       ],
     },
     tailscale: {
+      installed: true,
       state: 'running',
       backend_state: 'Running',
       service_state: 'active',
       tailnet_name: 'atlas-mesh.ts.net',
       magic_dns: true,
+      magic_dns_suffix: 'atlas-mesh.ts.net',
+      version: '1.80.2-t84c912b',
+      health: ['Subnet route 198.51.100.0/24 is awaiting approval in the Tailscale admin console.'],
       accept_routes: true,
       advertise_exit_node: true,
       exit_node: '',
-      exit_node_allow_lan_access: true,
+      exit_node_allow_lan_access: false,
       advertised_routes: ['10.66.66.0/24', '198.51.100.0/24'],
+      approved_routes: ['10.66.66.0/24'],
+      route_approval: 'managed_in_admin_console',
       self: {
-        tailscale_ip: '100.64.0.10',
+        id: 'self-atlas',
+        hostname: 'atlas',
         dns_name: 'atlas.atlas-mesh.ts.net',
+        tailscale_ip: '100.64.0.10',
+        tailscale_ips: ['100.64.0.10', 'fd7a:115c:a1e0::10'],
+        os: 'linux',
+        online: true,
+        active: true,
+        connection: 'direct',
+        relay: 'fra',
+        last_handshake: isoAgo(12_000),
+        last_seen: '',
+        key_expiry: new Date(nowMs + 10 * 86_400_000).toISOString(),
+        key_expired: false,
+        exit_node: false,
+        exit_node_option: true,
+        rx_bytes: 118_540_220_000,
+        tx_bytes: 204_880_110_000,
+        primary_routes: ['10.66.66.0/24'],
+        tags: ['tag:server'],
       },
       peers: [
         {
-          name: 'nova',
+          id: 'peer-nova',
+          hostname: 'nova',
           dns_name: 'nova.atlas-mesh.ts.net',
           tailscale_ip: '100.64.0.21',
+          tailscale_ips: ['100.64.0.21', 'fd7a:115c:a1e0::21'],
           online: true,
+          active: true,
           os: 'linux',
-          relay: 'direct',
+          connection: 'direct',
+          relay: 'fra',
+          last_handshake: isoAgo(18_000),
+          last_seen: '',
+          key_expiry: new Date(nowMs + 145 * 86_400_000).toISOString(),
+          key_expired: false,
+          exit_node: false,
+          exit_node_option: true,
+          rx_bytes: 28_450_120_320,
+          tx_bytes: 94_120_884_112,
+          primary_routes: ['10.70.0.0/24'],
+          tags: ['tag:server'],
         },
         {
-          name: 'vega',
+          id: 'peer-vega',
+          hostname: 'vega',
           dns_name: 'vega.atlas-mesh.ts.net',
           tailscale_ip: '100.64.0.22',
+          tailscale_ips: ['100.64.0.22', 'fd7a:115c:a1e0::22'],
           online: true,
+          active: true,
           os: 'linux',
-          relay: 'direct',
+          connection: 'relay',
+          relay: 'nyc',
+          last_handshake: isoAgo(52_000),
+          last_seen: '',
+          key_expiry: new Date(nowMs + 90 * 86_400_000).toISOString(),
+          key_expired: false,
+          exit_node: false,
+          exit_node_option: true,
+          rx_bytes: 14_920_445_000,
+          tx_bytes: 6_310_992_100,
+          primary_routes: [],
+          tags: ['tag:exit-node'],
         },
         {
-          name: 'alex-laptop',
+          id: 'peer-alex-laptop',
+          hostname: 'alex-laptop',
           dns_name: 'alex-laptop.atlas-mesh.ts.net',
           tailscale_ip: '100.64.0.44',
-          online: true,
+          tailscale_ips: ['100.64.0.44', 'fd7a:115c:a1e0::44'],
+          online: false,
+          active: false,
+          os: 'macOS',
+          connection: '',
+          relay: '',
+          last_handshake: '',
+          last_seen: isoAgo(3 * 3600_000),
+          key_expiry: new Date(nowMs + 60 * 86_400_000).toISOString(),
+          key_expired: false,
+          exit_node: false,
+          exit_node_option: false,
+          rx_bytes: 2_140_880_000,
+          tx_bytes: 918_420_000,
+          primary_routes: [],
+          tags: [],
+        },
+        {
+          id: 'peer-orion-archive',
+          hostname: 'orion-archive',
+          dns_name: 'orion-archive.atlas-mesh.ts.net',
+          tailscale_ip: '100.64.0.55',
+          tailscale_ips: ['100.64.0.55'],
+          online: false,
+          active: false,
           os: 'linux',
-          relay: 'direct',
+          connection: '',
+          relay: '',
+          last_handshake: '',
+          last_seen: isoAgo(26 * 3600_000),
+          key_expiry: isoAgo(4 * 86_400_000),
+          key_expired: true,
+          exit_node: false,
+          exit_node_option: false,
+          rx_bytes: 512_000_000,
+          tx_bytes: 128_000_000,
+          primary_routes: [],
+          tags: ['tag:backup'],
         },
       ],
     },
@@ -2211,9 +2323,88 @@ function buildFixtures(options = {}) {
     configs: [
       { appName: 'jellyfin', publicDomain: 'jellyfin.atlas.example.com', externalAccessEnabled: true, tlsEnabled: true, listenPort: 8096 },
       { appName: 'grafana', publicDomain: 'grafana.atlas.example.com', externalAccessEnabled: true, tlsEnabled: true, listenPort: 3000 },
-      { appName: 'vaultwarden', publicDomain: 'vault.atlas.example.com', externalAccessEnabled: true, tlsEnabled: true, listenPort: 8222 },
-      { appName: 'nextcloud', publicDomain: 'cloud.atlas.example.com', externalAccessEnabled: true, tlsEnabled: true, listenPort: 8081 },
-      { appName: 'librespeed', publicDomain: 'speed.atlas.example.com', externalAccessEnabled: true, tlsEnabled: true, listenPort: 8988 },
+      { appName: 'librespeed', publicDomain: 'speed.atlas.example.com', externalAccessEnabled: true, tlsEnabled: false, listenPort: 8988 },
+      { appName: 'vaultwarden', publicDomain: '', externalAccessEnabled: false, tlsEnabled: false, listenPort: 8222 },
+      { appName: 'sonarr', publicDomain: '', externalAccessEnabled: false, tlsEnabled: false, listenPort: 8989 },
+    ],
+  };
+
+  const outlineStatus = {
+    installed: true,
+    service_state: 'active',
+    configured: true,
+    server: {
+      name: 'Atlas Outline',
+      server_id: 'srv-outline-atlas-01',
+      version: '1.12.3',
+      created_at: isoAgo(90 * 86_400_000),
+      hostname_for_access_keys: 'vpn.atlas.example.com',
+      port_for_new_access_keys: 28442,
+      metrics_enabled: false,
+      access_key_data_limit_bytes: 50_000_000_000,
+    },
+    key_count: 4,
+    transfer_30d_bytes: 57_770_000_000,
+  };
+
+  const outlineKeys = {
+    keys: [
+      {
+        id: '0',
+        name: 'alex-laptop',
+        port: 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: 50_000_000_000,
+        transfer_30d_bytes: 46_200_000_000,
+      },
+      {
+        id: '1',
+        name: 'maya-phone',
+        port: 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: 25_000_000_000,
+        transfer_30d_bytes: 8_420_000_000,
+      },
+      {
+        id: '2',
+        name: 'studio-tablet',
+        port: 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: null,
+        transfer_30d_bytes: 3_150_000_000,
+      },
+      {
+        id: '3',
+        name: '',
+        port: 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: null,
+        transfer_30d_bytes: 0,
+      },
+    ],
+  };
+
+  const adminServicesList = {
+    services: [
+      ...Object.values(servicesMap),
+      {
+        id: 'apache2',
+        name: 'apache2',
+        slug: 'apache2',
+        process: 'apache2',
+        status: 'active',
+        managed_by: 'systemd',
+        health: 'healthy',
+      },
+      {
+        id: 'af-certbot-sync',
+        name: 'af-certbot-sync',
+        slug: 'af-certbot-sync',
+        process: 'af-certbot-sync',
+        status: 'active',
+        managed_by: 'systemd',
+        health: 'healthy',
+      },
     ],
   };
 
@@ -2272,6 +2463,7 @@ function buildFixtures(options = {}) {
     capacityHistory30d,
     marketplaceApps,
     servicesMap,
+    adminServicesList,
     peersSnapshot,
     transcodeConfig,
     streamingDashboard,
@@ -2280,6 +2472,8 @@ function buildFixtures(options = {}) {
     flowAiThreads,
     networkStatus,
     ingressConfigs,
+    outlineStatus,
+    outlineKeys,
     auditLogs,
     user: {
       id: 1,
@@ -2869,8 +3063,11 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   );
 
   // Services & Marketplace & Plugins
-  await page.route(/\/api(\/v1)?\/(auth|admin)\/services(?:\?.*)?$/, (route) =>
+  await page.route(/\/api(\/v1)?\/auth\/services(?:\?.*)?$/, (route) =>
     json(route, fixtures.servicesMap),
+  );
+  await page.route(/\/api(\/v1)?\/admin\/services(?:\?.*)?$/, (route) =>
+    json(route, fixtures.adminServicesList),
   );
   await page.route(/\/api(\/v1)?(\/(public|auth|admin))?\/marketplace(?:\?.*)?$/, (route) =>
     json(route, fixtures.marketplaceApps),
@@ -3084,18 +3281,102 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) =>
     json(route, fixtures.networkStatus),
   );
+  const outlineKeysState = (fixtures.outlineKeys?.keys ?? []).map((key) => ({ ...key }));
+  let outlineNextId = outlineKeysState.reduce(
+    (max, key) => Math.max(max, Number.isFinite(Number(key.id)) ? Number(key.id) + 1 : 0),
+    outlineKeysState.length,
+  );
+  const makeSyntheticOutlineUrl = (id, name) => {
+    const label = encodeURIComponent((name && String(name).trim()) || `Key ${id}`);
+    return `ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpleGFtcGxlLWRlbW8ta2V5-${id}@vpn.atlas.example.com:28442/?outline=1#${label}`;
+  };
+  await page.route(/\/api\/v1\/admin\/network\/outline\/status(?:\?.*)?$/, (route) => {
+    const base = fixtures.outlineStatus;
+    if (base && base.installed && base.configured && base.service_state === 'active' && base.server) {
+      return json(route, { ...base, key_count: outlineKeysState.length });
+    }
+    return json(route, base);
+  });
+  await page.route(/\/api\/v1\/admin\/network\/outline\/keys(?:\?.*)?$/, (route) => {
+    if (route.request().method() === 'POST') {
+      let body = {};
+      try {
+        body = route.request().postDataJSON() ?? {};
+      } catch {
+        body = {};
+      }
+      const id = String(outlineNextId++);
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const key = {
+        id,
+        name,
+        port: fixtures.outlineStatus?.server?.port_for_new_access_keys ?? 28442,
+        method: 'chacha20-ietf-poly1305',
+        data_limit_bytes: null,
+        transfer_30d_bytes: 0,
+      };
+      outlineKeysState.push(key);
+      return json(route, { key, access_url: makeSyntheticOutlineUrl(id, name) }, 201);
+    }
+    return json(route, { keys: outlineKeysState });
+  });
+  await page.route(/\/api\/v1\/admin\/network\/outline\/keys\/([^/?]+)\/access-url(?:\?.*)?$/, (route) => {
+    const match = new URL(route.request().url()).pathname.match(/\/keys\/([^/]+)\/access-url$/);
+    const id = match ? decodeURIComponent(match[1]) : '0';
+    const found = outlineKeysState.find((k) => k.id === id);
+    return json(route, { access_url: makeSyntheticOutlineUrl(id, found?.name ?? '') });
+  });
+  await page.route(/\/api\/v1\/admin\/network\/outline\/keys\/([^/?]+)(?:\?.*)?$/, (route) => {
+    const match = new URL(route.request().url()).pathname.match(/\/keys\/([^/]+)$/);
+    const id = match ? decodeURIComponent(match[1]) : '';
+    const idx = outlineKeysState.findIndex((k) => k.id === id);
+    if (idx < 0) {
+      return json(route, { code: 'OUTLINE_KEY_NOT_FOUND', message: 'Outline access key not found' }, 404);
+    }
+    const method = route.request().method();
+    if (method === 'PUT') {
+      let body = {};
+      try {
+        body = route.request().postDataJSON() ?? {};
+      } catch {
+        body = {};
+      }
+      const next = { ...outlineKeysState[idx] };
+      if (Object.hasOwn(body, 'name') && typeof body.name === 'string') {
+        next.name = body.name.trim();
+      }
+      if (Object.hasOwn(body, 'data_limit_bytes')) {
+        next.data_limit_bytes = body.data_limit_bytes === null ? null : Number(body.data_limit_bytes);
+      }
+      outlineKeysState[idx] = next;
+      return json(route, { key: next });
+    }
+    if (method === 'DELETE') {
+      outlineKeysState.splice(idx, 1);
+      return json(route, { message: 'Outline access key revoked' });
+    }
+    return route.fallback();
+  });
+  await page.route(/\/api\/v1\/admin\/services\/outlinevpn\/manager-config(?:\?.*)?$/, (route) =>
+    json(route, {
+      manager_config: JSON.stringify({
+        apiUrl: 'https://vpn.atlas.example.com:28441/ExampleSyntheticPath01',
+        certSha256: '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF',
+      }),
+    }),
+  );
   await page.route(/\/api\/v1\/admin\/network\/diagnostics(?:\?.*)?$/, (route) =>
     json(route, {
       checks: [
         { name: 'WireGuard kernel module', ok: true, detail: 'wg0 up · 51820/UDP bound' },
         { name: 'IPv4/IPv6 forwarding', ok: true, detail: 'net.ipv4.ip_forward=1, net.ipv6.conf.all.forwarding=1' },
         { name: 'Tailscale daemon & MagicDNS', ok: true, detail: 'Running · atlas-mesh.ts.net reachable' },
-        { name: 'Subdomain TLS SAN sync', ok: true, detail: '5/5 routes valid · expires in 74 days' },
+        { name: 'Subnet route approval', detail: '198.51.100.0/24 awaiting approval in the Tailscale admin console' },
       ],
       logs: [
-        '[atlas] wg0: listening on UDP 51820 (4 active peers, 0 handshake failures)',
-        '[atlas] tailscaled: connected to DERP(fra), direct peer links active for nova, vega',
-        '[atlas] ingress: certbot SAN bundle matches jellyfin/grafana/vault/cloud/speed.atlas.example.com',
+        '[atlas] wg0: listening on UDP 51820 (3 active peers, 1 idle, 1 never connected)',
+        '[atlas] tailscaled: connected via DERP(fra), direct link to nova, relay(nyc) to vega',
+        '[atlas] ingress: certbot SAN bundle covers jellyfin.atlas.example.com and grafana.atlas.example.com',
       ].join('\n'),
     }),
   );
@@ -3262,7 +3543,7 @@ const SHOTS = [
     url: '/?tab=network',
     ready: async (page) => {
       await page.getByText('alex-workstation').first().waitFor({ timeout: 20_000 });
-      await page.getByText('atlas-mesh.ts.net').first().waitFor({ timeout: 15_000 });
+      await page.getByText('100.64.0.10').first().waitFor({ timeout: 15_000 });
     },
   },
   {

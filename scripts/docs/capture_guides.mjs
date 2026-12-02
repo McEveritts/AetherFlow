@@ -1872,7 +1872,9 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=network`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('button', { name: 'Create peer', exact: true }).click();
+        const createPeerBtn = page.getByRole('button', { name: 'Create peer', exact: true });
+        await createPeerBtn.waitFor({ state: 'visible', timeout: 20_000 });
+        await createPeerBtn.click();
 
         const dialog = page.getByRole('dialog').filter({ hasText: 'Create WireGuard peer' }).first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });
@@ -1954,7 +1956,9 @@ const GUIDE_STEPS = [
       );
       try {
         await page.goto(`${baseUrl}/?tab=network`, { waitUntil: 'domcontentloaded' });
-        await page.getByRole('button', { name: 'Create peer', exact: true }).click();
+        const createPeerBtn = page.getByRole('button', { name: 'Create peer', exact: true });
+        await createPeerBtn.waitFor({ state: 'visible', timeout: 20_000 });
+        await createPeerBtn.click();
 
         const createDialog = page.getByRole('dialog').filter({ hasText: 'Create WireGuard peer' }).first();
         await createDialog.waitFor({ state: 'visible', timeout: 15_000 });
@@ -1976,11 +1980,11 @@ const GUIDE_STEPS = [
         await dlBtn.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
-        const qrBox = exportDialog.locator('svg[aria-label*="QR" i], svg').first().locator('..');
+        const qrBox = exportDialog.locator('.bg-white:has(svg)').first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: qrBox, placement: 'right' },
+            { num: 1, locator: qrBox, placement: 'right', pad: 2 },
             { num: 2, locator: dlBtn, placement: 'right' },
           ],
           contextLocator: exportDialog,
@@ -2001,29 +2005,35 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=network`, { waitUntil: 'domcontentloaded' });
-        const tsHeading = page.getByText('Tailscale mesh VPN', { exact: true }).first();
-        await tsHeading.waitFor({ state: 'visible', timeout: 20_000 });
-        await page.evaluate(() => {
-          const main = document.querySelector('#main-content');
-          if (main) main.scrollTop = 900;
-        });
+        const tsTab = page.getByRole('tab', { name: 'Tailscale', exact: true });
+        await tsTab.waitFor({ state: 'visible', timeout: 20_000 });
+        await tsTab.click();
+        const tsPanel = page.getByRole('tabpanel', { name: 'Tailscale', exact: true });
+        await tsPanel.waitFor({ state: 'visible', timeout: 15_000 });
+        const routesInput = tsPanel.locator('input[type="text"], input:not([type="checkbox"])').first();
+        await routesInput.waitFor({ state: 'visible', timeout: 15_000 });
+        await tsPanel.getByRole('grid', { name: 'Tailscale mesh peers', exact: true }).getByText('nova', { exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
-        const card = tsHeading.locator(SECTION_ANCESTOR).first();
-        const routesInput = card.locator('input[type="text"], input:not([type="checkbox"])').first();
-        const acceptBox = card.getByText(/Accept routes from other nodes/i).first().locator('..');
-        const exitBox = card.getByText(/Advertise this host as an exit node/i).first().locator('..');
+        const acceptBox = tsPanel.locator('.af-setting-row').filter({ hasText: /Accept routes from other nodes/i }).first();
+        const exitBox = tsPanel.locator('.af-setting-row').filter({ hasText: /Advertise this host as an exit node/i }).first();
+        const mainBox = await page.locator('#main-content').boundingBox();
+        const panelBox = await tsPanel.boundingBox();
+        const clipX = mainBox ? Math.max(0, Math.ceil(mainBox.x)) : (panelBox ? Math.max(0, Math.floor(panelBox.x)) : 0);
+        const clipY = panelBox ? Math.max(0, Math.floor(panelBox.y - 8)) : 0;
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: routesInput, placement: 'left' },
-            { num: 2, locators: [acceptBox, exitBox], placement: 'right' },
+            { num: 1, locator: routesInput, placement: 'right', pad: 3 },
+            { num: 2, locators: [acceptBox, exitBox], placement: 'right', pad: 6 },
           ],
-          contextLocator: card,
-          minWidth: 1680,
-          minHeight: 560,
-          padX: 60,
-          padY: 56,
+          contextLocator: tsPanel,
+          clipOverride: {
+            x: clipX,
+            y: clipY,
+            width: VIEWPORT.width - clipX,
+            height: VIEWPORT.height - clipY,
+          },
         }, optimize);
       } finally {
         await context.close();

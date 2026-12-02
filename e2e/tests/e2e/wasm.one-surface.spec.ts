@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { installAetherFlowMocks, installOutlineMocks } from './support/mockAetherFlow';
 
 // Runtime guard for the one-surface design (docs/design-system.md): page content
 // is never boxed and never pill-shaped. The static Rust contract tests reject the
@@ -12,6 +12,9 @@ const TABS = [
 
 // Settings pages that mount only when their subtab is open (General is the default).
 const SETTINGS_SUBTABS = ['Appearance & device', 'FlowAI', 'Notifications', 'Updates', 'Backups & restore', 'Single sign-on'];
+
+// Network sub-tabs that mount lazily inside TabPanel.
+const NETWORK_SUBTABS = ['WireGuard', 'Tailscale', 'Outline', 'External access', 'Diagnostics'];
 
 // Surfaces that are allowed to keep an edge or a tint on the page itself.
 const ALLOWED_BOXES = ['.af-topology-frame', '.af-code', '.af-thumb', '.af-editor', '.af-input'];
@@ -100,6 +103,7 @@ test.describe('one-surface layout', () => {
   test('keeps all fifteen dashboard pages inside the main pane across foldable widths', async ({ page }) => {
     await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
     await installAetherFlowMocks(page, { preserveStorage: true });
+    await installOutlineMocks(page, { variant: 'running' });
     await page.addInitScript(() => {
       localStorage.setItem('aetherflow-sidebar-pinned', 'true');
       localStorage.setItem('aetherflow-touch-mode', 'on');
@@ -115,6 +119,17 @@ test.describe('one-surface layout', () => {
         const overflow = await main.evaluate(el => el.scrollWidth - el.clientWidth);
         expect.soft(overflow, `${tab} at ${width}px`).toBeLessThanOrEqual(1);
       }
+      if (tab === 'network') {
+        for (const subtab of NETWORK_SUBTABS) {
+          await page.setViewportSize({ width: 884, height: 842 });
+          await page.getByRole('tab', { name: subtab, exact: true }).click();
+          for (const width of [884, 768, 390, 320]) {
+            await page.setViewportSize({ width, height: 842 });
+            const overflow = await main.evaluate(el => el.scrollWidth - el.clientWidth);
+            expect.soft(overflow, `${tab}: ${subtab} at ${width}px`).toBeLessThanOrEqual(1);
+          }
+        }
+      }
     }
   });
 
@@ -124,6 +139,7 @@ test.describe('one-surface layout', () => {
       // Anything the shared mocks do not cover fails closed instead of reaching a real API.
       await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
       await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+      await installOutlineMocks(page, { variant: 'running' });
       await page.goto('/');
       await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
       if (await page.locator('html').getAttribute('data-theme') !== theme) {
@@ -148,6 +164,14 @@ test.describe('one-surface layout', () => {
             }
           };
           await audit(tab);
+          if (tab === 'network') {
+            for (const subtab of NETWORK_SUBTABS) {
+              await page.getByRole('tab', { name: subtab, exact: true }).click();
+              await page.waitForLoadState('networkidle');
+              await audit(`${tab}: ${subtab}`);
+            }
+            return;
+          }
           if (tab !== 'settings') return;
           for (const subtab of SETTINGS_SUBTABS) {
             await page.getByRole('tab', { name: subtab, exact: true }).click();
@@ -177,6 +201,7 @@ test.describe('one-surface layout', () => {
     });
     await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await installOutlineMocks(page, { variant: 'running' });
     const response = await page.goto('/');
     expect(response?.headers()['content-security-policy'] ?? '').toContain("style-src 'self'");
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
@@ -187,6 +212,13 @@ test.describe('one-surface layout', () => {
         await nav.click();
         await expect(nav).toHaveAttribute('aria-current', 'page');
         await page.waitForLoadState('networkidle');
+        if (tab === 'network') {
+          for (const subtab of NETWORK_SUBTABS) {
+            await page.getByRole('tab', { name: subtab, exact: true }).click();
+            await page.waitForLoadState('networkidle');
+          }
+          return;
+        }
         if (tab !== 'audit') return;
         // Timestamp, actor, action, target type, target, detail, IP address: the
         // detail column is the widest and the plain columns are the narrowest.

@@ -258,19 +258,23 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=network');
-    await page.getByRole('button', { name: 'Logout', exact: true }).click();
+    await page.getByRole('tab', { name: 'Tailscale', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'More Tailscale actions', exact: true })).toBeVisible();
+    const logoutAction = page.locator('#main-content').getByRole('button', { name: 'Log out', exact: true, includeHidden: true });
+
+    await clickAction(logoutAction);
     const dialog = page.getByRole('dialog', { name: 'Log out Tailscale node?' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     expect(logoutCalls).toBe(0);
 
-    await page.getByRole('button', { name: 'Logout', exact: true }).click();
+    await clickAction(logoutAction);
     await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
     await expect.poll(() => logoutCalls).toBe(1);
     await expect(page.locator('#main-content').getByRole('alert').filter({ hasText: 'Tailscale runner unavailable' })).toBeVisible();
     await expect(page.locator('.af-toast').filter({ hasText: 'Tailscale runner unavailable' })).toBeVisible();
 
-    await page.getByRole('button', { name: 'Logout', exact: true }).click();
+    await clickAction(logoutAction);
     await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
     await expect.poll(() => logoutCalls).toBe(2);
     await expect(page.getByText('Logged out from Tailscale.')).toBeVisible();
@@ -1199,6 +1203,7 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByRole('button', { name: 'External access', exact: true, includeHidden: true })).toHaveCount(2);
     await clickAction(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('button', { name: 'External access', exact: true, includeHidden: true }));
 
+    await expect(page.getByRole('tab', { name: 'External access', exact: true })).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByText('Focused application: sonarr')).toBeVisible();
     const ingressTable = page.getByRole('table', { name: 'Application external access' });
     await expect(ingressTable.getByRole('heading', { name: 'sonarr' })).toBeVisible();
@@ -1211,6 +1216,7 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByRole('button', { name: 'External access', exact: true, includeHidden: true })).toHaveCount(2);
     await clickAction(page.locator('article').filter({ hasText: 'Radarr' }).getByRole('button', { name: 'External access', exact: true, includeHidden: true }));
 
+    await expect(page.getByRole('tab', { name: 'External access', exact: true })).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByText('Focused application: radarr')).toBeVisible();
     await expect(ingressTable.getByRole('heading', { name: 'radarr' })).toBeVisible();
     await expect(ingressTable.getByRole('heading', { name: 'sonarr' })).toHaveCount(0);

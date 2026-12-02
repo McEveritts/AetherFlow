@@ -1,12 +1,14 @@
 import { expect, test } from '@playwright/test';
 import axe, { type Result } from 'axe-core';
-import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { buildOutlineFixtures, installAetherFlowMocks } from './support/mockAetherFlow';
 
 const tabs = [
   'overview', 'inbox', 'services', 'marketplace', 'mcbrowser', 'fileshare',
   'streaming', 'mediaflow', 'ai', 'network', 'cluster', 'users', 'audit',
   'settings', 'quotas',
 ];
+
+const networkSubtabs = ['WireGuard', 'Tailscale', 'Outline', 'External access', 'Diagnostics'];
 
 test('empty and populated Network and Fileshare expose valid table semantics', async ({ page }, testInfo) => {
   test.setTimeout(60_000);
@@ -25,6 +27,9 @@ test('empty and populated Network and Fileshare expose valid table semantics', a
     populated = filled;
     for (const tab of ['network', 'fileshare']) {
       await page.goto(`/?tab=${tab}`);
+      if (tab === 'network') {
+        await page.getByRole('tab', { name: 'External access', exact: true }).click();
+      }
       const table = page.getByRole('table', { name: tab === 'network'
         ? 'Application external access' : 'Files and directories in the current path', exact: true });
       if (filled) {
@@ -32,7 +37,7 @@ test('empty and populated Network and Fileshare expose valid table semantics', a
         const row = table.getByRole('row').filter({ hasText: tab === 'network'
           ? 'observation-service' : 'observation-folder' });
         await expect(row).toHaveCount(1);
-        await expect(row.getByRole('cell')).toHaveCount(tab === 'network' ? 2 : 4);
+        await expect(row.getByRole('cell')).toHaveCount(4);
       } else {
         await expect(page.getByRole('heading', { name: tab === 'network'
           ? 'No ingress configurations' : 'This directory is empty', exact: true })).toBeVisible();
@@ -82,12 +87,15 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
           return route.fulfill({ status: 599, json: { error: 'Missing accessibility fixture' } });
         });
         await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+        const outlineFixture = buildOutlineFixtures('running');
         const reads: Record<string, unknown> = {
           '/api/v1/auth/fileshare': { files: [] },
           '/api/v1/auth/streaming/dashboard': { servers: [], activeSessions: [], liveSummary: {}, analytics: {} },
           '/api/v1/auth/blueprints': [],
           '/api/v1/admin/mediaflow/queue': [],
           '/api/v1/admin/network/status': { platform: 'linux', runner_available: false },
+          '/api/v1/admin/network/outline/status': outlineFixture.status,
+          '/api/v1/admin/network/outline/keys': { keys: outlineFixture.keys },
           '/api/v1/admin/ingress/configs': { configs: [] },
           '/api/v1/admin/services': [],
           '/api/v1/admin/peers': {
@@ -164,6 +172,27 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
               passedRules: result.passes.map(rule => rule.id),
               inapplicableRules: result.inapplicable.map(rule => rule.id),
               aria: await page.locator('body').ariaSnapshot() });
+            if (tab === 'network') {
+              for (const subtab of networkSubtabs) {
+                const subtabEl = page.getByRole('tab', { name: subtab, exact: true });
+                await subtabEl.click();
+                await expect(subtabEl).toHaveAttribute('aria-selected', 'true');
+                await page.waitForLoadState('networkidle');
+                await page.evaluate(axe.source);
+                const subResult = await page.evaluate(async () => {
+                  const analyzer = (window as unknown as { axe: typeof axe }).axe;
+                  return analyzer.run(document, {
+                    runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+                  });
+                });
+                expect(subResult.testEngine.version).toBe('4.11.2');
+                failures.push(...subResult.violations.map(violation => ({ tab: `network: ${subtab}`, ...violation })));
+                observations.push({ tab: `network: ${subtab}`, violations: subResult.violations, incomplete: subResult.incomplete,
+                  passedRules: subResult.passes.map(rule => rule.id),
+                  inapplicableRules: subResult.inapplicable.map(rule => rule.id),
+                  aria: await page.locator('body').ariaSnapshot() });
+              }
+            }
             if (tab === 'mcbrowser') {
               await page.getByRole('button', { name: 'File a11y.rs', exact: true }).click();
               const editor = page.getByRole('dialog', { name: 'Code editor', exact: true });
