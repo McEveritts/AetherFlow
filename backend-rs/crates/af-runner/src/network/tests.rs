@@ -54,7 +54,10 @@ elif name=='tailscale':
         if not (root/'ts-running').exists():
             print('Cannot connect to local tailscaled',file=sys.stderr);sys.exit(1)
         print(json.dumps(load('ts-status')))
-    elif args==['debug','prefs']: print(json.dumps(load('ts-prefs')))
+    elif args==['debug','prefs']:
+        if (root/'prefs-failure').exists():
+            print('Cannot read tailscale prefs',file=sys.stderr);sys.exit(1)
+        print(json.dumps(load('ts-prefs')))
     elif args[0]=='set':
         if (root/'set-failure').exists():
             print('Access denied by daemon',file=sys.stderr);sys.exit(1)
@@ -661,4 +664,425 @@ async fn command_timeout_kills_the_child_and_returns_actionable_failure() {
         .to_string();
     assert!(error.contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(12));
+}
+
+#[tokio::test]
+async fn tailscale_status_exposes_c5_peer_and_status_fields_without_private_endpoints() {
+    let f = Fixture::new();
+    let raw_status = json!({
+        "Version": "1.78.1-t12345678",
+        "BackendState": "Running",
+        "MagicDNSSuffix": "tail1234.ts.net",
+        "CurrentTailnet": {
+            "Name": "example.test",
+            "MagicDNSEnabled": true
+        },
+        "Self": {
+            "ID": "self-node",
+            "HostName": "aether-host",
+            "DNSName": "aether-host.tail1234.ts.net.",
+            "OS": "linux",
+            "Online": true,
+            "Active": true,
+            "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+            "CurAddr": "198.51.100.10:41641",
+            "Addrs": ["198.51.100.10:41641", "192.168.1.2:41641"],
+            "PublicKey": "nodekey:self-secret-never-expose",
+            "PeerAPIURL": ["http://100.64.0.1:41234"],
+            "Relay": "nyc",
+            "LastHandshake": "0001-01-01T00:00:00Z",
+            "LastSeen": "0001-01-01T00:00:00+00:00",
+            "KeyExpiry": "2027-01-15T10:00:00Z",
+            "Expired": false,
+            "PrimaryRoutes": [" 10.0.0.5/8 ", "0.0.0.0/0", "::/0"],
+            "AllowedIPs": [
+                "100.64.0.1/32",
+                "fd7a:115c:a1e0::1/128",
+                "192.168.1.42/24",
+                "192.168.20.5",
+                "192.168.99.5",
+                "2001:0db8:0000:0000::9/64",
+                "0.0.0.0/0",
+                "::/0"
+            ]
+        },
+        "Peer": {
+            "direct-peer": {
+                "ID": "peer-direct",
+                "HostName": "workstation",
+                "DNSName": "workstation.tail1234.ts.net.",
+                "OS": "linux",
+                "Online": true,
+                "Active": true,
+                "TailscaleIPs": ["100.64.0.2"],
+                "CurAddr": "203.0.113.20:51820",
+                "Addrs": ["203.0.113.20:51820"],
+                "PublicKey": "nodekey:direct-secret-never-expose",
+                "PeerAPIURL": ["http://100.64.0.2:41234"],
+                "Relay": "nyc",
+                "LastHandshake": "2026-12-01T12:00:00Z",
+                "LastSeen": "0001-01-01T00:00:00Z",
+                "Expired": false,
+                "PrimaryRoutes": ["10.20.0.0/16"],
+                "RxBytes": 1200,
+                "TxBytes": 3400
+            },
+            "relay-peer": {
+                "ID": "peer-relay",
+                "HostName": "phone",
+                "DNSName": "phone.tail1234.ts.net.",
+                "OS": "iOS",
+                "Online": true,
+                "Active": false,
+                "TailscaleIPs": ["100.64.0.3"],
+                "CurAddr": "",
+                "Relay": "sfo",
+                "LastHandshake": "0001-01-01T00:00:00Z",
+                "LastSeen": null,
+                "KeyExpiry": "2026-01-01T00:00:00Z",
+                "Expired": true,
+                "PrimaryRoutes": null
+            },
+            "offline-peer": {
+                "ID": "peer-offline",
+                "HostName": "archive",
+                "DNSName": "archive.tail1234.ts.net.",
+                "OS": "macOS",
+                "Online": false,
+                "Active": false,
+                "TailscaleIPs": ["100.64.0.4"],
+                "CurAddr": "",
+                "Relay": "",
+                "LastHandshake": "0001-01-01T00:00:00Z",
+                "LastSeen": "2026-11-28T08:30:00Z",
+                "KeyExpiry": "0001-01-01T00:00:00Z",
+                "Expired": false
+            }
+        }
+    });
+    fs::write(f.root.join("ts-status"), raw_status.to_string()).unwrap();
+    fs::write(
+        f.root.join("ts-prefs"),
+        json!({
+            "AdvertiseRoutes": [
+                "0.0.0.0/0",
+                "::/0",
+                "10.0.0.0/8",
+                "192.168.1.0/24",
+                "172.16.0.0/12",
+                "192.168.20.5/32",
+                "192.168.99.0/24",
+                "2001:db8::/64"
+            ],
+            "RouteAll": true,
+            "ExitNodeIP": "",
+            "ExitNodeAllowLANAccess": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = f.manager.tailscale_status().await;
+    let serialized = status.to_string();
+
+    // Never expose CurAddr, Addrs, PublicKey or PeerAPIURL.
+    for forbidden in [
+        "198.51.100.10:41641",
+        "192.168.1.2:41641",
+        "203.0.113.20:51820",
+        "nodekey:self-secret-never-expose",
+        "nodekey:direct-secret-never-expose",
+        "http://100.64.0.1:41234",
+        "http://100.64.0.2:41234",
+        "\"CurAddr\"",
+        "\"Addrs\"",
+        "\"PublicKey\"",
+        "\"PeerAPIURL\"",
+        "\"cur_addr\"",
+        "\"addrs\"",
+        "\"public_key\"",
+        "\"peer_api_url\"",
+    ] {
+        assert!(!serialized.contains(forbidden), "leaked {forbidden}");
+    }
+
+    // Status-level C5 additions.
+    assert_eq!(status["version"], "1.78.1-t12345678");
+    assert_eq!(status["magic_dns_suffix"], "tail1234.ts.net");
+    assert_eq!(status["advertise_exit_node"], true);
+    assert_eq!(
+        status["advertised_routes"],
+        json!([
+            "10.0.0.0/8",
+            "192.168.1.0/24",
+            "172.16.0.0/12",
+            "192.168.20.5/32",
+            "192.168.99.0/24",
+            "2001:db8::/64"
+        ])
+    );
+    // Approved routes match normalized CIDRs across PrimaryRoutes and AllowedIPs,
+    // exclude exit routes, exclude pending 172.16.0.0/12, match maskless IPv4 host
+    // route 192.168.20.5 to /32, and do NOT match maskless 192.168.99.5 to /24.
+    assert_eq!(
+        status["approved_routes"],
+        json!([
+            "10.0.0.0/8",
+            "192.168.1.0/24",
+            "192.168.20.5/32",
+            "2001:db8::/64"
+        ])
+    );
+
+    // Self C5 fields.
+    assert_eq!(status["self"]["connection"], "direct");
+    assert_eq!(status["self"]["relay"], "nyc");
+    assert_eq!(status["self"]["last_handshake"], "");
+    assert_eq!(status["self"]["last_seen"], "");
+    assert_eq!(status["self"]["key_expiry"], "2027-01-15T10:00:00Z");
+    assert_eq!(status["self"]["key_expired"], false);
+    assert_eq!(status["self"]["active"], true);
+    assert_eq!(
+        status["self"]["primary_routes"],
+        json!(["10.0.0.5/8", "0.0.0.0/0", "::/0"])
+    );
+
+    let peers = status["peers"].as_array().unwrap();
+    let find_peer = |id: &str| peers.iter().find(|p| p["id"] == id).unwrap();
+
+    // Direct peer with missing KeyExpiry (key expiry disabled).
+    let direct = find_peer("peer-direct");
+    assert_eq!(direct["connection"], "direct");
+    assert_eq!(direct["relay"], "nyc");
+    assert_eq!(direct["last_handshake"], "2026-12-01T12:00:00Z");
+    assert_eq!(direct["last_seen"], "");
+    assert_eq!(direct["key_expiry"], "");
+    assert_eq!(direct["key_expired"], false);
+    assert_eq!(direct["active"], true);
+    assert_eq!(direct["primary_routes"], json!(["10.20.0.0/16"]));
+
+    // Relay peer with expired key and null LastSeen / zero LastHandshake.
+    let relay = find_peer("peer-relay");
+    assert_eq!(relay["connection"], "relay");
+    assert_eq!(relay["relay"], "sfo");
+    assert_eq!(relay["last_handshake"], "");
+    assert_eq!(relay["last_seen"], "");
+    assert_eq!(relay["key_expiry"], "2026-01-01T00:00:00Z");
+    assert_eq!(relay["key_expired"], true);
+    assert_eq!(relay["active"], false);
+    assert_eq!(relay["primary_routes"], json!([]));
+
+    // Offline peer with neither CurAddr nor Relay, valid LastSeen, zero KeyExpiry.
+    let offline = find_peer("peer-offline");
+    assert_eq!(offline["connection"], "");
+    assert_eq!(offline["relay"], "");
+    assert_eq!(offline["last_handshake"], "");
+    assert_eq!(offline["last_seen"], "2026-11-28T08:30:00Z");
+    assert_eq!(offline["key_expiry"], "");
+    assert_eq!(offline["key_expired"], false);
+    assert_eq!(offline["active"], false);
+    assert_eq!(offline["primary_routes"], json!([]));
+}
+
+#[tokio::test]
+async fn tailscale_approved_routes_omitted_without_self_or_when_prefs_fail() {
+    // Missing Self object (e.g. NeedsLogin before node registration).
+    let f = Fixture::new();
+    let mut raw: Value = serde_json::from_str(&f.read("ts-status")).unwrap();
+    raw["Self"] = Value::Null;
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    let status = f.manager.tailscale_status().await;
+    assert!(status["self"].is_null());
+    assert!(
+        status.get("approved_routes").is_none(),
+        "approved_routes must be omitted when Self is not an object"
+    );
+
+    // Prefs failure with a valid Self object.
+    let f2 = Fixture::new();
+    f2.mark("prefs-failure");
+    let status2 = f2.manager.tailscale_status().await;
+    assert_eq!(status2["state"], "error");
+    assert!(status2["self"].is_object());
+    assert!(
+        status2.get("approved_routes").is_none(),
+        "approved_routes must be omitted when debug prefs fail"
+    );
+}
+
+#[tokio::test]
+async fn tailscale_legacy_status_json_preserves_existing_fields_and_defaults_new_ones() {
+    // Default Fixture uses an old-style status JSON with none of the new C5 keys.
+    let f = Fixture::new();
+    let status = f.manager.tailscale_status().await;
+
+    // Existing status fields unchanged.
+    assert_eq!(status["installed"], true);
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["backend_state"], "Running");
+    assert_eq!(status["magic_dns"], true);
+    assert_eq!(status["tailnet_name"], "example.test");
+    assert_eq!(status["advertised_routes"], json!(["192.168.1.0/24"]));
+    assert_eq!(status["accept_routes"], false);
+    assert_eq!(status["advertise_exit_node"], false);
+    assert_eq!(status["exit_node"], "");
+    assert_eq!(status["exit_node_allow_lan_access"], false);
+    assert_eq!(status["route_approval"], "managed_in_admin_console");
+    assert_eq!(status["service_state"], "active");
+
+    // New status fields default cleanly; approved_routes is omitted when Self
+    // has neither PrimaryRoutes nor AllowedIPs arrays.
+    assert_eq!(status["version"], "");
+    assert_eq!(status["magic_dns_suffix"], "");
+    assert!(
+        status.get("approved_routes").is_none(),
+        "approved_routes must be omitted when Self has neither PrimaryRoutes nor AllowedIPs"
+    );
+
+    // Existing & new fields on Self and Peer.
+    for node in [&status["self"], &status["peers"][0]] {
+        assert_eq!(node["connection"], "");
+        assert_eq!(node["relay"], "");
+        assert_eq!(node["last_handshake"], "");
+        assert_eq!(node["key_expiry"], "");
+        assert_eq!(node["key_expired"], false);
+        assert_eq!(node["active"], false);
+        assert_eq!(node["primary_routes"], json!([]));
+        assert_eq!(node["last_seen"], "");
+    }
+    assert_eq!(status["self"]["id"], "self");
+    assert_eq!(status["self"]["hostname"], "server");
+    assert_eq!(status["self"]["tailscale_ip"], "100.64.0.1");
+    assert_eq!(status["peers"][0]["id"], "peer");
+    assert_eq!(status["peers"][0]["hostname"], "laptop");
+    assert_eq!(status["peers"][0]["exit_node_option"], true);
+    assert_eq!(status["peers"][0]["rx_bytes"], 4);
+    assert_eq!(status["peers"][0]["tx_bytes"], 8);
+}
+
+#[tokio::test]
+async fn tailscale_approved_routes_omitted_when_neither_route_field_is_array() {
+    // Neither PrimaryRoutes nor AllowedIPs present on Self.
+    let f = Fixture::new();
+    let status = f.manager.tailscale_status().await;
+    assert_eq!(status["advertised_routes"], json!(["192.168.1.0/24"]));
+    assert!(
+        status.get("approved_routes").is_none(),
+        "approved_routes must be omitted when Self has neither PrimaryRoutes nor AllowedIPs"
+    );
+
+    // Explicit null values for both fields.
+    let mut raw: Value = serde_json::from_str(&f.read("ts-status")).unwrap();
+    raw["Self"]["PrimaryRoutes"] = Value::Null;
+    raw["Self"]["AllowedIPs"] = Value::Null;
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    let status = f.manager.tailscale_status().await;
+    assert!(
+        status.get("approved_routes").is_none(),
+        "approved_routes must be omitted when PrimaryRoutes and AllowedIPs are null"
+    );
+
+    // Non-array values for both fields.
+    raw["Self"]["PrimaryRoutes"] = json!("192.168.1.0/24");
+    raw["Self"]["AllowedIPs"] = json!({});
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    let status = f.manager.tailscale_status().await;
+    assert!(
+        status.get("approved_routes").is_none(),
+        "approved_routes must be omitted when neither PrimaryRoutes nor AllowedIPs is an array"
+    );
+}
+
+#[tokio::test]
+async fn tailscale_approved_routes_present_and_normalized_with_only_allowed_ips() {
+    let f = Fixture::new();
+    let mut raw: Value = serde_json::from_str(&f.read("ts-status")).unwrap();
+    raw["Self"]["AllowedIPs"] = json!([
+        "100.64.0.1/32",
+        "fd7a:115c:a1e0::1/128",
+        " 192.168.1.42/24 ",
+        "192.168.20.5",
+        "192.168.99.5",
+        "2001:0db8:0000:0000::9/64",
+        "0.0.0.0/0",
+        "::/0"
+    ]);
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    fs::write(
+        f.root.join("ts-prefs"),
+        json!({
+            "AdvertiseRoutes": [
+                "0.0.0.0/0",
+                "::/0",
+                "192.168.1.0/24",
+                "172.16.0.0/12",
+                "192.168.20.5/32",
+                "192.168.99.0/24",
+                "2001:db8::/64"
+            ],
+            "RouteAll": false,
+            "ExitNodeIP": "",
+            "ExitNodeAllowLANAccess": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = f.manager.tailscale_status().await;
+    assert_eq!(
+        status.get("approved_routes"),
+        Some(&json!([
+            "192.168.1.0/24",
+            "192.168.20.5/32",
+            "2001:db8::/64"
+        ]))
+    );
+
+    // AllowedIPs present as an array with no approved subnet routes still emits [].
+    raw["Self"]["AllowedIPs"] = json!(["100.64.0.1/32"]);
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    let status = f.manager.tailscale_status().await;
+    assert_eq!(status.get("approved_routes"), Some(&json!([])));
+}
+
+#[tokio::test]
+async fn tailscale_approved_routes_present_with_only_primary_routes() {
+    let f = Fixture::new();
+    let mut raw: Value = serde_json::from_str(&f.read("ts-status")).unwrap();
+    raw["Self"]["PrimaryRoutes"] = json!([
+        " 10.0.0.5/8 ",
+        "2001:0db8:0000:0000::1/64",
+        "0.0.0.0/0",
+        "::/0"
+    ]);
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    fs::write(
+        f.root.join("ts-prefs"),
+        json!({
+            "AdvertiseRoutes": [
+                "0.0.0.0/0",
+                "::/0",
+                "10.0.0.0/8",
+                "192.168.1.0/24",
+                "2001:db8::/64"
+            ],
+            "RouteAll": false,
+            "ExitNodeIP": "",
+            "ExitNodeAllowLANAccess": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = f.manager.tailscale_status().await;
+    assert_eq!(
+        status.get("approved_routes"),
+        Some(&json!(["10.0.0.0/8", "2001:db8::/64"]))
+    );
+
+    // Empty PrimaryRoutes array still emits [] rather than omitting the key.
+    raw["Self"]["PrimaryRoutes"] = json!([]);
+    fs::write(f.root.join("ts-status"), raw.to_string()).unwrap();
+    let status = f.manager.tailscale_status().await;
+    assert_eq!(status.get("approved_routes"), Some(&json!([])));
 }

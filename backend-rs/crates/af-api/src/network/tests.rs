@@ -78,7 +78,15 @@ impl FakeRunner {
                                         "listen_port":"51820","address":["10.66.66.1/24"],"next_ip":"10.66.66.3/32",
                                         "peers":[],"service_state":"inactive","config_available":true},
                                     "tailscale":{"installed":true,"state":"needs_login","backend_state":"NeedsLogin",
-                                        "peers":[],"advertised_routes":[],"service_state":"active"}})
+                                        "version":"1.78.1","magic_dns_suffix":"tail1234.ts.net",
+                                        "approved_routes":["10.0.0.0/8"],
+                                        "self":{"id":"self","hostname":"server","connection":"direct","relay":"nyc",
+                                            "last_handshake":"","key_expiry":"2027-01-15T10:00:00Z","key_expired":false,
+                                            "active":true,"primary_routes":["10.0.0.0/8"],"last_seen":""},
+                                        "peers":[{"id":"peer","hostname":"laptop","connection":"relay","relay":"sfo",
+                                            "last_handshake":"2026-12-01T12:00:00Z","key_expiry":"","key_expired":false,
+                                            "active":false,"primary_routes":[],"last_seen":""}],
+                                        "advertised_routes":["10.0.0.0/8"],"service_state":"active"}})
                                 }
                                 "wg_keygen" => {
                                     json!({"private_key":"one-time-synthetic-key","public_key":"synthetic-public"})
@@ -199,6 +207,23 @@ async fn http_round_trip_uses_runner_and_preserves_empty_routes_and_private_hand
     let (code, status, cache) = call(router(), "GET", "/status", Value::Null).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(status["wireguard"]["state"], "stopped");
+    assert_eq!(status["tailscale"]["version"], "1.78.1");
+    assert_eq!(status["tailscale"]["magic_dns_suffix"], "tail1234.ts.net");
+    assert_eq!(
+        status["tailscale"]["approved_routes"],
+        json!(["10.0.0.0/8"])
+    );
+    assert_eq!(status["tailscale"]["self"]["connection"], "direct");
+    assert_eq!(
+        status["tailscale"]["self"]["key_expiry"],
+        "2027-01-15T10:00:00Z"
+    );
+    assert_eq!(status["tailscale"]["peers"][0]["connection"], "relay");
+    assert_eq!(status["tailscale"]["peers"][0]["relay"], "sfo");
+    assert_eq!(
+        status["tailscale"]["peers"][0]["last_handshake"],
+        "2026-12-01T12:00:00Z"
+    );
     assert_eq!(cache, "no-store");
     call(router(), "GET", "/wireguard/peers", Value::Null).await;
     assert_eq!(

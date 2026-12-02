@@ -107,6 +107,8 @@ mod health;
 pub(crate) mod inventory;
 pub(crate) mod marketplace;
 mod notifications;
+#[path = "outline.rs"]
+pub(crate) mod outline;
 mod services;
 mod settings;
 mod streaming;
@@ -801,6 +803,19 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/network/tailscale/settings", post(tailscale_settings))
         .route("/network/:provider/service", post(network_service))
         .route("/network/diagnostics", get(network_diagnostics))
+        .route("/network/outline/status", get(outline::get_outline_status))
+        .route(
+            "/network/outline/keys",
+            get(outline::list_outline_keys).post(outline::create_outline_key),
+        )
+        .route(
+            "/network/outline/keys/:id",
+            put(outline::update_outline_key).delete(outline::delete_outline_key),
+        )
+        .route(
+            "/network/outline/keys/:id/access-url",
+            post(outline::reveal_outline_key_access_url),
+        )
         .route("/actions/pending", get(list_pending_actions))
         .route("/actions/:id", get(get_pending_action))
         .route("/actions/:id/approve", post(approve_action))

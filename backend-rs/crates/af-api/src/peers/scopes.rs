@@ -443,6 +443,22 @@ const FORBIDDEN_RULES: &[ForbiddenRule] = &[
     },
     ForbiddenRule {
         method: None,
+        pattern: "/api/v1/admin/network/outline/status",
+    },
+    ForbiddenRule {
+        method: None,
+        pattern: "/api/v1/admin/network/outline/keys",
+    },
+    ForbiddenRule {
+        method: None,
+        pattern: "/api/v1/admin/network/outline/keys/:id",
+    },
+    ForbiddenRule {
+        method: None,
+        pattern: "/api/v1/admin/network/outline/keys/:id/access-url",
+    },
+    ForbiddenRule {
+        method: None,
         pattern: "/api/v1/admin/apps/launch",
     },
     ForbiddenRule {
@@ -1960,6 +1976,20 @@ mod tests {
             (
                 Method::POST,
                 "/api/v1/admin/services/OUTLINEVPN/Manager-Config",
+            ),
+            (Method::GET, "/api/v1/admin/network/outline/status"),
+            (Method::GET, "/api/v1/admin/network/OUTLINE/status/"),
+            (Method::GET, "/api/v1/admin/network/outline/keys"),
+            (Method::POST, "/api/v1/admin/network/outline/keys"),
+            (Method::PUT, "/api/v1/admin/network/outline/keys/0"),
+            (Method::DELETE, "/api/v1/admin/network/outline/keys/key_1"),
+            (
+                Method::POST,
+                "/api/v1/admin/network/outline/keys/key_1/access-url",
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/network/OUTLINE/KEYS/key_1/Access-URL",
             ),
             (Method::PUT, "/api/v1/admin/peers/link-1/grant"),
             (Method::POST, "/api/v1/admin/PEERS/link-1/grant-offer"),

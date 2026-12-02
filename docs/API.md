@@ -127,7 +127,7 @@ Live Plex, Jellyfin, and Emby (staged; UI session controls are Jellyfin-only and
 
 ### 6. Network & Mesh VPN (`/api/v1/admin/network`)
 
-Manages native **WireGuard** (`wg0`) and **Tailscale** via `aetherflow-runner`. See [Network: WireGuard & Tailscale](./network-vpn.md).
+Manages native **WireGuard** (`wg0`), **Tailscale**, and **Outline VPN** (`af-outlinevpn.service`) via `aetherflow-runner`. See [Network: WireGuard & Tailscale](./network-vpn.md) and [AetherMarketplace — Outline VPN](./marketplace.md#outline-vpn).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
@@ -136,6 +136,12 @@ Manages native **WireGuard** (`wg0`) and **Tailscale** via `aetherflow-runner`. 
 | `POST` | `/api/v1/admin/network/wireguard/keygen` | Generates a one-time WireGuard client keypair held only in browser memory for QR/config handoff. |
 | `POST` | `/api/v1/admin/network/tailscale/connect` | Initiates Tailscale login/reauthentication and returns the authorization URL (`disconnect`, `logout`, `settings` also available). |
 | `GET/POST` | `/api/v1/admin/network/tailscale/routes` | Reads or updates advertised Tailscale subnet routes. |
+| `GET` | `/api/v1/admin/network/outline/status` | Local-admin-only, peer-forbidden (`Cache-Control: no-store`). Returns Outline install, systemd service, configuration, server metadata, key count, and 30-day transfer totals through the runner with TLS certificate-fingerprint pinning (3 s API-side cache covering clean and error responses, invalidated on Outline mutations). Returns `404 OUTLINE_NOT_SUPPORTED` when an older runner lacks the `/v1/outline/*` routes. |
+| `GET` | `/api/v1/admin/network/outline/keys` | Local-admin-only, peer-forbidden (`Cache-Control: no-store`). Lists sanitized Outline access keys (`id`, `name`, `port`, `method`, `data_limit_bytes`, `transfer_30d_bytes`), skipping entries with missing or invalid IDs; never returns `password` or `accessUrl`. |
+| `POST` | `/api/v1/admin/network/outline/keys` | Local-admin-only, peer-forbidden (`Cache-Control: no-store`). Creates an Outline access key (optional trimmed `name` up to 100 chars), returns `201` with `{ key, access_url, warning? }` once (`warning: "OUTLINE_RENAME_FAILED"` if the follow-up rename fails), and audits `outline_access_key_create` (including failed attempts). |
+| `PUT` | `/api/v1/admin/network/outline/keys/{id}` | Local-admin-only, peer-forbidden (`Cache-Control: no-store`). Updates an Outline key's `name` and/or `data_limit_bytes` (`null` removes the limit; absent leaves unchanged), returns `200` with `{ key }` on full read-back or `{ key: { id, ...changedFields }, partial: true, warning: "OUTLINE_READBACK_FAILED" }` if best-effort post-update read-back fails or times out (never fabricating untouched fields), and audits `outline_access_key_rename` and/or `outline_access_key_limit` precisely (including partial success when rename succeeded and limit failed). |
+| `DELETE` | `/api/v1/admin/network/outline/keys/{id}` | Local-admin-only, peer-forbidden (`Cache-Control: no-store`). Revokes an Outline access key and audits `outline_access_key_revoke` (including failed attempts). |
+| `POST` | `/api/v1/admin/network/outline/keys/{id}/access-url` | Local-admin-only, peer-forbidden (`Cache-Control: no-store`). Returns `{ access_url }` (`ss://...`) on explicit operator request and audits `outline_access_key_reveal` (including failed attempts). |
 
 ### 7. FlowAI, Action Approval Gate & Audit Log (`/api/v1/auth/ai`, `/api/v1/admin/actions`)
 

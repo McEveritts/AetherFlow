@@ -719,6 +719,30 @@ pub fn build_runner_router() -> Router {
             "/v1/outline/manager-config",
             post(outline_manager::handle_outline_manager_config),
         )
+        .route(
+            "/v1/outline/status",
+            post(outline_api::handle_outline_status),
+        )
+        .route(
+            "/v1/outline/keys/list",
+            post(outline_api::handle_outline_list_keys),
+        )
+        .route(
+            "/v1/outline/keys/create",
+            post(outline_api::handle_outline_create_key),
+        )
+        .route(
+            "/v1/outline/keys/update",
+            post(outline_api::handle_outline_update_key),
+        )
+        .route(
+            "/v1/outline/keys/delete",
+            post(outline_api::handle_outline_delete_key),
+        )
+        .route(
+            "/v1/outline/keys/reveal",
+            post(outline_api::handle_outline_reveal_key),
+        )
         .route("/v1/ingress/vhost", post(handle_ingress_vhost))
         .route("/v1/certbot-sync", post(handle_certbot_sync))
         .route("/v1/ingress/resync-tls", post(handle_resync_tls_vhosts))
@@ -1197,6 +1221,23 @@ pub use network_quota_handlers::{
     resolve_setdisk_script_path,
 };
 use network_quota_handlers::{handle_network, handle_quota};
+
+mod outline_api;
+pub use outline_api::{
+    dispatch_outline_create_key, dispatch_outline_delete_key, dispatch_outline_list_keys,
+    dispatch_outline_reveal_key, dispatch_outline_status, dispatch_outline_update_key,
+    validate_outline_access_url, validate_outline_data_limit, validate_outline_key_id,
+    validate_outline_key_name, OutlineAccessKey, OutlineAccessUrlResponse, OutlineCreateKeyRequest,
+    OutlineCreateKeyResponse, OutlineKeyIdRequest, OutlineKeyResponse, OutlineKeyResult,
+    OutlineKeysResponse, OutlineMessageResponse, OutlinePartialAccessKey, OutlineRunnerError,
+    OutlineServerInfo, OutlineStatusResponse, OutlineUpdateError, OutlineUpdateKeyRequest,
+    INVALID_OUTLINE_REQUEST, OUTLINE_API_ERROR, OUTLINE_DISPATCH_MUTATION_TIMEOUT,
+    OUTLINE_DISPATCH_READ_TIMEOUT, OUTLINE_KEY_NOT_FOUND, OUTLINE_MAX_ACCESS_URL_LEN,
+    OUTLINE_MAX_LIMIT_BYTES, OUTLINE_MAX_NAME_CHARS, OUTLINE_NOT_CONFIGURED, OUTLINE_NOT_INSTALLED,
+    OUTLINE_NOT_SUPPORTED, OUTLINE_READBACK_FAILED, OUTLINE_READBACK_TIMEOUT,
+    OUTLINE_RENAME_FAILED, OUTLINE_RUNNER_MUTATION_WORST_CASE, OUTLINE_RUNNER_PRE_SEND_DEADLINE,
+    OUTLINE_RUNNER_READ_DEADLINE, OUTLINE_UNAVAILABLE,
+};
 
 mod outline_manager;
 pub use outline_manager::{

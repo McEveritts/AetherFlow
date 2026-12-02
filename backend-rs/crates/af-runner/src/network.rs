@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use once_cell::sync::Lazy;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1115,7 +1115,7 @@ impl Manager {
         let installed = self.installed("tailscale").await;
         let service = self.service_state("tailscale").await;
         let mut status = json!({"installed":installed,"state":"not_installed","backend_state":"Unknown",
-            "self":null,"peers":[],"magic_dns":false,"health":[],"advertised_routes":[],
+            "self":null,"peers":[],"magic_dns":false,"magic_dns_suffix":"","version":"","health":[],"advertised_routes":[],
             "accept_routes":false,"advertise_exit_node":false,"exit_node":"",
             "exit_node_allow_lan_access":false,"route_approval":"managed_in_admin_console","service_state":service});
         if !installed {
@@ -1168,11 +1168,14 @@ impl Manager {
                 .map(redact)
                 .collect::<Vec<_>>())
             .unwrap_or_default());
+        status["version"] = json!(raw["Version"].as_str().map(str::trim).unwrap_or(""));
         status["magic_dns"] = json!(raw["CurrentTailnet"]["MagicDNSEnabled"]
             .as_bool()
             .unwrap_or_else(|| raw["MagicDNSSuffix"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())));
+        status["magic_dns_suffix"] =
+            json!(raw["MagicDNSSuffix"].as_str().map(str::trim).unwrap_or(""));
         status["tailnet_name"] = raw["CurrentTailnet"]["Name"].clone();
         if let Some(url) = raw["AuthURL"].as_str().filter(|url| valid_auth_url(url)) {
             status["auth_url"] = json!(url);
@@ -1190,10 +1193,16 @@ impl Manager {
                 status["advertise_exit_node"] = json!(
                     routes.iter().any(|r| r == "0.0.0.0/0") && routes.iter().any(|r| r == "::/0")
                 );
-                status["advertised_routes"] = json!(routes
+                let advertised: Vec<Value> = routes
                     .into_iter()
                     .filter(|r| r != "0.0.0.0/0" && r != "::/0")
-                    .collect::<Vec<_>>());
+                    .collect();
+                if raw["Self"].is_object() {
+                    if let Some(approved) = tailscale_approved_routes(&raw["Self"], &advertised) {
+                        status["approved_routes"] = json!(approved);
+                    }
+                }
+                status["advertised_routes"] = json!(advertised);
                 status["accept_routes"] = json!(prefs["RouteAll"].as_bool().unwrap_or(false));
                 status["exit_node_allow_lan_access"] =
                     json!(prefs["ExitNodeAllowLANAccess"].as_bool().unwrap_or(false));
@@ -1493,14 +1502,116 @@ fn valid_auth_url(url: &str) -> bool {
     })
 }
 
+fn normalize_tailscale_time(value: &Value) -> &str {
+    let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return "";
+    };
+    if raw == "0001-01-01T00:00:00Z" || raw.starts_with("0001-01-01T") {
+        return "";
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) {
+        if parsed.timestamp() <= -62_135_596_800 {
+            return "";
+        }
+    }
+    raw
+}
+
+fn parse_route_cidr(raw: &str) -> Option<Cidr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') {
+        Cidr::parse(trimmed).ok()
+    } else {
+        let ip: IpAddr = trimmed.parse().ok()?;
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        Some(Cidr { ip, prefix })
+    }
+}
+
+fn tailscale_approved_routes(self_peer: &Value, advertised: &[Value]) -> Option<Vec<String>> {
+    let mut has_route_field = false;
+    let mut active_routes = HashSet::new();
+    for field in ["PrimaryRoutes", "AllowedIPs"] {
+        if let Some(entries) = self_peer[field].as_array() {
+            has_route_field = true;
+            for entry in entries.iter().filter_map(Value::as_str) {
+                if let Some(cidr) = parse_route_cidr(entry) {
+                    if cidr.prefix > 0 {
+                        active_routes.insert(cidr.normalized());
+                    }
+                }
+            }
+        }
+    }
+    if !has_route_field {
+        return None;
+    }
+    let mut approved = Vec::new();
+    let mut seen = HashSet::new();
+    for route in advertised.iter().filter_map(Value::as_str) {
+        let trimmed = route.trim();
+        let Some(cidr) = parse_route_cidr(trimmed) else {
+            continue;
+        };
+        if cidr.prefix == 0 {
+            continue;
+        }
+        let normalized = cidr.normalized();
+        if active_routes.contains(&normalized) && seen.insert(normalized) {
+            approved.push(trimmed.to_string());
+        }
+    }
+    Some(approved)
+}
+
 fn tailscale_peer(id: &str, peer: &Value) -> Value {
     let ips = peer["TailscaleIPs"].as_array().cloned().unwrap_or_default();
-    json!({"id":peer["ID"].as_str().unwrap_or(id),"hostname":peer["HostName"].as_str().unwrap_or(""),
-        "dns_name":peer["DNSName"].as_str().unwrap_or(""),"tailscale_ip":ips.first().cloned().unwrap_or(json!("")),
-        "tailscale_ips":ips,"os":peer["OS"].as_str().unwrap_or(""),"online":peer["Online"].as_bool().unwrap_or(false),
-        "exit_node":peer["ExitNode"].as_bool().unwrap_or(false),"exit_node_option":peer["ExitNodeOption"].as_bool().unwrap_or(false),
-        "rx_bytes":peer["RxBytes"].as_u64().unwrap_or(0),"tx_bytes":peer["TxBytes"].as_u64().unwrap_or(0),
-        "last_seen":peer["LastSeen"].clone(),"tags":peer["Tags"].as_array().cloned().unwrap_or_default()})
+    let cur_addr = peer["CurAddr"].as_str().map(str::trim).unwrap_or("");
+    let relay = peer["Relay"].as_str().map(str::trim).unwrap_or("");
+    let connection = if !cur_addr.is_empty() {
+        "direct"
+    } else if !relay.is_empty() {
+        "relay"
+    } else {
+        ""
+    };
+    let primary_routes: Vec<String> = peer["PrimaryRoutes"]
+        .as_array()
+        .map(|routes| {
+            routes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|route| !route.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "id": peer["ID"].as_str().unwrap_or(id),
+        "hostname": peer["HostName"].as_str().unwrap_or(""),
+        "dns_name": peer["DNSName"].as_str().unwrap_or(""),
+        "tailscale_ip": ips.first().cloned().unwrap_or(json!("")),
+        "tailscale_ips": ips,
+        "os": peer["OS"].as_str().unwrap_or(""),
+        "online": peer["Online"].as_bool().unwrap_or(false),
+        "exit_node": peer["ExitNode"].as_bool().unwrap_or(false),
+        "exit_node_option": peer["ExitNodeOption"].as_bool().unwrap_or(false),
+        "rx_bytes": peer["RxBytes"].as_u64().unwrap_or(0),
+        "tx_bytes": peer["TxBytes"].as_u64().unwrap_or(0),
+        "last_seen": normalize_tailscale_time(&peer["LastSeen"]),
+        "tags": peer["Tags"].as_array().cloned().unwrap_or_default(),
+        "connection": connection,
+        "relay": relay,
+        "last_handshake": normalize_tailscale_time(&peer["LastHandshake"]),
+        "key_expiry": normalize_tailscale_time(&peer["KeyExpiry"]),
+        "key_expired": peer["Expired"].as_bool().unwrap_or(false),
+        "active": peer["Active"].as_bool().unwrap_or(false),
+        "primary_routes": primary_routes
+    })
 }
 
 pub async fn execute(req: &NetworkRunnerRequest) -> Result<String> {

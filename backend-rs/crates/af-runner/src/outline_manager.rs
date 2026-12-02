@@ -14,11 +14,77 @@ pub const OUTLINE_MANAGER_CONFIG_INVALID: &str = "OUTLINE_MANAGER_CONFIG_INVALID
 const MAX_OUTLINE_MANAGER_CONFIG_BYTES: usize = 4096;
 
 static OUTLINE_API_URL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^https://(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})/[A-Za-z0-9_-]{16,64}$")
+    Regex::new(r"^https://(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})(/[A-Za-z0-9_-]{16,64})$")
         .expect("valid Outline API URL pattern")
 });
 static OUTLINE_CERT_SHA256: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[0-9A-Fa-f]{64}$").expect("valid fingerprint pattern"));
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ParsedOutlineManagerConfig {
+    pub(crate) port: u16,
+    pub(crate) api_prefix: String,
+    pub(crate) cert_sha256: [u8; 32],
+}
+
+impl std::fmt::Debug for ParsedOutlineManagerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedOutlineManagerConfig")
+            .field("port", &self.port)
+            .field("api_prefix", &"<redacted>")
+            .field("cert_sha256", &"<redacted>")
+            .finish()
+    }
+}
+
+pub(crate) fn parse_outline_manager_config(
+    raw: &str,
+) -> Result<ParsedOutlineManagerConfig, &'static str> {
+    if raw.len() > MAX_OUTLINE_MANAGER_CONFIG_BYTES {
+        return Err(OUTLINE_MANAGER_CONFIG_INVALID);
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(raw.trim()).map_err(|_| OUTLINE_MANAGER_CONFIG_INVALID)?;
+    let object = value.as_object().ok_or(OUTLINE_MANAGER_CONFIG_INVALID)?;
+    let field = |name: &str| object.get(name).and_then(serde_json::Value::as_str);
+    let (Some(api_url), Some(cert)) = (field("apiUrl"), field("certSha256")) else {
+        return Err(OUTLINE_MANAGER_CONFIG_INVALID);
+    };
+    let captures = OUTLINE_API_URL
+        .captures(api_url)
+        .ok_or(OUTLINE_MANAGER_CONFIG_INVALID)?;
+    let port = captures
+        .get(2)
+        .and_then(|m| m.as_str().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .ok_or(OUTLINE_MANAGER_CONFIG_INVALID)?;
+    let api_prefix = captures
+        .get(3)
+        .map(|m| m.as_str().to_string())
+        .ok_or(OUTLINE_MANAGER_CONFIG_INVALID)?;
+    if !OUTLINE_CERT_SHA256.is_match(cert) {
+        return Err(OUTLINE_MANAGER_CONFIG_INVALID);
+    }
+    let decoded = hex::decode(cert).map_err(|_| OUTLINE_MANAGER_CONFIG_INVALID)?;
+    let cert_sha256: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| OUTLINE_MANAGER_CONFIG_INVALID)?;
+    Ok(ParsedOutlineManagerConfig {
+        port,
+        api_prefix,
+        cert_sha256,
+    })
+}
+
+pub(crate) fn read_parsed_outline_manager_config_at(
+    path: &Path,
+) -> Result<ParsedOutlineManagerConfig, &'static str> {
+    match open_and_read_regular_config(path) {
+        Ok(raw) => parse_outline_manager_config(&raw),
+        Err(error) if is_missing_config_candidate(&error) => Err(OUTLINE_MANAGER_CONFIG_MISSING),
+        Err(_) => Err(OUTLINE_MANAGER_CONFIG_INVALID),
+    }
+}
 
 /// Validates an Outline Manager config and returns its canonical one-line JSON.
 pub fn normalize_outline_manager_config(raw: &str) -> Result<String, &'static str> {
