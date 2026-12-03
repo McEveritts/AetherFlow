@@ -101,7 +101,11 @@ write_lock() { touch "$TEST_ROOT/install/.$1.lock"; INSTALL_COMMITTED=true; }
 lock_path() { printf '%s/install/.%s.lock\n' "$TEST_ROOT" "$1"; }
 print_warn() { printf '%s\n' "$*" >&2; }
 print_error() { printf '%s\n' "$*" >&2; }
-''' + self.rewrite(common_functions("write_app_version", "set_config_value", "safe_config_python", "validate_config_paths")))
+''' + self.rewrite(common_functions(
+            "write_app_version", "set_config_value", "safe_config_python", "validate_config_paths",
+            "af_adguard_dns_ready_for_vpn", "af_wireguard_server_ipv4", "af_sync_wireguard_client_dns",
+            "af_adguard_ensure_bind_host", "af_tailscale_ipv4", "af_adguard_log_tailscale_dns_note",
+        )))
         for command in ("apt-get", "dpkg-query", "flock", "wg", "ip", "curl", "hostname", "sysctl", "systemctl", "tailscale"):
             path = self.root / "bin" / command
             path.write_text(MOCK)
@@ -225,6 +229,40 @@ print_error() { printf '%s\n' "$*" >&2; }
         self.install("tailscale", AF_TAILSCALE_AUTHKEY="tskey-auth-isolated-test-value")
         self.assertFalse(list((self.root / "run").glob("aetherflow-tailscale-auth.*")))
         self.assertNotIn("tskey-auth-isolated-test-value", (self.root / "commands").read_text())
+
+    def test_wireguard_installed_after_adguard_uses_adguard_dns_and_adds_bind_host(self):
+        import yaml
+        agh_dir = self.root / "opt/AdGuardHome"
+        agh_dir.mkdir(parents=True, exist_ok=True)
+        agh_cfg = agh_dir / "AdGuardHome.yaml"
+        agh_cfg.write_text("dns:\n  bind_hosts:\n    - 127.0.0.2\n  port: 53\n  upstream_dns:\n    - 127.0.0.1:53\n")
+        agh_cfg.chmod(0o600)
+        (self.root / "install/.adguardhome.lock").write_text("installed\n")
+
+        self.install("wireguard")
+        client = (self.root / "etc/wireguard/client.conf").read_text()
+        self.assertIn("DNS = 10.66.66.1\n", client)
+        self.assertNotIn("1.1.1.1", client)
+        parsed = yaml.safe_load(agh_cfg.read_text())
+        self.assertEqual(parsed["dns"]["bind_hosts"], ["127.0.0.2", "10.66.66.1"])
+        commands = [json.loads(line) for line in (self.root / "commands").read_text().splitlines()]
+        self.assertIn(["systemctl", "try-restart", "adguardhome"], commands)
+
+    def test_retained_wireguard_reinstall_picks_up_adguard_dns_in_place(self):
+        self.install("wireguard")
+        client_path = self.root / "etc/wireguard/client.conf"
+        self.assertIn("DNS = 1.1.1.1, 9.9.9.9\n", client_path.read_text())
+
+        agh_dir = self.root / "opt/AdGuardHome"
+        agh_dir.mkdir(parents=True, exist_ok=True)
+        agh_cfg = agh_dir / "AdGuardHome.yaml"
+        agh_cfg.write_text("dns:\n  bind_hosts:\n    - 127.0.0.2\n  port: 53\n")
+        agh_cfg.chmod(0o600)
+        (self.root / "install/.adguardhome.lock").write_text("installed\n")
+
+        result = self.install("wireguard")
+        self.assertIn("DNS = 10.66.66.1\n", client_path.read_text())
+        self.assertIn("re-import", result.stdout)
 
 
 if __name__ == "__main__":

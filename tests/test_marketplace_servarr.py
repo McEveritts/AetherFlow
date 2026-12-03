@@ -117,6 +117,8 @@ import os, pathlib, subprocess, sys
 source = sys.stdin.read()
 if 'Local DNS lookup probe failed' in source:
     (pathlib.Path(os.environ['TEST_ROOT']) / 'dns-probe-port').write_text(sys.argv[3])
+    if len(sys.argv) > 7:
+        (pathlib.Path(os.environ['TEST_ROOT']) / 'dns-probe-host').write_text(sys.argv[7])
     raise SystemExit(int(os.environ.get('MOCK_DNS_EXIT', '0')))
 if os.environ.get('TEST_LEGACY_TARFILE'):
     source = "import tarfile; del tarfile.data_filter\\n" + source
@@ -653,7 +655,7 @@ print(os.environ['MOCK_RELEASE_JSON'])
         self.prepare('adguardhome')
         self.file('etc/systemd/resolved.conf', '[Resolve]\nDNSStubListener=yes\n')
         resolv_conf = self.file('etc/resolv.conf', 'nameserver 127.0.0.1\n')
-        ss = self.file('bin/ss', "#!/bin/sh\nprintf '%s\\n' 'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:*'\n")
+        ss = self.file('bin/ss', "#!/bin/sh\nprintf '%s\\n' 'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:*'\n")
         ss.chmod(0o755)
         # Exercise real TCP and UDP availability checks while substituting the port 53 listener.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
@@ -675,9 +677,12 @@ print(os.environ['MOCK_RELEASE_JSON'])
         config = self.root / 'opt/AdGuardHome/AdGuardHome.yaml'
         port = int(re.search(r'(?m)^  port: (\d+)$', config.read_text())[1])
         self.assertIn(port, range(5357, 5400))
+        self.assertNotIn('0.0.0.0', config.read_text())
         self.assertIn('address: 127.0.0.1:5356', config.read_text())
         self.assertEqual((self.root / 'dns-probe-port').read_text(), str(port))
+        self.assertEqual((self.root / 'dns-probe-host').read_text(), '127.0.0.2')
         self.assertIn(f'Using AdGuard Home DNS port {port}', (self.root / 'progress').read_text())
+        self.assertFalse((self.root / 'etc/systemd/system/af-adguard-vpn-dns.service').exists())
 
         ss.unlink()
         self.assert_success(self.run_script('adguardhome', AF_PACKAGE_ACTION='reinstall', AF_APP_PORT='18080'))
@@ -687,6 +692,229 @@ print(os.environ['MOCK_RELEASE_JSON'])
         self.assertEqual(resolv_conf.read_text(), 'nameserver 127.0.0.1\n')
         self.assertFalse((self.root / 'etc/systemd/resolved.conf.d/aetherflow-adguardhome.conf').exists())
         self.assertFalse((self.root / 'etc/aetherflow/dns-backup/adguardhome-resolv.conf.state').exists())
+
+    def test_adguardhome_unbound_coexistence_uses_port_53_vpn_binds_local_upstream_and_leaves_resolv_conf(self):
+        import struct, threading, yaml
+
+        self.prepare('adguardhome')
+        self.file('etc/systemd/resolved.conf', '[Resolve]\nDNSStubListener=yes\n')
+        resolv_conf = self.file('etc/resolv.conf', 'nameserver 100.100.100.100\nsearch tailnet.ts.net\n')
+        self.file('etc/wireguard/wg0.conf', '[Interface]\nAddress = 10.66.66.1/24\nListenPort = 51820\n')
+        ss = self.file(
+            'bin/ss',
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:((\"unbound\",pid=123,fd=3))'\n"
+            "printf '%s\\n' 'tcp LISTEN 0 256 127.0.0.1:53 0.0.0.0:* users:((\"unbound\",pid=123,fd=4))'\n",
+        )
+        ss.chmod(0o755)
+        ts = self.file(
+            'bin/tailscale',
+            "#!/bin/sh\n"
+            "if [ \"$1\" = ip ] && [ \"$2\" = -4 ]; then printf '100.64.12.34\\n'; exit 0; fi\n"
+            "echo \"unexpected tailscale args: $*\" >&2; exit 1\n",
+        )
+        ts.chmod(0o755)
+        ip_bin = self.file(
+            'bin/ip',
+            "#!/bin/sh\n"
+            "printf '%s\\n' '2: eth0    inet 198.51.100.20/24 brd 198.51.100.255 scope global eth0'\n"
+            "printf '%s\\n' '2: eth0    inet 192.168.1.50/24 brd 192.168.1.255 scope global eth0'\n"
+            "printf '%s\\n' '3: afpeer0 inet 10.200.0.1/24 scope global afpeer0'\n"
+            "printf '%s\\n' '4: wg0     inet 10.66.66.1/24 scope global wg0'\n"
+            "printf '%s\\n' '5: docker0 inet 172.17.0.1/16 scope global docker0'\n",
+        )
+        ip_bin.chmod(0o755)
+
+        # Real minimal UDP DNS responder simulating local Unbound on 127.0.0.1.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        srv.bind(('127.0.0.1', 0))
+        srv.settimeout(5.0)
+        probe_port = srv.getsockname()[1]
+
+        def serve_one():
+            try:
+                data, addr = srv.recvfrom(512)
+                if len(data) >= 12:
+                    txid = struct.unpack('>H', data[:2])[0]
+                    question = data[12:]
+                    answer = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + socket.inet_aton('127.0.0.1')
+                    resp = struct.pack('>HHHHHH', txid, 0x8180, 1, 1, 0, 0) + question + answer
+                    srv.sendto(resp, addr)
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        thread = threading.Thread(target=serve_one, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+
+        self.assert_success(self.run_script('adguardhome', AF_LOCAL_RESOLVER_PROBE_PORT=str(probe_port)))
+
+        cfg = yaml.safe_load((self.root / 'opt/AdGuardHome/AdGuardHome.yaml').read_text())
+        self.assertEqual(cfg['dns']['port'], 53)
+        self.assertEqual(cfg['dns']['bind_hosts'], ['127.0.0.2', '10.66.66.1', '100.64.12.34', '192.168.1.50'])
+        self.assertNotIn('0.0.0.0', cfg['dns']['bind_hosts'])
+        self.assertNotIn('127.0.0.1', cfg['dns']['bind_hosts'])
+        self.assertNotIn('198.51.100.20', cfg['dns']['bind_hosts'])
+        self.assertNotIn('10.200.0.1', cfg['dns']['bind_hosts'])
+        self.assertNotIn('172.17.0.1', cfg['dns']['bind_hosts'])
+        self.assertEqual(cfg['dns']['upstream_dns'], ['127.0.0.1:53'])
+        self.assertEqual(cfg['dns']['bootstrap_dns'], ['1.1.1.1', '9.9.9.9'])
+        self.assertEqual(cfg['dns']['fallback_dns'], ['1.1.1.1', '9.9.9.9'])
+
+        self.assertEqual((self.root / 'dns-probe-port').read_text(), '53')
+        self.assertEqual((self.root / 'dns-probe-host').read_text(), '127.0.0.2')
+        self.assertEqual(resolv_conf.read_text(), 'nameserver 100.100.100.100\nsearch tailnet.ts.net\n')
+        self.assertFalse((self.root / 'etc/systemd/resolved.conf.d/aetherflow-adguardhome.conf').exists())
+        self.assertFalse((self.root / 'etc/aetherflow/dns-backup/adguardhome-resolv.conf.state').exists())
+
+        sysctl_file = self.root / 'etc/sysctl.d/99-aetherflow-adguardhome.conf'
+        self.assertTrue(sysctl_file.is_file())
+        self.assertIn('net.ipv4.ip_nonlocal_bind=1', sysctl_file.read_text())
+        unit_text = (self.root / 'etc/systemd/system/adguardhome.service').read_text()
+        self.assertIn('wg-quick@wg0.service', unit_text)
+        self.assertIn('tailscaled.service', unit_text)
+
+        install_log = Path(self.rebase('/var/log/aetherflow/install-adguardhome.log')).read_text()
+        self.assertIn('Admin console → DNS → Add nameserver → Custom → 100.64.12.34, enable Override local DNS', install_log)
+        self.assertIn('tailscale set --accept-dns=false', install_log)
+
+    def test_adguardhome_migrates_retained_wildcard_bind_hosts_and_preserves_custom_upstream(self):
+        import yaml
+
+        self.prepare('adguardhome', existing=True)
+        self.file('etc/wireguard/wg0.conf', '[Interface]\nAddress = 10.66.66.1/24\nListenPort = 51820\n')
+        ss = self.file('bin/ss', "#!/bin/sh\nprintf '%s\\n' 'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:((\"unbound\",pid=5,fd=3))'\n")
+        ss.chmod(0o755)
+        retained = (
+            'bind_host: 127.0.0.1\n'
+            'bind_port: 3080\n'
+            'http:\n'
+            '  address: 127.0.0.1:3080\n'
+            'users:\n'
+            '  - name: operator\n'
+            '    password: retained-fixture-key\n'
+            'dns:\n'
+            '  bind_hosts:\n'
+            '    - 0.0.0.0\n'
+            '  port: 53\n'
+            '  upstream_dns:\n'
+            '    - 9.9.9.9\n'
+        )
+        cfg_path = self.file('opt/AdGuardHome/AdGuardHome.yaml', retained)
+
+        self.assert_success(self.run_script('adguardhome', AF_PACKAGE_ACTION='reinstall', AF_APP_PORT='18380'))
+        cfg = yaml.safe_load(cfg_path.read_text())
+        self.assertEqual(cfg['dns']['port'], 53)
+        self.assertEqual(cfg['dns']['bind_hosts'], ['127.0.0.2', '10.66.66.1'])
+        self.assertNotIn('0.0.0.0', cfg['dns']['bind_hosts'])
+        self.assertEqual(cfg['dns']['upstream_dns'], ['9.9.9.9'])
+        self.assertEqual(cfg['http']['address'], '127.0.0.1:18380')
+        install_log = Path(self.rebase('/var/log/aetherflow/install-adguardhome.log')).read_text()
+        self.assertIn('Migrated insecure retained AdGuard Home dns.bind_hosts', install_log)
+
+    def test_adguardhome_switches_wireguard_client_dns_and_restores_on_removal(self):
+        self.prepare('adguardhome')
+        self.file('etc/wireguard/wg0.conf', '[Interface]\nAddress = 10.66.66.1/24\nListenPort = 51820\n')
+        client = self.file(
+            'etc/wireguard/client.conf',
+            '[Interface]\nPrivateKey = fake-client-key\nAddress = 10.66.66.2/32\nDNS = 1.1.1.1, 9.9.9.9\n\n[Peer]\nPublicKey = fake-server-key\n',
+        )
+        client.chmod(0o600)
+
+        self.assert_success(self.run_script('adguardhome'))
+        self.assertIn('DNS = 10.66.66.1\n', client.read_text())
+        self.assertEqual(client.stat().st_mode & 0o777, 0o600)
+        self.assertIn('re-import', Path(self.rebase('/var/log/aetherflow/install-adguardhome.log')).read_text())
+
+        self.assert_success(self.run_script('adguardhome', 'remove'))
+        self.assertIn('DNS = 1.1.1.1, 9.9.9.9\n', client.read_text())
+        self.assertEqual(client.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.root / 'etc/sysctl.d/99-aetherflow-adguardhome.conf').exists())
+
+    def test_adguardhome_outline_dnat_unit_lifecycle_and_idempotency(self):
+        self.prepare('adguardhome')
+        self.assert_success(self.run_script('adguardhome'))
+
+        unit = self.root / 'etc/systemd/system/af-adguard-vpn-dns.service'
+        helper = self.root / 'usr/local/bin/af-adguard-vpn-dns'
+        self.assertTrue(unit.is_file())
+        self.assertTrue(helper.is_file())
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+        unit_text = unit.read_text()
+        self.assertIn('RemainAfterExit=yes', unit_text)
+        self.assertIn('After=network-online.target adguardhome.service', unit_text)
+        self.assertIn('ExecStart=', unit_text)
+        self.assertIn('ExecStop=', unit_text)
+
+        # Exercise the installed helper directly with mocked iptables + id.
+        ipt_log = self.root / 'iptables.jsonl'
+        ipt_state = self.root / 'iptables-jump'
+        mock_ipt = self.file(
+            'bin/iptables',
+            '#!/usr/bin/python3\n'
+            'import json, os, pathlib, sys\n'
+            'root = pathlib.Path(os.environ["TEST_ROOT"])\n'
+            'args = sys.argv[1:]\n'
+            'with (root / "iptables.jsonl").open("a") as fh:\n'
+            '    fh.write(json.dumps(args) + "\\n")\n'
+            'jump = root / "iptables-jump"\n'
+            'if "-C" in args and "OUTPUT" in args:\n'
+            '    sys.exit(0 if jump.exists() else 1)\n'
+            'if "-A" in args and "OUTPUT" in args:\n'
+            '    jump.touch()\n'
+            'if "-D" in args and "OUTPUT" in args:\n'
+            '    jump.unlink(missing_ok=True)\n'
+            'sys.exit(0)\n',
+        )
+        mock_ipt.chmod(0o755)
+        mock_id = self.file(
+            'bin/id',
+            '#!/bin/sh\n'
+            'if [ "${MOCK_OUTLINE_USER:-0}" = 1 ]; then echo 999; exit 0; fi\n'
+            'exit 1\n',
+        )
+        mock_id.chmod(0o755)
+        env = {**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}', 'TEST_ROOT': str(self.root)}
+
+        # When outlinevpn user does not exist, start skips cleanly without adding DNAT rules.
+        res_absent = subprocess.run([str(helper), 'start'], env={**env, 'MOCK_OUTLINE_USER': '0'}, capture_output=True, text=True)
+        self.assertEqual(res_absent.returncode, 0, res_absent.stderr)
+        self.assertFalse(ipt_state.exists())
+        absent_calls = [json.loads(line) for line in ipt_log.read_text().splitlines()]
+        self.assertFalse(any('--to-destination' in c for c in absent_calls))
+
+        # When outlinevpn user exists, start adds UDP+TCP DNAT to 127.0.0.2:53 idempotently.
+        ipt_log.unlink()
+        res_present = subprocess.run([str(helper), 'start'], env={**env, 'MOCK_OUTLINE_USER': '1'}, capture_output=True, text=True)
+        self.assertEqual(res_present.returncode, 0, res_present.stderr)
+        self.assertTrue(ipt_state.exists())
+        calls1 = [json.loads(line) for line in ipt_log.read_text().splitlines()]
+        self.assertTrue(any('-p' in c and 'udp' in c and '--uid-owner' in c and 'outlinevpn' in c and '127.0.0.2:53' in c for c in calls1))
+        self.assertTrue(any('-p' in c and 'tcp' in c and '--uid-owner' in c and 'outlinevpn' in c and '127.0.0.2:53' in c for c in calls1))
+        self.assertEqual(sum(1 for c in calls1 if '-A' in c and 'OUTPUT' in c), 1)
+
+        # Second start does not add duplicate OUTPUT jump.
+        ipt_log.unlink()
+        res_again = subprocess.run([str(helper), 'start'], env={**env, 'MOCK_OUTLINE_USER': '1'}, capture_output=True, text=True)
+        self.assertEqual(res_again.returncode, 0, res_again.stderr)
+        calls2 = [json.loads(line) for line in ipt_log.read_text().splitlines()]
+        self.assertEqual(sum(1 for c in calls2 if '-A' in c and 'OUTPUT' in c), 0)
+
+        # Stop removes the OUTPUT jump and deletes the chain cleanly.
+        ipt_log.unlink()
+        res_stop = subprocess.run([str(helper), 'stop'], env={**env, 'MOCK_OUTLINE_USER': '0'}, capture_output=True, text=True)
+        self.assertEqual(res_stop.returncode, 0, res_stop.stderr)
+        self.assertFalse(ipt_state.exists())
+        stop_calls = [json.loads(line) for line in ipt_log.read_text().splitlines()]
+        self.assertTrue(any('-D' in c and 'OUTPUT' in c and 'AF_ADGUARD_VPN_DNS' in c for c in stop_calls))
+        self.assertTrue(any('-X' in c and 'AF_ADGUARD_VPN_DNS' in c for c in stop_calls))
+
+        # Removing AdGuard removes both the unit and helper script.
+        self.assert_success(self.run_script('adguardhome', 'remove'))
+        self.assertFalse(unit.exists())
+        self.assertFalse(helper.exists())
 
 
 if __name__ == '__main__':

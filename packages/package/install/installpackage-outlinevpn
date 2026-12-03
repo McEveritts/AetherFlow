@@ -514,6 +514,10 @@ if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
     prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-$APP_DIR}" "${AF_ARCHIVE_UNIT:-$SERVICE_UNIT}" "$AF_ARCHIVE_BACKUP" 2
 fi
 
+if [[ -e /etc/systemd/system/af-adguard-vpn-dns.service ]]; then
+    af_logged systemctl try-restart af-adguard-vpn-dns.service || true
+fi
+
 commit_app_versions
 chmod 0644 "${APP_DIR}/.af-version"
 write_lock "${PACKAGE_NAME}"

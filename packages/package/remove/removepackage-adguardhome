@@ -34,6 +34,13 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing adguardhome.service..."
 
 purge_systemd_unit "adguardhome"
+if [[ -e /etc/systemd/system/af-adguard-vpn-dns.service || -L /etc/systemd/system/af-adguard-vpn-dns.service ]]; then
+    purge_systemd_unit "af-adguard-vpn-dns"
+fi
+if [[ -f /usr/local/bin/af-adguard-vpn-dns && ! -L /usr/local/bin/af-adguard-vpn-dns ]]; then
+    af_logged /usr/local/bin/af-adguard-vpn-dns stop || true
+    rm -f -- /usr/local/bin/af-adguard-vpn-dns
+fi
 
 report_progress 65 "Removing AdGuard Home binaries, configurations, and user account..."
 if [[ "${DELETE_DATA:-false}" == true ]]; then
@@ -44,6 +51,16 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
 else
     rm -f /opt/AdGuardHome/AdGuardHome /opt/AdGuardHome/.af-version
 fi
+
+if [[ -e /etc/sysctl.d/99-aetherflow-adguardhome.conf || -L /etc/sysctl.d/99-aetherflow-adguardhome.conf ]]; then
+    validate_config_paths /etc/sysctl.d/99-aetherflow-adguardhome.conf
+    rm -f -- /etc/sysctl.d/99-aetherflow-adguardhome.conf
+    if af_cmd_usable_in_env sysctl; then
+        af_logged sysctl --system || true
+    fi
+fi
+
+af_sync_wireguard_client_dns public /etc/wireguard/client.conf /etc/wireguard/wg0.conf
 
 AGH_DROPIN_REMOVED=false
 if [[ -e /etc/systemd/resolved.conf.d/aetherflow-adguardhome.conf || -L /etc/systemd/resolved.conf.d/aetherflow-adguardhome.conf ]]; then

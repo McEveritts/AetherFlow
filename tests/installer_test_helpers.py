@@ -110,6 +110,9 @@ def common_functions(*names):
                                      'af_wait_local_web_services')))
     if 'write_lock' in names:
         names = tuple(dict.fromkeys((*names, 'launch_detached_helper')))
+    if any(n in names for n in ('af_sync_wireguard_client_dns', 'af_adguard_ensure_bind_host', 'af_adguard_dns_ready_for_vpn', 'af_tailscale_ipv4', 'af_check_dns_port_53_hosts')):
+        names = tuple(dict.fromkeys((*names, 'af_cmd_usable_in_env', 'af_wireguard_server_ipv4',
+                                     'af_adguard_dns_ready_for_vpn', 'validate_config_paths', 'safe_config_python')))
     source = read_common_sh_source()
     functions = []
     for name in names:

@@ -261,7 +261,8 @@ write_lock() { mkdir -p "$TEST_ROOT/install"; touch "$TEST_ROOT/install/.$1.lock
         return self.run_shell('bash "$TEST_ROOT/packages/package/remove/removepackage-' + app + '"', helpers=(
             "command_exists", "systemd_unit_inactive", "stop_systemd_unit", "purge_systemd_unit",
             "purge_system_user", "remove_apache_app_listener", "purge_app_archive_backups", "safe_rm_rf",
-            "af_restore_resolv_conf_state",
+            "af_restore_resolv_conf_state", "af_cmd_usable_in_env", "af_wireguard_server_ipv4",
+            "af_sync_wireguard_client_dns",
         ), DELETE_DATA=delete_data, **environment)
 
     def commands(self):

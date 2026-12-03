@@ -44,6 +44,9 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
     purge_system_user "outlinevpn"
 fi
 af_logged systemctl daemon-reload
+if [[ -e /etc/systemd/system/af-adguard-vpn-dns.service ]]; then
+    af_logged systemctl try-restart af-adguard-vpn-dns.service || true
+fi
 
 remove_lock "${PACKAGE_NAME}"
 report_progress 100 "Outline VPN removed; access keys and management credentials retained unless DELETE_DATA=true."

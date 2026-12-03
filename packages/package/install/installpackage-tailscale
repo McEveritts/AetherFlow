@@ -106,6 +106,16 @@ if [[ -n "${AUTH_KEY}" ]]; then
     trap 'cleanup_state_transaction $?' EXIT
 fi
 
+if af_adguard_dns_ready_for_vpn /opt/AdGuardHome/AdGuardHome.yaml true; then
+    TS_ADGUARD_IP="$(af_tailscale_ipv4)"
+    if [[ -n "$TS_ADGUARD_IP" ]]; then
+        af_adguard_ensure_bind_host "$TS_ADGUARD_IP" /opt/AdGuardHome/AdGuardHome.yaml
+        af_adguard_log_tailscale_dns_note "$TS_ADGUARD_IP"
+    else
+        log_info "AdGuard Home is installed; after authenticating Tailscale, reinstall or update AdGuard Home (or add this node's Tailscale IPv4 to /opt/AdGuardHome/AdGuardHome.yaml dns.bind_hosts) and set the Tailscale admin console custom nameserver."
+    fi
+fi
+
 mkdir -p /var/lib/tailscale
 TS_VERSION="$(resolve_installed_apt_package_version tailscale "1.76.6")"
 queue_app_version /var/lib/tailscale/.af-version "${TS_VERSION}"

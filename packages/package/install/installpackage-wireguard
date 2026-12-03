@@ -131,11 +131,15 @@ PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -m con
 PublicKey = ${CLIENT_PUB}
 AllowedIPs = 10.66.66.2/32
 EOF_CONFIG
+    WG_CLIENT_DNS="1.1.1.1, 9.9.9.9"
+    if af_adguard_dns_ready_for_vpn /opt/AdGuardHome/AdGuardHome.yaml true; then
+        WG_CLIENT_DNS="10.66.66.1"
+    fi
     cat > "${WG_STAGE}/client.conf" <<EOF_CONFIG
 [Interface]
 PrivateKey = ${CLIENT_PRIV}
 Address = 10.66.66.2/32
-DNS = 1.1.1.1, 9.9.9.9
+DNS = ${WG_CLIENT_DNS}
 
 [Peer]
 PublicKey = ${SERVER_PUB}
@@ -181,6 +185,14 @@ ip -o link show dev wg0 | awk '
     { split($0, parts, "[<>]"); n=split(parts[2], flags, ",");
       for (i=1;i<=n;i++) if (flags[i]=="UP") found=1 }
     END { exit !found }'
+
+if af_adguard_dns_ready_for_vpn /opt/AdGuardHome/AdGuardHome.yaml true; then
+    WG_SERVER_IP="$(af_wireguard_server_ipv4 /etc/wireguard/wg0.conf)"
+    if [[ -n "$WG_SERVER_IP" ]]; then
+        af_adguard_ensure_bind_host "$WG_SERVER_IP" /opt/AdGuardHome/AdGuardHome.yaml
+    fi
+    af_sync_wireguard_client_dns adguard /etc/wireguard/client.conf /etc/wireguard/wg0.conf
+fi
 
 WG_VERSION="$(resolve_installed_apt_package_version wireguard-tools "1.0.20210914")"
 queue_app_version /etc/wireguard/.af-version "${WG_VERSION}"

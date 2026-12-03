@@ -318,6 +318,18 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         for suffix in ("52BGuX", "HLKC2q", "Wjo6mj"):
             self.assertFalse(self.path(f"opt/outlinevpn.af-backup.{suffix}").exists(), suffix)
 
+    def test_install_and_remove_try_restart_adguard_vpn_dns_unit_when_present(self):
+        self.fixture.file("etc/systemd/system/af-adguard-vpn-dns.service", "[Unit]\nDescription=stub\n")
+        self.install()
+        commands = [json.loads(line) for line in self.path("commands.jsonl").read_text().splitlines()]
+        self.assertIn(["systemctl", "try-restart", "af-adguard-vpn-dns.service"], commands)
+
+        before = len(commands)
+        result = self.fixture.run("uninstall", DELETE_DATA="true")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after_commands = [json.loads(line) for line in self.path("commands.jsonl").read_text().splitlines()][before:]
+        self.assertIn(["systemctl", "try-restart", "af-adguard-vpn-dns.service"], after_commands)
+
 
 if __name__ == "__main__":
     unittest.main()
