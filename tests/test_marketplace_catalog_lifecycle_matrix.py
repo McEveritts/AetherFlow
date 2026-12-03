@@ -1116,6 +1116,9 @@ MASTER_USER=admin
 MASTER_PASS=bootstrap-password
 MASTER_HA1=fixture-ha1
 LOCK_DIR="$AF_FIXTURE_ROOT/install"
+: "${AF_TEST_DISABLE_DETACHED_HELPERS:=1}"
+: "${AF_CERTBOT_SYNC_BIN:=$AF_FIXTURE_ROOT/usr/local/bin/af-certbot-sync}"
+export AF_TEST_DISABLE_DETACHED_HELPERS AF_CERTBOT_SYNC_BIN
 require_root() { :; }
 load_master_credentials() { :; }
 ensure_node() { :; }
@@ -1345,6 +1348,8 @@ youtube_private_port() {
             "TMPDIR": str(self.root / "tmp"), "HOME": str(self.root / "home"),
             "AF_PROC_ROOT": str(self.root / "proc"),
             "AF_JOB_SCRATCH_ROOT": str(self.root / "tmp/aetherflow-scratch"),
+            "AF_TEST_DISABLE_DETACHED_HELPERS": "1",
+            "AF_CERTBOT_SYNC_BIN": str(self.root / "usr/local/bin/af-certbot-sync"),
             "AETHERFLOW_SKIP_PROVENANCE_VERIFY": "1",
             "DELETE_DATA": "false", **environment,
         }
@@ -4335,6 +4340,8 @@ class R15SharedInstallerRegressions(unittest.TestCase):
             **os.environ, "PATH": str(fixture.commands) + ":/usr/bin:/bin",
             "AF_FIXTURE_ROOT": str(fixture.root), "AF_FIXTURE_APP": fixture.app,
             "AF_FIXTURE_VERSION": "2.1.0", "AF_FIXTURE_FAILURE": "",
+            "AF_TEST_DISABLE_DETACHED_HELPERS": "1",
+            "AF_CERTBOT_SYNC_BIN": str(fixture.root / "usr/local/bin/af-certbot-sync"),
             "LOGFILE": str(fixture.root / "helper.log"), "TMPDIR": str(fixture.root / "tmp"), **environment,
         }
         return subprocess.run(["bash", "-euc", 'source "$1"; ' + program, "fixture",
@@ -4924,7 +4931,9 @@ class R16ShellInstallerRegressions(unittest.TestCase):
         cli = fixture.file('packages/system/af', fixture.rewrite((ROOT / 'packages/system/af').read_text()))
         variables = {**os.environ, 'AF_FIXTURE_ROOT': str(fixture.root), 'AF_FIXTURE_APP': fixture.app,
                      'PATH': str(fixture.commands) + ':/usr/bin:/bin', 'AETHERFLOW_CLI_BIN': '',
-                     'AETHERFLOW_USE_RUNNER': '0', 'AF_KEEP_EXISTING_SECRETS': '0', **environment}
+                     'AETHERFLOW_USE_RUNNER': '0', 'AF_KEEP_EXISTING_SECRETS': '0',
+                     'AF_TEST_DISABLE_DETACHED_HELPERS': '1',
+                     'AF_CERTBOT_SYNC_BIN': str(fixture.root / 'usr/local/bin/af-certbot-sync'), **environment}
         return subprocess.run(['bash', str(cli), *arguments], env=variables, text=True, capture_output=True, timeout=15)
 
     def test_legacy_cli_rejects_usage_errors_and_invalid_package_names(self):

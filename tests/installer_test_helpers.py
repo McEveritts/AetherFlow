@@ -108,6 +108,8 @@ def common_functions(*names):
     if 'af_emit_readiness_record' in names or 'safe_config_python' in names:
         names = tuple(dict.fromkeys((*names, 'safe_config_python', 'af_local_readiness_python',
                                      'af_wait_local_web_services')))
+    if 'write_lock' in names:
+        names = tuple(dict.fromkeys((*names, 'launch_detached_helper')))
     source = read_common_sh_source()
     functions = []
     for name in names:

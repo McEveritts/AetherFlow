@@ -1441,6 +1441,9 @@ has_lock() {
 }
 
 launch_detached_helper() (
+    if [[ "${AF_TEST_DISABLE_DETACHED_HELPERS:-0}" == "1" ]]; then
+        return 0
+    fi
     local maintenance_fd="${AF_MAINTENANCE_GUARD_FD:-}"
     if [[ -n "$maintenance_fd" ]]; then
         [[ "$maintenance_fd" =~ ^[0-9]+$ && "$maintenance_fd" -gt 2 ]] || return 1
