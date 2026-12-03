@@ -1,11 +1,22 @@
 use super::admitted_snapshots::{package_definition, package_service_units};
 use super::probe_command::run_bounded_probe_command;
-use super::receipt_snapshots::read_receipt_bounded_nofollow;
+use super::receipt_snapshots::{read_file_entry_bounded_nofollow, read_receipt_bounded_nofollow};
 use af_release::lifecycle;
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
+
+pub const MAX_VERSION_RECEIPT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageReceiptReadOutcome {
+    Found { path: String, content: String },
+    Absent,
+    NotAllowListed(String),
+    UnknownPackage(String),
+    UnsafeOrInvalid(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveRuntimeProbeOutcome {
@@ -602,6 +613,152 @@ pub fn read_af_version_receipt(
         }
     }
     None
+}
+
+fn is_safe_logical_receipt_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') || path.contains("//") {
+        return false;
+    }
+    let min_components = if path.starts_with("/opt/") || path.starts_with("/etc/") {
+        3
+    } else if path.starts_with("/var/lib/") {
+        4
+    } else {
+        return false;
+    };
+    let p = Path::new(path);
+    let mut normal_count = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(_) => normal_count += 1,
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => return false,
+        }
+    }
+    if normal_count < min_components {
+        return false;
+    }
+    matches!(
+        p.file_name().and_then(|n| n.to_str()),
+        Some(".af-version") | Some(".af-components.json")
+    )
+}
+
+pub fn allowlisted_package_receipt_paths(package_id: &str) -> Result<Vec<String>, String> {
+    if !crate::SAFE_PKG_ID.is_match(package_id) || package_id.contains("..") {
+        return Err(format!("invalid package identifier '{}'", package_id));
+    }
+    let pkg = package_definition(package_id)
+        .map_err(|e| format!("unknown or unavailable package '{}': {}", package_id, e))?;
+
+    static AF_VER_PATH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(/[A-Za-z0-9_./-]*/\.(?:af-version|af-components\.json))")
+            .expect("valid receipt path regex")
+    });
+
+    let is_filebot = pkg.name.eq_ignore_ascii_case("filebot");
+    let opt_name = if is_filebot {
+        "filebot-node"
+    } else if pkg.name.eq_ignore_ascii_case("listenarr") {
+        "Listenarr"
+    } else {
+        pkg.name.as_str()
+    };
+
+    let mut paths = Vec::new();
+    let mut push_unique = |cand: String| {
+        if is_safe_logical_receipt_path(&cand) && !paths.contains(&cand) {
+            paths.push(cand);
+        }
+    };
+
+    push_unique(format!("/opt/{}/.af-version", opt_name));
+    push_unique(format!("/opt/{}/.af-components.json", opt_name));
+    push_unique(format!("/var/lib/{}/.af-version", pkg.name));
+    push_unique(format!("/var/lib/{}/.af-components.json", pkg.name));
+    push_unique(format!("/etc/{}/.af-version", pkg.name));
+
+    if let Some(recipe) = crate::package_executor::get_declarative_recipe(&pkg.name) {
+        if let Some(vf) = crate::package_executor::recipe_version_file_logical_path(&recipe) {
+            push_unique(vf);
+        }
+    }
+
+    for token in &pkg.version_command {
+        for cap in AF_VER_PATH_RE.captures_iter(token) {
+            if let Some(m) = cap.get(1) {
+                push_unique(m.as_str().to_string());
+            }
+        }
+    }
+
+    if is_filebot {
+        paths.retain(|p| {
+            !p.ends_with("/opt/filebot/.af-version")
+                && !p.ends_with("/opt/filebot/.af-components.json")
+        });
+    }
+
+    Ok(paths)
+}
+
+pub fn read_allowlisted_package_receipt(
+    package_id: &str,
+    requested_path: Option<&str>,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> PackageReceiptReadOutcome {
+    let allowlisted = match allowlisted_package_receipt_paths(package_id) {
+        Ok(paths) => paths,
+        Err(err) => return PackageReceiptReadOutcome::UnknownPackage(err),
+    };
+
+    let selected: Vec<String> = match requested_path {
+        Some(raw_req) => {
+            let Some(matched) = allowlisted
+                .iter()
+                .find(|allowed| allowed.as_str() == raw_req)
+            else {
+                return PackageReceiptReadOutcome::NotAllowListed(format!(
+                    "receipt path '{}' is not allow-listed for package '{}'",
+                    raw_req, package_id
+                ));
+            };
+            vec![matched.clone()]
+        }
+        None => allowlisted,
+    };
+
+    for logical_path in selected {
+        let resolved = match env_cfg.resolve_path(&logical_path) {
+            Ok(p) => p,
+            Err(err) => {
+                return PackageReceiptReadOutcome::UnsafeOrInvalid(format!(
+                    "failed to resolve allow-listed receipt '{}': {}",
+                    logical_path, err
+                ));
+            }
+        };
+        match read_file_entry_bounded_nofollow(&resolved, MAX_VERSION_RECEIPT_BYTES) {
+            Ok(Some(state)) => match String::from_utf8(state.bytes) {
+                Ok(content) => {
+                    return PackageReceiptReadOutcome::Found {
+                        path: logical_path,
+                        content,
+                    };
+                }
+                Err(err) => {
+                    return PackageReceiptReadOutcome::UnsafeOrInvalid(format!(
+                        "receipt '{}' is not valid UTF-8: {}",
+                        logical_path, err
+                    ));
+                }
+            },
+            Ok(None) => continue,
+            Err(err) => return PackageReceiptReadOutcome::UnsafeOrInvalid(err),
+        }
+    }
+
+    PackageReceiptReadOutcome::Absent
 }
 
 fn is_regular_executable(path: &Path) -> bool {

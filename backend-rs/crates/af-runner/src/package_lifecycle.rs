@@ -62,8 +62,9 @@ pub use runtime_snapshot::{PackageRuntimeSnapshot, RuntimeSnapshotEntry};
 pub use runtime_targets::{is_receipt_file_name, RuntimeTargetKind};
 
 pub use version_probe::{
-    extract_version_token, has_independent_runtime_evidence, has_prerelease_or_build,
-    has_prerelease_or_build_with_alnum, probe_live_runtime_version, read_af_version_receipt,
-    resolve_verified_installed_version, resolve_verified_installed_version_with_prober,
-    trim_version_token, Confirmed, LiveRuntimeProbeOutcome,
+    allowlisted_package_receipt_paths, extract_version_token, has_independent_runtime_evidence,
+    has_prerelease_or_build, has_prerelease_or_build_with_alnum, probe_live_runtime_version,
+    read_af_version_receipt, read_allowlisted_package_receipt, resolve_verified_installed_version,
+    resolve_verified_installed_version_with_prober, trim_version_token, Confirmed,
+    LiveRuntimeProbeOutcome, PackageReceiptReadOutcome, MAX_VERSION_RECEIPT_BYTES,
 };

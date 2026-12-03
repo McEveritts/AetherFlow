@@ -237,10 +237,44 @@ pub async fn detect_installed_package_version(pkg: &Package) -> anyhow::Result<S
     detect_installed_version(pkg).await
 }
 
-pub fn open_dir_nofollow_stepwise(dir_path: &Path) -> Result<std::os::fd::OwnedFd, String> {
+struct StepwiseDirOpenError {
+    raw_os_error: Option<i32>,
+    message: String,
+}
+
+impl StepwiseDirOpenError {
+    fn is_not_found(&self) -> bool {
+        self.raw_os_error == Some(libc::ENOENT)
+    }
+
+    fn is_permission_denied(&self) -> bool {
+        matches!(self.raw_os_error, Some(libc::EACCES) | Some(libc::EPERM))
+    }
+}
+
+#[derive(Debug)]
+enum ReceiptReadError {
+    PermissionDenied(String),
+    InvalidOrUnsafe(String),
+}
+
+impl ReceiptReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::PermissionDenied(msg) | Self::InvalidOrUnsafe(msg) => msg,
+        }
+    }
+}
+
+fn open_dir_nofollow_stepwise_typed(
+    dir_path: &Path,
+) -> Result<std::os::fd::OwnedFd, StepwiseDirOpenError> {
     use std::os::fd::FromRawFd;
     if !dir_path.is_absolute() {
-        return Err(format!("path {:?} is not absolute", dir_path));
+        return Err(StepwiseDirOpenError {
+            raw_os_error: None,
+            message: format!("path {:?} is not absolute", dir_path),
+        });
     }
     let root_fd = unsafe {
         libc::open(
@@ -250,7 +284,10 @@ pub fn open_dir_nofollow_stepwise(dir_path: &Path) -> Result<std::os::fd::OwnedF
     };
     if root_fd < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(format!("failed to open root directory '/': {}", err));
+        return Err(StepwiseDirOpenError {
+            raw_os_error: err.raw_os_error(),
+            message: format!("failed to open root directory '/': {}", err),
+        });
     }
     let mut current_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(root_fd) };
 
@@ -258,13 +295,19 @@ pub fn open_dir_nofollow_stepwise(dir_path: &Path) -> Result<std::os::fd::OwnedF
         match comp {
             std::path::Component::RootDir | std::path::Component::CurDir => continue,
             std::path::Component::ParentDir => {
-                return Err("parent directory traversal ('..') is not permitted".to_string());
+                return Err(StepwiseDirOpenError {
+                    raw_os_error: None,
+                    message: "parent directory traversal ('..') is not permitted".to_string(),
+                });
             }
             std::path::Component::Normal(name) => {
                 use std::os::fd::AsRawFd;
                 use std::os::unix::ffi::OsStrExt;
-                let c_name = std::ffi::CString::new(name.as_bytes())
-                    .map_err(|e| format!("invalid component name {:?}: {}", name, e))?;
+                let c_name =
+                    std::ffi::CString::new(name.as_bytes()).map_err(|e| StepwiseDirOpenError {
+                        raw_os_error: None,
+                        message: format!("invalid component name {:?}: {}", name, e),
+                    })?;
                 let next_fd = unsafe {
                     libc::openat(
                         current_fd.as_raw_fd(),
@@ -274,15 +317,21 @@ pub fn open_dir_nofollow_stepwise(dir_path: &Path) -> Result<std::os::fd::OwnedF
                 };
                 if next_fd < 0 {
                     let err = std::io::Error::last_os_error();
-                    return Err(format!(
-                        "failed to open dir component {:?} in {:?}: {}",
-                        name, dir_path, err
-                    ));
+                    return Err(StepwiseDirOpenError {
+                        raw_os_error: err.raw_os_error(),
+                        message: format!(
+                            "failed to open dir component {:?} in {:?}: {}",
+                            name, dir_path, err
+                        ),
+                    });
                 }
                 current_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(next_fd) };
             }
             std::path::Component::Prefix(_) => {
-                return Err("path prefix is not supported on Unix".to_string());
+                return Err(StepwiseDirOpenError {
+                    raw_os_error: None,
+                    message: "path prefix is not supported on Unix".to_string(),
+                });
             }
         }
     }
@@ -290,36 +339,57 @@ pub fn open_dir_nofollow_stepwise(dir_path: &Path) -> Result<std::os::fd::OwnedF
     Ok(current_fd)
 }
 
-pub fn read_receipt_bounded_nofollow(path: &Path) -> Result<Option<String>, String> {
+pub fn open_dir_nofollow_stepwise(dir_path: &Path) -> Result<std::os::fd::OwnedFd, String> {
+    open_dir_nofollow_stepwise_typed(dir_path).map_err(|err| err.message)
+}
+
+fn read_receipt_bounded_nofollow_typed(path: &Path) -> Result<Option<String>, ReceiptReadError> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
 
     if !path.is_absolute() {
-        return Err(format!("receipt path {:?} must be absolute", path));
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
+            "receipt path {:?} must be absolute",
+            path
+        )));
     }
 
     let parent = match path.parent() {
         Some(p) => p,
-        None => return Err(format!("receipt path {:?} has no parent", path)),
+        None => {
+            return Err(ReceiptReadError::InvalidOrUnsafe(format!(
+                "receipt path {:?} has no parent",
+                path
+            )))
+        }
     };
     let file_name = match path.file_name() {
         Some(f) => f,
-        None => return Err(format!("receipt path {:?} has no file name", path)),
-    };
-
-    let parent_fd = match open_dir_nofollow_stepwise(parent) {
-        Ok(fd) => fd,
-        Err(e) => {
-            if e.contains("No such file or directory") {
-                return Ok(None);
-            }
-            return Err(e);
+        None => {
+            return Err(ReceiptReadError::InvalidOrUnsafe(format!(
+                "receipt path {:?} has no file name",
+                path
+            )))
         }
     };
 
-    let c_file_name = std::ffi::CString::new(file_name.as_bytes())
-        .map_err(|e| format!("invalid file name {:?}: {}", file_name, e))?;
+    let parent_fd = match open_dir_nofollow_stepwise_typed(parent) {
+        Ok(fd) => fd,
+        Err(err) => {
+            if err.is_not_found() {
+                return Ok(None);
+            }
+            if err.is_permission_denied() {
+                return Err(ReceiptReadError::PermissionDenied(err.message));
+            }
+            return Err(ReceiptReadError::InvalidOrUnsafe(err.message));
+        }
+    };
+
+    let c_file_name = std::ffi::CString::new(file_name.as_bytes()).map_err(|e| {
+        ReceiptReadError::InvalidOrUnsafe(format!("invalid file name {:?}: {}", file_name, e))
+    })?;
 
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
     let fstatat_res = unsafe {
@@ -336,21 +406,25 @@ pub fn read_receipt_bounded_nofollow(path: &Path) -> Result<Option<String>, Stri
         if err.raw_os_error() == Some(libc::ENOENT) {
             return Ok(None);
         }
-        return Err(format!("fstatat failed for {:?}: {}", path, err));
+        let msg = format!("fstatat failed for {:?}: {}", path, err);
+        if matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) {
+            return Err(ReceiptReadError::PermissionDenied(msg));
+        }
+        return Err(ReceiptReadError::InvalidOrUnsafe(msg));
     }
 
     if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(format!(
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
             "receipt {:?} is not a regular file (mode: {:o})",
             path, stat_buf.st_mode
-        ));
+        )));
     }
 
     if stat_buf.st_size < 0 || stat_buf.st_size > 64 * 1024 {
-        return Err(format!(
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
             "receipt {:?} file size ({}) exceeds 64 KiB limit",
             path, stat_buf.st_size
-        ));
+        )));
     }
 
     let file_fd = unsafe {
@@ -362,7 +436,14 @@ pub fn read_receipt_bounded_nofollow(path: &Path) -> Result<Option<String>, Stri
     };
     if file_fd < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(format!("openat failed for {:?}: {}", path, err));
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        let msg = format!("openat failed for {:?}: {}", path, err);
+        if matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) {
+            return Err(ReceiptReadError::PermissionDenied(msg));
+        }
+        return Err(ReceiptReadError::InvalidOrUnsafe(msg));
     }
     let owned_file_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(file_fd) };
 
@@ -370,43 +451,59 @@ pub fn read_receipt_bounded_nofollow(path: &Path) -> Result<Option<String>, Stri
     let fstat_res = unsafe { libc::fstat(owned_file_fd.as_raw_fd(), &mut opened_stat) };
     if fstat_res < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(format!(
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
             "fstat failed on opened receipt {:?}: {}",
             path, err
-        ));
+        )));
     }
     if (opened_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(format!(
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
             "opened receipt {:?} is not a regular file (mode: {:o})",
             path, opened_stat.st_mode
-        ));
+        )));
     }
     if opened_stat.st_dev != stat_buf.st_dev || opened_stat.st_ino != stat_buf.st_ino {
-        return Err(format!(
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
             "receipt {:?} changed identity between stat and open",
             path
-        ));
+        )));
     }
 
     let mut file = std::fs::File::from(owned_file_fd);
     let mut content = String::new();
     let mut reader = (&mut file).take(64 * 1024 + 1);
-    reader
-        .read_to_string(&mut content)
-        .map_err(|e| format!("reading receipt {:?}: {}", path, e))?;
+    reader.read_to_string(&mut content).map_err(|e| {
+        let msg = format!("reading receipt {:?}: {}", path, e);
+        if matches!(e.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) {
+            ReceiptReadError::PermissionDenied(msg)
+        } else {
+            ReceiptReadError::InvalidOrUnsafe(msg)
+        }
+    })?;
 
     if content.len() > 64 * 1024 {
-        return Err(format!("receipt {:?} content exceeded 64 KiB limit", path));
+        return Err(ReceiptReadError::InvalidOrUnsafe(format!(
+            "receipt {:?} content exceeded 64 KiB limit",
+            path
+        )));
     }
 
     Ok(Some(content))
 }
 
-pub(in crate::workers) fn read_af_version_receipt(pkg: &Package) -> Option<String> {
+pub fn read_receipt_bounded_nofollow(path: &Path) -> Result<Option<String>, String> {
+    read_receipt_bounded_nofollow_typed(path).map_err(ReceiptReadError::into_message)
+}
+
+struct CandidateReceiptPath {
+    logical_path: String,
+    resolved_path: PathBuf,
+}
+
+fn candidate_af_version_receipt_paths(pkg: &Package) -> Vec<CandidateReceiptPath> {
     static AF_VER_PATH_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(/[A-Za-z0-9_./-]*/\.(?:af-version|af-components\.json))").unwrap()
     });
-    let mut candidate_paths = Vec::new();
     let is_filebot = pkg.name.eq_ignore_ascii_case("filebot");
     let opt_name = if is_filebot {
         "filebot-node"
@@ -415,65 +512,193 @@ pub(in crate::workers) fn read_af_version_receipt(pkg: &Package) -> Option<Strin
     } else {
         pkg.name.as_str()
     };
-    if let Some(ref root) = resolve_configured_fs_root() {
-        candidate_paths.push(root.join(format!("opt/{}/.af-version", opt_name)));
-        candidate_paths.push(root.join(format!("opt/{}/.af-components.json", opt_name)));
-        candidate_paths.push(root.join(format!("var/lib/{}/.af-version", pkg.name)));
-        candidate_paths.push(root.join(format!("var/lib/{}/.af-components.json", pkg.name)));
-        for token in &pkg.version_command {
-            for cap in AF_VER_PATH_RE.captures_iter(token) {
-                if let Some(m) = cap.get(1) {
-                    let rel = m.as_str().trim_start_matches('/');
-                    candidate_paths.push(root.join(rel));
-                }
-            }
-        }
-    }
-    candidate_paths.push(resolve_fs_path(&format!("/opt/{}/.af-version", opt_name)));
-    candidate_paths.push(resolve_fs_path(&format!(
-        "/opt/{}/.af-components.json",
-        opt_name
-    )));
-    candidate_paths.push(resolve_fs_path(&format!(
-        "/var/lib/{}/.af-version",
-        pkg.name
-    )));
-    candidate_paths.push(resolve_fs_path(&format!(
-        "/var/lib/{}/.af-components.json",
-        pkg.name
-    )));
+
+    let mut logical_paths = vec![
+        format!("/opt/{}/.af-version", opt_name),
+        format!("/opt/{}/.af-components.json", opt_name),
+        format!("/var/lib/{}/.af-version", pkg.name),
+        format!("/var/lib/{}/.af-components.json", pkg.name),
+    ];
     for token in &pkg.version_command {
         for cap in AF_VER_PATH_RE.captures_iter(token) {
             if let Some(m) = cap.get(1) {
-                candidate_paths.push(resolve_fs_path(m.as_str()));
+                let path = m.as_str().to_string();
+                if !logical_paths.contains(&path) {
+                    logical_paths.push(path);
+                }
             }
         }
     }
     if is_filebot {
-        candidate_paths.retain(|p| {
-            let s = p.to_string_lossy();
-            !s.ends_with("opt/filebot/.af-version")
-                && !s.ends_with("opt/filebot/.af-components.json")
+        logical_paths.retain(|p| {
+            !p.ends_with("opt/filebot/.af-version")
+                && !p.ends_with("opt/filebot/.af-components.json")
         });
     }
 
-    for path in candidate_paths {
-        match read_receipt_bounded_nofollow(&path) {
+    let mut candidates: Vec<CandidateReceiptPath> = Vec::new();
+    let mut push_unique = |logical_path: String, resolved_path: PathBuf| {
+        if !candidates.iter().any(|c| c.resolved_path == resolved_path) {
+            candidates.push(CandidateReceiptPath {
+                logical_path,
+                resolved_path,
+            });
+        }
+    };
+
+    if let Some(ref root) = resolve_configured_fs_root() {
+        for logical in &logical_paths {
+            let rel = logical.trim_start_matches('/');
+            push_unique(logical.clone(), root.join(rel));
+        }
+    }
+    for logical in logical_paths {
+        let resolved = resolve_fs_path(&logical);
+        push_unique(logical, resolved);
+    }
+    candidates
+}
+
+fn parse_receipt_version(contents: &str, version_regex: &str) -> Option<String> {
+    let version = extract_version(contents, version_regex);
+    if version.is_empty() {
+        let t = contents.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+        None
+    } else {
+        Some(version)
+    }
+}
+
+fn should_use_runner_for_receipt_fallback() -> bool {
+    if !af_runner::is_runner_available() {
+        return false;
+    }
+    if resolve_configured_fs_root().is_some() {
+        return env::var("AETHERFLOW_RUNNER_SOCK")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    }
+    true
+}
+
+#[cfg(test)]
+pub(in crate::workers) fn read_af_version_receipt(pkg: &Package) -> Option<String> {
+    let mut logged_permission_denial = false;
+    for candidate in candidate_af_version_receipt_paths(pkg) {
+        match read_receipt_bounded_nofollow_typed(&candidate.resolved_path) {
             Ok(Some(contents)) => {
-                let version = extract_version(&contents, &pkg.version_regex);
-                if version.is_empty() {
-                    let t = contents.trim();
-                    if !t.is_empty() {
-                        return Some(t.to_string());
-                    }
-                } else {
+                if let Some(version) = parse_receipt_version(&contents, &pkg.version_regex) {
                     return Some(version);
                 }
             }
             Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "rejected insecure or invalid receipt");
+            Err(ReceiptReadError::PermissionDenied(e)) => {
+                if !logged_permission_denial {
+                    tracing::debug!(
+                        package = %pkg.name,
+                        path = %candidate.resolved_path.display(),
+                        error = %e,
+                        "direct receipt read denied by permissions"
+                    );
+                    logged_permission_denial = true;
+                }
                 continue;
+            }
+            Err(ReceiptReadError::InvalidOrUnsafe(e)) => {
+                tracing::warn!(
+                    path = %candidate.resolved_path.display(),
+                    error = %e,
+                    "rejected insecure or invalid receipt"
+                );
+                continue;
+            }
+        }
+    }
+    None
+}
+
+pub(in crate::workers) async fn read_af_version_receipt_with_runner_fallback(
+    pkg: &Package,
+) -> Option<String> {
+    let candidates = candidate_af_version_receipt_paths(pkg);
+    let mut logged_permission_denial = false;
+    let mut runner_failed_unavailable = false;
+
+    for candidate in candidates {
+        match read_receipt_bounded_nofollow_typed(&candidate.resolved_path) {
+            Ok(Some(contents)) => {
+                if let Some(version) = parse_receipt_version(&contents, &pkg.version_regex) {
+                    return Some(version);
+                }
+            }
+            Ok(None) => continue,
+            Err(ReceiptReadError::InvalidOrUnsafe(e)) => {
+                tracing::warn!(
+                    path = %candidate.resolved_path.display(),
+                    error = %e,
+                    "rejected insecure or invalid receipt"
+                );
+                continue;
+            }
+            Err(ReceiptReadError::PermissionDenied(e)) => {
+                if !logged_permission_denial {
+                    tracing::debug!(
+                        package = %pkg.name,
+                        path = %candidate.resolved_path.display(),
+                        error = %e,
+                        "direct receipt read denied by permissions; falling back to privileged runner"
+                    );
+                    logged_permission_denial = true;
+                }
+                if runner_failed_unavailable {
+                    continue;
+                }
+                if !should_use_runner_for_receipt_fallback() {
+                    tracing::warn!(
+                        package = %pkg.name,
+                        path = %candidate.resolved_path.display(),
+                        error = %e,
+                        "direct receipt read denied and privileged runner fallback is unavailable"
+                    );
+                    runner_failed_unavailable = true;
+                    continue;
+                }
+                match af_runner::read_package_receipt_via_runner(
+                    &pkg.name,
+                    Some(&candidate.logical_path),
+                )
+                .await
+                {
+                    Ok(Some(contents)) => {
+                        if let Some(version) = parse_receipt_version(&contents, &pkg.version_regex)
+                        {
+                            return Some(version);
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(af_runner::PackageReceiptRunnerError::Rejected(runner_err)) => {
+                        tracing::warn!(
+                            package = %pkg.name,
+                            path = %candidate.resolved_path.display(),
+                            error = %runner_err,
+                            "rejected insecure or invalid receipt via privileged runner"
+                        );
+                        continue;
+                    }
+                    Err(af_runner::PackageReceiptRunnerError::Unavailable(runner_err)) => {
+                        tracing::warn!(
+                            package = %pkg.name,
+                            path = %candidate.resolved_path.display(),
+                            error = %runner_err,
+                            "privileged runner receipt fallback failed"
+                        );
+                        runner_failed_unavailable = true;
+                        continue;
+                    }
+                }
             }
         }
     }
@@ -1002,7 +1227,7 @@ pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Re
     {
         return af_runner::verified_package_version_via_runner(&pkg.name).await;
     }
-    let receipt_opt = read_af_version_receipt(pkg);
+    let receipt_opt = read_af_version_receipt_with_runner_fallback(pkg).await;
     let cmd_only_reads_af_ver = pkg
         .version_command
         .first()
@@ -1112,6 +1337,388 @@ mod installed_probe_tests {
                 .contains("installed version check failed"),
             "must not emit raw probe failure prefix: {}",
             rec.error
+        );
+    }
+
+    #[cfg(unix)]
+    struct RestoreModeGuard(PathBuf, u32);
+
+    #[cfg(unix)]
+    impl Drop for RestoreModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordedEvents {
+        levels: std::sync::Mutex<Vec<(tracing::Level, String)>>,
+    }
+
+    impl RecordedEvents {
+        fn count_at(&self, level: tracing::Level) -> usize {
+            self.levels
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(lvl, _)| *lvl == level)
+                .count()
+        }
+    }
+
+    struct LevelCaptureSubscriber(std::sync::Arc<RecordedEvents>);
+
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+    }
+
+    impl tracing::Subscriber for LevelCaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .levels
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), visitor.0));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[cfg(unix)]
+    async fn spawn_mock_receipt_runner(
+        sock_path: &Path,
+        handler: impl Fn(af_runner::PackageReceiptReadRunnerRequest) -> (u16, String)
+            + Send
+            + Sync
+            + 'static,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = fs::remove_file(sock_path);
+        let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        let handler = std::sync::Arc::new(handler);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let handler = std::sync::Arc::clone(&handler);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            let n = stream.read(&mut buf).await.unwrap_or(0);
+                            let raw = String::from_utf8_lossy(&buf[..n]);
+                            let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                            let req: af_runner::PackageReceiptReadRunnerRequest =
+                                serde_json::from_str(body_str).unwrap();
+                            let (status, body) = handler(req);
+                            let reason = match status {
+                                200 => "OK",
+                                403 => "Forbidden",
+                                422 => "Unprocessable Entity",
+                                _ => "Error",
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+        (hits, stop_tx, task)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permission_denied_receipt_uses_runner_fallback_without_warn() {
+        use std::os::unix::fs::PermissionsExt;
+        use tracing::instrument::WithSubscriber;
+
+        if !isolated(
+            "workers::package_updates::installed::installed_probe_tests::permission_denied_receipt_uses_runner_fallback_without_warn",
+        ) {
+            return;
+        }
+        if unsafe { libc::geteuid() == 0 } {
+            // Root bypasses DAC mode 0000; this test exercises unprivileged EACCES fallback.
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let private_dir = fixture.root.join("var/lib/notifiarr");
+        fs::create_dir_all(&private_dir).unwrap();
+        fs::write(private_dir.join(".af-version"), "0.8.5\n").unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreModeGuard(private_dir.clone(), 0o700);
+
+        // Confirm direct read truly hits EACCES.
+        let direct = read_receipt_bounded_nofollow_typed(&private_dir.join(".af-version"));
+        assert!(
+            matches!(direct, Err(ReceiptReadError::PermissionDenied(_))),
+            "expected kernel EACCES on 0000 dir, got: {direct:?}"
+        );
+
+        let sock_path = fixture.root.join("r.sock");
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received_bg = std::sync::Arc::clone(&received);
+        let (hits, stop_tx, server) = spawn_mock_receipt_runner(&sock_path, move |req| {
+            received_bg
+                .lock()
+                .unwrap()
+                .push((req.package_id.clone(), req.receipt_path.clone()));
+            let payload = if req.receipt_path.as_deref() == Some("/var/lib/notifiarr/.af-version") {
+                serde_json::to_string(&af_runner::PackageReceiptReadResult {
+                    found: true,
+                    path: req.receipt_path,
+                    content: Some("0.8.5\n".into()),
+                })
+                .unwrap()
+            } else {
+                serde_json::to_string(&af_runner::PackageReceiptReadResult {
+                    found: false,
+                    path: None,
+                    content: None,
+                })
+                .unwrap()
+            };
+            let body = serde_json::json!({
+                "success": true,
+                "output": payload,
+                "error": "",
+            })
+            .to_string();
+            (200, body)
+        })
+        .await;
+        env::set_var("AETHERFLOW_RUNNER_SOCK", &sock_path);
+
+        // Create independent runtime evidence + lockfile so strict probe certifies receipt-only fallback.
+        fs::create_dir_all(fixture.root.join("usr/local/bin")).unwrap();
+        let bin_path = fixture.root.join("usr/local/bin/notifiarr");
+        fs::write(&bin_path, "#!/bin/sh\necho 0.8.5\n").unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+        fixture.install("notifiarr");
+
+        let pkg = Package {
+            name: "notifiarr".into(),
+            lock_file: "/install/.notifiarr.lock".into(),
+            version_command: vec!["cat".into(), "/var/lib/notifiarr/.af-version".into()],
+            ..Default::default()
+        };
+
+        let events = std::sync::Arc::new(RecordedEvents::default());
+        let version = read_af_version_receipt_with_runner_fallback(&pkg)
+            .with_subscriber(LevelCaptureSubscriber(std::sync::Arc::clone(&events)))
+            .await;
+
+        assert_eq!(version.as_deref(), Some("0.8.5"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            &[(
+                "notifiarr".to_string(),
+                Some("/var/lib/notifiarr/.af-version".to_string())
+            )]
+        );
+        assert_eq!(
+            events.count_at(tracing::Level::WARN),
+            0,
+            "expected permission denial with working runner fallback must not log WARN"
+        );
+        assert_eq!(
+            events.count_at(tracing::Level::DEBUG),
+            1,
+            "expected permission denial should be logged once at DEBUG"
+        );
+
+        let strict = probe_installed_package_version_strict(&pkg).await.unwrap();
+        assert_eq!(strict, "0.8.5");
+
+        let _ = stop_tx.send(());
+        let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_fast_path_skips_runner_and_symlink_and_absent_log_correctly() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tracing::instrument::WithSubscriber;
+
+        if !isolated(
+            "workers::package_updates::installed::installed_probe_tests::direct_fast_path_skips_runner_and_symlink_and_absent_log_correctly",
+        ) {
+            return;
+        }
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let sock_path = fixture.root.join("r.sock");
+        let (hits, stop_tx, server) = spawn_mock_receipt_runner(&sock_path, |req| {
+            if req.package_id == "recyclarr" {
+                let body = serde_json::json!({
+                    "success": false,
+                    "output": "",
+                    "error": "Receipt path is a symlink or non-regular file",
+                })
+                .to_string();
+                return (422, body);
+            }
+            let payload = serde_json::to_string(&af_runner::PackageReceiptReadResult {
+                found: false,
+                path: None,
+                content: None,
+            })
+            .unwrap();
+            let body = serde_json::json!({
+                "success": true,
+                "output": payload,
+                "error": "",
+            })
+            .to_string();
+            (200, body)
+        })
+        .await;
+        env::set_var("AETHERFLOW_RUNNER_SOCK", &sock_path);
+
+        // Case 1: Readable receipt uses direct fast path without touching runner.
+        let opt_fast = fixture.root.join("opt/fastpkg");
+        fs::create_dir_all(&opt_fast).unwrap();
+        fs::write(opt_fast.join(".af-version"), "3.1.4\n").unwrap();
+        let fast_pkg = Package {
+            name: "fastpkg".into(),
+            ..Default::default()
+        };
+        let fast_ver = read_af_version_receipt_with_runner_fallback(&fast_pkg).await;
+        assert_eq!(fast_ver.as_deref(), Some("3.1.4"));
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "direct readable receipt must not invoke runner IPC"
+        );
+
+        // Case 2: Direct symlink receipt is rejected with WARN and never delegated to runner.
+        let opt_sym = fixture.root.join("opt/sympkg");
+        fs::create_dir_all(&opt_sym).unwrap();
+        let target = fixture.root.join("target.txt");
+        fs::write(&target, "9.9.9\n").unwrap();
+        symlink(&target, opt_sym.join(".af-version")).unwrap();
+        let sym_pkg = Package {
+            name: "sympkg".into(),
+            ..Default::default()
+        };
+        let sym_events = std::sync::Arc::new(RecordedEvents::default());
+        let sym_ver = read_af_version_receipt_with_runner_fallback(&sym_pkg)
+            .with_subscriber(LevelCaptureSubscriber(std::sync::Arc::clone(&sym_events)))
+            .await;
+        assert_eq!(sym_ver, None);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "direct symlink rejection must not fall back to runner"
+        );
+        assert_eq!(sym_events.count_at(tracing::Level::WARN), 1);
+
+        // Case 3: Private dir with absent receipt via runner logs DEBUG once and ZERO WARNs.
+        let priv_absent = fixture.root.join("var/lib/unpackerr");
+        fs::create_dir_all(&priv_absent).unwrap();
+        fs::set_permissions(&priv_absent, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore_absent = RestoreModeGuard(priv_absent.clone(), 0o700);
+        let absent_pkg = Package {
+            name: "unpackerr".into(),
+            ..Default::default()
+        };
+        let absent_events = std::sync::Arc::new(RecordedEvents::default());
+        let absent_ver = read_af_version_receipt_with_runner_fallback(&absent_pkg)
+            .with_subscriber(LevelCaptureSubscriber(std::sync::Arc::clone(
+                &absent_events,
+            )))
+            .await;
+        assert_eq!(absent_ver, None);
+        assert_eq!(absent_events.count_at(tracing::Level::WARN), 0);
+        assert_eq!(absent_events.count_at(tracing::Level::DEBUG), 1);
+
+        // Case 4: Private dir where runner rejects symlink receipt emits WARN.
+        let priv_sym = fixture.root.join("var/lib/recyclarr");
+        fs::create_dir_all(&priv_sym).unwrap();
+        fs::set_permissions(&priv_sym, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore_sym = RestoreModeGuard(priv_sym.clone(), 0o700);
+        let runner_sym_pkg = Package {
+            name: "recyclarr".into(),
+            ..Default::default()
+        };
+        let runner_sym_events = std::sync::Arc::new(RecordedEvents::default());
+        let runner_sym_ver = read_af_version_receipt_with_runner_fallback(&runner_sym_pkg)
+            .with_subscriber(LevelCaptureSubscriber(std::sync::Arc::clone(
+                &runner_sym_events,
+            )))
+            .await;
+        assert_eq!(runner_sym_ver, None);
+        assert!(
+            runner_sym_events.count_at(tracing::Level::WARN) >= 1,
+            "unsafe receipt rejected by runner must emit WARN"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = server.await;
+
+        // Case 5: Private dir when runner fallback is unavailable warns once and returns None.
+        env::set_var("AETHERFLOW_RUNNER_SOCK", fixture.root.join("missing.sock"));
+        let down_events = std::sync::Arc::new(RecordedEvents::default());
+        let down_ver = read_af_version_receipt_with_runner_fallback(&absent_pkg)
+            .with_subscriber(LevelCaptureSubscriber(std::sync::Arc::clone(&down_events)))
+            .await;
+        assert_eq!(down_ver, None);
+        assert_eq!(
+            down_events.count_at(tracing::Level::DEBUG),
+            1,
+            "permission denial should be logged once at DEBUG"
+        );
+        assert_eq!(
+            down_events.count_at(tracing::Level::WARN),
+            1,
+            "unavailable runner fallback should emit a single WARN"
         );
     }
 }

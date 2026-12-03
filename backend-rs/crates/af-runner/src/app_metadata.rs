@@ -14,12 +14,13 @@ pub(super) use handlers::{
     dispatcharr_credentials_command, DispatcharrCredentialsRequest, DISPATCHARR_ADMIN_SCRIPT,
 };
 pub(super) use handlers::{
-    handle_app_meta, handle_dispatcharr_credentials, handle_package_version_probe,
-    handle_verified_package_version,
+    handle_app_meta, handle_dispatcharr_credentials, handle_package_receipt_read,
+    handle_package_version_probe, handle_verified_package_version,
 };
 pub use handlers::{
-    probe_package_version_via_runner, verified_package_version_via_runner,
-    PackageVersionProbeRunnerRequest,
+    probe_package_version_via_runner, read_package_receipt_via_runner,
+    verified_package_version_via_runner, PackageReceiptReadResult, PackageReceiptReadRunnerRequest,
+    PackageReceiptRunnerError, PackageVersionProbeRunnerRequest,
 };
 #[cfg(test)]
 pub(super) use parsers::dispatcharr_runtime_port;

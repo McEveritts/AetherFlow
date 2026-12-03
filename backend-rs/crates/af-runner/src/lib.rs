@@ -712,6 +712,10 @@ pub fn build_runner_router() -> Router {
             post(handle_verified_package_version),
         )
         .route(
+            "/v1/package/read-receipt",
+            post(handle_package_receipt_read),
+        )
+        .route(
             "/v1/dispatcharr-credentials",
             post(handle_dispatcharr_credentials),
         )
