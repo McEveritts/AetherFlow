@@ -142,6 +142,8 @@ By default, clients need **28442/TCP and UDP**. Allow **28441/TCP** from the des
 
 2. **Install the application**: Click **Install** on the selected application (or run `sudo af package install <pkg>`). The UI immediately dispatches `POST /api/v1/admin/packages/{id}/install` using the canonical `{id}` (without any `package-` prefix) and automatic server-side port allocation (no port/configuration form modal is shown; if the default port is already taken, AetherFlow automatically assigns an available fallback port and records it in `app_ingress_configs` and the **Services** view; custom port overrides can be supplied via `sudo af package install <pkg> --port <port>`).
 
+   AdGuard Home also selects a DNS port on fresh installs. If another resolver such as Unbound is using port 53, the installer picks a free TCP and UDP port in `5354–5399`, reports it in the install log, and keeps the host resolver in place. Updates and reinstalls reuse the `dns.port` value in `/opt/AdGuardHome/AdGuardHome.yaml`. Clients using AdGuard Home on the fallback port must support specifying a DNS port or connect through a forwarder.
+
    ![Step 2 — Click Install on the application to start installation](assets/guides/marketplace/02-install.png)
 
 3. **Monitor live install progress**: Follow live `[PROGRESS:<pct>]` bars and logs in the **Deployment Status** drawer, which polls `/api/v1/auth/packages/{id}/progress` every 2 seconds until terminal receipt completion. If an operation fails, inspect the **Deployment Status** drawer or host log (`/var/log/aetherflow/install-<app>.log` or `remove-<app>.log`) before retrying.

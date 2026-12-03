@@ -36,17 +36,100 @@ fi
 
 require_root
 validate_config_paths /opt/AdGuardHome/AdGuardHome.yaml /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/aetherflow-adguardhome.conf
-DNS_PORT="${AF_DNS_PORT:-53}"
-if [[ ! "$DNS_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$DNS_PORT < 1 || 10#$DNS_PORT > 65535 )); then
+DNS_PORT="${AF_DNS_PORT:-}"
+if [[ -n "$DNS_PORT" ]] && { [[ ! "$DNS_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$DNS_PORT < 1 || 10#$DNS_PORT > 65535 )); }; then
     print_error "AF_DNS_PORT must be between 1 and 65535."
     exit 1
 fi
-check_dns_port_53_available "adguardhome" "pihole" "AdGuardHome" "$DNS_PORT"
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing prerequisites and preparing network environment..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates libcap2-bin apache2-utils
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates libcap2-bin apache2-utils python3-yaml
+
+DNS_PROBE=true
+DNS_HANDOFF=false
+if [[ -f /opt/AdGuardHome/AdGuardHome.yaml ]]; then
+    # Retain the operator's DNS settings, even if port 53 has since become free.
+    DNS_SETTINGS="$(safe_config_python /opt/AdGuardHome/AdGuardHome.yaml <<'PYEOF'
+import yaml
+
+with ManagedConfig(sys.argv[1], create_parents=False) as config:
+    try:
+        data = yaml.safe_load(config.read_text()) or {}
+        dns = data.get('dns') or {}
+        port = dns.get('port', 53)
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise ValueError
+        plain_dns = port > 0 and dns.get('serve_plain_dns', True) is not False
+        hosts = dns.get('bind_hosts') or [dns.get('bind_host', '0.0.0.0')]
+        loopback = any(host in ('0.0.0.0', '::', '127.0.0.1') for host in hosts)
+    except (AttributeError, TypeError, ValueError, yaml.YAMLError):
+        raise SystemExit('Could not read DNS settings from retained AdGuard Home configuration.') from None
+    print(port, str(plain_dns).lower(), str(loopback).lower())
+PYEOF
+)"
+    read -r SAVED_DNS_PORT PLAIN_DNS DNS_PROBE <<< "$DNS_SETTINGS"
+    if [[ -n "$DNS_PORT" ]] && (( 10#$DNS_PORT != SAVED_DNS_PORT )); then
+        print_error "AF_DNS_PORT differs from the retained AdGuard Home DNS port ${SAVED_DNS_PORT}. Change the port in AdGuard Home settings first."
+        exit 1
+    fi
+    DNS_PORT="$SAVED_DNS_PORT"
+    if [[ "$PLAIN_DNS" == true ]]; then
+        check_dns_port_53_available "$PACKAGE_NAME" pihole AdGuardHome "$DNS_PORT"
+        [[ "$DNS_PORT" != 53 || "$DNS_PROBE" != true ]] || DNS_HANDOFF=true
+    else
+        DNS_PROBE=false
+    fi
+elif [[ -n "$DNS_PORT" || -e /install/.pihole.lock ]]; then
+    DNS_PORT="${DNS_PORT:-53}"
+    DNS_PORT=$((10#$DNS_PORT))
+    check_dns_port_53_available "$PACKAGE_NAME" pihole AdGuardHome "$DNS_PORT"
+    [[ "$DNS_PORT" != 53 ]] || DNS_HANDOFF=true
+elif check_dns_port_53_available "$PACKAGE_NAME" pihole AdGuardHome 53 quiet; then
+    DNS_PORT=53
+    DNS_HANDOFF=true
+else
+    # Use a separate range from the Marketplace HTTP allocator and avoid mDNS (5353).
+    DNS_PORT="$(python3 -I - "$APP_PORT" <<'PYEOF'
+import errno, socket, sys
+
+def probe(port, kind):
+    for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
+        try:
+            with socket.socket(family, kind) as listener:
+                if family == socket.AF_INET6:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                listener.bind((address, port))
+        except OSError as exc:
+            if family != socket.AF_INET6 or exc.errno not in (
+                errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL,
+            ):
+                raise
+
+web_port = int(sys.argv[1])
+for port in range(5354, 5400):
+    if port == web_port:
+        continue
+    try:
+        probe(port, socket.SOCK_STREAM)
+        probe(port, socket.SOCK_DGRAM)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+    else:
+        print(port)
+        break
+else:
+    raise SystemExit('No AdGuard Home DNS port is available in 5354–5399.')
+PYEOF
+)"
+    report_progress 15 "DNS port 53 is occupied. Using AdGuard Home DNS port ${DNS_PORT} (TCP/UDP)."
+fi
+if [[ "$DNS_PROBE" == true ]] && (( DNS_PORT == APP_PORT )); then
+    print_error "AdGuard Home DNS port ${DNS_PORT} must differ from its web port."
+    exit 1
+fi
 
 if ! id -u adguardhome >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /opt/AdGuardHome --shell /usr/sbin/nologin adguardhome
@@ -228,7 +311,7 @@ PYEOF
     fi
 }
 
-if [[ "$DNS_PORT" == "53" ]]; then
+if [[ "$DNS_HANDOFF" == true ]]; then
 AGH_DNS_PRE_SNAPSHOT="${AF_ARCHIVE_BACKUP}/dns-pre-run"
 mkdir -p -m 0700 "$AGH_DNS_PRE_SNAPSHOT"
 python3 - "$AGH_DNS_PRE_SNAPSHOT" "$AF_RESOLV_CONF_PATH" <<'PYEOF'
@@ -334,12 +417,12 @@ af_logged systemctl daemon-reload
 af_logged systemctl enable --now adguardhome
 systemctl is-active --quiet adguardhome
 
-finish_app_archive_update "${PACKAGE_NAME}" "$APP_PORT" "/"
-if [[ "$DNS_PORT" == "53" ]]; then
+if [[ "$DNS_PROBE" == true ]]; then
     af_verify_local_dns_lookup "$DNS_PORT"
-    if [[ "$AGH_DNS_HANDOFF_NEEDED" == "true" ]]; then
-        af_write_resolv_conf_nameserver "127.0.0.1" "$AF_RESOLV_CONF_PATH"
-    fi
+fi
+finish_app_archive_update "${PACKAGE_NAME}" "$APP_PORT" "/"
+if [[ "$AGH_DNS_HANDOFF_NEEDED" == "true" ]]; then
+    af_write_resolv_conf_nameserver "127.0.0.1" "$AF_RESOLV_CONF_PATH"
 fi
 
 commit_app_versions

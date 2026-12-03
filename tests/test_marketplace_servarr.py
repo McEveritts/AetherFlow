@@ -1,4 +1,5 @@
 """Real archive entry points with synthetic releases and isolated host commands."""
+import errno
 import gzip
 import io
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import hashlib
 import subprocess
 import tarfile
@@ -114,6 +116,7 @@ class ArchiveFixture(unittest.TestCase):
 import os, pathlib, subprocess, sys
 source = sys.stdin.read()
 if 'Local DNS lookup probe failed' in source:
+    (pathlib.Path(os.environ['TEST_ROOT']) / 'dns-probe-port').write_text(sys.argv[3])
     raise SystemExit(int(os.environ.get('MOCK_DNS_EXIT', '0')))
 if os.environ.get('TEST_LEGACY_TARFILE'):
     source = "import tarfile; del tarfile.data_filter\\n" + source
@@ -645,6 +648,45 @@ print(os.environ['MOCK_RELEASE_JSON'])
         self.assertTrue(state_file.is_file())
         self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(state_file.read_text()), {'kind': 'symlink', 'target': '../run/systemd/resolve/stub-resolv.conf'})
+
+    def test_adguardhome_allocates_dns_fallback_and_reuses_it_on_reinstall(self):
+        self.prepare('adguardhome')
+        self.file('etc/systemd/resolved.conf', '[Resolve]\nDNSStubListener=yes\n')
+        resolv_conf = self.file('etc/resolv.conf', 'nameserver 127.0.0.1\n')
+        ss = self.file('bin/ss', "#!/bin/sh\nprintf '%s\\n' 'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:*'\n")
+        ss.chmod(0o755)
+        # Exercise real TCP and UDP availability checks while substituting the port 53 listener.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            for listener, port in ((udp, 5354), (tcp, 5355)):
+                try:
+                    listener.bind(('127.0.0.1', port))
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+            pinned = self.run_script('adguardhome', AF_DNS_PORT='53')
+            self.assertNotEqual(pinned.returncode, 0)
+            self.assertIn('DNS port 53 is already in use', pinned.stderr)
+            failed = self.run_script('adguardhome', AF_APP_PORT='5356', MOCK_DNS_EXIT='1')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse((self.root / 'install/.adguardhome.lock').exists())
+            self.assertFalse((self.root / 'opt/AdGuardHome/AdGuardHome.yaml').exists())
+            self.assert_success(self.run_script('adguardhome', AF_APP_PORT='5356'))
+
+        config = self.root / 'opt/AdGuardHome/AdGuardHome.yaml'
+        port = int(re.search(r'(?m)^  port: (\d+)$', config.read_text())[1])
+        self.assertIn(port, range(5357, 5400))
+        self.assertIn('address: 127.0.0.1:5356', config.read_text())
+        self.assertEqual((self.root / 'dns-probe-port').read_text(), str(port))
+        self.assertIn(f'Using AdGuard Home DNS port {port}', (self.root / 'progress').read_text())
+
+        ss.unlink()
+        self.assert_success(self.run_script('adguardhome', AF_PACKAGE_ACTION='reinstall', AF_APP_PORT='18080'))
+        self.assertIn(f'  port: {port}\n', config.read_text())
+        self.assertIn('address: 127.0.0.1:18080', config.read_text())
+        self.assertEqual((self.root / 'dns-probe-port').read_text(), str(port))
+        self.assertEqual(resolv_conf.read_text(), 'nameserver 127.0.0.1\n')
+        self.assertFalse((self.root / 'etc/systemd/resolved.conf.d/aetherflow-adguardhome.conf').exists())
+        self.assertFalse((self.root / 'etc/aetherflow/dns-backup/adguardhome-resolv.conf.state').exists())
 
 
 if __name__ == '__main__':

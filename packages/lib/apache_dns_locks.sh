@@ -1037,7 +1037,9 @@ check_dns_port_53_available() {
         if [[ -n "$listeners" ]]; then
             conflict="$(printf '%s\n' "$listeners" | grep -Ev "users:\(\(\"(${self_proc_regex}|systemd-resolved)\"" | grep -Ev '127\.0\.0\.5[34](%[^:[:space:]]+)?:53\b' || true)"
             if [[ -n "$conflict" ]]; then
-                print_error "DNS port 53 is already in use by another process; cannot safely configure ${package_name}: ${conflict%%$'\n'*}"
+                if [[ "${5:-}" != "quiet" ]]; then
+                    print_error "DNS port 53 is already in use by another process; cannot safely configure ${package_name}: ${conflict%%$'\n'*}"
+                fi
                 return 1
             fi
         fi
