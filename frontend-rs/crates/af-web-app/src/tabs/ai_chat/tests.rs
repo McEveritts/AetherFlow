@@ -23,7 +23,7 @@ fn chat_selection_uses_configuration_for_admins_and_permissions_for_members() {
 #[test]
 fn older_peers_keep_usable_local_runtimes_and_redacted_member_chat() {
     let settings = json!({
-        "aiModel": "gemini-4-argon", "geminiApiKey": "****", "openaiApiKey": " ",
+        "aiModel": "gemini-4-neon", "geminiApiKey": "****", "openaiApiKey": " ",
         "anthropicEndpoint": "https://api.anthropic.com/", "localProvider": "ollama",
     });
     for id in ["gemini", "ollama"] {
@@ -38,7 +38,7 @@ fn older_peers_keep_usable_local_runtimes_and_redacted_member_chat() {
         true
     ));
     assert!(provider_selectable(
-        &json!({"aiModel": "gemini-4-argon"}),
+        &json!({"aiModel": "gemini-4-neon"}),
         "gemini",
         false
     ));
@@ -120,21 +120,27 @@ fn provider_selection_respects_explicit_local_and_cloud_models() {
         ("openai".into(), "gpt-6.1-sol".into())
     );
     for (model, expected_provider) in [
-        ("gemini-4-argon", "gemini"),
-        ("gemini-3.8-flash", "gemini"),
-        ("claude-fable-5-2", "anthropic"),
-        ("chat-latest", "openai"),
-        ("gemini-4-carbon", "gemini"),
         ("gemini-4-neon", "gemini"),
+        ("gemini-4-carbon", "gemini"),
         ("gemini-4-hydrogen", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
+        ("gemini-3.5-flash-lite", "gemini"),
+        ("gemini-4-argon", "gemini"),
+        ("gpt-6.2-sol", "openai"),
+        ("gpt-6.2-astra", "openai"),
+        ("gpt-6.1-terra", "openai"),
+        ("gpt-6-luna", "openai"),
+        ("chat-latest", "openai"),
+        ("claude-sonnet-5-5", "anthropic"),
+        ("claude-opus-5-5", "anthropic"),
+        ("claude-fable-5-2", "anthropic"),
+        ("claude-haiku-5-5", "anthropic"),
         ("gemini-3.1-pro-preview", "gemini"),
         ("gemini-3-flash-preview", "gemini"),
         ("gemini-3.1-flash-lite-preview", "gemini"),
         ("gemini-2.5-pro", "gemini"),
         ("gemini-2.5-flash", "gemini"),
         ("gemini-2.0-flash", "gemini"),
-        ("gpt-6.2-sol", "openai"),
-        ("gpt-6.2-astra", "openai"),
         ("gpt-4o", "openai"),
         ("gpt-4o-mini", "openai"),
         ("o1-mini", "openai"),

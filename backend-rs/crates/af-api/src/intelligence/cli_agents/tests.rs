@@ -1050,7 +1050,7 @@ async fn acp_authentication_and_probe_states() {
     let status = probe(&fixture.rt, CliProvider::GeminiAcp, AcpAgent::Gemini).await;
     assert_eq!(status.auth, AuthState::LoggedOut);
     assert!(!status.models_discovered);
-    assert_eq!(status.models[0].id, "gemini-4-argon");
+    assert_eq!(status.models[0].id, "gemini-4-neon");
 
     let signed_in = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, ":"));
     let status = probe(&signed_in.rt, CliProvider::GeminiAcp, AcpAgent::Gemini).await;

@@ -121,7 +121,7 @@ Settings here act as fallback defaults; API keys configured in **Settings → Fl
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | Google AI Studio API key (default model: `gemini-4-argon`; allowlist includes `gemini-3.8-flash`). | `(Optional)` |
+| `GEMINI_API_KEY` | Google AI Studio API key (default model: `gemini-4-neon`; allowlist includes `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, and `gemini-3.5-flash-lite`). | `(Optional)` |
 | `ANTHROPIC_API_KEY` | Anthropic API key for allowlisted Claude models (including `claude-sonnet-5-5` and `claude-fable-5-2`). | `(Optional)` |
 | `OPENAI_API_KEY` | OpenAI API key for allowlisted OpenAI models (including `gpt-6.2-sol`, `gpt-6.2-astra`, and `chat-latest`). | `(Optional)` |
 | `OLLAMA_ENDPOINT` | Local Ollama endpoint URL. | `http://localhost:11434` |

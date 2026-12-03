@@ -398,6 +398,7 @@ pub fn AiChatTab() -> impl IntoView {
     let failure = RwSignal::new(None::<Failure>);
     let provider = RwSignal::new(String::new());
     let model = RwSignal::new(String::new());
+    let custom_model = RwSignal::new(false);
     let initialized = RwSignal::new(false);
     let rollback_pending = move || {
         if let Some((_, pending)) = pending_turn.get_value() {
@@ -419,6 +420,7 @@ pub fn AiChatTab() -> impl IntoView {
         storage_key.set(next_key);
         active.set(text(&next_threads[0], "id"));
         threads.set(next_threads);
+        custom_model.set(false);
         initialized.set(false);
         busy.set(false);
         failure.set(None);
@@ -429,6 +431,7 @@ pub fn AiChatTab() -> impl IntoView {
         send_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         rollback_pending();
         busy.set(false);
+        custom_model.set(false);
         initialized.set(false);
     });
     Effect::new(move |_| {
@@ -477,6 +480,7 @@ pub fn AiChatTab() -> impl IntoView {
         let Some(catalog) = provider_catalog.get() else {
             provider.set(String::new());
             model.set(String::new());
+            custom_model.set(false);
             initialized.set(false);
             return;
         };
@@ -494,6 +498,7 @@ pub fn AiChatTab() -> impl IntoView {
                 provider.set(String::new());
                 model.set(String::new());
             }
+            custom_model.set(false);
             initialized.set(true);
         }
     });
@@ -525,10 +530,34 @@ pub fn AiChatTab() -> impl IntoView {
                     .data
                     .with_untracked(|data| catalog.model_for(data, id)),
             );
+            custom_model.set(false);
             provider.set(id.into());
             failure.set(None);
         });
     };
+    let provider_models = Memo::new(move |_| {
+        let current = provider.get();
+        provider_catalog.with(|catalog| {
+            catalog
+                .as_ref()
+                .map(|catalog| catalog.models(&current).to_vec())
+                .unwrap_or_default()
+        })
+    });
+    let has_model_options = Memo::new(move |_| provider_models.with(|models| !models.is_empty()));
+    let show_custom_model = Memo::new(move |_| {
+        let current = model.get();
+        let trimmed = current.trim();
+        custom_model.get()
+            || provider_models.with(|models| !models.iter().any(|entry| entry.id == trimmed))
+    });
+    let selected_model_option = Memo::new(move |_| {
+        if show_custom_model.get() {
+            catalog::CUSTOM_MODEL_OPTION.to_string()
+        } else {
+            model.get().trim().to_string()
+        }
+    });
     let configure_provider = move |id: &str| {
         if context.is_admin_untracked() && context.can_write_area_untracked(PeerArea::Settings) {
             let target = if id.is_empty() {
@@ -784,28 +813,88 @@ pub fn AiChatTab() -> impl IntoView {
                                 </label>
                             </Show>
                             <Show when=move || !provider.with(String::is_empty)>
-                                <label class="block text-xs text-slate-400 space-y-1.5">
-                                    <span class="block">{move || tt(context, "Inference model ID")}</span>
-                                    <input
-                                        class="af-input w-full"
-                                        list="flowai-models"
-                                        disabled=move || !context.can_write_area(PeerArea::Settings)
-                                        prop:value=move || model.get()
-                                        on:input=move |e| model.set(event_target_value(&e))
-                                    />
-                                </label>
-                                <datalist id="flowai-models">
-                                    {move || {
-                                        let current = provider.get();
-                                        provider_catalog.with(|catalog| {
-                                            catalog
-                                                .iter()
-                                                .flat_map(|catalog| catalog.models(&current).to_vec())
-                                                .map(|entry| view! { <option value=entry.id>{entry.label}</option> })
-                                                .collect_view()
-                                        })
-                                    }}
-                                </datalist>
+                                <Show
+                                    when=move || has_model_options.get()
+                                    fallback=move || view! {
+                                        <div class="space-y-1.5">
+                                            <label for="flowai-models" class="block text-xs text-slate-400">
+                                                {move || tt(context, "Inference model ID")}
+                                            </label>
+                                            <input
+                                                id="flowai-models"
+                                                class="af-input w-full font-mono"
+                                                autocomplete="off"
+                                                disabled=move || !context.can_write_area(PeerArea::Settings)
+                                                prop:value=move || model.get()
+                                                on:input=move |e| model.set(event_target_value(&e))
+                                            />
+                                        </div>
+                                    }
+                                >
+                                    <div class="space-y-1.5">
+                                        <label for="flowai-models" class="block text-xs text-slate-400">
+                                            {move || tt(context, "Inference model ID")}
+                                        </label>
+                                        <select
+                                            id="flowai-models"
+                                            class="af-input w-full"
+                                            disabled=move || !context.can_write_area(PeerArea::Settings)
+                                            prop:value=move || selected_model_option.get()
+                                            on:change=move |e| {
+                                                let next = event_target_value(&e);
+                                                if next == catalog::CUSTOM_MODEL_OPTION {
+                                                    custom_model.set(true);
+                                                    catalog::focus_element_by_id("flowai-models-custom");
+                                                } else {
+                                                    custom_model.set(false);
+                                                    model.set(next);
+                                                }
+                                            }
+                                        >
+                                            {move || {
+                                                provider_models
+                                                    .get()
+                                                    .into_iter()
+                                                    .map(|entry| {
+                                                        let id = entry.id.clone();
+                                                        let selected_id = id.clone();
+                                                        let label = catalog::format_model_option(&entry);
+                                                        view! {
+                                                            <option
+                                                                value=id
+                                                                selected=move || selected_model_option.get() == selected_id
+                                                            >
+                                                                {label}
+                                                            </option>
+                                                        }
+                                                    })
+                                                    .collect_view()
+                                            }}
+                                            <option
+                                                value=catalog::CUSTOM_MODEL_OPTION
+                                                selected=move || show_custom_model.get()
+                                            >
+                                                {move || tt(context, "FlowAISettings.customModelOption")}
+                                            </option>
+                                        </select>
+                                    </div>
+                                    <Show when=move || show_custom_model.get()>
+                                        <div class="space-y-1.5">
+                                            <label for="flowai-models-custom" class="block text-xs text-slate-400">
+                                                {move || tt(context, "FlowAISettings.customModelLabel")}
+                                            </label>
+                                            <input
+                                                id="flowai-models-custom"
+                                                class="af-input w-full font-mono"
+                                                autocomplete="off"
+                                                disabled=move || !context.can_write_area(PeerArea::Settings)
+                                                placeholder=move || tt(context, "FlowAISettings.customModelPlaceholder")
+                                                prop:value=move || model.get()
+                                                on:input=move |e| model.set(event_target_value(&e))
+                                            />
+                                        </div>
+                                    </Show>
+                                </Show>
                             </Show>
                             <Show when=move || context.is_admin() && settings.data.with(Value::is_object) && context.can_write_area(PeerArea::Settings)>
                                 <button type="button" class="af-btn af-flush-start" data-tone="accent"

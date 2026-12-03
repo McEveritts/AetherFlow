@@ -47,7 +47,7 @@ const assistantTurn = (text: string): ChatTurn => ({ role: 'assistant', text });
 async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
   await installConnectedMocks(page, mode === 'support' ? 'admin' : 'user');
   await page.route('**/api/v1/auth/settings', route => route.fulfill({
-    json: { aiModel: 'gemini-4-argon', geminiApiKey: mode === 'support' ? '****' : '', language: 'en', setupCompleted: true },
+    json: { aiModel: 'gemini-4-neon', geminiApiKey: mode === 'support' ? '****' : '', language: 'en', setupCompleted: true },
   }));
   const requests: ChatRequest[] = [];
   const endpoint = `/api/v1/auth/ai/${mode}`;
@@ -71,7 +71,7 @@ async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
 
   await page.goto('/?tab=ai');
   await expect(connected(page)).toBeVisible();
-  await expect(page.getByLabel('Inference model ID', { exact: true })).toHaveValue('gemini-4-argon');
+  await expect(page.getByLabel('Inference model ID', { exact: true })).toHaveValue('gemini-4-neon');
   const composer = page.getByRole('textbox', { name: 'Message FlowAI', exact: true });
   const send = page.getByRole('button', { name: 'Send', exact: true });
   const newConversation = page.getByRole('button', { name: 'New conversation', exact: true });
@@ -84,7 +84,7 @@ async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
 
 function expectChatRequest(request: ChatRequest, mode: ChatMode, message: string, history: ChatTurn[]) {
   expect(request.path).toBe(`/api/v1/auth/ai/${mode}`);
-  expect(request.body).toMatchObject({ message, model: 'gemini-4-argon', provider: 'gemini' });
+  expect(request.body).toMatchObject({ message, model: 'gemini-4-neon', provider: 'gemini' });
   // The Rust chat and support handlers both deserialize history as ChatMessage
   // { role, text }. Assistant entries can also carry optional UI metadata.
   expect.soft(request.body.history, 'provider-bound history').toMatchObject(history);

@@ -4,7 +4,7 @@
 //! This module is used by both the Rust backend and the WASM frontend, so it
 //! stays dependency-free and pure.
 
-pub const DEFAULT_GEMINI: &str = "gemini-4-argon";
+pub const DEFAULT_GEMINI: &str = "gemini-4-neon";
 pub const DEFAULT_OPENAI: &str = "gpt-6.2-sol";
 pub const DEFAULT_CLAUDE: &str = "claude-sonnet-5-5";
 
@@ -130,12 +130,10 @@ const fn preset(provider: &'static str, id: &'static str, label: &'static str) -
 /// Canonical presets, grouped by provider in display order. The first three
 /// groups are the cloud presets; `CLOUD_PRESETS` is derived from them.
 pub const MODEL_PRESETS: &[ModelPreset] = &[
-    preset(PROVIDER_GEMINI, "gemini-4-argon", "Gemini 4 Argon"),
-    preset(PROVIDER_GEMINI, "gemini-4-carbon", "Gemini 4 Carbon"),
     preset(PROVIDER_GEMINI, "gemini-4-neon", "Gemini 4 Neon"),
+    preset(PROVIDER_GEMINI, "gemini-4-carbon", "Gemini 4 Carbon"),
     preset(PROVIDER_GEMINI, "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
     preset(PROVIDER_GEMINI, "gemini-3.8-flash", "Gemini 3.8 Flash"),
-    preset(PROVIDER_GEMINI, "gemini-3.6-flash", "Gemini 3.6 Flash"),
     preset(
         PROVIDER_GEMINI,
         "gemini-3.5-flash-lite",
@@ -145,18 +143,18 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
     preset(PROVIDER_OPENAI, "gpt-6.2-astra", "GPT-6.2 Astra"),
     preset(PROVIDER_OPENAI, "gpt-6.1-terra", "GPT-6.1 Terra"),
     preset(PROVIDER_OPENAI, "gpt-6-luna", "GPT-6 Luna"),
-    preset(PROVIDER_OPENAI, "chat-latest", "Chat latest"),
-    preset(PROVIDER_ANTHROPIC, "claude-fable-5-2", "Claude Fable 5.2"),
-    preset(PROVIDER_ANTHROPIC, "claude-opus-5-5", "Claude Opus 5.5"),
+    preset(PROVIDER_OPENAI, "chat-latest", "ChatGPT Instant"),
     preset(PROVIDER_ANTHROPIC, "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    preset(PROVIDER_ANTHROPIC, "claude-opus-5-5", "Claude Opus 5.5"),
+    preset(PROVIDER_ANTHROPIC, "claude-fable-5-2", "Claude Fable 5.2"),
     preset(PROVIDER_ANTHROPIC, "claude-haiku-5-5", "Claude Haiku 5.5"),
-    preset(PROVIDER_CLAUDE_CLI, "claude-fable-5-2", "Claude Fable 5.2"),
-    preset(PROVIDER_CLAUDE_CLI, "claude-opus-5-5", "Claude Opus 5.5"),
     preset(
         PROVIDER_CLAUDE_CLI,
         "claude-sonnet-5-5",
         "Claude Sonnet 5.5",
     ),
+    preset(PROVIDER_CLAUDE_CLI, "claude-opus-5-5", "Claude Opus 5.5"),
+    preset(PROVIDER_CLAUDE_CLI, "claude-fable-5-2", "Claude Fable 5.2"),
     preset(PROVIDER_CLAUDE_CLI, "claude-haiku-5-5", "Claude Haiku 5.5"),
     preset(PROVIDER_CLAUDE_CLI, "opus", "Opus (alias)"),
     preset(PROVIDER_CLAUDE_CLI, "sonnet", "Sonnet (alias)"),
@@ -165,36 +163,37 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
     preset(PROVIDER_CODEX_CLI, "gpt-6.2-sol", "GPT-6.2 Sol"),
     preset(PROVIDER_CODEX_CLI, "gpt-6.2-astra", "GPT-6.2 Astra"),
     preset(PROVIDER_CODEX_CLI, "gpt-6.1-terra", "GPT-6.1 Terra"),
-    preset(PROVIDER_CODEX_CLI, "gpt-6.1-sol", "GPT-6.1 Sol"),
     preset(PROVIDER_CODEX_CLI, "gpt-6-luna", "GPT-6 Luna"),
-    preset(PROVIDER_GEMINI_ACP, "gemini-4-argon", "Gemini 4 Argon"),
-    preset(PROVIDER_GEMINI_ACP, "gemini-4-carbon", "Gemini 4 Carbon"),
     preset(PROVIDER_GEMINI_ACP, "gemini-4-neon", "Gemini 4 Neon"),
+    preset(PROVIDER_GEMINI_ACP, "gemini-4-carbon", "Gemini 4 Carbon"),
     preset(
         PROVIDER_GEMINI_ACP,
         "gemini-4-hydrogen",
         "Gemini 4 Hydrogen",
     ),
     preset(PROVIDER_GEMINI_ACP, "gemini-3.8-flash", "Gemini 3.8 Flash"),
+    preset(
+        PROVIDER_GEMINI_ACP,
+        "gemini-3.5-flash-lite",
+        "Gemini 3.5 Flash Lite",
+    ),
 ];
 
 /// Cloud (gemini/openai/anthropic) preset ids in `MODEL_PRESETS` order.
 pub const CLOUD_PRESETS: &[&str] = &[
-    "gemini-4-argon",
-    "gemini-4-carbon",
     "gemini-4-neon",
+    "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-terra",
     "gpt-6-luna",
     "chat-latest",
-    "claude-fable-5-2",
-    "claude-opus-5-5",
     "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
     "claude-haiku-5-5",
 ];
 
@@ -209,8 +208,8 @@ pub fn default_model_for(provider: &str) -> Option<&'static str> {
         PROVIDER_GEMINI => Some(DEFAULT_GEMINI),
         PROVIDER_OPENAI => Some(DEFAULT_OPENAI),
         PROVIDER_ANTHROPIC | PROVIDER_CLAUDE_CLI => Some(DEFAULT_CLAUDE),
-        PROVIDER_CODEX_CLI => Some("gpt-6.2-sol"),
-        PROVIDER_GEMINI_ACP => Some("gemini-4-argon"),
+        PROVIDER_CODEX_CLI => Some(DEFAULT_OPENAI),
+        PROVIDER_GEMINI_ACP => Some(DEFAULT_GEMINI),
         _ => None,
     }
 }
@@ -365,9 +364,15 @@ mod tests {
     #[test]
     fn presets_for_ordering_and_defaults() {
         let gemini: Vec<_> = presets_for("gemini").map(|p| p.id).collect();
-        assert_eq!(gemini.first(), Some(&"gemini-4-argon"));
+        assert_eq!(gemini.first(), Some(&"gemini-4-neon"));
         assert_eq!(gemini.last(), Some(&"gemini-3.5-flash-lite"));
-        assert_eq!(gemini.len(), 7);
+        assert_eq!(gemini.len(), 5);
+        let openai: Vec<_> = presets_for("openai").map(|p| p.id).collect();
+        assert_eq!(openai.first(), Some(&"gpt-6.2-sol"));
+        assert_eq!(openai.len(), 5);
+        let anthropic: Vec<_> = presets_for("anthropic").map(|p| p.id).collect();
+        assert_eq!(anthropic.first(), Some(&"claude-sonnet-5-5"));
+        assert_eq!(anthropic.len(), 4);
         let codex: Vec<_> = presets_for("codex-cli").map(|p| p.id).collect();
         assert_eq!(
             codex,
@@ -375,7 +380,6 @@ mod tests {
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-terra",
-                "gpt-6.1-sol",
                 "gpt-6-luna"
             ]
         );
@@ -384,7 +388,7 @@ mod tests {
         assert_eq!(presets_for("ollama").count(), 0);
         assert_eq!(default_model_for("claude-cli"), Some("claude-sonnet-5-5"));
         assert_eq!(default_model_for("codex-cli"), Some("gpt-6.2-sol"));
-        assert_eq!(default_model_for("gemini-acp"), Some("gemini-4-argon"));
+        assert_eq!(default_model_for("gemini-acp"), Some("gemini-4-neon"));
         assert_eq!(default_model_for("ollama"), None);
         for p in PROVIDERS {
             if let Some(model) = default_model_for(p.id) {

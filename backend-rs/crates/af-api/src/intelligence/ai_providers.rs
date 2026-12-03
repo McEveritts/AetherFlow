@@ -87,6 +87,8 @@ pub(super) fn is_self_target_ai_endpoint_with(
 
 // Older configurations can still request models omitted from the current picker.
 pub(super) const LEGACY_CLOUD_MODELS: &[&str] = &[
+    "gemini-4-argon",
+    "gemini-3.6-flash",
     "gemini-3.1-pro-preview",
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite-preview",

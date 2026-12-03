@@ -5,7 +5,33 @@ use super::{configured_selection, provider_selectable, text, valid_model, PROVID
 use crate::state::AppContext;
 use crate::tabs::l10n::tt;
 use af_models::ai_models::{self as ai, ProviderKind};
+use leptos::prelude::request_animation_frame;
 use serde_json::Value;
+use wasm_bindgen::JsCast;
+
+/// Synthetic `<option>` value switching the model picker into custom text entry.
+/// Contains a space, so it can never collide with a valid model identifier.
+pub(crate) const CUSTOM_MODEL_OPTION: &str = "custom model";
+
+pub(crate) fn format_model_option(entry: &ModelEntry) -> String {
+    if entry.label != entry.id {
+        format!("{} · {}", entry.label, entry.id)
+    } else {
+        entry.id.clone()
+    }
+}
+
+pub(crate) fn focus_element_by_id(id: &'static str) {
+    request_animation_frame(move || {
+        if let Some(element) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id(id))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = element.focus();
+        }
+    });
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModelEntry {
@@ -216,11 +242,11 @@ mod tests {
     fn live() -> Value {
         json!({
             "defaultProvider": "gemini",
-            "defaultModel": "gemini-4-argon",
+            "defaultModel": "gemini-4-neon",
             "providers": [
                 {"id":"gemini","label":"Google Gemini","kind":"cloud","configured":true,"source":"key",
                  "enabled":true,"selectable":true,
-                 "models":[{"id":"gemini-4-argon","label":"Gemini 4 Argon","default":true}]},
+                 "models":[{"id":"gemini-4-neon","label":"Gemini 4 Neon","default":true}]},
                 {"id":"anthropic-local","kind":"local","configured":true,"selectable":true,
                  "models":[{"id":"qwen3-coder","label":"qwen3-coder","discovered":true}]},
                 {"id":"ollama","kind":"local","configured":true,"selectable":true,"models":[]},
@@ -257,8 +283,26 @@ mod tests {
             "mine"
         );
         assert_eq!(catalog.model_for(&none, "ollama"), "llama3.2:latest");
-        assert_eq!(catalog.model_for(&none, "gemini"), "gemini-4-argon");
+        assert_eq!(catalog.model_for(&none, "gemini"), "gemini-4-neon");
         assert_eq!(catalog.model_for(&none, "claude-cli"), "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn format_model_option_includes_label_when_distinct() {
+        let named = ModelEntry {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            default: true,
+            discovered: false,
+        };
+        assert_eq!(format_model_option(&named), "Gemini 4 Neon · gemini-4-neon");
+        let raw = ModelEntry {
+            id: "qwen3-coder".into(),
+            label: "qwen3-coder".into(),
+            default: false,
+            discovered: true,
+        };
+        assert_eq!(format_model_option(&raw), "qwen3-coder");
     }
 
     #[test]

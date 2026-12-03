@@ -183,14 +183,14 @@ Unless noted, every new route needs the `settings:read` peer scope, and it is ad
 ```json
 {
   "defaultProvider": "gemini",
-  "defaultModel": "gemini-4-argon",
+  "defaultModel": "gemini-4-neon",
   "providers": [
     {
       "id": "gemini", "label": "Google Gemini", "kind": "cloud",
       "configured": true, "source": "key",
       "enabled": true, "selectable": true,
       "models": [
-        { "id": "gemini-4-argon", "label": "Gemini 4 Argon", "default": true, "legacy": false, "discovered": false }
+        { "id": "gemini-4-neon", "label": "Gemini 4 Neon", "default": true, "legacy": false, "discovered": false }
       ]
     }
   ]
@@ -261,12 +261,12 @@ its own list.
 
 | Group | Models |
 |---|---|
-| Gemini | `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` |
+| Gemini | `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` |
 | OpenAI | `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna`, `chat-latest` |
-| Anthropic | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` |
-| Codex CLI (defaults when `model/list` is unavailable) | `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-luna` |
+| Anthropic | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5` |
+| Codex CLI (defaults when `model/list` is unavailable) | `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna` |
 | Claude CLI | the Anthropic list, plus the aliases `opus`, `sonnet`, `haiku`, `fable` |
-| Gemini ACP | the Gemini 4 list and `gemini-3.8-flash` |
+| Gemini ACP | the Gemini list |
 
 Every cloud preset gets a human label. There is one shared provider/model matcher in
 `af-models`, used by both the backend and the frontend, which ends the three-way

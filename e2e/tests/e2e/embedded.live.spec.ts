@@ -1520,7 +1520,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         // The API must independently enforce cloud policy for existing clients.
         const deniedCloud = await member.request.post('/api/v1/auth/ai/chat', {
           headers: await mutationHeaders(member),
-          data: { message: prompt, history: [], provider: 'gemini', model: 'gemini-4-argon' },
+          data: { message: prompt, history: [], provider: 'gemini', model: 'gemini-4-neon' },
         });
         expect(deniedCloud.status()).toBe(403);
         expect((await deniedCloud.json()).code).toBe('AI_PROVIDER_ADMIN_ONLY');

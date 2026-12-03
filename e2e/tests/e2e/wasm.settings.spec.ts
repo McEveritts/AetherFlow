@@ -187,20 +187,27 @@ test('Updates saves the channel, rechecks and offers one install action', async 
 test('FlowAI distinguishes configured providers and opens the requested setup field', async ({ page }) => {
   await installAetherFlowMocks(page);
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
-    aiModel: 'gemini-4-argon', geminiApiKey: '****', openaiApiKey: '****', anthropicApiKey: '****',
+    aiModel: 'gemini-4-neon', geminiApiKey: '****', openaiApiKey: '****', anthropicApiKey: '****',
     lmStudioEndpoint: '', setupCompleted: true,
   } }));
   await page.goto('/?tab=ai');
   const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
   await expect(provider).toHaveValue('gemini');
   await expect(provider.locator('option[value="lm-studio"]')).toHaveCount(0);
-  await expect(page.locator('#flowai-models option[value="gemini-3.8-flash"]')).toHaveCount(1);
+  for (const id of ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']) {
+    await expect(page.locator(`#flowai-models option[value="${id}"]`)).toHaveCount(1);
+  }
+  await expect(page.locator('#flowai-models option[value="gemini-4-argon"]')).toHaveCount(0);
   await provider.selectOption('anthropic');
   await expect(page.getByLabel('Inference model ID')).toHaveValue('claude-sonnet-5-5');
-  await expect(page.locator('#flowai-models option[value="claude-fable-5-2"]')).toHaveCount(1);
+  for (const id of ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5']) {
+    await expect(page.locator(`#flowai-models option[value="${id}"]`)).toHaveCount(1);
+  }
   await provider.selectOption('openai');
   await expect(page.getByLabel('Inference model ID')).toHaveValue('gpt-6.2-sol');
-  await expect(page.locator('#flowai-models option[value="chat-latest"]')).toHaveCount(1);
+  for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-luna', 'chat-latest']) {
+    await expect(page.locator(`#flowai-models option[value="${id}"]`)).toHaveCount(1);
+  }
   const setup = page.getByRole('button', { name: 'AI settings', exact: true });
   await setup.focus();
   await page.keyboard.press('Enter');
@@ -231,7 +238,7 @@ test('FlowAI shows a single setup action before the first provider is configured
 test('FlowAI settings report key state truthfully and test the values on the page', async ({ page }) => {
   await installAetherFlowMocks(page);
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
-    aiProvider: '', aiModel: 'gemini-4-argon', geminiApiKey: '****1234', openaiApiKey: '',
+    aiProvider: '', aiModel: 'gemini-4-neon', geminiApiKey: '****1234', openaiApiKey: '',
     anthropicApiKey: '****9f2a', anthropicEndpoint: '', ollamaEndpoint: 'http://10.0.0.5:11434',
     lmStudioEndpoint: '', configuredAiProviders: ['gemini', 'anthropic'], claudeCliEnabled: false, codexCliEnabled: false,
     geminiAcpEnabled: false, geminiAcpAgent: 'gemini', setupCompleted: true,
@@ -291,17 +298,41 @@ test('FlowAI settings report key state truthfully and test the values on the pag
 test('FlowAI settings block a mismatched default model and a keyed endpoint move', async ({ page }) => {
   await installAetherFlowMocks(page);
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
-    aiProvider: 'gemini', aiModel: 'gemini-4-argon', geminiApiKey: '****', anthropicApiKey: '****',
+    aiProvider: 'gemini', aiModel: 'gemini-4-neon', geminiApiKey: '****', anthropicApiKey: '****',
     anthropicEndpoint: '', configuredAiProviders: ['gemini', 'anthropic'], setupCompleted: true,
   } }));
   await page.goto('/?tab=settings');
   await page.getByRole('tab', { name: /FlowAI/ }).click();
   const save = page.getByRole('button', { name: 'Save Configuration' });
   const model = page.getByLabel('Default model');
-  await model.fill('gpt-6.2-sol');
+  await expect(model).toHaveValue('gemini-4-neon');
+  for (const id of ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']) {
+    await expect(page.locator(`#flowai-default-model option[value="${id}"]`)).toHaveCount(1);
+  }
+  for (const outdated of ['gemini-4-argon', 'gemini-3.6-flash']) {
+    await expect(page.locator(`#flowai-default-model option[value="${outdated}"]`)).toHaveCount(0);
+  }
+  await page.getByLabel('Default provider').selectOption('');
+  await expect(page.locator('#flowai-default-model optgroup')).toHaveCount(3);
+  for (const label of ['Google Gemini', 'OpenAI', 'Anthropic Claude']) {
+    await expect(page.locator(`#flowai-default-model optgroup[label="${label}"]`)).toHaveCount(1);
+  }
+  for (const id of [
+    'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite',
+    'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-luna', 'chat-latest',
+    'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5',
+  ]) {
+    await expect(page.locator(`#flowai-default-model option[value="${id}"]`)).toHaveCount(1);
+  }
+  await page.getByLabel('Default provider').selectOption('gemini');
+  await model.selectOption('custom model');
+  const custom = page.getByLabel('Custom model ID');
+  await custom.fill('gpt-6.2-sol');
+  await expect(custom).toHaveAttribute('aria-invalid', 'true');
   await expect(model).toHaveAttribute('aria-invalid', 'true');
   await expect(save).toBeDisabled();
-  await model.fill('gemini-3.8-flash');
+  await model.selectOption('gemini-3.8-flash');
+  await expect(custom).toHaveCount(0);
   await expect(save).toBeEnabled();
 
   const row = page.getByTestId('provider-row-anthropic-local');
@@ -370,7 +401,7 @@ test('FlowAI chat takes providers and models from the catalog', async ({ page })
 test('member chat offers only permitted providers and sends chat without telemetry', async ({ page }) => {
   await installAetherFlowMocks(page, { userRole: 'user' });
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
-    aiModel: 'gemini-4-argon', permittedAiProviders: ['ollama', 'lm-studio', 'anthropic-local'], setupCompleted: true,
+    aiModel: 'gemini-4-neon', permittedAiProviders: ['ollama', 'lm-studio', 'anthropic-local'], setupCompleted: true,
   } }));
   const requests: string[] = [];
   await page.route('**/api/v1/auth/ai/*', async route => {
@@ -655,7 +686,7 @@ test('a saved FlowAI thread keeps its Markdown on the phone canvas in both theme
   await page.setViewportSize({ width: 390, height: 844 });
   await installAetherFlowMocks(page, { preserveStorage: true });
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
-    aiModel: 'gemini-4-argon', geminiApiKey: '****', setupCompleted: true,
+    aiModel: 'gemini-4-neon', geminiApiKey: '****', setupCompleted: true,
   } }));
   const reply = [
     'The queue has finished.', '', '```text', 'jobs: 0', '```', '',

@@ -937,7 +937,7 @@ mod tests {
 
     #[test]
     fn default_model_is_marked_once_and_added_when_missing() {
-        let mut models = vec![CatalogModel::new("gemini-4-argon", "Gemini 4 Argon", false)];
+        let mut models = vec![CatalogModel::new("gemini-4-neon", "Gemini 4 Neon", false)];
         mark_default(&mut models, "gemini-2.5-pro");
         assert_eq!(models[0].id, "gemini-2.5-pro");
         assert!(models[0].default && models[0].legacy);

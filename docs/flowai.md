@@ -74,7 +74,7 @@ When `aiProvider` is empty (the value after an upgrade), routing infers the prov
 
 4. **Model ID prefix auto-detection**: `gemini*` -> Gemini, `gpt*` / `chat-latest` / exact `o3` / `o3-*` / `o4-*` -> OpenAI, `claude*` -> Anthropic (`resolve_provider()` matches `gemini`, `gpt`, and `claude` without requiring a trailing hyphen, so unhyphenated custom local IDs such as `gpt4all` should pass an explicit `provider`).
 5. **Non-allowlisted valid local model IDs**: Any model ID not in the cloud allowlist that passes `is_valid_local_model_id` routes through AetherFlow's `localai` runtime selector (`infer_local_runtime`).
-6. **Default fallback**: Gemini (default model `gemini-4-argon`; if Gemini returns HTTP `404` on `gemini-4-argon`, FlowAI performs a single retry against `gemini-3.8-flash`).
+6. **Default fallback**: Gemini (default model `gemini-4-neon`; if Gemini returns HTTP `404` on `gemini-4-neon`, FlowAI performs a single retry against `gemini-3.8-flash`).
 
 > [!IMPORTANT]
 > **Forbidden Model Aliases**: Bare provider or locality aliases (`lm-studio`, `ollama`, `anthropic-local`, `localai`, `local-test`, `local`, `gemini`, `openai`, `anthropic`) are rejected as `model` IDs with HTTP `400` (`BAD_REQUEST` on `/api/v1/auth/ai/chat`, `/api/v1/auth/ai/support`, and `/api/v1/admin/settings/test-ai`; `INVALID_AI_SETTINGS` on `PUT /api/v1/admin/settings`). Specify the runtime in `provider` + concrete ID in `model` on `/chat` and `/test-ai` (or optional `local_provider` on `/test-ai`), use `localProvider` + `localModel` on `PUT /admin/settings`, or pass `<runtime>:<model>`.
@@ -302,7 +302,7 @@ Configure providers in **Settings → FlowAI**:
 
 | Provider | Stored Key / Env Var | Endpoint Setting / Env Var | Default Endpoint & Notes |
 | :--- | :--- | :--- | :--- |
-| **Gemini** | `gemini_api_key` / `GEMINI_API_KEY` | N/A | Default provider (`gemini-4-argon`; single 404 retry to `gemini-3.8-flash`). |
+| **Gemini** | `gemini_api_key` / `GEMINI_API_KEY` | N/A | Default provider (`gemini-4-neon`; single 404 retry to `gemini-3.8-flash`). |
 | **OpenAI** | `openai_api_key` / `OPENAI_API_KEY` | N/A | Defaults to `gpt-6.2-sol`. |
 | **Anthropic** | `anthropic_api_key` / `ANTHROPIC_API_KEY` | `anthropic_endpoint` | Defaults to `claude-sonnet-5-5` at `https://api.anthropic.com`. |
 | **LM Studio** | N/A | `lm_studio_endpoint` / `LM_STUDIO_ENDPOINT` | Defaults to `http://localhost:1234`; an LM Studio answering there is offered without any setting. OpenAI-compatible API. Select via `provider`/`local_provider="lm-studio"` (or `PUT /admin/settings` `localProvider="lm-studio"`, `localModel`) and concrete `model`. |
@@ -327,9 +327,9 @@ Configure providers in **Settings → FlowAI**:
 
 Chat and Settings suggest the same text models, defined in the shared `af-models` crate. The API also accepts previously allowlisted IDs for saved configurations. Availability depends on the provider account.
 
-- **Gemini** offers Gemini 4 Argon, Carbon, Neon, Hydrogen and Gemini 3.8 Flash. [Google model catalog](https://aistudio.google.com/docs/models)
+- **Gemini** offers Gemini 4 Neon, Carbon, Hydrogen, Gemini 3.8 Flash, and Gemini 3.5 Flash Lite. [Google model catalog](https://aistudio.google.com/docs/models)
 - **OpenAI** offers GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, GPT-6 Luna and the `chat-latest` alias for ChatGPT Instant. [OpenAI models](https://developers.openai.com/api/docs/models) · [Chat Latest](https://developers.openai.com/api/docs/models/chat-latest)
-- **Claude** offers Sonnet 5.5, Fable 5.2, Opus 5.5 and Haiku 5.5. [Claude model catalog](https://platform.claude.com/docs/en/models/overview)
+- **Claude** offers Sonnet 5.5, Opus 5.5, Fable 5.2 and Haiku 5.5. [Claude model catalog](https://platform.claude.com/docs/en/models/overview)
 - **Local models**: Validated by `is_valid_local_model_id` (1–128 ASCII chars `[A-Za-z0-9-_.:/@]`, excluding `FORBIDDEN_MODEL_ALIASES`).
 
 ---
@@ -425,6 +425,6 @@ Model selection precedence for `test-ai`:
 
 1. Explicit `model` in the request body (validated against the chosen provider and `FORBIDDEN_MODEL_ALIASES`).
 2. Saved matching provider model: `settings.ai_model` for cloud providers. For local runtimes, `settings.local_model`, then non-allowlisted non-alias `settings.ai_model`, and only when the tested runtime is the saved local runtime.
-3. Provider fallback defaults: `gemini` -> `gemini-4-argon`, `openai` -> `gpt-6.2-sol`, `anthropic` -> `claude-sonnet-5-5`, and local runtimes (`localai`, `lm-studio`, `ollama`, `anthropic-local`) -> `qwen2.5-coder:7b` when neither the request nor an applicable saved model names one.
+3. Provider fallback defaults: `gemini` -> `gemini-4-neon`, `openai` -> `gpt-6.2-sol`, `anthropic` -> `claude-sonnet-5-5`, and local runtimes (`localai`, `lm-studio`, `ollama`, `anthropic-local`) -> `qwen2.5-coder:7b` when neither the request nor an applicable saved model names one.
 
 In **Settings → FlowAI**, click **Test** on a provider row to validate unsaved keys, endpoints or CLI switches before saving.

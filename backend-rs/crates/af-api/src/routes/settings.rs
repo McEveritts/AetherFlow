@@ -298,7 +298,7 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
     };
 
     let row = conn.query_row(
-        "SELECT COALESCE(ai_model, 'gemini-4-argon'), COALESCE(system_prompt, ''), COALESCE(language, 'en'), \
+        "SELECT COALESCE(ai_model, 'gemini-4-neon'), COALESCE(system_prompt, ''), COALESCE(language, 'en'), \
          COALESCE(timezone, 'UTC'), COALESCE(update_channel, 'stable'), COALESCE(default_dashboard, 'overview'), \
          COALESCE(setup_completed, 0), COALESCE(base_domain, ''), COALESCE(gemini_api_key, ''), \
          COALESCE(openai_api_key, ''), COALESCE(lm_studio_endpoint, ''), COALESCE(ollama_endpoint, ''), \

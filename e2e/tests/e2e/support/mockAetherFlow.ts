@@ -221,7 +221,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     }
     await json(route, {
       revision: settingsRevision,
-      aiModel: 'gemini-2.5-pro',
+      aiModel: 'gemini-4-neon',
       systemPrompt: 'You are FlowAI.',
       language: 'en',
       timezone: 'UTC',

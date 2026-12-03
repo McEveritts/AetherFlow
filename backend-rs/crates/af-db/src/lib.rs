@@ -133,25 +133,31 @@ pub(crate) const LEGACY_CLUSTER_REMOVAL_MIGRATION_26_SQL: &[&str] = &[
 /// Retired cloud model names and their replacements, as SQL literal lists.
 const LEGACY_AI_MODEL_REWRITES: &[(&str, &str)] = &[
     (
-        "gemini-4-argon",
-        "'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-1.5-pro', 'gemini-1.5-flash', \
-         'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview', \
-         'gemini-3.1-flash-lite-preview', 'gemini-3-pro-image-preview', \
-         'gemini-3.1-flash-image-preview'",
+        "gemini-4-neon",
+        "'gemini-4-argon', 'gemini-3.6-flash', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', \
+         'gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash', \
+         'gemini-3.1-pro-preview', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview', \
+         'gemini-3-pro-image-preview', 'gemini-3.1-flash-image-preview'",
     ),
     (
         "gpt-6.2-sol",
-        "'gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-5.4', 'gpt-5.4-mini'",
+        "'gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-5', 'gpt-5-mini', 'gpt-5-nano', \
+         'gpt-5-pro', 'gpt-5.4', 'gpt-5.4-mini', 'o3', 'o3-pro'",
     ),
     (
         "claude-opus-5-5",
-        "'claude-opus', 'claude-opus-4.5', 'claude-opus-4.6', 'claude-4-5-opus'",
+        "'claude-opus', 'claude-opus-4.5', 'claude-opus-4-5', 'claude-opus-4-5-20251101', \
+         'claude-opus-4.6', 'claude-opus-4-6', 'claude-opus-4-1', 'claude-4-5-opus'",
     ),
     (
         "claude-sonnet-5-5",
-        "'claude-sonnet-4.5', 'claude-sonnet-4.6', 'claude-4-6-sonnet'",
+        "'claude-sonnet-4.5', 'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929', \
+         'claude-sonnet-4.6', 'claude-sonnet-4-6', 'claude-4-6-sonnet'",
     ),
-    ("claude-haiku-5-5", "'claude-4-6-haiku'"),
+    (
+        "claude-haiku-5-5",
+        "'claude-haiku-4.5', 'claude-haiku-4-5', 'claude-4-6-haiku'",
+    ),
 ];
 
 /// Bumps `settings.revision` whenever a value served by the settings API changes,
@@ -224,7 +230,7 @@ pub fn init_db() -> anyhow::Result<()> {
         r#"
         CREATE TABLE IF NOT EXISTS settings (
             id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-            ai_model TEXT DEFAULT 'gemini-4-argon',
+            ai_model TEXT DEFAULT 'gemini-4-neon',
             system_prompt TEXT DEFAULT 'You are FlowAI, a highly intelligent infrastructure assistant connected to a sovereign Rust + WebAssembly aetherflow-api environment. Always prioritize safe and performant configurations.',
             language TEXT DEFAULT 'en',
             timezone TEXT DEFAULT 'UTC',

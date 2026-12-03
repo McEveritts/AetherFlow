@@ -2331,17 +2331,23 @@ fn legacy_model_rewrites_leave_cli_and_local_provider_models_alone() {
             .unwrap()
     };
     for (provider, retired, replacement) in [
-        (None, "gemini-2.5-pro", "gemini-4-argon"),
+        (None, "gemini-2.5-pro", "gemini-4-neon"),
+        (None, "gemini-4-argon", "gemini-4-neon"),
         (Some(""), "gpt-4o", "gpt-6.2-sol"),
-        (Some("gemini"), "gemini-2.0-flash", "gemini-4-argon"),
+        (Some("gemini"), "gemini-2.0-flash", "gemini-4-neon"),
+        (Some("gemini"), "gemini-3.6-flash", "gemini-4-neon"),
         (Some("openai"), "gpt-5.4", "gpt-6.2-sol"),
+        (Some("openai"), "o3", "gpt-6.2-sol"),
         (Some("anthropic"), "claude-opus-4.6", "claude-opus-5-5"),
+        (Some("anthropic"), "claude-opus-4-5", "claude-opus-5-5"),
+        (Some("anthropic"), "claude-sonnet-4-5", "claude-sonnet-5-5"),
         (Some("anthropic"), "claude-4-6-haiku", "claude-haiku-5-5"),
     ] {
         assert_eq!(restart(provider, retired), replacement, "{provider:?}");
     }
     for (provider, model) in [
         ("gemini-acp", "gemini-2.5-pro"),
+        ("gemini-acp", "gemini-4-argon"),
         ("codex-cli", "gpt-5.4"),
         ("claude-cli", "claude-opus-4.6"),
         ("ollama", "gpt-4o"),

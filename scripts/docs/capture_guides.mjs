@@ -1552,7 +1552,7 @@ const GUIDE_STEPS = [
       try {
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
         await page.getByRole('tab', { name: 'FlowAI', exact: true }).click();
-        const modelInput = page.locator('#main-content input[list="settings-model-presets"]').first();
+        const modelInput = page.locator('#flowai-default-model').first();
         await modelInput.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
