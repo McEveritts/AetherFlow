@@ -103,6 +103,7 @@ pub fn AppTopologyMap(
     let drag = RwSignal::new(None::<(f64, f64, f64, f64)>);
     let did_drag = RwSignal::new(false);
     let search = RwSignal::new(String::new());
+    let group_filter = RwSignal::new(None::<ServiceGroup>);
     let hovered_node = RwSignal::new(None::<String>);
     let help_open = RwSignal::new(false);
     let selected_id = RwSignal::new(None::<String>);
@@ -112,14 +113,19 @@ pub fn AppTopologyMap(
     let matching_ids = Memo::new(move |_| {
         let query = search.get();
         let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let active_group = group_filter.get();
+        if trimmed.is_empty() && active_group.is_none() {
             None
         } else {
             Some(layout.with(|layout| {
                 layout
                     .nodes
                     .iter()
-                    .filter(|node| matches_topology_query(node, trimmed))
+                    .filter(|node| {
+                        let group_ok = active_group.is_none_or(|g| node.group == g);
+                        let query_ok = trimmed.is_empty() || matches_topology_query(node, trimmed);
+                        group_ok && query_ok
+                    })
                     .map(|node| node.id.clone())
                     .collect::<HashSet<_>>()
             }))
@@ -140,7 +146,7 @@ pub fn AppTopologyMap(
                         event.prevent_default();
                         zoom.update(|zoom| {
                             *zoom = (*zoom * if event.delta_y() < 0.0 { 1.1 } else { 0.9 })
-                                .clamp(0.4, 3.0);
+                                .clamp(0.4, 4.0);
                         });
                     }
                 },
@@ -163,41 +169,109 @@ pub fn AppTopologyMap(
             </Show>
 
             <div class="af-topology-frame">
-                // Top toolbar bar: search filter + status/reset + help toggle
+                // Top toolbar bar: search filter + quick status filters (dense maps) + help toggle
                 <div class="af-topology-toolbar">
-                    <div class="af-topology-search-wrap">
-                        <svg
-                            class="pointer-events-none absolute left-2.5 text-[var(--af-topo-subtitle-fg)]"
-                            width="15"
-                            height="15"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="1.9"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            aria-hidden="true"
-                        >
-                            <circle cx="10.5" cy="10.5" r="6.5" />
-                            <path d="m16 16 4.5 4.5" />
-                        </svg>
-                        <input
-                            type="search"
-                            class="af-topology-search obs-search-input"
-                            aria-label=move || ui_t("Find a service")
-                            placeholder=move || ui_t("Find a service")
-                            prop:value=move || search.get()
-                            on:input=move |event| search.set(event_target_value(&event))
-                        />
-                        <Show when=move || !search.get().is_empty()>
-                            <button
-                                type="button"
-                                class="af-topology-search-clear obs-inline-action"
-                                aria-label=move || ui_t("Clear search")
-                                on:click=move |_| search.set(String::new())
+                    <div class="flex flex-wrap items-center gap-3 min-w-0">
+                        <div class="af-topology-search-wrap">
+                            <svg
+                                class="pointer-events-none absolute left-2.5 text-[var(--af-topo-subtitle-fg)]"
+                                width="15"
+                                height="15"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="1.9"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                aria-hidden="true"
                             >
-                                "×"
-                            </button>
+                                <circle cx="10.5" cy="10.5" r="6.5" />
+                                <path d="m16 16 4.5 4.5" />
+                            </svg>
+                            <input
+                                type="search"
+                                class="af-topology-search obs-search-input"
+                                aria-label=move || ui_t("Find a service")
+                                placeholder=move || ui_t("Find a service")
+                                prop:value=move || search.get()
+                                on:input=move |event| search.set(event_target_value(&event))
+                            />
+                            <Show when=move || !search.get().is_empty()>
+                                <button
+                                    type="button"
+                                    class="af-topology-search-clear obs-inline-action"
+                                    aria-label=move || ui_t("Clear search")
+                                    on:click=move |_| search.set(String::new())
+                                >
+                                    "×"
+                                </button>
+                            </Show>
+                        </div>
+
+                        <Show when=move || layout.with(|l| l.dense)>
+                            <div
+                                class="af-topo-filter-group"
+                                role="group"
+                                aria-label=move || ui_t("Filter services")
+                            >
+                                {move || {
+                                    let (core_n, exc_n, stopped_n) = layout.with(|l| {
+                                        let mut c = 0usize;
+                                        let mut e = 0usize;
+                                        let mut s = 0usize;
+                                        for node in &l.nodes {
+                                            match node.group {
+                                                ServiceGroup::Core => c += 1,
+                                                ServiceGroup::Exception => e += 1,
+                                                ServiceGroup::Stopped => s += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                        (c, e, s)
+                                    });
+                                    let mut items: Vec<(Option<ServiceGroup>, &'static str, Option<usize>, &'static str)> = vec![
+                                        (None, "All", None, ""),
+                                    ];
+                                    if core_n > 0 {
+                                        items.push((Some(ServiceGroup::Core), "Core", Some(core_n), "af-topo-stat-dot af-topo-stat-dot-core"));
+                                    }
+                                    if exc_n > 0 {
+                                        items.push((Some(ServiceGroup::Exception), "Exceptions", Some(exc_n), "af-topo-stat-dot af-topo-stat-dot-exception"));
+                                    }
+                                    if stopped_n > 0 {
+                                        items.push((Some(ServiceGroup::Stopped), "Stopped", Some(stopped_n), "af-topo-stat-dot af-topo-stat-dot-stopped"));
+                                    }
+                                    items
+                                        .into_iter()
+                                        .map(|(target, label_key, count, dot_class)| {
+                                            let is_active = move || group_filter.get() == target;
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="af-topo-filter-btn"
+                                                    class:af-topo-filter-btn-active=is_active
+                                                    aria-pressed=move || is_active().to_string()
+                                                    on:click=move |_| {
+                                                        if group_filter.get_untracked() == target {
+                                                            group_filter.set(None);
+                                                        } else {
+                                                            group_filter.set(target);
+                                                        }
+                                                    }
+                                                >
+                                                    {(!dot_class.is_empty()).then(|| view! {
+                                                        <span aria-hidden="true" class=dot_class></span>
+                                                    })}
+                                                    <span>{move || ui_t(label_key)}</span>
+                                                    {count.map(|n| view! {
+                                                        <span class="af-topo-filter-count">{n}</span>
+                                                    })}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </div>
                         </Show>
                     </div>
 
@@ -206,7 +280,10 @@ pub fn AppTopologyMap(
                             <button
                                 type="button"
                                 class="af-btn"
-                                on:click=move |_| search.set(String::new())
+                                on:click=move |_| {
+                                    search.set(String::new());
+                                    group_filter.set(None);
+                                }
                             >
                                 {move || ui_t("Show all")}
                             </button>
@@ -252,11 +329,14 @@ pub fn AppTopologyMap(
                                                     <p class="text-sm text-[var(--af-topo-subtitle-fg)]">
                                                         {move || ui_t("No matching services")}
                                                     </p>
-                                                    <Show when=move || !search.get().is_empty()>
+                                                    <Show when=move || !search.get().is_empty() || group_filter.get().is_some()>
                                                         <button
                                                             type="button"
                                                             class="af-btn"
-                                                            on:click=move |_| search.set(String::new())
+                                                            on:click=move |_| {
+                                                                search.set(String::new());
+                                                                group_filter.set(None);
+                                                            }
                                                         >
                                                             {move || ui_t("Show all")}
                                                         </button>
@@ -433,10 +513,13 @@ pub fn AppTopologyMap(
                                 }
                                 preserveAspectRatio="xMidYMid meet"
                                 class=move || {
-                                    if drag.get().is_some() {
-                                        "af-topology-map is-dragging touch-none"
-                                    } else {
-                                        "af-topology-map touch-none"
+                                    let dense = layout.with(|l| l.dense);
+                                    let dragging = drag.get().is_some();
+                                    match (dense, dragging) {
+                                        (true, true) => "af-topology-map af-topology-map-dense is-dragging touch-none",
+                                        (true, false) => "af-topology-map af-topology-map-dense touch-none",
+                                        (false, true) => "af-topology-map is-dragging touch-none",
+                                        (false, false) => "af-topology-map touch-none",
                                     }
                                 }
                                 aria-label=move || ui_t("Service topology graph")
@@ -457,10 +540,23 @@ pub fn AppTopologyMap(
                                             || (nx - sx).hypot(ny - sy) > 4.0
                                         {
                                             did_drag.set(true);
-                                            let scale = zoom.get_untracked().max(0.4);
+                                            let z = zoom.get_untracked().max(0.4);
+                                            // Convert CSS pixel drag delta into SVG viewBox units for 1:1 panning.
+                                            let units_per_px = svg_ref
+                                                .get_untracked()
+                                                .map(|svg| {
+                                                    let rect = svg.get_bounding_client_rect();
+                                                    let rw = rect.width().max(1.0);
+                                                    let rh = rect.height().max(1.0);
+                                                    layout.with_untracked(|l| {
+                                                        (l.width / rw).max(l.height / rh)
+                                                    })
+                                                })
+                                                .unwrap_or(1.0);
+                                            let factor = units_per_px / z;
                                             pan.update(|pan| {
-                                                pan.0 += (nx - lx) / scale;
-                                                pan.1 += (ny - ly) / scale;
+                                                pan.0 += (nx - lx) * factor;
+                                                pan.1 += (ny - ly) * factor;
                                             });
                                             drag.set(Some((sx, sy, nx, ny)));
                                         }
@@ -536,36 +632,70 @@ pub fn AppTopologyMap(
                                         "translate({x},{y}) translate({cx},{cy}) scale({z}) translate(-{cx},-{cy})"
                                     )
                                 }>
-                                    // Layer 1: Column headers
+                                    // Layer 1: Column / tier headers (with subtle tier count & rule in dense multi-column mode)
                                     {move || {
-                                        layout
-                                            .get()
+                                        let current = layout.get();
+                                        let is_dense = current.dense;
+                                        current
                                             .columns
                                             .into_iter()
                                             .map(|col| {
+                                                let rule_end = col.x + col.span_width;
+                                                let rule_y = col.y + 8.0;
+                                                let count = col.count;
                                                 view! {
-                                                    <text
-                                                        x=col.x
-                                                        y=col.y
-                                                        text-anchor="start"
-                                                        fill="var(--af-topo-subtitle-fg)"
-                                                        font-size="12.5"
-                                                        font-weight="500"
-                                                    >
-                                                        {move || ui_t(col.label_key)}
-                                                    </text>
+                                                    <g class="af-topo-tier-header">
+                                                        <text
+                                                            x=col.x
+                                                            y=col.y
+                                                            text-anchor="start"
+                                                            fill="var(--af-topo-subtitle-fg)"
+                                                            font-size="12.5"
+                                                            font-weight="500"
+                                                        >
+                                                            {move || {
+                                                                let label = ui_t(col.label_key);
+                                                                if is_dense {
+                                                                    format!("{label} · {count}")
+                                                                } else {
+                                                                    label
+                                                                }
+                                                            }}
+                                                        </text>
+                                                        {is_dense.then(|| {
+                                                            view! {
+                                                                <line
+                                                                    x1=col.x
+                                                                    y1=rule_y
+                                                                    x2=rule_end
+                                                                    y2=rule_y
+                                                                    stroke="var(--af-topo-frame-border)"
+                                                                    stroke-width="1"
+                                                                    opacity="0.7"
+                                                                />
+                                                            }
+                                                        })}
+                                                    </g>
                                                 }
                                             })
                                             .collect_view()
                                     }}
 
-                                    // Layer 2: Curved cubic Bézier edges
+                                    // Layer 2: Curved cubic Bézier & corridor bus edges
                                     {move || {
                                         let matches = matching_ids.get();
                                         let hovered = hovered_node.get();
-                                        layout
-                                            .get()
-                                            .edges
+                                        let current = layout.get();
+                                        let is_dense = current.dense;
+                                        let dim_opacity = if is_dense { "0.14" } else { "0.26" };
+                                        let mut edges = current.edges;
+                                        // Paint hovered incident edges last so their path sits cleanly above shared bus rails.
+                                        if let Some(ref hid) = hovered {
+                                            edges.sort_by_key(|edge| {
+                                                edge.source == *hid || edge.target == *hid
+                                            });
+                                        }
+                                        edges
                                             .into_iter()
                                             .map(|edge| {
                                                 let stroke = edge_stroke_color(edge.kind);
@@ -580,9 +710,13 @@ pub fn AppTopologyMap(
                                                             && !set.contains(&edge.target)
                                                     });
                                                 let dimmed = dimmed_by_hover || dimmed_by_search;
-                                                let base_width = edge_stroke_width(edge.kind);
+                                                let base_width = if is_dense && !edge.show_pill {
+                                                    edge_stroke_width(edge.kind) * 0.88
+                                                } else {
+                                                    edge_stroke_width(edge.kind)
+                                                };
                                                 let stroke_width = if is_incident {
-                                                    base_width + 0.6
+                                                    base_width + 0.85
                                                 } else {
                                                     base_width
                                                 };
@@ -604,7 +738,17 @@ pub fn AppTopologyMap(
                                                 } else {
                                                     None
                                                 };
-                                                let opacity = if dimmed { "0.26" } else { "1" };
+                                                let opacity = if dimmed {
+                                                    dim_opacity
+                                                } else if is_dense && !edge.show_pill && !is_incident && hovered.is_none() && matches.is_none() {
+                                                    if edge.kind == TopologyEdgeKind::Exception {
+                                                        "0.95"
+                                                    } else {
+                                                        "0.72"
+                                                    }
+                                                } else {
+                                                    "1"
+                                                };
 
                                                 view! {
                                                     <path
@@ -618,6 +762,7 @@ pub fn AppTopologyMap(
                                                         stroke-width=stroke_width
                                                         stroke-dasharray=dash
                                                         stroke-linecap="round"
+                                                        stroke-linejoin="round"
                                                         marker-start=marker_start
                                                         marker-end=marker_end
                                                         opacity=opacity
@@ -627,7 +772,7 @@ pub fn AppTopologyMap(
                                             .collect_view()
                                     }}
 
-                                    // Layer 3: Inline rounded-sm pill labels on edges
+                                    // Layer 3: Static inline rounded-sm pill labels on edges with show_pill
                                     {move || {
                                         let matches = matching_ids.get();
                                         let hovered = hovered_node.get();
@@ -635,7 +780,7 @@ pub fn AppTopologyMap(
                                             .get()
                                             .edges
                                             .into_iter()
-                                            .filter(|edge| !edge.label.is_empty())
+                                            .filter(|edge| edge.show_pill && !edge.label.is_empty())
                                             .map(|edge| {
                                                 let display_label = ui_t(&edge.label);
                                                 let pill_width =
@@ -691,8 +836,9 @@ pub fn AppTopologyMap(
                                     // Layer 4: Rich T3-style SVG node cards
                                     {move || {
                                         let matches = matching_ids.get();
-                                        layout
-                                            .get()
+                                        let current = layout.get();
+                                        let is_dense = current.dense;
+                                        current
                                             .nodes
                                             .into_iter()
                                             .map(|node| {
@@ -706,7 +852,7 @@ pub fn AppTopologyMap(
                                                 let is_dimmed = matches
                                                     .as_ref()
                                                     .is_some_and(|set| !set.contains(&node.id));
-                                                let card_body = render_node_card(&node);
+                                                let card_body = render_node_card(&node, is_dense);
 
                                                 view! {
                                                     <g
@@ -752,6 +898,64 @@ pub fn AppTopologyMap(
                                                 }
                                             })
                                             .collect_view()
+                                    }}
+
+                                    // Layer 5: Hover-revealed edge pills for dense bus links (rendered on top of cards)
+                                    {move || {
+                                        hovered_node.get().map(|hid| {
+                                            layout
+                                                .get()
+                                                .edges
+                                                .into_iter()
+                                                .filter(|edge| {
+                                                    !edge.show_pill
+                                                        && !edge.label.is_empty()
+                                                        && (edge.source == hid
+                                                            || edge.target == hid)
+                                                })
+                                                .take(6)
+                                                .map(|edge| {
+                                                    let display_label = ui_t(&edge.label);
+                                                    let pill_width =
+                                                        ((display_label.chars().count() as f64)
+                                                            * 7.0
+                                                            + 20.0)
+                                                            .max(52.0);
+                                                    let pill_border = edge_stroke_color(edge.kind);
+                                                    view! {
+                                                        <g
+                                                            class="af-topo-edge-pill"
+                                                            transform=format!(
+                                                                "translate({},{})",
+                                                                edge.label_x, edge.label_y
+                                                            )
+                                                        >
+                                                            <rect
+                                                                x=-pill_width / 2.0
+                                                                y="-10.5"
+                                                                width=pill_width
+                                                                height="21"
+                                                                rx="4"
+                                                                fill="var(--af-topo-pill-bg)"
+                                                                stroke=pill_border
+                                                                stroke-width="1.25"
+                                                            />
+                                                            <text
+                                                                x="0"
+                                                                y="0.5"
+                                                                text-anchor="middle"
+                                                                dominant-baseline="central"
+                                                                fill="var(--af-topo-pill-fg)"
+                                                                font-size="11.5"
+                                                                font-weight="500"
+                                                            >
+                                                                {display_label}
+                                                            </text>
+                                                        </g>
+                                                    }
+                                                })
+                                                .collect_view()
+                                        })
                                     }}
                                 </g>
                             </svg>
@@ -859,7 +1063,7 @@ pub fn AppTopologyMap(
                                     class="af-topo-zoom-btn obs-inline-action"
                                     aria-label=move || ui_t("Zoom in")
                                     title=move || ui_t("Zoom in")
-                                    on:click=move |_| zoom.update(|z| *z = (*z * 1.2).min(3.0))
+                                    on:click=move |_| zoom.update(|z| *z = (*z * 1.2).min(4.0))
                                 >
                                     "+"
                                 </button>
@@ -1119,10 +1323,12 @@ pub fn AppTopologyMap(
     }
 }
 
-fn render_node_card(node: &TopologyCardNode) -> AnyView {
+fn render_node_card(node: &TopologyCardNode, dense: bool) -> AnyView {
     let half_w = node.width / 2.0;
     let half_h = node.height / 2.0;
     let is_exception = node.group == ServiceGroup::Exception;
+    let is_stopped = node.group == ServiceGroup::Stopped;
+    let is_core = node.group == ServiceGroup::Core;
     let status_color = node_status_color(node);
 
     match node.tier {
@@ -1138,6 +1344,7 @@ fn render_node_card(node: &TopologyCardNode) -> AnyView {
                     rx="4"
                     class="af-topo-card-rect"
                     class:af-topo-card-rect-exception=is_exception
+                    class:af-topo-card-rect-stopped=is_stopped
                 />
                 <g transform=format!("translate({}, -9)", -half_w + 18.0)>
                     {render_topology_icon(icon)}
@@ -1160,9 +1367,19 @@ fn render_node_card(node: &TopologyCardNode) -> AnyView {
             let title = truncate_label(&node.label, 19);
             let subtitle = truncate_label(&localize_card_subtitle(node), 21);
             let icon = node.icon;
-            let well_x = -half_w + 14.0;
-            let well_y = -18.0;
-            let text_x = well_x + 48.0;
+            let well_size = if dense { 32.0 } else { 36.0 };
+            let well_x = -half_w + if dense { 12.0 } else { 14.0 };
+            let well_y = -well_size / 2.0;
+            let icon_offset = (well_size - 18.0) / 2.0;
+            let text_x = well_x + well_size + 12.0;
+            let title_y = if dense { "-8" } else { "-7" };
+            let subtitle_y = if dense { "10" } else { "13" };
+            let title_size = if dense { "12.5" } else { "13" };
+            let subtitle_size = if dense { "11.5" } else { "12" };
+            let show_plus = !dense || node.outgoing_count > 0;
+            let plus_r = if dense { 9.5 } else { 11.0 };
+            let plus_arm = if dense { 3.6 } else { 4.2 };
+            let dash = if is_stopped { Some("4 3") } else { None };
             view! {
                 <rect
                     x=-half_w
@@ -1170,73 +1387,92 @@ fn render_node_card(node: &TopologyCardNode) -> AnyView {
                     width=node.width
                     height=node.height
                     rx="4"
+                    stroke-dasharray=dash
                     class="af-topo-card-rect"
                     class:af-topo-card-rect-exception=is_exception
+                    class:af-topo-card-rect-stopped=is_stopped
                 />
-                // Left 36×36 rounded-sm icon well + bottom-right status dot with card-bg cutout ring
+                {(is_core && !is_exception).then(|| {
+                    view! {
+                        <rect
+                            x=-half_w
+                            y=-half_h + 6.0
+                            width="2.5"
+                            height=node.height - 12.0
+                            rx="1.25"
+                            fill="var(--af-topo-core)"
+                        />
+                    }
+                })}
+                // Left rounded-sm icon well + bottom-right status dot with card-bg cutout ring
                 <rect
                     x=well_x
                     y=well_y
-                    width="36"
-                    height="36"
+                    width=well_size
+                    height=well_size
                     rx="4"
                     fill="var(--af-topo-icon-well-bg)"
                     stroke="var(--af-topo-icon-well-border)"
                     stroke-width="1"
                 />
-                <g transform=format!("translate({}, -9)", well_x + 9.0)>
+                <g transform=format!("translate({}, -9)", well_x + icon_offset)>
                     {render_topology_icon(icon)}
                 </g>
                 <circle
-                    cx=well_x + 35.0
-                    cy=well_y + 35.0
-                    r="4.4"
+                    cx=well_x + well_size - 1.0
+                    cy=well_y + well_size - 1.0
+                    r="4.2"
                     fill=status_color
                     stroke="var(--af-topo-card-bg)"
                     stroke-width="2"
                 />
                 <text
                     x=text_x
-                    y="-7"
+                    y=title_y
                     text-anchor="start"
                     dominant-baseline="central"
                     fill="var(--af-topo-title-fg)"
-                    font-size="13"
+                    font-size=title_size
                     font-weight="600"
                 >
                     {title}
                 </text>
                 <text
                     x=text_x
-                    y="13"
+                    y=subtitle_y
                     text-anchor="start"
                     dominant-baseline="central"
                     fill="var(--af-topo-subtitle-fg)"
-                    font-size="12"
+                    font-size=subtitle_size
                     font-weight="400"
                 >
                     {subtitle}
                 </text>
-                // Right-edge circular "+" action badge mirroring T3 Code's environment connectors
-                <circle
-                    cx=half_w
-                    cy="0"
-                    r="11"
-                    class="af-topo-plus-circle"
-                    stroke="var(--af-topo-canvas-bg)"
-                    stroke-width="1.5"
-                />
-                <path
-                    d=format!(
-                        "M {x} -4.2 L {x} 4.2 M {x1} 0 L {x2} 0",
-                        x = half_w,
-                        x1 = half_w - 4.2,
-                        x2 = half_w + 4.2
-                    )
-                    stroke="#ffffff"
-                    stroke-width="1.8"
-                    stroke-linecap="round"
-                />
+                // Right-edge circular "+" connector badge (classic single-col mode or nodes with outgoing links)
+                {show_plus.then(|| {
+                    view! {
+                        <circle
+                            cx=half_w
+                            cy="0"
+                            r=plus_r
+                            class="af-topo-plus-circle"
+                            stroke="var(--af-topo-canvas-bg)"
+                            stroke-width="1.5"
+                        />
+                        <path
+                            d=format!(
+                                "M {x} -{arm} L {x} {arm} M {x1} 0 L {x2} 0",
+                                x = half_w,
+                                arm = plus_arm,
+                                x1 = half_w - plus_arm,
+                                x2 = half_w + plus_arm
+                            )
+                            stroke="#ffffff"
+                            stroke-width="1.75"
+                            stroke-linecap="round"
+                        />
+                    }
+                })}
             }
             .into_any()
         }

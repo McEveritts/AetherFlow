@@ -89,6 +89,10 @@ pub struct TopologyColumnHeader {
     /// Left edge X coordinate of the column's cards (matches left-aligned column headers).
     pub x: f64,
     pub y: f64,
+    /// Number of cards rendered in this tier.
+    pub count: usize,
+    /// Total horizontal width spanned by this tier's sub-columns.
+    pub span_width: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,12 +133,16 @@ pub struct TopologyEdgeRoute {
     pub label_y: f64,
     pub is_two_way: bool,
     pub has_arrow: bool,
+    /// Whether the inline pill badge is shown at rest (false on dense multi-column bus links,
+    /// where the pill reveals on hover or search match to avoid label pile-ups).
+    pub show_pill: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TieredTopologyLayout {
     pub width: f64,
     pub height: f64,
+    pub dense: bool,
     pub columns: Vec<TopologyColumnHeader>,
     pub nodes: Vec<TopologyCardNode>,
     pub edges: Vec<TopologyEdgeRoute>,
@@ -162,6 +170,28 @@ const TOP_CONTENT_Y: f64 = 66.0;
 const PAD_BOTTOM: f64 = 44.0;
 const MIN_CANVAS_WIDTH: f64 = 720.0;
 const MIN_CANVAS_HEIGHT: f64 = 360.0;
+
+/// Threshold above which a tier wraps into a balanced multi-column sub-grid so large
+/// deployments (e.g. 20–60+ services) remain legible in a widescreen landscape viewport.
+const DENSE_SINGLE_COL_LIMIT: usize = 6;
+const DENSE_SERVICE_WIDTH: f64 = 216.0;
+const DENSE_SERVICE_HEIGHT: f64 = 64.0;
+const DENSE_DEPENDENCY_WIDTH: f64 = 216.0;
+const DENSE_DEPENDENCY_HEIGHT: f64 = 64.0;
+const DENSE_SUBCOL_GAP: f64 = 20.0;
+const DENSE_ROW_GAP: f64 = 28.0;
+const DENSE_GATEWAY_PITCH: f64 = 84.0;
+const DENSE_SERVICE_PITCH: f64 = DENSE_SERVICE_HEIGHT + DENSE_ROW_GAP;
+const DENSE_DEPENDENCY_PITCH: f64 = DENSE_DEPENDENCY_HEIGHT + DENSE_ROW_GAP;
+const DENSE_GAP_GATEWAY_TO_SERVICE: f64 = 96.0;
+const DENSE_GAP_SERVICE_TO_DEPENDENCY: f64 = 132.0;
+const DENSE_GAP_GATEWAY_TO_DEPENDENCY: f64 = 132.0;
+const DENSE_PAD_X: f64 = 40.0;
+const DENSE_HEADER_Y: f64 = 30.0;
+const DENSE_TOP_CONTENT_Y: f64 = 70.0;
+const DENSE_PAD_BOTTOM: f64 = 40.0;
+const DENSE_TARGET_ASPECT: f64 = 2.40;
+const BUS_CORNER_RADIUS: f64 = 8.0;
 
 fn normalize_slug(slug: &str) -> String {
     slug.to_lowercase()
@@ -649,27 +679,180 @@ fn derive_edge_label(
     "Direct".into()
 }
 
-fn card_dimensions(tier: TopologyTier) -> (f64, f64) {
-    match tier {
-        TopologyTier::Gateway => (GATEWAY_WIDTH, GATEWAY_HEIGHT),
-        TopologyTier::Service => (SERVICE_WIDTH, SERVICE_HEIGHT),
-        TopologyTier::Dependency => (DEPENDENCY_WIDTH, DEPENDENCY_HEIGHT),
+fn card_dimensions(tier: TopologyTier, dense: bool) -> (f64, f64) {
+    if dense {
+        match tier {
+            TopologyTier::Gateway => (GATEWAY_WIDTH, GATEWAY_HEIGHT),
+            TopologyTier::Service => (DENSE_SERVICE_WIDTH, DENSE_SERVICE_HEIGHT),
+            TopologyTier::Dependency => (DENSE_DEPENDENCY_WIDTH, DENSE_DEPENDENCY_HEIGHT),
+        }
+    } else {
+        match tier {
+            TopologyTier::Gateway => (GATEWAY_WIDTH, GATEWAY_HEIGHT),
+            TopologyTier::Service => (SERVICE_WIDTH, SERVICE_HEIGHT),
+            TopologyTier::Dependency => (DEPENDENCY_WIDTH, DEPENDENCY_HEIGHT),
+        }
     }
 }
 
-fn tier_pitch(tier: TopologyTier) -> f64 {
-    match tier {
-        TopologyTier::Gateway => GATEWAY_PITCH,
-        TopologyTier::Service => SERVICE_PITCH,
-        TopologyTier::Dependency => DEPENDENCY_PITCH,
+fn tier_pitch(tier: TopologyTier, dense: bool) -> f64 {
+    if dense {
+        match tier {
+            TopologyTier::Gateway => DENSE_GATEWAY_PITCH,
+            TopologyTier::Service => DENSE_SERVICE_PITCH,
+            TopologyTier::Dependency => DENSE_DEPENDENCY_PITCH,
+        }
+    } else {
+        match tier {
+            TopologyTier::Gateway => GATEWAY_PITCH,
+            TopologyTier::Service => SERVICE_PITCH,
+            TopologyTier::Dependency => DEPENDENCY_PITCH,
+        }
     }
 }
 
-fn column_gap(left: TopologyTier, right: TopologyTier) -> f64 {
-    match (left, right) {
-        (TopologyTier::Gateway, TopologyTier::Service) => GAP_GATEWAY_TO_SERVICE,
-        (TopologyTier::Service, TopologyTier::Dependency) => GAP_SERVICE_TO_DEPENDENCY,
-        _ => GAP_GATEWAY_TO_DEPENDENCY,
+fn column_gap(left: TopologyTier, right: TopologyTier, dense: bool) -> f64 {
+    if dense {
+        match (left, right) {
+            (TopologyTier::Gateway, TopologyTier::Service) => DENSE_GAP_GATEWAY_TO_SERVICE,
+            (TopologyTier::Service, TopologyTier::Dependency) => DENSE_GAP_SERVICE_TO_DEPENDENCY,
+            _ => DENSE_GAP_GATEWAY_TO_DEPENDENCY,
+        }
+    } else {
+        match (left, right) {
+            (TopologyTier::Gateway, TopologyTier::Service) => GAP_GATEWAY_TO_SERVICE,
+            (TopologyTier::Service, TopologyTier::Dependency) => GAP_SERVICE_TO_DEPENDENCY,
+            _ => GAP_GATEWAY_TO_DEPENDENCY,
+        }
+    }
+}
+
+fn choose_subcolumns(
+    count: usize,
+    fixed_other_width: f64,
+    card_w: f64,
+    card_h: f64,
+    subcol_gap: f64,
+    row_pitch: f64,
+) -> usize {
+    if count <= DENSE_SINGLE_COL_LIMIT {
+        return 1;
+    }
+    let max_cols = (((count as f64).sqrt().ceil() as usize) + 2)
+        .clamp(2, 8)
+        .min(count);
+    let mut best_cols = 2usize;
+    let mut best_err = f64::INFINITY;
+    for cols in 2..=max_cols {
+        let rows = count.div_ceil(cols);
+        let tier_w = cols as f64 * card_w + (cols - 1) as f64 * subcol_gap;
+        let tier_h = (rows - 1) as f64 * row_pitch + card_h;
+        let total_w = fixed_other_width + tier_w + 2.0 * DENSE_PAD_X;
+        let total_h = DENSE_TOP_CONTENT_Y + tier_h + DENSE_PAD_BOTTOM;
+        let aspect = total_w / total_h.max(1.0);
+        let err = (aspect / DENSE_TARGET_ASPECT).ln().abs();
+        if err < best_err {
+            best_err = err;
+            best_cols = cols;
+        }
+    }
+    best_cols
+}
+
+fn rounded_orthogonal_path(raw_points: &[(f64, f64)], radius: f64) -> String {
+    // Collapse near-duplicate and collinear points for crisp, artifact-free corners.
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(raw_points.len());
+    for &(x, y) in raw_points {
+        let p = (round1(x), round1(y));
+        if let Some(&last) = pts.last() {
+            if (p.0 - last.0).abs() < 0.5 && (p.1 - last.1).abs() < 0.5 {
+                continue;
+            }
+        }
+        pts.push(p);
+    }
+    let mut simplified: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for p in pts {
+        while simplified.len() >= 2 {
+            let a = simplified[simplified.len() - 2];
+            let b = simplified[simplified.len() - 1];
+            let same_x = (a.0 - b.0).abs() < 0.5 && (b.0 - p.0).abs() < 0.5;
+            let same_y = (a.1 - b.1).abs() < 0.5 && (b.1 - p.1).abs() < 0.5;
+            if same_x || same_y {
+                simplified.pop();
+            } else {
+                break;
+            }
+        }
+        simplified.push(p);
+    }
+
+    if simplified.len() < 2 {
+        return String::new();
+    }
+    if simplified.len() == 2 {
+        let (x1, y1) = simplified[0];
+        let (x2, y2) = simplified[1];
+        let mx = round1((x1 + x2) / 2.0);
+        return format!("M {x1},{y1} C {mx},{y1} {mx},{y2} {x2},{y2}");
+    }
+
+    // Standard circular quarter-arc cubic Bézier handle factor.
+    const KAPPA: f64 = 0.552_284_75;
+    let mut d = format!("M {},{}", simplified[0].0, simplified[0].1);
+    for i in 1..(simplified.len() - 1) {
+        let prev = simplified[i - 1];
+        let curr = simplified[i];
+        let next = simplified[i + 1];
+        let dx1 = curr.0 - prev.0;
+        let dy1 = curr.1 - prev.1;
+        let len1 = dx1.hypot(dy1);
+        let dx2 = next.0 - curr.0;
+        let dy2 = next.1 - curr.1;
+        let len2 = dx2.hypot(dy2);
+        if len1 < 0.5 || len2 < 0.5 {
+            d.push_str(&format!(" L {},{}", curr.0, curr.1));
+            continue;
+        }
+        let r = radius.min(len1 * 0.45).min(len2 * 0.45);
+        let ux1 = dx1 / len1;
+        let uy1 = dy1 / len1;
+        let ux2 = dx2 / len2;
+        let uy2 = dy2 / len2;
+
+        let ax = round1(curr.0 - ux1 * r);
+        let ay = round1(curr.1 - uy1 * r);
+        let bx = round1(curr.0 + ux2 * r);
+        let by = round1(curr.1 + uy2 * r);
+        let c1x = round1(ax + ux1 * r * KAPPA);
+        let c1y = round1(ay + uy1 * r * KAPPA);
+        let c2x = round1(bx - ux2 * r * KAPPA);
+        let c2y = round1(by - uy2 * r * KAPPA);
+
+        d.push_str(&format!(" L {ax},{ay} C {c1x},{c1y} {c2x},{c2y} {bx},{by}"));
+    }
+    let last = simplified[simplified.len() - 1];
+    d.push_str(&format!(" L {},{}", last.0, last.1));
+    d
+}
+
+fn edge_draw_priority(kind: TopologyEdgeKind) -> u8 {
+    match kind {
+        TopologyEdgeKind::Standby => 0,
+        TopologyEdgeKind::Active => 1,
+        TopologyEdgeKind::TwoWay => 2,
+        TopologyEdgeKind::Exception => 3,
+    }
+}
+
+fn bus_lane_offsets(kind: TopologyEdgeKind) -> (f64, f64) {
+    // Separate exception and standby rails slightly from the primary active bus so
+    // broken (red dashed) or standby paths are never occluded beneath green active rails.
+    match kind {
+        TopologyEdgeKind::Active => (0.0, 0.0),
+        TopologyEdgeKind::Standby => (-3.5, -3.5),
+        TopologyEdgeKind::TwoWay => (-3.5, -3.5),
+        TopologyEdgeKind::Exception => (3.5, 3.5),
     }
 }
 
@@ -694,6 +877,8 @@ struct CanonicalEdge {
 }
 
 /// Deterministic, link-aware 3-tier left-to-right column layout inspired by T3 Code's Environments Map.
+/// Small tiers (<= 6 cards) stay single-column with classic fanned Bézier S-curves; larger tiers
+/// automatically wrap into a landscape multi-column grid with zero-crossing rounded corridor buses.
 pub fn compute_tiered_topology_layout(
     services: &[(String, Value)],
     links: &[(String, String)],
@@ -702,6 +887,7 @@ pub fn compute_tiered_topology_layout(
         return TieredTopologyLayout {
             width: MIN_CANVAS_WIDTH,
             height: MIN_CANVAS_HEIGHT,
+            dense: false,
             columns: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -792,6 +978,21 @@ pub fn compute_tiered_topology_layout(
         tiers.insert(id, TopologyTier::Dependency);
     }
 
+    // Count nodes per tier up front so we know whether any tier needs dense multi-column wrapping.
+    let mut gateway_count = 0usize;
+    let mut service_count = 0usize;
+    let mut dependency_count = 0usize;
+    for &tier in tiers.values() {
+        match tier {
+            TopologyTier::Gateway => gateway_count += 1,
+            TopologyTier::Service => service_count += 1,
+            TopologyTier::Dependency => dependency_count += 1,
+        }
+    }
+    let dense = gateway_count > DENSE_SINGLE_COL_LIMIT
+        || service_count > DENSE_SINGLE_COL_LIMIT
+        || dependency_count > DENSE_SINGLE_COL_LIMIT;
+
     // Build initial card metadata (positions populated below).
     let mut cards: BTreeMap<String, TopologyCardNode> = BTreeMap::new();
     for (id, info) in &service_map {
@@ -820,7 +1021,7 @@ pub fn compute_tiered_topology_layout(
                 || group == ServiceGroup::Other
                 || !is_healthy_status(&status));
         let subtitle = format_card_subtitle(tier, &details, &status, group, outgoing_count);
-        let (width, height) = card_dimensions(tier);
+        let (width, height) = card_dimensions(tier, dense);
 
         cards.insert(
             id.clone(),
@@ -920,75 +1121,278 @@ pub fn compute_tiered_topology_layout(
         active_tiers.push((TopologyTier::Dependency, dependency_ids));
     }
 
-    // Check whether the leftmost active column has any same-column edges so we reserve left room for U-curves.
-    let leftmost_tier = active_tiers[0].0;
-    let leftmost_has_same_col_edge = directed_links
+    // Choose sub-column count per active tier so large tiers wrap into a balanced landscape grid.
+    let mut tier_subcols: BTreeMap<TopologyTier, usize> = BTreeMap::new();
+    let has_gateway = active_tiers
         .iter()
-        .any(|(s, t)| tiers[s] == leftmost_tier && tiers[t] == leftmost_tier);
+        .any(|(t, _)| *t == TopologyTier::Gateway);
+    let has_service = active_tiers
+        .iter()
+        .any(|(t, _)| *t == TopologyTier::Service);
+    let has_dependency = active_tiers
+        .iter()
+        .any(|(t, _)| *t == TopologyTier::Dependency);
+
+    for (tier, ids) in &active_tiers {
+        if !dense || ids.len() <= DENSE_SINGLE_COL_LIMIT {
+            tier_subcols.insert(*tier, 1);
+            continue;
+        }
+        let (card_w, card_h) = card_dimensions(*tier, true);
+        let pitch = tier_pitch(*tier, true);
+        let fixed_other_width = match tier {
+            TopologyTier::Service => {
+                let mut w = 0.0;
+                if has_gateway {
+                    w += GATEWAY_WIDTH + DENSE_GAP_GATEWAY_TO_SERVICE;
+                }
+                if has_dependency {
+                    w += DENSE_DEPENDENCY_WIDTH + DENSE_GAP_SERVICE_TO_DEPENDENCY;
+                }
+                w
+            }
+            TopologyTier::Gateway => {
+                let mut w = 0.0;
+                if has_service {
+                    w += DENSE_SERVICE_WIDTH + DENSE_GAP_GATEWAY_TO_SERVICE;
+                }
+                if has_dependency {
+                    w += DENSE_DEPENDENCY_WIDTH + DENSE_GAP_SERVICE_TO_DEPENDENCY;
+                }
+                w
+            }
+            TopologyTier::Dependency => {
+                let mut w = 0.0;
+                if has_gateway {
+                    w += GATEWAY_WIDTH + DENSE_GAP_GATEWAY_TO_SERVICE;
+                }
+                if has_service {
+                    w += DENSE_SERVICE_WIDTH + DENSE_GAP_SERVICE_TO_DEPENDENCY;
+                }
+                w
+            }
+        };
+        let cols = choose_subcolumns(
+            ids.len(),
+            fixed_other_width,
+            card_w,
+            card_h,
+            DENSE_SUBCOL_GAP,
+            pitch,
+        );
+        tier_subcols.insert(*tier, cols);
+    }
+
+    let pad_x = if dense { DENSE_PAD_X } else { PAD_X };
+    let top_content_y = if dense {
+        DENSE_TOP_CONTENT_Y
+    } else {
+        TOP_CONTENT_Y
+    };
+    let pad_bottom = if dense { DENSE_PAD_BOTTOM } else { PAD_BOTTOM };
+    let base_header_y = if dense { DENSE_HEADER_Y } else { HEADER_Y };
+
+    // Check whether the leftmost single-column active tier has same-column edges so we reserve U-curve room.
+    let leftmost_tier = active_tiers[0].0;
+    let leftmost_has_same_col_edge = tier_subcols[&leftmost_tier] == 1
+        && directed_links
+            .iter()
+            .any(|(s, t)| tiers[s] == leftmost_tier && tiers[t] == leftmost_tier);
     let left_pad = if leftmost_has_same_col_edge {
         SAME_COL_LEFT_PAD
     } else {
-        PAD_X
+        pad_x
     };
 
-    // Compute horizontal X positions for each active column.
-    let mut col_center_x: BTreeMap<TopologyTier, f64> = BTreeMap::new();
-    let mut col_left_x: BTreeMap<TopologyTier, f64> = BTreeMap::new();
+    // Compute horizontal X geometry for each active tier (spanning 1 or more sub-columns).
+    let mut tier_left_x: BTreeMap<TopologyTier, f64> = BTreeMap::new();
+    let mut tier_right_x: BTreeMap<TopologyTier, f64> = BTreeMap::new();
+    let mut tier_span_width: BTreeMap<TopologyTier, f64> = BTreeMap::new();
     let mut cursor_x = left_pad;
     let mut prev_tier: Option<TopologyTier> = None;
     for (tier, _) in &active_tiers {
         if let Some(prev) = prev_tier {
-            cursor_x += column_gap(prev, *tier);
+            cursor_x += column_gap(prev, *tier, dense);
         }
-        let (col_w, _) = card_dimensions(*tier);
-        col_left_x.insert(*tier, cursor_x);
-        col_center_x.insert(*tier, cursor_x + col_w / 2.0);
-        cursor_x += col_w;
+        let (card_w, _) = card_dimensions(*tier, dense);
+        let subcols = tier_subcols[tier];
+        let span_w = if subcols <= 1 {
+            card_w
+        } else {
+            subcols as f64 * card_w + (subcols - 1) as f64 * DENSE_SUBCOL_GAP
+        };
+        tier_left_x.insert(*tier, cursor_x);
+        tier_right_x.insert(*tier, cursor_x + span_w);
+        tier_span_width.insert(*tier, span_w);
+        cursor_x += span_w;
         prev_tier = Some(*tier);
     }
-    let natural_width = cursor_x + PAD_X;
+    let natural_width = cursor_x + pad_x;
 
-    // Compute column vertical spans and tallest column span.
+    // Compute vertical spans per active tier and tallest span.
     let mut max_span: f64 = 0.0;
     for (tier, ids) in &active_tiers {
-        let (_, card_h) = card_dimensions(*tier);
-        let pitch = tier_pitch(*tier);
-        let span = if ids.is_empty() {
+        let (_, card_h) = card_dimensions(*tier, dense);
+        let pitch = tier_pitch(*tier, dense);
+        let subcols = tier_subcols[tier].max(1);
+        let rows = ids.len().div_ceil(subcols);
+        let span = if rows == 0 {
             0.0
         } else {
-            (ids.len() - 1) as f64 * pitch + card_h
+            (rows - 1) as f64 * pitch + card_h
         };
         max_span = max_span.max(span);
     }
 
+    // Track (row, col) inside each node's tier grid for clean corridor routing.
+    let mut node_grid_pos: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
     // Place Tier 1 (Service) first as vertical reference.
     if let Some((_, ids)) = active_tiers
-        .iter()
+        .iter_mut()
         .find(|(tier, _)| *tier == TopologyTier::Service)
     {
-        let span = (ids.len() - 1) as f64 * SERVICE_PITCH + SERVICE_HEIGHT;
-        let top_y = TOP_CONTENT_Y + (max_span - span) / 2.0;
-        let cx = col_center_x[&TopologyTier::Service];
-        for (idx, id) in ids.iter().enumerate() {
-            if let Some(card) = cards.get_mut(id) {
-                card.x = cx;
-                card.y = top_y + SERVICE_HEIGHT / 2.0 + idx as f64 * SERVICE_PITCH;
+        let (card_w, card_h) = card_dimensions(TopologyTier::Service, dense);
+        let pitch = tier_pitch(TopologyTier::Service, dense);
+        let subcols = tier_subcols[&TopologyTier::Service];
+        let rows = ids.len().div_ceil(subcols).max(1);
+        let span = (rows - 1) as f64 * pitch + card_h;
+        let top_y = top_content_y + (max_span - span) / 2.0;
+        let left_x = tier_left_x[&TopologyTier::Service];
+
+        if subcols <= 1 {
+            let cx = left_x + card_w / 2.0;
+            for (idx, id) in ids.iter().enumerate() {
+                if let Some(card) = cards.get_mut(id) {
+                    card.x = cx;
+                    card.y = top_y + card_h / 2.0 + idx as f64 * pitch;
+                    node_grid_pos.insert(id.clone(), (idx, 0));
+                }
             }
+        } else {
+            // In multi-column mode, place Services that feed Dependencies into the rightmost
+            // sub-column(s) so Service -> Dependency links travel unobstructed across the gap.
+            // Remaining connected services fill top rows (Core & Exceptions first for fast triage),
+            // followed by standalone services at the bottom.
+            let mut dep_linked: Vec<String> = Vec::new();
+            let mut connected: Vec<String> = Vec::new();
+            let mut standalone: Vec<String> = Vec::new();
+
+            for id in ids.iter() {
+                let feeds_dep = outgoing[id]
+                    .iter()
+                    .any(|t| tiers.get(t) == Some(&TopologyTier::Dependency));
+                if feeds_dep {
+                    dep_linked.push(id.clone());
+                } else if !incoming[id].is_empty() || !outgoing[id].is_empty() {
+                    connected.push(id.clone());
+                } else {
+                    standalone.push(id.clone());
+                }
+            }
+
+            let dense_sort = |a: &String, b: &String| {
+                let core_a = is_core_service(a);
+                let core_b = is_core_service(b);
+                let exc_a = cards[a].group == ServiceGroup::Exception;
+                let exc_b = cards[b].group == ServiceGroup::Exception;
+                let stopped_a = cards[a].group == ServiceGroup::Stopped;
+                let stopped_b = cards[b].group == ServiceGroup::Stopped;
+                core_b
+                    .cmp(&core_a)
+                    .then_with(|| exc_b.cmp(&exc_a))
+                    .then_with(|| stopped_a.cmp(&stopped_b))
+                    .then_with(|| cards[a].label.cmp(&cards[b].label))
+                    .then_with(|| a.cmp(b))
+            };
+            connected.sort_by(&dense_sort);
+            standalone.sort_by(&dense_sort);
+
+            let mut grid: Vec<Vec<Option<String>>> = vec![vec![None; subcols]; rows];
+
+            // Assign dep_linked to rightmost columns (col = subcols - 1, then subcols - 2, ...).
+            let mut dep_iter = dep_linked.into_iter();
+            'dep_fill: for col in (0..subcols).rev() {
+                for grid_row in &mut grid {
+                    let Some(id) = dep_iter.next() else {
+                        break 'dep_fill;
+                    };
+                    grid_row[col] = Some(id);
+                }
+            }
+
+            // Fill remaining slots row-by-row left-to-right with connected, then standalone.
+            let mut rest_iter = connected.into_iter().chain(standalone);
+            'rest_fill: for grid_row in &mut grid {
+                for slot in grid_row.iter_mut() {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let Some(id) = rest_iter.next() else {
+                        break 'rest_fill;
+                    };
+                    *slot = Some(id);
+                }
+            }
+
+            let col_pitch = card_w + DENSE_SUBCOL_GAP;
+            let mut visual_order: Vec<String> = Vec::with_capacity(ids.len());
+            for (row, grid_row) in grid.into_iter().enumerate() {
+                for (col, slot) in grid_row.into_iter().enumerate() {
+                    if let Some(id) = slot {
+                        if let Some(card) = cards.get_mut(&id) {
+                            card.x = left_x + card_w / 2.0 + col as f64 * col_pitch;
+                            card.y = top_y + card_h / 2.0 + row as f64 * pitch;
+                            node_grid_pos.insert(id.clone(), (row, col));
+                        }
+                        visual_order.push(id);
+                    }
+                }
+            }
+            *ids = visual_order;
         }
     }
 
-    // Place Tier 0 (Gateway) vertically centered against the tallest column.
+    // Place Tier 0 (Gateway): vertically centered against connected Service targets in dense mode,
+    // or against the tallest column in single-column mode.
     if let Some((_, ids)) = active_tiers
         .iter()
         .find(|(tier, _)| *tier == TopologyTier::Gateway)
     {
-        let span = (ids.len() - 1) as f64 * GATEWAY_PITCH + GATEWAY_HEIGHT;
-        let top_y = TOP_CONTENT_Y + (max_span - span) / 2.0;
-        let cx = col_center_x[&TopologyTier::Gateway];
+        let (card_w, card_h) = card_dimensions(TopologyTier::Gateway, dense);
+        let pitch = tier_pitch(TopologyTier::Gateway, dense);
+        let subcols = tier_subcols[&TopologyTier::Gateway];
+        let rows = ids.len().div_ceil(subcols).max(1);
+        let span = (rows - 1) as f64 * pitch + card_h;
+        let top_y = if dense && subcols <= 1 {
+            let target_ys: Vec<f64> = ids
+                .iter()
+                .flat_map(|id| outgoing[id].iter())
+                .filter_map(|dst| cards.get(dst).map(|c| c.y))
+                .collect();
+            if !target_ys.is_empty() {
+                let min_ty = target_ys.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_ty = target_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mid_ty = (min_ty + max_ty) / 2.0;
+                let ideal_top = mid_ty - span / 2.0;
+                let min_top = top_content_y;
+                let max_top = (top_content_y + max_span - span).max(min_top);
+                ideal_top.clamp(min_top, max_top)
+            } else {
+                top_content_y + (max_span - span) / 2.0
+            }
+        } else {
+            top_content_y + (max_span - span) / 2.0
+        };
+        let left_x = tier_left_x[&TopologyTier::Gateway];
+        let col_pitch = card_w + DENSE_SUBCOL_GAP;
         for (idx, id) in ids.iter().enumerate() {
+            let row = idx / subcols;
+            let col = idx % subcols;
             if let Some(card) = cards.get_mut(id) {
-                card.x = cx;
-                card.y = top_y + GATEWAY_HEIGHT / 2.0 + idx as f64 * GATEWAY_PITCH;
+                card.x = left_x + card_w / 2.0 + col as f64 * col_pitch;
+                card.y = top_y + card_h / 2.0 + row as f64 * pitch;
+                node_grid_pos.insert(id.clone(), (row, col));
             }
         }
     }
@@ -999,7 +1403,11 @@ pub fn compute_tiered_topology_layout(
         .iter()
         .find(|(tier, _)| *tier == TopologyTier::Dependency)
     {
-        let span = (ids.len() - 1) as f64 * DEPENDENCY_PITCH + DEPENDENCY_HEIGHT;
+        let (card_w, card_h) = card_dimensions(TopologyTier::Dependency, dense);
+        let pitch = tier_pitch(TopologyTier::Dependency, dense);
+        let subcols = tier_subcols[&TopologyTier::Dependency];
+        let rows = ids.len().div_ceil(subcols).max(1);
+        let span = (rows - 1) as f64 * pitch + card_h;
         let parent_ys: Vec<f64> = ids
             .iter()
             .flat_map(|id| incoming[id].iter())
@@ -1009,17 +1417,21 @@ pub fn compute_tiered_topology_layout(
         let top_y = if !parent_ys.is_empty() {
             let mean_parent_y = parent_ys.iter().sum::<f64>() / parent_ys.len() as f64;
             let ideal_top = mean_parent_y - span / 2.0;
-            let min_top = TOP_CONTENT_Y;
-            let max_top = (TOP_CONTENT_Y + max_span - span).max(min_top);
+            let min_top = top_content_y;
+            let max_top = (top_content_y + max_span - span).max(min_top);
             ideal_top.clamp(min_top, max_top)
         } else {
-            TOP_CONTENT_Y + (max_span - span) / 2.0
+            top_content_y + (max_span - span) / 2.0
         };
-        let cx = col_center_x[&TopologyTier::Dependency];
+        let left_x = tier_left_x[&TopologyTier::Dependency];
+        let col_pitch = card_w + DENSE_SUBCOL_GAP;
         for (idx, id) in ids.iter().enumerate() {
+            let row = idx / subcols;
+            let col = idx % subcols;
             if let Some(card) = cards.get_mut(id) {
-                card.x = cx;
-                card.y = top_y + DEPENDENCY_HEIGHT / 2.0 + idx as f64 * DEPENDENCY_PITCH;
+                card.x = left_x + card_w / 2.0 + col as f64 * col_pitch;
+                card.y = top_y + card_h / 2.0 + row as f64 * pitch;
+                node_grid_pos.insert(id.clone(), (row, col));
             }
         }
     }
@@ -1028,8 +1440,8 @@ pub fn compute_tiered_topology_layout(
     let max_card_bottom = cards
         .values()
         .map(|c| c.y + c.height / 2.0)
-        .fold(TOP_CONTENT_Y, f64::max);
-    let natural_height = max_card_bottom + PAD_BOTTOM;
+        .fold(top_content_y, f64::max);
+    let natural_height = max_card_bottom + pad_bottom;
 
     let width = natural_width.max(MIN_CANVAS_WIDTH);
     let height = natural_height.max(MIN_CANVAS_HEIGHT);
@@ -1045,19 +1457,22 @@ pub fn compute_tiered_topology_layout(
         .values()
         .map(|c| c.y - c.height / 2.0)
         .fold(f64::INFINITY, f64::min);
+    let header_clearance = if dense { 34.0 } else { 26.0 };
     let header_y = if min_card_top.is_finite() {
-        round1((min_card_top - 26.0).max(HEADER_Y))
+        round1((min_card_top - header_clearance).max(base_header_y))
     } else {
-        HEADER_Y
+        base_header_y
     };
 
     let columns: Vec<TopologyColumnHeader> = active_tiers
         .iter()
-        .map(|(tier, _)| TopologyColumnHeader {
+        .map(|(tier, ids)| TopologyColumnHeader {
             tier: *tier,
             label_key: tier.label_key(),
-            x: round1(col_left_x[tier] + offset_x),
+            x: round1(tier_left_x[tier] + offset_x),
             y: header_y,
+            count: ids.len(),
+            span_width: round1(tier_span_width[tier]),
         })
         .collect();
 
@@ -1076,9 +1491,11 @@ pub fn compute_tiered_topology_layout(
         let has_reverse = directed_links.contains(&(dst.clone(), src.clone()));
         let same_column = cards[src].tier == cards[dst].tier;
         let (ordered_src, ordered_dst) = if same_column {
-            // Top card first so U-curves orient consistently top -> bottom.
+            // Top-left card first so same-tier curves orient deterministically.
             if cards[src].y < cards[dst].y
-                || ((cards[src].y - cards[dst].y).abs() < f64::EPSILON && src < dst)
+                || ((cards[src].y - cards[dst].y).abs() < f64::EPSILON
+                    && (cards[src].x < cards[dst].x
+                        || ((cards[src].x - cards[dst].x).abs() < f64::EPSILON && src < dst)))
             {
                 (src.clone(), dst.clone())
             } else {
@@ -1102,7 +1519,7 @@ pub fn compute_tiered_topology_layout(
         });
     }
 
-    // Sort canonical edges deterministically by source tier, source Y, target Y, then IDs.
+    // Sort canonical edges deterministically by source tier, source Y, target Y, target X, then IDs.
     canonical_edges.sort_by(|a, b| {
         let sa = &cards[&a.source];
         let sb = &cards[&b.source];
@@ -1112,6 +1529,7 @@ pub fn compute_tiered_topology_layout(
             .cmp(&sb.tier)
             .then_with(|| sa.y.total_cmp(&sb.y))
             .then_with(|| ta.y.total_cmp(&tb.y))
+            .then_with(|| ta.x.total_cmp(&tb.x))
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.target.cmp(&b.target))
     });
@@ -1130,6 +1548,7 @@ pub fn compute_tiered_topology_layout(
             let ti = &cards[&canonical_edges[i].target];
             let tj = &cards[&canonical_edges[j].target];
             ti.y.total_cmp(&tj.y)
+                .then_with(|| ti.x.total_cmp(&tj.x))
                 .then_with(|| canonical_edges[i].target.cmp(&canonical_edges[j].target))
         });
     }
@@ -1138,13 +1557,30 @@ pub fn compute_tiered_topology_layout(
             let si = &cards[&canonical_edges[i].source];
             let sj = &cards[&canonical_edges[j].source];
             si.y.total_cmp(&sj.y)
+                .then_with(|| si.x.total_cmp(&sj.x))
                 .then_with(|| canonical_edges[i].source.cmp(&canonical_edges[j].source))
         });
     }
 
-    // Route edges with smooth cubic Béziers.
+    // Track Gateway index order for deterministic multi-gateway spine offsets.
+    let gateway_order: BTreeMap<String, usize> = active_tiers
+        .iter()
+        .find(|(t, _)| *t == TopologyTier::Gateway)
+        .map(|(_, ids)| {
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| (id.clone(), i))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Route edges: classic smooth cubic Bézier S-curves in single-column mode;
+    // zero-card-crossing rounded corridor buses for multi-column grids in dense mode.
     let mut same_col_slot: BTreeMap<TopologyTier, usize> = BTreeMap::new();
     let mut routes: Vec<TopologyEdgeRoute> = Vec::with_capacity(canonical_edges.len());
+
+    let shifted_left = |tier: TopologyTier| tier_left_x[&tier] + offset_x;
+    let shifted_right = |tier: TopologyTier| tier_right_x[&tier] + offset_x;
 
     for (idx, edge) in canonical_edges.iter().enumerate() {
         let src = &cards[&edge.source];
@@ -1172,36 +1608,115 @@ pub fn compute_tiered_topology_layout(
             || dst.tier == TopologyTier::Dependency;
 
         if edge.same_column {
-            let slot = same_col_slot.entry(src.tier).or_insert(0);
-            let slot_idx = *slot;
-            *slot += 1;
+            let subcols = tier_subcols[&src.tier];
+            if subcols <= 1 {
+                let slot = same_col_slot.entry(src.tier).or_insert(0);
+                let slot_idx = *slot;
+                *slot += 1;
 
-            let x1 = round1(src.x - src.width / 2.0);
-            let y1 = round1(src.y + 10.0);
-            let x2 = round1(dst.x - dst.width / 2.0);
-            let y2 = round1(dst.y - 10.0);
-            let bow = 38.0 + 16.0 * slot_idx as f64;
-            let cx = round1(x1 - bow);
-            let path_d = format!("M {x1},{y1} C {cx},{y1} {cx},{y2} {x2},{y2}");
-            let label_x = round1(cubic_bezier_point(x1, cx, cx, x2, 0.5));
-            let label_y = round1((y1 + y2) / 2.0);
+                let x1 = round1(src.x - src.width / 2.0);
+                let y1 = round1(src.y + 10.0);
+                let x2 = round1(dst.x - dst.width / 2.0);
+                let y2 = round1(dst.y - 10.0);
+                let bow = 38.0 + 16.0 * slot_idx as f64;
+                let cx = round1(x1 - bow);
+                let path_d = format!("M {x1},{y1} C {cx},{y1} {cx},{y2} {x2},{y2}");
+                let label_x = round1(cubic_bezier_point(x1, cx, cx, x2, 0.5));
+                let label_y = round1((y1 + y2) / 2.0);
 
-            routes.push(TopologyEdgeRoute {
-                source: edge.source.clone(),
-                target: edge.target.clone(),
-                label,
-                kind,
-                x1,
-                y1,
-                x2,
-                y2,
-                path_d,
-                label_x,
-                label_y,
-                is_two_way: edge.is_two_way,
-                has_arrow,
-            });
-        } else {
+                routes.push(TopologyEdgeRoute {
+                    source: edge.source.clone(),
+                    target: edge.target.clone(),
+                    label,
+                    kind,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    path_d,
+                    label_x,
+                    label_y,
+                    is_two_way: edge.is_two_way,
+                    has_arrow,
+                    show_pill: true,
+                });
+            } else {
+                let (sr, sc) = node_grid_pos[&edge.source];
+                let (dr, dc) = node_grid_pos[&edge.target];
+                if sr == dr && sc.abs_diff(dc) == 1 {
+                    let forward = src.x <= dst.x;
+                    let x1 = round1(if forward {
+                        src.x + src.width / 2.0
+                    } else {
+                        src.x - src.width / 2.0
+                    });
+                    let x2 = round1(if forward {
+                        dst.x - dst.width / 2.0
+                    } else {
+                        dst.x + dst.width / 2.0
+                    });
+                    let y1 = round1(src.y);
+                    let y2 = round1(dst.y);
+                    let mx = round1((x1 + x2) / 2.0);
+                    let path_d = format!("M {x1},{y1} C {mx},{y1} {mx},{y2} {x2},{y2}");
+                    routes.push(TopologyEdgeRoute {
+                        source: edge.source.clone(),
+                        target: edge.target.clone(),
+                        label,
+                        kind,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        path_d,
+                        label_x: mx,
+                        label_y: round1(src.y - src.height / 2.0 - 14.0),
+                        is_two_way: edge.is_two_way,
+                        has_arrow,
+                        show_pill: false,
+                    });
+                } else {
+                    // Route through inter-row corridor so cards in between are never crossed.
+                    let slot = same_col_slot.entry(src.tier).or_insert(0);
+                    let slot_idx = *slot;
+                    *slot += 1;
+                    let lane_jitter = ((slot_idx % 3) as f64 - 1.0) * 3.0;
+                    let x1 = round1(src.x);
+                    let x2 = round1(dst.x);
+                    let (y1, y2, bus_y) = if sr == dr {
+                        let top = src.y - src.height / 2.0;
+                        (round1(top), round1(top), round1(top - 14.0 + lane_jitter))
+                    } else {
+                        let src_bottom = src.y + src.height / 2.0;
+                        let dst_top = dst.y - dst.height / 2.0;
+                        (
+                            round1(src_bottom),
+                            round1(dst_top),
+                            round1(dst_top - 14.0 + lane_jitter),
+                        )
+                    };
+                    let waypoints = [(x1, y1), (x1, bus_y), (x2, bus_y), (x2, y2)];
+                    let path_d = rounded_orthogonal_path(&waypoints, BUS_CORNER_RADIUS);
+                    routes.push(TopologyEdgeRoute {
+                        source: edge.source.clone(),
+                        target: edge.target.clone(),
+                        label,
+                        kind,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        path_d,
+                        label_x: round1((x1 + x2) / 2.0),
+                        label_y: bus_y,
+                        is_two_way: edge.is_two_way,
+                        has_arrow,
+                        show_pill: false,
+                    });
+                }
+            }
+        } else if !dense {
+            // Classic unobstructed 3-column S-curve Bézier routing.
             let forward = src.x <= dst.x;
             let x1 = round1(if forward {
                 src.x + src.width / 2.0
@@ -1256,12 +1771,216 @@ pub fn compute_tiered_topology_layout(
                 label_y,
                 is_two_way: edge.is_two_way,
                 has_arrow,
+                show_pill: true,
             });
+        } else {
+            // Dense mode: route cleanly without crossing any card.
+            let src_subcols = tier_subcols[&src.tier];
+            let dst_subcols = tier_subcols[&dst.tier];
+            let (_, sc) = node_grid_pos[&edge.source];
+            let (_, dc) = node_grid_pos[&edge.target];
+
+            let skips_middle = src.tier == TopologyTier::Gateway
+                && dst.tier == TopologyTier::Dependency
+                && has_service;
+
+            let adjacent_unobstructed = !skips_middle
+                && src.x < dst.x
+                && sc == src_subcols - 1
+                && dc == 0
+                && !(src.tier == TopologyTier::Gateway && dst_subcols > 1);
+
+            if adjacent_unobstructed {
+                // Direct unobstructed gap (e.g. AetherFlow API -> AetherFlow Runner / SQLite WAL).
+                let x1 = round1(src.x + src.width / 2.0);
+                let x2 = round1(dst.x - dst.width / 2.0);
+                let out_offset = port_offset(&out_ports[&edge.source], idx, 8.0);
+                let in_offset = port_offset(&in_ports[&edge.target], idx, 10.0);
+                let y1 = round1(src.y + out_offset);
+                let y2 = round1(dst.y + in_offset);
+                let dx = x2 - x1;
+                let cx1 = round1(x1 + dx * 0.42);
+                let cx2 = round1(x1 + dx * 0.48);
+                let path_d = format!("M {x1},{y1} C {cx1},{y1} {cx2},{y2} {x2},{y2}");
+                let t_label = 0.54;
+                let label_x = round1(cubic_bezier_point(x1, cx1, cx2, x2, t_label));
+                let label_y = round1(cubic_bezier_point(y1, y1, y2, y2, t_label));
+                let show_pill = out_ports[&edge.source].len() <= 6;
+
+                routes.push(TopologyEdgeRoute {
+                    source: edge.source.clone(),
+                    target: edge.target.clone(),
+                    label,
+                    kind,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    path_d,
+                    label_x,
+                    label_y,
+                    is_two_way: edge.is_two_way,
+                    has_arrow,
+                    show_pill,
+                });
+            } else if src.tier == TopologyTier::Gateway
+                && dst.tier == TopologyTier::Service
+                && dst_subcols > 1
+            {
+                // Gateway -> multi-column Services grid:
+                // Shared vertical trunk in the Gateway/Services gap + horizontal inter-row bus rail
+                // dropping cleanly into the top center of each target card (zero card crossings).
+                let gw_right = shifted_right(TopologyTier::Gateway);
+                let svc_left = shifted_left(TopologyTier::Service);
+                let gw_idx = gateway_order.get(&edge.source).copied().unwrap_or(0);
+                let gw_count = gateway_order.len().max(1);
+                let gw_offset = if gw_count > 1 {
+                    (gw_idx as f64 - (gw_count - 1) as f64 / 2.0) * 10.0
+                } else {
+                    0.0
+                };
+                let (spine_dx, rail_dy) = bus_lane_offsets(kind);
+                let spine_x =
+                    round1(gw_right + (svc_left - gw_right) * 0.48 + gw_offset + spine_dx);
+                let dst_top = round1(dst.y - dst.height / 2.0);
+                let bus_y = round1(dst_top - 14.0 + rail_dy);
+                let in_dx = port_offset(&in_ports[&edge.target], idx, 14.0);
+                let entry_x = round1(dst.x + in_dx);
+
+                let (x1, y1, waypoints): (f64, f64, Vec<(f64, f64)>) = if sc == src_subcols - 1 {
+                    let sx = round1(src.x + src.width / 2.0);
+                    let sy = round1(src.y);
+                    (
+                        sx,
+                        sy,
+                        vec![
+                            (sx, sy),
+                            (spine_x, sy),
+                            (spine_x, bus_y),
+                            (entry_x, bus_y),
+                            (entry_x, dst_top),
+                        ],
+                    )
+                } else {
+                    let sx = round1(src.x);
+                    let src_top = round1(src.y - src.height / 2.0);
+                    let src_rail_y = round1(src_top - 14.0 + rail_dy);
+                    (
+                        sx,
+                        src_top,
+                        vec![
+                            (sx, src_top),
+                            (sx, src_rail_y),
+                            (spine_x, src_rail_y),
+                            (spine_x, bus_y),
+                            (entry_x, bus_y),
+                            (entry_x, dst_top),
+                        ],
+                    )
+                };
+
+                let path_d = rounded_orthogonal_path(&waypoints, BUS_CORNER_RADIUS);
+                routes.push(TopologyEdgeRoute {
+                    source: edge.source.clone(),
+                    target: edge.target.clone(),
+                    label,
+                    kind,
+                    x1,
+                    y1,
+                    x2: entry_x,
+                    y2: dst_top,
+                    path_d,
+                    label_x: entry_x,
+                    label_y: round1(dst_top - 14.0),
+                    is_two_way: edge.is_two_way,
+                    has_arrow,
+                    show_pill: false,
+                });
+            } else {
+                // Multi-column fallback (inner Service -> Dependency, Gateway -> Dependency over Services,
+                // or reverse cross-tier edges): route through horizontal row corridors and tier gap spines.
+                let (spine_dx, rail_dy) = bus_lane_offsets(kind);
+                let dst_left = shifted_left(dst.tier);
+                let src_right = shifted_right(src.tier);
+                let spine_x = if src.x < dst.x {
+                    round1(dst_left - DENSE_GAP_SERVICE_TO_DEPENDENCY * 0.45 + spine_dx)
+                } else {
+                    round1(src_right + DENSE_GAP_GATEWAY_TO_SERVICE * 0.45 + spine_dx)
+                };
+
+                let (x1, y1, start_rail_y) = if skips_middle {
+                    let sx = round1(src.x + src.width / 2.0);
+                    let sy = round1(src.y);
+                    (sx, sy, round1(header_y + 18.0 + rail_dy))
+                } else if sc == src_subcols - 1 && src.x < dst.x {
+                    (
+                        round1(src.x + src.width / 2.0),
+                        round1(src.y),
+                        round1(src.y),
+                    )
+                } else {
+                    let sx = round1(src.x);
+                    let sb = round1(src.y + src.height / 2.0);
+                    (sx, sb, round1(sb + 14.0 + rail_dy))
+                };
+
+                let (x2, y2, end_waypoints): (f64, f64, Vec<(f64, f64)>) =
+                    if dc == 0 && src.x < dst.x {
+                        let dx = round1(dst.x - dst.width / 2.0);
+                        let dy = round1(dst.y + port_offset(&in_ports[&edge.target], idx, 10.0));
+                        (dx, dy, vec![(spine_x, dy), (dx, dy)])
+                    } else {
+                        let dx = round1(dst.x + port_offset(&in_ports[&edge.target], idx, 14.0));
+                        let dt = round1(dst.y - dst.height / 2.0);
+                        let dst_rail_y = round1(dt - 14.0 + rail_dy);
+                        (
+                            dx,
+                            dt,
+                            vec![(spine_x, dst_rail_y), (dx, dst_rail_y), (dx, dt)],
+                        )
+                    };
+
+                let mut waypoints = Vec::with_capacity(6);
+                waypoints.push((x1, y1));
+                if skips_middle {
+                    let left_spine = round1(shifted_right(src.tier) + 32.0 + spine_dx);
+                    waypoints.push((left_spine, y1));
+                    waypoints.push((left_spine, start_rail_y));
+                    waypoints.push((spine_x, start_rail_y));
+                } else if (start_rail_y - y1).abs() > 0.5 {
+                    waypoints.push((x1, start_rail_y));
+                    waypoints.push((spine_x, start_rail_y));
+                } else {
+                    waypoints.push((spine_x, y1));
+                }
+                waypoints.extend(end_waypoints);
+
+                let path_d = rounded_orthogonal_path(&waypoints, BUS_CORNER_RADIUS);
+                routes.push(TopologyEdgeRoute {
+                    source: edge.source.clone(),
+                    target: edge.target.clone(),
+                    label,
+                    kind,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    path_d,
+                    label_x: round1((spine_x + x2) / 2.0),
+                    label_y: round1(y2 - 14.0),
+                    is_two_way: edge.is_two_way,
+                    has_arrow,
+                    show_pill: false,
+                });
+            }
         }
     }
 
-    // Guarantee non-overlapping edge pill positions even on dense or multi-source graphs.
+    // Guarantee non-overlapping visible edge pill positions even on multi-source graphs.
     deoverlap_edge_pills(&mut routes, height);
+
+    // Paint standby/active rails first and exceptions/two-way on top so errors stay unmistakable.
+    routes.sort_by_key(|route| edge_draw_priority(route.kind));
 
     // Emit nodes in clean column-top-to-bottom deterministic order.
     let mut ordered_nodes: Vec<TopologyCardNode> = Vec::with_capacity(cards.len());
@@ -1276,6 +1995,7 @@ pub fn compute_tiered_topology_layout(
     TieredTopologyLayout {
         width: round1(width),
         height: round1(height),
+        dense,
         columns,
         nodes: ordered_nodes,
         edges: routes,
@@ -1310,7 +2030,12 @@ fn port_offset(port_list: &[usize], edge_idx: usize, max_half_band: f64) -> f64 
 }
 
 fn deoverlap_edge_pills(routes: &mut [TopologyEdgeRoute], canvas_height: f64) {
-    if routes.len() < 2 {
+    let visible_indices: Vec<usize> = routes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, route)| route.show_pill.then_some(i))
+        .collect();
+    if visible_indices.len() < 2 {
         return;
     }
     const MIN_DY: f64 = 30.0;
@@ -1320,8 +2045,10 @@ fn deoverlap_edge_pills(routes: &mut [TopologyEdgeRoute], canvas_height: f64) {
 
     for _ in 0..24 {
         let mut moved = false;
-        for i in 0..routes.len() {
-            for j in (i + 1)..routes.len() {
+        for a in 0..visible_indices.len() {
+            for b in (a + 1)..visible_indices.len() {
+                let i = visible_indices[a];
+                let j = visible_indices[b];
                 let half_w = (estimate_pill_width(&routes[i].label)
                     + estimate_pill_width(&routes[j].label))
                     / 2.0
@@ -1697,5 +2424,198 @@ mod tests {
         assert!(matches_topology_query(nextcloud, "exception"));
         assert!(matches_topology_query(nextcloud, "failed 8443"));
         assert!(!matches_topology_query(nextcloud, "8096"));
+    }
+
+    #[test]
+    fn dense_forty_service_topology_wraps_into_balanced_landscape_grid_with_no_overlaps() {
+        let mut services = vec![
+            (
+                "Apache2 Web Server".into(),
+                json!({"service_id":"apache2","group":3,"status":"running","details":"Port 443"}),
+            ),
+            (
+                "AetherFlow API".into(),
+                json!({"service_id":"aetherflow-api","group":1,"status":"running","details":"Port 8080"}),
+            ),
+            (
+                "AetherFlow Runner".into(),
+                json!({"service_id":"aetherflow-runner","group":1,"status":"running","details":"Privileged runner socket"}),
+            ),
+            (
+                "SQLite WAL".into(),
+                json!({"group":2,"status":"running","details":"SQLite (WAL mode)"}),
+            ),
+        ];
+        let mut links = vec![
+            ("Apache2 Web Server".into(), "AetherFlow API".into()),
+            ("AetherFlow API".into(), "AetherFlow Runner".into()),
+            ("AetherFlow API".into(), "SQLite WAL".into()),
+        ];
+
+        // 26 Gateway-routed services (including 4 exceptions and 2 stopped) + 10 standalone services = 40 total, 29 links.
+        for i in 1..=26 {
+            let id = format!("App {i:02}");
+            let status = if i <= 4 {
+                "failed"
+            } else if i <= 6 {
+                "stopped"
+            } else {
+                "running"
+            };
+            services.push((
+                id.clone(),
+                json!({"service_id": format!("app-{i:02}"), "group": 4, "status": status, "details": format!("Port {}", 8100 + i)}),
+            ));
+            links.push(("Apache2 Web Server".into(), id));
+        }
+        for i in 1..=10 {
+            let id = format!("Worker {i:02}");
+            let status = if i <= 2 { "stopped" } else { "running" };
+            services.push((
+                id,
+                json!({"service_id": format!("worker-{i:02}"), "group": 4, "status": status, "details": format!("Port {}", 9100 + i)}),
+            ));
+        }
+
+        let layout = compute_tiered_topology_layout(&services, &links);
+        assert!(layout.dense);
+        assert_eq!(layout.nodes.len(), 40);
+        assert_eq!(layout.edges.len(), 29);
+        assert_eq!(layout.columns.len(), 3);
+        assert_eq!(layout.columns[0].count, 1);
+        assert_eq!(layout.columns[1].count, 37);
+        assert_eq!(layout.columns[2].count, 2);
+
+        // Aspect ratio must be comfortably landscape (never a tall thin vertical sliver).
+        let aspect = layout.width / layout.height;
+        assert!(
+            (1.8..=3.1).contains(&aspect),
+            "expected balanced landscape aspect ratio, got {aspect:.2} ({}x{})",
+            layout.width,
+            layout.height
+        );
+
+        // Strictly left-to-right tiers.
+        let gw = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == "Apache2 Web Server")
+            .unwrap();
+        let api = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == "AetherFlow API")
+            .unwrap();
+        let runner = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == "AetherFlow Runner")
+            .unwrap();
+        let sqlite = layout.nodes.iter().find(|n| n.id == "SQLite WAL").unwrap();
+        let max_service_x = layout
+            .nodes
+            .iter()
+            .filter(|n| n.tier == TopologyTier::Service)
+            .map(|n| n.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_service_x = layout
+            .nodes
+            .iter()
+            .filter(|n| n.tier == TopologyTier::Service)
+            .map(|n| n.x)
+            .fold(f64::INFINITY, f64::min);
+
+        assert!(gw.x + gw.width / 2.0 < min_service_x - api.width / 2.0);
+        assert!(max_service_x + api.width / 2.0 < runner.x - runner.width / 2.0);
+        assert!(max_service_x + api.width / 2.0 < sqlite.x - sqlite.width / 2.0);
+        // AetherFlow API (feeds Dependencies) sits in the rightmost Service sub-column.
+        assert!(
+            (api.x - max_service_x).abs() < 0.5,
+            "expected API in rightmost service sub-column: api.x={}, max={}",
+            api.x,
+            max_service_x
+        );
+
+        // Zero overlapping cards across all 40 nodes with generous visual clearance.
+        for i in 0..layout.nodes.len() {
+            for j in (i + 1)..layout.nodes.len() {
+                let a = &layout.nodes[i];
+                let b = &layout.nodes[j];
+                let dx = (a.x - b.x).abs();
+                let dy = (a.y - b.y).abs();
+                let min_dx = (a.width + b.width) / 2.0 + 14.0;
+                let min_dy = (a.height + b.height) / 2.0 + 18.0;
+                assert!(
+                    dx >= min_dx || dy >= min_dy,
+                    "cards overlapped or lacked clearance: {} ({},{}) vs {} ({},{})",
+                    a.id,
+                    a.x,
+                    a.y,
+                    b.id,
+                    b.x,
+                    b.y
+                );
+            }
+        }
+
+        // Direct API -> Dependency links keep visible pills; bulk Gateway bus links hide pills until hover.
+        for edge in &layout.edges {
+            assert!(
+                edge.path_d.starts_with("M ") && edge.path_d.contains(" C "),
+                "edge {}->{} must use cubic Bézier path: {}",
+                edge.source,
+                edge.target,
+                edge.path_d
+            );
+            if edge.source == "AetherFlow API" {
+                assert!(
+                    edge.show_pill,
+                    "API -> {} should keep static pill",
+                    edge.target
+                );
+            } else if edge.source == "Apache2 Web Server" {
+                assert!(
+                    !edge.show_pill,
+                    "bulk Gateway -> {} bus edge should defer pill to hover",
+                    edge.target
+                );
+            }
+        }
+
+        // Exact order independence.
+        services.reverse();
+        links.reverse();
+        assert_eq!(layout, compute_tiered_topology_layout(&services, &links));
+    }
+
+    #[test]
+    fn dense_unlinked_thirty_service_topology_uses_multi_column_grid() {
+        let services: Vec<(String, Value)> = (1..=30)
+            .map(|i| (format!("Service {i:02}"), json!({"status": "running"})))
+            .collect();
+        let layout = compute_tiered_topology_layout(&services, &[]);
+        assert!(layout.dense);
+        assert_eq!(layout.columns.len(), 1);
+        assert_eq!(layout.columns[0].count, 30);
+        assert!(layout.columns[0].span_width > DENSE_SERVICE_WIDTH * 3.0);
+        let aspect = layout.width / layout.height;
+        assert!(
+            (1.5..=3.2).contains(&aspect),
+            "expected balanced landscape grid for unlinked services, got {aspect:.2}"
+        );
+    }
+
+    #[test]
+    fn six_service_boundary_stays_single_column() {
+        let mut services = vec![("Apache2 Web Server".into(), json!({"status":"running"}))];
+        let mut links = Vec::new();
+        for i in 1..=6 {
+            let id = format!("Svc {i}");
+            services.push((id.clone(), json!({"status":"running"})));
+            links.push(("Apache2 Web Server".into(), id));
+        }
+        let layout = compute_tiered_topology_layout(&services, &links);
+        assert!(!layout.dense);
+        assert!(layout.edges.iter().all(|e| e.show_pill));
     }
 }

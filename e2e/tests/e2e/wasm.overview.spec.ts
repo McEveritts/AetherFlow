@@ -150,6 +150,91 @@ test('draws each returned service link and preserves an isolated service', async
   await expect(viewportGroup).toHaveAttribute('transform', /^translate\(0,0\) .*scale\(1\)/);
 });
 
+test('wraps a 40-service topology into a legible landscape grid with status filters and hover pills', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 960 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+
+  const appNames = [
+    'Jellyfin', 'Plex', 'Sonarr', 'Radarr', 'Lidarr', 'Bazarr', 'Prowlarr', 'Overseerr',
+    'qBittorrent', 'SABnzbd', 'Nextcloud', 'Immich', 'Vaultwarden', 'Paperless', 'Grafana',
+    'Prometheus', 'Authelia', 'WireGuard', 'AdGuard Home', 'Navidrome', 'Audiobookshelf',
+    'Calibre-Web', 'Syncthing', 'LibreSpeed', 'Tautulli', 'Uptime Kuma',
+  ];
+  const standaloneNames = [
+    'Recyclarr', 'Rclone VFS', 'Gluetun', 'MinIO', 'Restic', 'FileBrowser',
+    'Kavita', 'Home Assistant', 'n8n', 'Outline VPN',
+  ];
+
+  const nodes: Array<Record<string, unknown>> = [
+    { id: 'Apache2 Web Server', service_id: 'apache2', group: 3, status: 'running', details: 'Port 443' },
+    { id: 'AetherFlow API', service_id: 'aetherflow-api', group: 1, status: 'running', details: 'Port 8080' },
+    { id: 'AetherFlow Runner', service_id: 'aetherflow-runner', group: 1, status: 'running', details: 'Privileged runner socket' },
+    { id: 'SQLite WAL', group: 2, status: 'running', details: 'SQLite (WAL mode)' },
+  ];
+  const links: Array<{ source: string; target: string }> = [
+    { source: 'Apache2 Web Server', target: 'AetherFlow API' },
+    { source: 'AetherFlow API', target: 'AetherFlow Runner' },
+    { source: 'AetherFlow API', target: 'SQLite WAL' },
+  ];
+  const serviceMap: Record<string, Record<string, unknown>> = {
+    'Apache2 Web Server': { service_id: 'apache2', status: 'running', details: 'Port 443' },
+    'AetherFlow API': { service_id: 'aetherflow-api', status: 'running', details: 'Port 8080' },
+    'AetherFlow Runner': { service_id: 'aetherflow-runner', status: 'running', details: 'Privileged runner socket' },
+  };
+
+  appNames.forEach((name, idx) => {
+    const status = idx < 4 ? 'failed' : idx < 6 ? 'stopped' : 'running';
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const details = idx % 2 === 0 ? `Port ${8100 + idx} | ${slug}.example.com` : `Port ${8100 + idx}`;
+    nodes.push({ id: name, service_id: slug, group: 4, status, details });
+    links.push({ source: 'Apache2 Web Server', target: name });
+    serviceMap[name] = { service_id: slug, status, details };
+  });
+  standaloneNames.forEach((name, idx) => {
+    const status = idx < 2 ? 'stopped' : 'running';
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const details = `Port ${9100 + idx}`;
+    nodes.push({ id: name, service_id: slug, group: 4, status, details });
+    serviceMap[name] = { service_id: slug, status, details };
+  });
+
+  await page.route(/\/api(\/v1)?(\/auth)?\/services$/, route => route.fulfill({ json: serviceMap }));
+  await page.route('**/api/v1/auth/system/topology', route => route.fulfill({ json: { nodes, links } }));
+
+  await page.goto('/?tab=overview');
+  const graph = page.getByRole('group', { name: 'Service topology graph' });
+  await expect(graph.locator('.af-topo-node')).toHaveCount(40, { timeout: 15_000 });
+  await expect(graph).toHaveClass(/af-topology-map-dense/);
+
+  // ViewBox must be comfortably landscape, not a skinny vertical column.
+  const viewBox = (await graph.getAttribute('viewBox')) || '';
+  const [, , vbW, vbH] = viewBox.split(/\s+/).map(Number);
+  expect(vbW / vbH).toBeGreaterThan(1.8);
+  expect(vbW / vbH).toBeLessThan(3.1);
+
+  // Rendered service cards must stay legible on screen (not shrunk to 26x8px specks).
+  const jellyfinCard = graph.getByRole('button', { name: 'Jellyfin', exact: true });
+  const cardBox = await jellyfinCard.boundingBox();
+  expect(cardBox).not.toBeNull();
+  expect(cardBox!.width).toBeGreaterThan(120);
+  expect(cardBox!.height).toBeGreaterThan(36);
+
+  // Only unobstructed Dependency links show static pills at rest (no 26-pill pile-up).
+  await expect(graph.locator('.af-topo-edge-pill')).toHaveCount(2);
+
+  // Hovering a bus-routed card reveals its edge pill cleanly on demand.
+  await jellyfinCard.hover();
+  await expect(graph.locator('.af-topo-edge-pill')).toHaveCount(3);
+
+  // Dense toolbar status quick-filters highlight only matching cards.
+  const filterGroup = page.getByRole('group', { name: 'Filter services' });
+  await filterGroup.getByRole('button', { name: /Exceptions/i }).click();
+  await expect(graph.locator('.af-topo-node-matched')).toHaveCount(4);
+  await expect(graph.locator('.af-topo-node-dimmed')).toHaveCount(36);
+  await page.getByRole('button', { name: 'Show all', exact: true }).click();
+  await expect(graph.locator('.af-topo-node-dimmed')).toHaveCount(0);
+});
+
 test('persists dashboard density and widget visibility across a reload', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
   await openSettings(page, APPEARANCE);

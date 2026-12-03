@@ -2158,7 +2158,9 @@ html[data-theme="light"] {
     position: relative;
     display: flex;
     align-items: center;
-    width: min(17rem, 100%);
+    flex: 0 1 17rem;
+    width: 17rem;
+    max-width: 100%;
     min-width: 0;
   }
 
@@ -2260,8 +2262,69 @@ html[data-theme="light"] {
     user-select: none;
   }
 
+  .af-topology-map-dense {
+    height: clamp(540px, 64vh, 720px);
+    min-height: 480px;
+  }
+
+  @media (max-width: 767px) {
+    .af-topology-map-dense {
+      height: 460px;
+      min-height: 420px;
+    }
+  }
+
   .af-topology-map.is-dragging {
     cursor: grabbing;
+  }
+
+  .af-topo-filter-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .af-topo-filter-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-height: 30px;
+    padding: 0.25rem 0.625rem;
+    border: 1px solid transparent;
+    border-radius: var(--obs-radius-control);
+    background-color: transparent;
+    color: var(--af-topo-subtitle-fg);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.25;
+    transition: color var(--obs-duration-fast) var(--obs-ease-out-120),
+      background-color var(--obs-duration-fast) var(--obs-ease-out-120),
+      border-color var(--obs-duration-fast) var(--obs-ease-out-120);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .af-topo-filter-btn:hover {
+      color: var(--af-fg-primary);
+      background-color: var(--af-row-hover);
+    }
+  }
+
+  .af-topo-filter-btn:focus-visible {
+    outline: 2px solid var(--af-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .af-topo-filter-btn-active {
+    color: var(--af-fg-primary);
+    background-color: var(--af-control-bg-hover);
+    border-color: var(--af-topo-frame-border);
+  }
+
+  .af-topo-filter-count {
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--af-topo-subtitle-fg);
   }
 
   .af-topology-footer {
@@ -2413,6 +2476,11 @@ html[data-theme="light"] {
 
   .af-topo-card-rect-exception {
     stroke: var(--af-topo-card-exception-border);
+  }
+
+  .af-topo-card-rect-stopped {
+    stroke: var(--af-topo-standby-edge);
+    opacity: 0.85;
   }
 
   .af-topo-node:hover .af-topo-card-rect {
