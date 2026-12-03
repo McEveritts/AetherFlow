@@ -36,7 +36,7 @@ log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing prerequisites and archive tools for Recyclarr..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl xz-utils tar ca-certificates
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl xz-utils tar ca-certificates python3-yaml
 
 if ! id -u recyclarr >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir /var/lib/recyclarr --shell /usr/sbin/nologin recyclarr
@@ -61,12 +61,45 @@ af_logged download_file "$REC_URL" "$TMP_XZ"
 TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_DIR}/recyclarr-extract-XXXXXX")"
 trap '[[ -z "${TMP_DIR:-}" ]] || rm -rf -- "$TMP_DIR"; rm -f -- "$TMP_XZ"; af_cleanup_job_scratch 1 || true' EXIT
 af_validate_tar_archive "$TMP_XZ"
-af_logged tar --no-same-owner --no-same-permissions -xJf "$TMP_XZ" -C "$TMP_DIR" recyclarr
+# Recyclarr 9 runs every command through a recyclarr-server binary that must sit
+# next to recyclarr; older releases ship recyclarr alone.
+REC_MEMBERS=(recyclarr)
+REC_LISTING="$(tar -tJf "$TMP_XZ")"
+if grep -qxF recyclarr-server <<< "$REC_LISTING"; then
+    REC_MEMBERS+=(recyclarr-server)
+elif [[ "${REC_VERSION#v}" =~ ^([0-9]+)\. ]] && (( 10#${BASH_REMATCH[1]} >= 9 )); then
+    print_error "Recyclarr ${REC_VERSION} archive is missing recyclarr-server, which Recyclarr 9 and later require."
+    exit 1
+fi
+af_logged tar --no-same-owner --no-same-permissions -xJf "$TMP_XZ" -C "$TMP_DIR" "${REC_MEMBERS[@]}"
 rm -f -- "$TMP_XZ"
-chmod 755 "$TMP_DIR/recyclarr"
+chmod 755 "${REC_MEMBERS[@]/#/$TMP_DIR/}"
+REC_SERVER_BIN=/usr/local/bin/recyclarr-server
+if [[ -L "$REC_SERVER_BIN" || ( -e "$REC_SERVER_BIN" && ! -f "$REC_SERVER_BIN" ) ]]; then
+    print_error "Refusing to replace unsafe Recyclarr server path: $REC_SERVER_BIN"
+    exit 1
+fi
+rollback_recyclarr_server() {
+    if [[ -f "${AF_ARCHIVE_BACKUP:-}/recyclarr-server" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/recyclarr-server" "$REC_SERVER_BIN"
+    else
+        rm -f -- "$REC_SERVER_BIN"
+    fi
+}
 stage_app_archive "$TMP_DIR" /usr/local/bin/recyclarr recyclarr /var/lib/recyclarr "$PACKAGE_NAME" "." /opt/recyclarr "" binary
 TMP_DIR=""
 chmod 755 /usr/local/bin/recyclarr
+if [[ -e "$REC_SERVER_BIN" ]]; then
+    cp -a -- "$REC_SERVER_BIN" "$AF_ARCHIVE_BACKUP/recyclarr-server"
+fi
+AF_ARCHIVE_ROLLBACK_HOOK=rollback_recyclarr_server
+if [[ -f "$AF_ARCHIVE_BACKUP/release/prepared/recyclarr-server" ]]; then
+    cp -- "$AF_ARCHIVE_BACKUP/release/prepared/recyclarr-server" "${REC_SERVER_BIN}.af-new"
+    chmod 755 "${REC_SERVER_BIN}.af-new"
+    mv -fT -- "${REC_SERVER_BIN}.af-new" "$REC_SERVER_BIN"
+else
+    rm -f -- "$REC_SERVER_BIN"
+fi
 queue_app_version /opt/recyclarr/.af-version "${REC_VERSION#v}"
 
 report_progress 75 "Discovering local Sonarr and Radarr API keys for Recyclarr configuration..."
@@ -81,7 +114,82 @@ get_arr_key() {
 SONARR_KEY=$(get_arr_key "sonarr")
 RADARR_KEY=$(get_arr_key "radarr")
 
-if [[ ! -f /var/lib/recyclarr/recyclarr.yml ]]; then
+REC_CONFIG=/var/lib/recyclarr/recyclarr.yml
+if [[ -f "$REC_CONFIG" ]]; then
+    # Older AetherFlow releases wrote array-style instances (`- name: sonarr`), which
+    # Recyclarr 5+ rejects, and custom format IDs that do not exist in the TRaSH Guides,
+    # so every sync failed. Repair both in place and keep the original for the operator.
+    REC_MIGRATION="$(safe_config_python "$REC_CONFIG" "${REC_CONFIG}.af-pre-migration" <<'PYEOF'
+import re
+import yaml
+
+# Custom format IDs only ever written by AetherFlow's generator; they are not in the guide.
+INVALID_DEFAULT_TRASH_IDS = {
+    'sonarr': '32b38050c97746468a35606d15b0a340',
+    'radarr': 'ed27ebf1e0c30e61081a00392fa50058',
+}
+
+with ManagedConfig(sys.argv[1], create_parents=False) as config:
+    original = config.read_text(max_bytes=1024 * 1024)
+    try:
+        data = yaml.safe_load(original)
+    except yaml.YAMLError:
+        raise SystemExit('Could not parse the existing Recyclarr configuration.') from None
+    changed = False
+    if isinstance(data, dict):
+        for service in ('sonarr', 'radarr'):
+            instances = data.get(service)
+            if isinstance(instances, list):
+                named = {}
+                for instance in instances:
+                    if not isinstance(instance, dict):
+                        raise SystemExit(f'Unsupported array-style {service} instance in the Recyclarr configuration.')
+                    instance = dict(instance)
+                    base = re.sub(r'[^A-Za-z0-9_]', '_', str(instance.pop('name', '') or service)) or service
+                    name, suffix = base, 2
+                    while name in named:
+                        name, suffix = f'{base}_{suffix}', suffix + 1
+                    instance.pop('replace_existing_custom_formats', None)
+                    named[name] = instance
+                data[service] = instances = named
+                changed = True
+            if not isinstance(instances, dict):
+                continue
+            for instance in instances.values():
+                formats = instance.get('custom_formats') if isinstance(instance, dict) else None
+                if not isinstance(formats, list):
+                    continue
+                kept = []
+                for entry in formats:
+                    ids = entry.get('trash_ids') if isinstance(entry, dict) else None
+                    if isinstance(ids, list) and INVALID_DEFAULT_TRASH_IDS[service] in ids:
+                        entry = dict(entry, trash_ids=[i for i in ids if i != INVALID_DEFAULT_TRASH_IDS[service]])
+                        changed = True
+                        if not entry['trash_ids']:
+                            continue
+                    kept.append(entry)
+                if kept:
+                    instance['custom_formats'] = kept
+                else:
+                    del instance['custom_formats']
+    if changed:
+        with ManagedConfig(sys.argv[2], create_parents=False) as backup:
+            backup.write_text(original, mode=0o600)
+        config.write_text(
+            '# Recyclarr TRaSH Guides Configuration - Generated by AetherFlow (migrated)\n'
+            + yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+        )
+        print('migrated')
+PYEOF
+)"
+    if [[ "$REC_MIGRATION" == migrated ]]; then
+        log_info "Repaired the Recyclarr configuration for current Recyclarr; original kept at ${REC_CONFIG}.af-pre-migration"
+    fi
+fi
+
+# Regenerate when no config exists or it is still the comment-only template written
+# before Sonarr or Radarr was installed.
+if [[ ! -f "$REC_CONFIG" ]] || ! grep -qvE '^[[:space:]]*(#.*)?$' "$REC_CONFIG"; then
 cat <<EOF > /var/lib/recyclarr/recyclarr.yml
 # Recyclarr TRaSH Guides Configuration - Generated by AetherFlow
 EOF
@@ -95,9 +203,6 @@ sonarr:
     delete_old_custom_formats: true
     quality_definition:
       type: series
-    custom_formats:
-      - trash_ids:
-          - 32b38050c97746468a35606d15b0a340 # Web-1080p
 EOF
 fi
 
@@ -110,9 +215,6 @@ radarr:
     delete_old_custom_formats: true
     quality_definition:
       type: movie
-    custom_formats:
-      - trash_ids:
-          - ed27ebf1e0c30e61081a00392fa50058 # Remux-1080p
 EOF
 fi
 
@@ -131,7 +233,13 @@ chown -hRP recyclarr:recyclarr /var/lib/recyclarr /etc/recyclarr /opt/recyclarr
 chmod 640 /var/lib/recyclarr/recyclarr.yml
 
 report_progress 85 "Creating and configuring recyclarr.service and companion recyclarr.timer..."
-cat <<'EOF' > /etc/systemd/system/recyclarr.service
+# Recyclarr 9 removed `sync --config` (it reads recyclarr.yml from RECYCLARR_CONFIG_DIR)
+# and refuses to start while the old RECYCLARR_APP_DATA variable is set.
+REC_SYNC_UNIT_LINES=$'Environment=RECYCLARR_CONFIG_DIR=/var/lib/recyclarr\nExecStart=/usr/local/bin/recyclarr sync'
+if [[ "${REC_VERSION#v}" =~ ^([0-9]+)\. ]] && (( 10#${BASH_REMATCH[1]} < 9 )); then
+    REC_SYNC_UNIT_LINES='ExecStart=/usr/local/bin/recyclarr sync --config /var/lib/recyclarr/recyclarr.yml'
+fi
+cat <<EOF > /etc/systemd/system/recyclarr.service
 [Unit]
 Description=Recyclarr TRaSH Guides Synchronizer
 After=network-online.target
@@ -142,7 +250,7 @@ Type=oneshot
 User=recyclarr
 Group=recyclarr
 WorkingDirectory=/var/lib/recyclarr
-ExecStart=/usr/local/bin/recyclarr sync --config /var/lib/recyclarr/recyclarr.yml
+${REC_SYNC_UNIT_LINES}
 EOF
 chmod 0644 /etc/systemd/system/recyclarr.service
 

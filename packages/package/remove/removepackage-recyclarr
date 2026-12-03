@@ -38,7 +38,7 @@ purge_systemd_unit "recyclarr.timer" "recyclarr.service"
 report_progress 45 "Stopping and purging recyclarr.service..."
 
 report_progress 70 "Removing Recyclarr binaries, configurations, and user account..."
-rm -f /usr/local/bin/recyclarr
+rm -f /usr/local/bin/recyclarr /usr/local/bin/recyclarr-server
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     purge_app_archive_backups "${PACKAGE_NAME}" "/usr/local/bin/recyclarr"
     safe_rm_rf /var/lib/recyclarr /etc/recyclarr /opt/recyclarr
