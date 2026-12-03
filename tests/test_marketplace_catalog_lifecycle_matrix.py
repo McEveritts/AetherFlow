@@ -537,7 +537,7 @@ elif command in ('curl', 'wget'):
             return (root / 'nodesource-bootstrap.sh').read_bytes()
         if source_url == 'https://get.netdata.cloud/kickstart.sh': return (root / 'netdata-bootstrap.sh').read_bytes()
         if 'SHASUMS256.txt' in source_url:
-            node_version = '26.12.1' if 'latest-v26' in source_url else '22.14.0'
+            node_version = {'latest-v26': '26.12.1', 'latest-v24': '24.23.0'}.get(next((key for key in ('latest-v26', 'latest-v24') if key in source_url), ''), '22.14.0')
             return (hashlib.sha256((root / 'node.tar.xz').read_bytes()).hexdigest() + '  node-v' + node_version + '-linux-x64.tar.xz\n').encode()
         if 'nodejs.org' in source_url and source_url.endswith('.tar.xz'): return (root / 'node.tar.xz').read_bytes()
         if 'node_exporter' in source_url: return (root / 'node-exporter.tar.gz').read_bytes()
@@ -1273,7 +1273,7 @@ youtube_private_port() {
         with tarfile.open(self.root / "node.tar.xz", "w:xz") as output:
             for name in ("node", "npm"):
                 payload = executable.encode()
-                node_version = "26.12.1" if self.app == "maintainerr" else "22.14.0"
+                node_version = {"maintainerr": "26.12.1", "n8n": "24.23.0"}.get(self.app, "22.14.0")
                 entry = tarfile.TarInfo("node-v" + node_version + "-linux-x64/bin/" + name)
                 entry.size, entry.mode = len(payload), 0o755
                 output.addfile(entry, io.BytesIO(payload))

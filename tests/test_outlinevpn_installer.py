@@ -90,14 +90,22 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         self.assertEqual(server, {"hostname": "192.0.2.2", "portForNewAccessKeys": 28442, "metricsEnabled": False})
         self.assertIn("reserveFirstFreePort(Number(process.env.AF_OUTLINE_PROMETHEUS_PORT)||9090)",
                       self.path("opt/outlinevpn/app/main.js").read_text())
-        staged = sorted(str(p.relative_to(self.path("opt/outlinevpn"))) for p in self.path("opt/outlinevpn").rglob("*") if p.is_file())
+        staged = sorted(
+            str(p.relative_to(self.path("opt/outlinevpn")))
+            for p in self.path("opt/outlinevpn").rglob("*")
+            if p.is_file() and ".runtime" not in p.relative_to(self.path("opt/outlinevpn")).parts
+        )
         self.assertEqual(staged, [".af-version", "app/main.js", "bin/outline-ss-server", "bin/outlinectl", "bin/prometheus", "package.json"])
-        for directory in ("app", "bin"):
+        private_node = self.path("opt/outlinevpn/.runtime/bin/node")
+        self.assertTrue(private_node.is_file() and private_node.stat().st_mode & 0o111)
+        self.assertEqual(self.path("opt/outlinevpn/.runtime/.af-node-major").read_text().strip(), "22")
+        for directory in ("app", "bin", ".runtime"):
             self.assertEqual(self.path("opt/outlinevpn/" + directory).stat().st_mode & 0o777, 0o755)
         self.assertTrue(self.path("opt/outlinevpn/bin/outline-ss-server").stat().st_mode & 0o111)
         unit = self.path("etc/systemd/system/af-outlinevpn.service").read_text()
         self.assertIn("User=outlinevpn", unit)
         self.assertIn(f"EnvironmentFile={self.path('etc/outlinevpn/outlinevpn.env')}", unit)
+        self.assertIn(f"ExecStart={private_node} {self.path('opt/outlinevpn/app/main.js')}", unit)
         self.assertIn("KillMode=control-group", unit)
         self.assertEqual(self.receipt(), "2.1.0")
         self.assertTrue(self.fixture.lock.exists())
@@ -286,6 +294,29 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         self.assertFalse(self.path("var/lib/outlinevpn").exists())
         self.assertFalse(self.path("etc/outlinevpn").exists())
         self.assertEqual(list(self.path("opt").glob("outlinevpn.af-backup.*")), [])
+
+    def test_failed_fresh_install_cleans_up_empty_backup_shell(self):
+        result = self.fixture.run("install", AF_FIXTURE_FAILURE="readiness")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not become ready", result.stdout + result.stderr)
+        self.assertFalse(self.path("opt/outlinevpn").exists())
+        self.assertEqual(list(self.path("opt").glob("outlinevpn.af-backup.*")), [])
+
+    def test_reinstall_over_legacy_layout_and_leftover_empty_backups_succeeds(self):
+        # Simulate McJove's broken state: legacy /opt/outlinevpn without .runtime
+        # plus empty completed .af-backup.* shells left by earlier failed installs.
+        self.fixture.file("opt/outlinevpn/app/main.js", "legacy-broken-main\n")
+        for suffix in ("52BGuX", "HLKC2q", "Wjo6mj"):
+            self.fixture.file(f"opt/outlinevpn.af-backup.{suffix}/.af-archive-owner", "af-outlinevpn\n")
+            self.fixture.file(f"opt/outlinevpn.af-backup.{suffix}/recovery.json", "{}\n")
+
+        self.install("reinstall")
+        private_node = self.path("opt/outlinevpn/.runtime/bin/node")
+        self.assertTrue(private_node.is_file() and private_node.stat().st_mode & 0o111)
+        unit = self.path("etc/systemd/system/af-outlinevpn.service").read_text()
+        self.assertIn(f"ExecStart={private_node} {self.path('opt/outlinevpn/app/main.js')}", unit)
+        for suffix in ("52BGuX", "HLKC2q", "Wjo6mj"):
+            self.assertFalse(self.path(f"opt/outlinevpn.af-backup.{suffix}").exists(), suffix)
 
 
 if __name__ == "__main__":

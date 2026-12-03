@@ -1223,7 +1223,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "n8n --version 2>/dev/null || /opt/n8n/node_modules/.bin/n8n --version 2>/dev/null"
+      "PATH=/opt/n8n-runtime/bin:$PATH /usr/local/bin/n8n --version 2>/dev/null || PATH=/opt/n8n-runtime/bin:$PATH /opt/n8n-runtime/bin/node /opt/n8n/node_modules/.bin/n8n --version 2>/dev/null"
     ],
     "sandbox_profile": "node",
     "sandbox_rw_paths": [

@@ -24,6 +24,9 @@ fi
 PACKAGE_NAME="outlinevpn"
 SERVICE_UNIT="af-outlinevpn"
 APP_DIR="/opt/outlinevpn"
+OUTLINE_NODE_MAJOR=22
+NODE_RUNTIME_DIR="${APP_DIR}/.runtime"
+NODE_BIN="${NODE_RUNTIME_DIR}/bin/node"
 STATE_DIR="/var/lib/outlinevpn"
 CONFIG_DIR="/etc/outlinevpn"
 ENV_FILE="${CONFIG_DIR}/outlinevpn.env"
@@ -64,8 +67,7 @@ log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing dependencies for Outline VPN..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl openssl ca-certificates python3
-ensure_node 20
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl openssl ca-certificates python3 xz-utils
 
 valid_port() {
     [[ "${1:-}" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
@@ -277,8 +279,38 @@ if ! id -u outlinevpn >/dev/null 2>&1; then
 fi
 install -m 0755 "${SELF_DIR}/../assets/outlinevpn/outlinectl" "${STAGE_ROOT}/bin/outlinectl"
 
+report_progress 60 "Installing private Node.js ${OUTLINE_NODE_MAJOR} runtime for Outline VPN..."
+install_private_node_runtime "$OUTLINE_NODE_MAJOR" "${STAGE_ROOT}/.runtime"
+
+outlinevpn_rollback_cleanup() {
+    # rollback_app_archive_update removes .af-archive-pending after a clean
+    # rollback but leaves the backup directory behind. Remove empty fresh-install
+    # backup shells so failed attempts do not accumulate /opt/outlinevpn.af-backup.* dirs.
+    if [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true && -n "${AF_ARCHIVE_BACKUP:-}" && -d "$AF_ARCHIVE_BACKUP" && ! -L "$AF_ARCHIVE_BACKUP" ]]; then
+        if [[ ! -e "$AF_ARCHIVE_BACKUP/app" && ! -e "$AF_ARCHIVE_BACKUP/unit" && ! -e "$AF_ARCHIVE_BACKUP/data-0" && ! -e "$AF_ARCHIVE_BACKUP/data-1" ]]; then
+            rm -rf -- "$AF_ARCHIVE_BACKUP"
+        fi
+    fi
+}
+
+outlinevpn_prune_empty_backups() {
+    local backup="" owner=""
+    for backup in "${APP_DIR}".af-backup.*; do
+        [[ -d "$backup" && ! -L "$backup" ]] || continue
+        [[ ! -e "$backup/.af-archive-pending" ]] || continue
+        [[ -f "$backup/.af-archive-owner" && ! -L "$backup/.af-archive-owner" ]] || continue
+        owner="$(cat -- "$backup/.af-archive-owner" 2>/dev/null || true)"
+        [[ "$owner" == "$SERVICE_UNIT" ]] || continue
+        if [[ ! -e "$backup/app" && ! -e "$backup/unit" && ! -e "$backup/data-0" && ! -e "$backup/data-1" ]]; then
+            rm -rf -- "$backup"
+        fi
+    done
+}
+
 report_progress 65 "Staging Outline ${OUTLINE_VERSION}..."
 stage_app_archive "$STAGE_ROOT" "$APP_DIR" "bin/outline-ss-server" "$STATE_DIR" "$SERVICE_UNIT" "." "$CONFIG_DIR"
+# shellcheck disable=SC2034 # Used by rollback_app_archive_update in packages/lib/config_database.sh
+AF_ARCHIVE_ROLLBACK_HOOK="outlinevpn_rollback_cleanup"
 rm -rf -- "$TMP_EXTRACT"
 queue_app_version "${APP_DIR}/.af-version" "$OUTLINE_VERSION"
 
@@ -421,7 +453,10 @@ set_config_file_mode 0640 "$ENV_FILE" "$CERT_FILE" "$KEY_FILE"
 chown root:root "$ACCESS_FILE" "$MANAGER_FILE"
 
 report_progress 85 "Configuring and starting ${SERVICE_UNIT}.service..."
-NODE_BIN="$(command -v node || echo /usr/bin/node)"
+if [[ ! -x "$NODE_BIN" || -L "$NODE_BIN" ]]; then
+    print_error "Private Node.js ${OUTLINE_NODE_MAJOR} runtime binary is missing at ${NODE_BIN}"
+    exit 1
+fi
 cat <<EOF > "/etc/systemd/system/${SERVICE_UNIT}.service"
 [Unit]
 Description=Outline VPN server (Shadowsocks)
@@ -433,6 +468,7 @@ Wants=network-online.target
 Type=simple
 User=outlinevpn
 Group=outlinevpn
+Environment=PATH=${NODE_RUNTIME_DIR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=${ENV_FILE}
 WorkingDirectory=${APP_DIR}
 ExecStart=${NODE_BIN} ${APP_DIR}/app/main.js
@@ -481,5 +517,6 @@ fi
 commit_app_versions
 chmod 0644 "${APP_DIR}/.af-version"
 write_lock "${PACKAGE_NAME}"
+outlinevpn_prune_empty_backups
 report_progress 100 "Outline VPN ${OUTLINE_VERSION} ready. Manage locally with ${OUTLINECTL} or import ${MANAGER_FILE} in Outline Manager. Client port: ${KEYS_PORT}/tcp+udp."
 log_info "${PACKAGE_NAME} installed successfully"

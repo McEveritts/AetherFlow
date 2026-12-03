@@ -1739,3 +1739,139 @@ ensure_node() {
     fi
     sync_node_global_bins
 }
+
+# Install an application-private, checksum-verified Node.js runtime into <dest_dir>
+# directly from nodejs.org without modifying the shared system Node.js runtime.
+# Idempotent (skips re-download when <dest_dir> already provides <major>) and
+# transactional (stages on the destination filesystem and swaps atomically without
+# disturbing the caller's EXIT/INT/TERM traps).
+install_private_node_runtime() {
+    local want_major="${1:-}" dest_dir="${2:-}"
+    if [[ ! "$want_major" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        print_error "Invalid private Node.js major version requested: $want_major"
+        return 1
+    fi
+    if [[ -z "$dest_dir" || "$dest_dir" != /* || "$dest_dir" == "/" || -L "$dest_dir" ]]; then
+        print_error "Invalid private Node.js destination directory: $dest_dir"
+        return 1
+    fi
+    local parent_dir="" base_name=""
+    parent_dir="$(dirname -- "$dest_dir")"
+    base_name="$(basename -- "$dest_dir")"
+    if [[ -L "$parent_dir" ]]; then
+        print_error "Refusing symlinked parent directory for private Node.js runtime: $parent_dir"
+        return 1
+    fi
+
+    local node_arch=""
+    case "$(uname -m)" in
+        x86_64) node_arch="x64" ;;
+        aarch64|arm64) node_arch="arm64" ;;
+        *)
+            print_error "Unsupported architecture for private Node.js ${want_major} runtime: $(uname -m)"
+            return 1
+            ;;
+    esac
+
+    # A usable runtime of the requested major is kept when nodejs.org is unreachable,
+    # and is only replaced when the latest release line has moved to a new patch.
+    local existing_ok=0 existing_archive=""
+    if [[ -d "$dest_dir" && ! -L "$dest_dir" && -x "$dest_dir/bin/node" && ! -L "$dest_dir/bin/node" && -f "$dest_dir/.af-node-major" && ! -L "$dest_dir/.af-node-major" ]]; then
+        local existing_major=""
+        existing_major="$(cat -- "$dest_dir/.af-node-major" 2>/dev/null || true)"
+        if [[ "$existing_major" == "$want_major" ]] && "$dest_dir/bin/node" -e "if (Number(process.versions.node.split('.')[0]) !== ${want_major}) process.exit(1)" >/dev/null 2>&1; then
+            existing_ok=1
+            if [[ -f "$dest_dir/.af-node-archive" && ! -L "$dest_dir/.af-node-archive" ]]; then
+                existing_archive="$(cat -- "$dest_dir/.af-node-archive" 2>/dev/null || true)"
+            fi
+        fi
+    fi
+
+    mkdir -p -m 0755 -- "$parent_dir" || return 1
+
+    (
+        set -euo pipefail
+        umask 022
+        local stage_dir="" prev_dir=""
+        cleanup_private_node_stage() {
+            local rc=$?
+            set +e
+            if [[ "$rc" -ne 0 && -n "$prev_dir" && -d "$prev_dir" && ! -e "$dest_dir" ]]; then
+                mv -T -- "$prev_dir" "$dest_dir" 2>/dev/null || true
+            fi
+            [[ -z "$prev_dir" || ! -e "$prev_dir" ]] || rm -rf -- "$prev_dir"
+            [[ -z "$stage_dir" || ! -e "$stage_dir" ]] || rm -rf -- "$stage_dir"
+            return "$rc"
+        }
+        trap cleanup_private_node_stage EXIT
+
+        stage_dir="$(mktemp -d "${parent_dir}/.${base_name}.af-node-stage.XXXXXX")"
+        chmod 0755 "$stage_dir"
+
+        local base_url="https://nodejs.org/dist/latest-v${want_major}.x"
+        local shasums_file="${stage_dir}/SHASUMS256.txt"
+        if ! curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 3 --connect-timeout 10 --max-time 60 \
+            "${base_url}/SHASUMS256.txt" -o "$shasums_file"; then
+            if [[ "$existing_ok" == 1 ]]; then
+                print_warn "Could not fetch Node.js ${want_major} SHASUMS256.txt; keeping the existing private runtime at ${dest_dir}."
+                exit 0
+            fi
+            print_error "Failed to fetch Node.js ${want_major} SHASUMS256.txt"
+            exit 1
+        fi
+
+        local node_archive="" expected_sha=""
+        node_archive="$(awk -v suffix="-linux-${node_arch}.tar.xz" 'NF >= 2 && index($2, suffix) && substr($2, length($2) - length(suffix) + 1) == suffix { print $2; exit }' "$shasums_file")"
+        if [[ ! "$node_archive" =~ ^node-v${want_major}\.[0-9]+\.[0-9]+-linux-(x64|arm64)\.tar\.xz$ ]]; then
+            print_error "Unable to resolve a valid private Node.js ${want_major} runtime archive (got: ${node_archive:-none})"
+            exit 1
+        fi
+        expected_sha="$(awk -v name="$node_archive" 'NF >= 2 && $2 == name { print $1; exit }' "$shasums_file")"
+        if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            print_error "Invalid SHA-256 checksum entry for ${node_archive}"
+            exit 1
+        fi
+        if [[ "$existing_ok" == 1 && "$existing_archive" == "${node_archive%.tar.xz}" ]]; then
+            exit 0
+        fi
+
+        local archive_path="${stage_dir}/${node_archive}"
+        download_file "${base_url}/${node_archive}" "$archive_path" "${PACKAGE_NAME:-}" "$expected_sha" || exit 1
+        verify_sha256 "$archive_path" "$expected_sha" "Node.js ${want_major} runtime (${node_archive})" || exit 1
+        af_validate_tar_archive --allow-intra-symlinks --strip-components=1 "$archive_path" || exit 1
+
+        local runtime_tree="${stage_dir}/runtime"
+        mkdir -m 0755 "$runtime_tree"
+        tar -xJf "$archive_path" --strip-components=1 --no-same-owner --no-same-permissions -C "$runtime_tree" || exit 1
+        rm -f -- "$archive_path" "$shasums_file"
+
+        if [[ ! -x "$runtime_tree/bin/node" || -L "$runtime_tree/bin/node" ]]; then
+            print_error "Extracted Node.js ${want_major} runtime is missing bin/node"
+            exit 1
+        fi
+        if ! "$runtime_tree/bin/node" -e "if (Number(process.versions.node.split('.')[0]) !== ${want_major}) process.exit(1)"; then
+            print_error "Extracted private Node.js runtime does not match major ${want_major}"
+            exit 1
+        fi
+
+        printf '%s\n' "$want_major" > "$runtime_tree/.af-node-major"
+        printf '%s\n' "${node_archive%.tar.xz}" > "$runtime_tree/.af-node-archive"
+        if [[ "$(id -u)" -eq 0 ]]; then
+            chown -hRP root:root "$runtime_tree"
+        fi
+        chmod -R go-w,a+rX "$runtime_tree"
+
+        if [[ -e "$dest_dir" ]]; then
+            prev_dir="$(mktemp -d "${parent_dir}/.${base_name}.af-node-prev.XXXXXX")"
+            rmdir "$prev_dir"
+            mv -T -- "$dest_dir" "$prev_dir"
+        fi
+        mv -T -- "$runtime_tree" "$dest_dir"
+        if [[ -n "$prev_dir" && -e "$prev_dir" ]]; then
+            rm -rf -- "$prev_dir"
+            prev_dir=""
+        fi
+    )
+}
+

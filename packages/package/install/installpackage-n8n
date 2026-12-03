@@ -34,17 +34,24 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+N8N_NODE_MAJOR=24
+NODE_RUNTIME_DIR="/opt/n8n-runtime"
+NODE_BIN="${NODE_RUNTIME_DIR}/bin/node"
 validate_config_paths /etc/systemd/system/n8n.service
+for path in /opt/n8n "$NODE_RUNTIME_DIR" /var/lib/n8n; do
+    if [[ -L "$path" ]]; then
+        print_error "Refusing symlinked n8n path: $path"
+        exit 1
+    fi
+done
 log_info "Starting installation for ${PACKAGE_NAME}..."
-report_progress 10 "Setting up Node.js runtime and build prerequisites for n8n..."
+report_progress 10 "Setting up private Node.js ${N8N_NODE_MAJOR} runtime and build prerequisites for n8n..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates build-essential python3 python3-setuptools
-
-ensure_node 24
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates git build-essential python3 python3-setuptools pkg-config xz-utils
 
 RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-runtime-")"
-RUNTIME_PATHS=("/opt/n8n" "/var/lib/n8n" "/etc/systemd/system/n8n.service" "/usr/local/bin/n8n")
+RUNTIME_PATHS=("/opt/n8n" "/var/lib/n8n" "/etc/systemd/system/n8n.service" "/usr/local/bin/n8n" "$NODE_RUNTIME_DIR")
 RUNTIME_HAD_PREVIOUS=false
 RUNTIME_WAS_ACTIVE=0
 RUNTIME_QUIESCE_STARTED=0
@@ -96,8 +103,11 @@ fi
 
 mkdir -p /var/lib/n8n /opt/n8n
 
-report_progress 40 "Installing n8n with its complete dependency build toolchain..."
-NODE_MAJOR="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 20)"
+report_progress 40 "Installing private Node.js ${N8N_NODE_MAJOR} runtime and n8n..."
+RUNTIME_MUTATED=1
+install_private_node_runtime "$N8N_NODE_MAJOR" "$NODE_RUNTIME_DIR"
+export PATH="${NODE_RUNTIME_DIR}/bin:${PATH}"
+NODE_MAJOR="$("${NODE_BIN}" -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"
 if [[ ! "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 24 )); then
     print_error "n8n requires Node.js >= 24; refusing to install an incompatible release channel."
     exit 1
@@ -108,8 +118,14 @@ if [[ -n "$TARGET_VER" ]]; then
     TARGET_VER="${TARGET_VER#v}"
     TARGET_PKG="n8n@${TARGET_VER}"
 fi
-RUNTIME_MUTATED=1
 install_npm_app "$TARGET_PKG" /opt/n8n /usr/local/bin/n8n
+rm -f -- /usr/local/bin/n8n
+write_config_file /usr/local/bin/n8n 0755 <<EOF
+#!/bin/sh
+export PATH="${NODE_RUNTIME_DIR}/bin:\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+exec /opt/n8n/node_modules/.bin/n8n "\$@"
+EOF
+chmod 0755 /usr/local/bin/n8n
 
 N8N_VER="$(/usr/local/bin/n8n --version 2>/dev/null || true)"
 if [[ -n "$N8N_VER" ]]; then
@@ -117,9 +133,6 @@ if [[ -n "$N8N_VER" ]]; then
 fi
 
 chown -hRP n8n:n8n /var/lib/n8n /opt/n8n
-
-NODE_PATH="$(command -v node || echo /usr/bin/node)"
-N8N_BIN=/usr/local/bin/n8n
 
 report_progress 85 "Configuring and starting n8n.service on port ${APP_PORT}..."
 write_config_file /etc/systemd/system/n8n.service 0644 <<EOF
@@ -131,13 +144,14 @@ After=network.target
 Type=simple
 User=n8n
 Group=n8n
+Environment=PATH=${NODE_RUNTIME_DIR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=N8N_PORT=${APP_PORT}
 Environment=N8N_LISTEN_ADDRESS=127.0.0.1
 Environment=N8N_USER_FOLDER=/var/lib/n8n
 Environment=N8N_PROXY_HOPS=1
 Environment=N8N_SECURE_COOKIE=false
 Environment=NODE_ENV=production
-ExecStart=${NODE_PATH} ${N8N_BIN}
+ExecStart=${NODE_BIN} /opt/n8n/node_modules/.bin/n8n
 Restart=on-failure
 RestartSec=5
 

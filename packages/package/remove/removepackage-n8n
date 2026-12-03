@@ -35,8 +35,10 @@ report_progress 25 "Stopping and removing n8n.service..."
 
 purge_systemd_unit "n8n"
 
-report_progress 65 "Uninstalling npm package and removing state directories..."
-af_logged npm uninstall -g n8n || true
+report_progress 65 "Uninstalling npm package and removing private Node.js runtime..."
+if command_exists npm; then
+    af_logged npm uninstall -g n8n || true
+fi
 if [[ -L /usr/bin/n8n ]]; then
     N8N_BIN_LINK="$(readlink -- /usr/bin/n8n 2>/dev/null || true)"
     N8N_BIN_REAL="$(readlink -m -- /usr/bin/n8n 2>/dev/null || true)"
@@ -45,7 +47,7 @@ if [[ -L /usr/bin/n8n ]]; then
     fi
 fi
 rm -f /usr/local/bin/n8n
-safe_rm_rf /opt/n8n
+safe_rm_rf /opt/n8n /opt/n8n-runtime
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     purge_app_archive_backups "${PACKAGE_NAME}" "/opt/n8n"
     safe_rm_rf /var/lib/n8n

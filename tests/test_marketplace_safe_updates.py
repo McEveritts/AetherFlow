@@ -578,6 +578,8 @@ report_progress() { :; }
 require_root() { :; }
 ensure_node() { :; }
 sync_node_global_bins() { :; }
+# The private runtime reuses the mock node, so TEST_NODE_VERSION still drives `node -v`.
+install_private_node_runtime() { mkdir -p "$2/bin"; ln -sfn "$(command -v node)" "$2/bin/node"; printf '%s\n' "$1" > "$2/.af-node-major"; }
 get_base_domain() { printf 'example.com\n'; }
 write_lock() { touch "$TEST_ROOT/install/.$1.lock"; INSTALL_COMMITTED=true; [[ -z "${AF_ARCHIVE_BACKUP:-}" ]] || rm -f "$AF_ARCHIVE_BACKUP/.af-archive-pending"; }
 lock_path() { printf '%s/install/.%s.lock\n' "$TEST_ROOT" "$1"; }
@@ -1020,8 +1022,11 @@ application_readiness_url() { printf 'http://127.0.0.1:%s/\n' "${2:-7878}"; }
         self.assertIn("n8n@2.1.0", npm_log_after)
         self.assertIn("--prefix", npm_log_after)
         self.assertNotIn(" -g ", npm_log_after)
-        self.assertEqual((self.root / "usr/local/bin/n8n").resolve(),
-                         self.root / "opt/n8n/node_modules/.bin/n8n")
+        wrapper = self.root / "usr/local/bin/n8n"
+        self.assertTrue(wrapper.is_file() and not wrapper.is_symlink())
+        wrapper_text = wrapper.read_text()
+        self.assertIn("opt/n8n-runtime/bin", wrapper_text)
+        self.assertIn("opt/n8n/node_modules/.bin/n8n", wrapper_text)
 
     def test_af_cleanup_job_scratch_preserves_dir_when_requested_or_error(self):
         """Regression test: calling af_cleanup_job_scratch after declare -F af_cleanup_job_scratch
