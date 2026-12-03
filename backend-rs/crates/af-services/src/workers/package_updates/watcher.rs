@@ -355,6 +355,9 @@ pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateR
 
     let pkgs = crate::get_packages().ok()?;
     let pkg = pkgs.into_iter().find(|p| p.name == trimmed)?;
+    if !package_is_installed(&pkg) || !should_track_package(&pkg) {
+        return None;
+    }
 
     let client = build_github_http_client();
     let base_url = resolve_github_api_base_url();

@@ -425,6 +425,112 @@ pub(in crate::workers) fn resolve_probe_program(raw_prog: &str, fs_root: Option<
     PathBuf::from(raw_prog)
 }
 
+fn is_valid_dotnet_deps_version(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed,
+        "" | "0.0.0" | "0.0.0.0" | "1.0.0" | "1.0.0.0" | "10.0.0" | "10.0.0.0"
+    ) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    (3..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn dotnet_deps_spec(package_name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match package_name.to_ascii_lowercase().as_str() {
+        "sonarr" => Some(("/opt/Sonarr/", "/opt/Sonarr/Sonarr.deps.json", "Sonarr")),
+        "radarr" => Some(("/opt/Radarr/", "/opt/Radarr/Radarr.deps.json", "Radarr")),
+        "lidarr" => Some(("/opt/Lidarr/", "/opt/Lidarr/Lidarr.deps.json", "Lidarr")),
+        "prowlarr" => Some((
+            "/opt/Prowlarr/",
+            "/opt/Prowlarr/Prowlarr.deps.json",
+            "Prowlarr",
+        )),
+        "readarr" => Some(("/opt/Readarr/", "/opt/Readarr/Readarr.deps.json", "Readarr")),
+        "whisparr" => Some((
+            "/opt/Whisparr/",
+            "/opt/Whisparr/Whisparr.deps.json",
+            "Whisparr",
+        )),
+        "jackett" => Some(("/opt/Jackett/", "/opt/Jackett/jackett.deps.json", "jackett")),
+        "kavita" => Some(("/opt/Kavita/", "/opt/Kavita/Kavita.deps.json", "Kavita")),
+        "ombi" => Some(("/opt/Ombi/", "/opt/Ombi/Ombi.deps.json", "Ombi")),
+        _ => None,
+    }
+}
+
+/// Fast, bounded, `O_NOFOLLOW` `.NET` `.deps.json` version reader for `*arr` and
+/// other `.NET` applications. Avoids scanning multi-megabyte DLLs when `.deps.json`
+/// contains a non-placeholder assembly/file/project version.
+pub(in crate::workers) fn extract_dotnet_deps_json_version(
+    package_name: &str,
+    version_command: &[String],
+    rebase_path: &dyn Fn(&str) -> PathBuf,
+) -> Option<String> {
+    let (opt_dir, deps_logical_path, assembly_prefix) = dotnet_deps_spec(package_name)?;
+    let joined = version_command.join(" ");
+    if !joined.contains(opt_dir) || (!joined.contains(".deps.json") && !joined.contains(".dll")) {
+        return None;
+    }
+
+    let deps_path = rebase_path(deps_logical_path);
+    let bytes = af_runner::probe_metadata::read_regular_nofollow(&deps_path, 512 * 1024)
+        .ok()
+        .flatten()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let expected_prefix = format!("{}/", assembly_prefix.to_ascii_lowercase());
+    let expected_dll = format!("{}.dll", assembly_prefix.to_ascii_lowercase());
+
+    // 1. Prefer `targets[*][<App>/*].runtime[<App>.dll].assemblyVersion` / `fileVersion`,
+    //    which Servarr builds populate from `<AssemblyVersion>` even when the package key
+    //    stays `<App>/1.0.0`.
+    if let Some(targets) = parsed.get("targets").and_then(|v| v.as_object()) {
+        for tfm_entries in targets.values() {
+            let Some(entries) = tfm_entries.as_object() else {
+                continue;
+            };
+            for (pkg_key, pkg_val) in entries {
+                if !pkg_key.to_ascii_lowercase().starts_with(&expected_prefix) {
+                    continue;
+                }
+                if let Some(runtime) = pkg_val.get("runtime").and_then(|v| v.as_object()) {
+                    for (dll_name, dll_meta) in runtime {
+                        let leaf = dll_name.rsplit('/').next().unwrap_or(dll_name);
+                        if !leaf.eq_ignore_ascii_case(&expected_dll) {
+                            continue;
+                        }
+                        for field in ["assemblyVersion", "fileVersion"] {
+                            if let Some(ver) = dll_meta.get(field).and_then(|v| v.as_str()) {
+                                if is_valid_dotnet_deps_version(ver) {
+                                    return Some(ver.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to `libraries["<App>/<version>"]` (used by Jackett and `/p:Version=` builds).
+    if let Some(libraries) = parsed.get("libraries").and_then(|v| v.as_object()) {
+        for key in libraries.keys() {
+            if key.to_ascii_lowercase().starts_with(&expected_prefix) {
+                let ver = &key[expected_prefix.len()..];
+                if is_valid_dotnet_deps_version(ver) {
+                    return Some(ver.trim().to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow::Result<String> {
     if let Some(git_res) = probe_live_git_version(pkg, budget).await {
         return git_res;
@@ -486,6 +592,11 @@ pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow
         _ => {
             if pkg.version_command.is_empty() {
                 anyhow::bail!("no version command configured");
+            }
+            if let Some(deps_ver) =
+                extract_dotnet_deps_json_version(&pkg.name, &pkg.version_command, &resolve_fs_path)
+            {
+                return Ok(deps_ver);
             }
             if let Some(static_res) = af_runner::probe_metadata::extract_static_package_version(
                 &pkg.name,

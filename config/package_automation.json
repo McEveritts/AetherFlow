@@ -68,7 +68,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "(strings -el /opt/Sonarr/Sonarr.dll /opt/Sonarr/Sonarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Sonarr/Sonarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"sonarr/\")) | .value.runtime[\"Sonarr.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"sonarr/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Sonarr/Sonarr.deps.json 2>/dev/null || (strings -el /opt/Sonarr/Sonarr.dll /opt/Sonarr/Sonarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Sonarr/Sonarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -92,7 +92,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "(strings -el /opt/Radarr/Radarr.dll /opt/Radarr/Radarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Radarr/Radarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"radarr/\")) | .value.runtime[\"Radarr.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"radarr/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Radarr/Radarr.deps.json 2>/dev/null || (strings -el /opt/Radarr/Radarr.dll /opt/Radarr/Radarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Radarr/Radarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -116,7 +116,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "(strings -el /opt/Lidarr/Lidarr.dll /opt/Lidarr/Lidarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Lidarr/Lidarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"lidarr/\")) | .value.runtime[\"Lidarr.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"lidarr/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Lidarr/Lidarr.deps.json 2>/dev/null || (strings -el /opt/Lidarr/Lidarr.dll /opt/Lidarr/Lidarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Lidarr/Lidarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -141,7 +141,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "(strings -el /opt/Readarr/Readarr.dll /opt/Readarr/Readarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Readarr/Readarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"readarr/\")) | .value.runtime[\"Readarr.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"readarr/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Readarr/Readarr.deps.json 2>/dev/null || (strings -el /opt/Readarr/Readarr.dll /opt/Readarr/Readarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Readarr/Readarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -165,7 +165,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "(strings -el /opt/Prowlarr/Prowlarr.dll /opt/Prowlarr/Prowlarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Prowlarr/Prowlarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"prowlarr/\")) | .value.runtime[\"Prowlarr.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"prowlarr/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Prowlarr/Prowlarr.deps.json 2>/dev/null || (strings -el /opt/Prowlarr/Prowlarr.dll /opt/Prowlarr/Prowlarr.Core.dll 2>/dev/null | grep -A1 '^ProductVersion$' | tail -n1; strings /opt/Prowlarr/Prowlarr.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -230,7 +230,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "strings /opt/Ombi/Ombi.dll 2>/dev/null | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"ombi/\")) | .value.runtime[\"Ombi.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"ombi/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Ombi/Ombi.deps.json 2>/dev/null || strings /opt/Ombi/Ombi.dll 2>/dev/null | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -1075,7 +1075,7 @@
     "version_command": [
       "bash",
       "-lc",
-      "(strings -el /opt/Kavita/Kavita.Common.dll 2>/dev/null; strings /opt/Kavita/Kavita.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | grep -Ev '^(0\\.0\\.0\\.0|1\\.0\\.0(\\.0)?)$' | head -n1"
+      "jq -er 'first((.targets[]? | to_entries[]? | select(.key | ascii_downcase | startswith(\"kavita/\")) | .value.runtime[\"Kavita.dll\"]? | .assemblyVersion // .fileVersion // empty), (.libraries // {} | keys[] | select(ascii_downcase | startswith(\"kavita/\")) | split(\"/\")[1]) | select(test(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+(\\\\.[0-9]+)?$\") and (test(\"^(0\\\\.0\\\\.0(\\\\.0)?|1\\\\.0\\\\.0(\\\\.0)?|10\\\\.0\\\\.0(\\\\.0)?)$\") | not)))' /opt/Kavita/Kavita.deps.json 2>/dev/null || (strings -el /opt/Kavita/Kavita.Common.dll 2>/dev/null; strings /opt/Kavita/Kavita.dll 2>/dev/null) | grep -oE '^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$' | grep -Ev '^(0\\.0\\.0\\.0|1\\.0\\.0(\\.0)?)$' | head -n1"
     ],
     "sandbox_profile": "dotnet",
     "sandbox_rw_paths": [
@@ -1425,9 +1425,10 @@
     "update_package": "pyload-ng",
     "require_download_sha256": true,
     "version_command": [
-      "bash",
-      "-lc",
-      "/opt/pyload/.venv/bin/pyload --version 2>/dev/null"
+      "/opt/pyload/.venv/bin/python",
+      "-I",
+      "-c",
+      "import importlib.metadata; print(importlib.metadata.version('pyload-ng'))"
     ],
     "sandbox_profile": "python",
     "sandbox_rw_paths": [

@@ -98,9 +98,19 @@ fn peer_is_app(server: u16, client: u16, uid: u32) -> bool {
     })
 }
 
+pub(super) const LOCAL_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+// Servarr's `/api/{v1,v3}/update` endpoint synchronously fetches the upstream
+// update feed over the network before responding, so it needs a network-class
+// timeout rather than the 5s local status timeout.
+pub(super) const UPDATE_FEED_TIMEOUT: Duration = Duration::from_secs(20);
+
 impl Endpoint {
-    async fn get<T: DeserializeOwned>(&self, route: &str) -> anyhow::Result<T> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+    async fn get_with_timeout<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<T> {
+        tokio::time::timeout(timeout, async {
             let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
             let client_port = stream.local_addr()?.port();
             let (server, uid) = (self.port, self.uid);
@@ -162,7 +172,7 @@ impl Servarr {
             .map(Some)
     }
 
-    async fn connect(
+    pub(in crate::workers) async fn connect(
         app: &str,
         api: &str,
         meta: &af_models::AppRuntimeMeta,
@@ -183,7 +193,9 @@ impl Servarr {
             key,
             path: format!("{base}/api/{api}"),
         };
-        let status: SystemStatus = endpoint.get("system/status").await?;
+        let status: SystemStatus = endpoint
+            .get_with_timeout("system/status", LOCAL_STATUS_TIMEOUT)
+            .await?;
         anyhow::ensure!(
             status.app_name.eq_ignore_ascii_case(app)
                 && release_version(&status.version)
@@ -201,13 +213,16 @@ impl Servarr {
         format!("servarr:{catalog_key}|{}", self.status.branch)
     }
 
-    pub(super) async fn latest(
+    pub(in crate::workers) async fn latest(
         &self,
         github: &reqwest::Client,
         github_base: &str,
         repo: &str,
     ) -> anyhow::Result<(String, String, String)> {
-        let updates: Vec<Update> = self.endpoint.get("update").await?;
+        let updates: Vec<Update> = self
+            .endpoint
+            .get_with_timeout("update", UPDATE_FEED_TIMEOUT)
+            .await?;
         let mut latest = updates.into_iter().filter(|update| update.latest);
         let update = latest
             .next()
@@ -309,5 +324,15 @@ mod tests {
         .is_err());
         server.abort();
         github_server.abort();
+    }
+
+    #[test]
+    fn update_feed_timeout_exceeds_local_status_timeout() {
+        assert_eq!(LOCAL_STATUS_TIMEOUT, Duration::from_secs(5));
+        assert!(
+            UPDATE_FEED_TIMEOUT >= Duration::from_secs(15),
+            "Servarr /update synchronously fetches upstream feeds and needs >=15s budget"
+        );
+        assert!(UPDATE_FEED_TIMEOUT > LOCAL_STATUS_TIMEOUT);
     }
 }

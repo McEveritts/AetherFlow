@@ -229,7 +229,7 @@ fn http_get_text(url: &str) -> Result<String, String> {
         "-A",
         "AetherFlow-CLI",
     ]);
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+    if let Ok(token) = std::env::var("AF_GITHUB_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")) {
         let trimmed = token.trim();
         if !trimmed.is_empty() && url.contains("github.com") {
             cmd.arg("-H")
@@ -347,6 +347,81 @@ fn discover_latest_github_tag(
         .ok_or_else(|| format!("invalid {invalid_label} {:?} for {repo}", tag))
 }
 
+fn cli_github_release_timestamp(rel: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    for key in ["created_at", "published_at"] {
+        if let Some(raw) = rel
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+                return Some(dt.with_timezone(&chrono::Utc));
+            }
+        }
+    }
+    None
+}
+
+fn cli_page_chronological_bounds(
+    page: &[serde_json::Value],
+) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+    let mut first_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut running_min: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut count = 0usize;
+    let max_jitter = chrono::Duration::hours(48);
+
+    for rel in page {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let ts = cli_github_release_timestamp(rel)?;
+        if first_ts.is_none() {
+            first_ts = Some(ts);
+            running_min = Some(ts);
+        } else if let Some(min_seen) = running_min {
+            if ts > min_seen + max_jitter {
+                return None;
+            }
+            if ts < min_seen {
+                running_min = Some(ts);
+            }
+        }
+        last_ts = Some(ts);
+        count += 1;
+    }
+
+    let (first, last) = (first_ts?, last_ts?);
+    if count < 2 || first <= last {
+        return None;
+    }
+    Some((first, last))
+}
+
+fn cli_can_stop_release_pagination_early(
+    page: &[serde_json::Value],
+    best_version: Option<&str>,
+    best_ts: Option<chrono::DateTime<chrono::Utc>>,
+    page_last_eligible_version: Option<&str>,
+) -> bool {
+    let (Some(best_ver), Some(best_ts)) = (best_version, best_ts) else {
+        return false;
+    };
+    let Some((_, last_ts)) = cli_page_chronological_bounds(page) else {
+        return false;
+    };
+    let age_span = best_ts.signed_duration_since(last_ts);
+    if age_span >= chrono::Duration::hours(24)
+        && page_last_eligible_version.is_some_and(|v| {
+            af_release::lifecycle::compare_versions(v, best_ver) == std::cmp::Ordering::Less
+        })
+    {
+        return true;
+    }
+    age_span >= chrono::Duration::days(7)
+}
+
 pub(crate) fn discover_listenarr_github_target_for_arch(
     api_base: &str,
     repo: &str,
@@ -363,7 +438,7 @@ pub(crate) fn discover_listenarr_github_target_for_arch(
 
     const PAGE_SIZE: usize = 100;
     const MAX_PAGES: usize = 10;
-    let mut all_releases: Vec<serde_json::Value> = Vec::new();
+    let mut best_candidate: Option<(String, bool, Option<chrono::DateTime<chrono::Utc>>)> = None;
     for page in 1..=MAX_PAGES {
         let releases_url =
             format!("{api_base}/repos/{repo}/releases?per_page={PAGE_SIZE}&page={page}");
@@ -380,7 +455,104 @@ pub(crate) fn discover_listenarr_github_target_for_arch(
             }
         };
         let page_len = page_items.len();
-        all_releases.extend(page_items);
+        let mut page_last_eligible_version: Option<String> = None;
+        for rel in &page_items {
+            if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let rel_prerelease = rel
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_stable && rel_prerelease {
+                continue;
+            }
+            let Some(tag_name) = rel
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(version) = normalize_discovered_target_version(tag_name) else {
+                continue;
+            };
+            let is_pre = rel_prerelease || version.contains('-');
+            if is_stable && is_pre {
+                continue;
+            }
+
+            let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let has_checksum_companion = assets.iter().any(|asset| {
+                let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let url = asset
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                af_runner::listenarr_is_official_checksum_companion(tag_name, name, url)
+            });
+            let matching_assets: Vec<&serde_json::Value> = assets
+                .iter()
+                .filter(|asset| {
+                    asset
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_some_and(|name| name.ends_with(asset_suffix))
+                })
+                .collect();
+            if matching_assets.len() != 1 {
+                continue;
+            }
+            let asset = matching_assets[0];
+            let asset_name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let asset_url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let asset_digest = asset.get("digest").and_then(|v| v.as_str());
+            if !af_runner::listenarr_release_asset_is_eligible(
+                tag_name,
+                asset_name,
+                asset_url,
+                asset_digest,
+                has_checksum_companion,
+                asset_suffix,
+            ) {
+                continue;
+            }
+
+            page_last_eligible_version = Some(version.clone());
+            let ts = cli_github_release_timestamp(rel);
+            match &best_candidate {
+                None => {
+                    best_candidate = Some((version, is_pre, ts));
+                }
+                Some((current_ver, current_is_pre, _)) => {
+                    let ord = af_release::lifecycle::compare_versions(&version, current_ver);
+                    let should_replace = match ord {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => !is_pre && *current_is_pre,
+                        std::cmp::Ordering::Less => false,
+                    };
+                    if should_replace {
+                        best_candidate = Some((version, is_pre, ts));
+                    }
+                }
+            }
+        }
+
+        if cli_can_stop_release_pagination_early(
+            &page_items,
+            best_candidate.as_ref().map(|(v, _, _)| v.as_str()),
+            best_candidate.as_ref().and_then(|(_, _, ts)| *ts),
+            page_last_eligible_version.as_deref(),
+        ) {
+            break;
+        }
         if page == MAX_PAGES && page_len >= PAGE_SIZE {
             return Err(format!(
                 "GitHub release pagination exceeded maximum page limit ({MAX_PAGES}) for '{repo}'"
@@ -391,95 +563,7 @@ pub(crate) fn discover_listenarr_github_target_for_arch(
         }
     }
 
-    let mut best_candidate: Option<(String, bool)> = None;
-    for rel in &all_releases {
-        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
-            continue;
-        }
-        let rel_prerelease = rel
-            .get("prerelease")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if is_stable && rel_prerelease {
-            continue;
-        }
-        let Some(tag_name) = rel
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(version) = normalize_discovered_target_version(tag_name) else {
-            continue;
-        };
-        let is_pre = rel_prerelease || version.contains('-');
-        if is_stable && is_pre {
-            continue;
-        }
-
-        let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        let has_checksum_companion = assets.iter().any(|asset| {
-            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let url = asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            af_runner::listenarr_is_official_checksum_companion(tag_name, name, url)
-        });
-        let matching_assets: Vec<&serde_json::Value> = assets
-            .iter()
-            .filter(|asset| {
-                asset
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .is_some_and(|name| name.ends_with(asset_suffix))
-            })
-            .collect();
-        if matching_assets.len() != 1 {
-            continue;
-        }
-        let asset = matching_assets[0];
-        let asset_name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let asset_url = asset
-            .get("browser_download_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let asset_digest = asset.get("digest").and_then(|v| v.as_str());
-        if !af_runner::listenarr_release_asset_is_eligible(
-            tag_name,
-            asset_name,
-            asset_url,
-            asset_digest,
-            has_checksum_companion,
-            asset_suffix,
-        ) {
-            continue;
-        }
-
-        match &best_candidate {
-            None => {
-                best_candidate = Some((version, is_pre));
-            }
-            Some((current_ver, current_is_pre)) => {
-                let ord = af_release::lifecycle::compare_versions(&version, current_ver);
-                let should_replace = match ord {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => !is_pre && *current_is_pre,
-                    std::cmp::Ordering::Less => false,
-                };
-                if should_replace {
-                    best_candidate = Some((version, is_pre));
-                }
-            }
-        }
-    }
-
-    best_candidate.map(|(ver, _)| ver).ok_or_else(|| {
+    best_candidate.map(|(ver, _, _)| ver).ok_or_else(|| {
         format!(
             "no eligible official Listenarr release found in '{}' on channel '{}' with a verified {} asset for host architecture '{}'",
             repo,
@@ -768,4 +852,125 @@ pub(crate) fn resolve_cli_package_port(
 
     def.map(|def| def.default_port)
         .filter(|p| (1024..=65535).contains(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn listenarr_cli_discovery_stops_early_on_chronological_multi_page_feed() {
+        let valid_sha = format!("sha256:{}", "a".repeat(64));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_srv = requests.clone();
+        let srv_sha = valid_sha.clone();
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                req_srv.fetch_add(1, Ordering::SeqCst);
+
+                let base_ts = chrono::DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc);
+                let mut items = Vec::with_capacity(100);
+                for i in 0..100usize {
+                    let patch = 200 - i;
+                    let tag = format!("v1.10.{patch}-canary");
+                    let asset_name = format!("listenarr-1.10.{patch}-canary-linux-x64.zip");
+                    let ts = (base_ts - chrono::Duration::days(i as i64)).to_rfc3339();
+                    items.push(serde_json::json!({
+                        "tag_name": tag,
+                        "prerelease": true,
+                        "draft": false,
+                        "created_at": ts,
+                        "assets": [{
+                            "name": asset_name,
+                            "browser_download_url": format!("https://github.com/Listenarrs/Listenarr/releases/download/{tag}/{asset_name}"),
+                            "digest": srv_sha
+                        }]
+                    }));
+                }
+                let body = serde_json::Value::Array(items).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let ver = discover_listenarr_github_target_for_arch(
+            &format!("http://{addr}"),
+            "Listenarrs/Listenarr",
+            "prerelease",
+            "x86_64",
+        )
+        .expect("chronological Listenarr feed must resolve without hitting MAX_PAGES");
+        assert_eq!(ver, "1.10.200-canary");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "must stop early after page 1"
+        );
+        drop(srv);
+    }
+
+    #[test]
+    fn listenarr_cli_discovery_still_fails_closed_at_max_pages_without_eligible_release() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let base_ts = chrono::DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc);
+                let items: Vec<_> = (0..100usize)
+                    .map(|i| {
+                        serde_json::json!({
+                            "tag_name": format!("v1.0.{i}"),
+                            "prerelease": false,
+                            "draft": false,
+                            "created_at": (base_ts - chrono::Duration::days(i as i64)).to_rfc3339(),
+                            "assets": []
+                        })
+                    })
+                    .collect();
+                let body = serde_json::Value::Array(items).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let err = discover_listenarr_github_target_for_arch(
+            &format!("http://{addr}"),
+            "Listenarrs/Listenarr",
+            "stable",
+            "x86_64",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("GitHub release pagination exceeded maximum page limit (10)"),
+            "unexpected error: {err}"
+        );
+        drop(srv);
+    }
 }

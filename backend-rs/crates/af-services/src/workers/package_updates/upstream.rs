@@ -21,6 +21,10 @@ struct GitHubReleaseResponse {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
     assets: Vec<GitHubReleaseAsset>,
 }
 
@@ -505,13 +509,101 @@ pub(in crate::workers) fn parse_github_link_next_url(header_val: &str) -> Option
     None
 }
 
-async fn fetch_github_releases_paginated(
+fn release_timestamp(rel: &GitHubReleaseResponse) -> Option<chrono::DateTime<chrono::Utc>> {
+    // GitHub orders `/repos/{owner}/{repo}/releases` newest-first by `created_at`
+    // (falling back to `published_at` if only the latter is present).
+    for raw in [rel.created_at.trim(), rel.published_at.trim()] {
+        if !raw.is_empty() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+                return Some(dt.with_timezone(&chrono::Utc));
+            }
+        }
+    }
+    None
+}
+
+/// Verifies that a GitHub releases page carries valid RFC 3339 timestamps in
+/// newest-first order (tolerating up to 48 hours of concurrent-build jitter).
+/// Returns `Some((first_ts, last_ts))` when descending chronological ordering is confirmed.
+fn page_chronological_bounds(
+    page: &[GitHubReleaseResponse],
+) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+    let mut first_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut running_min: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut count = 0usize;
+    let max_jitter = chrono::Duration::hours(48);
+
+    for rel in page {
+        if rel.draft {
+            continue;
+        }
+        let ts = release_timestamp(rel)?;
+        if first_ts.is_none() {
+            first_ts = Some(ts);
+            running_min = Some(ts);
+        } else if let Some(min_seen) = running_min {
+            if ts > min_seen + max_jitter {
+                return None;
+            }
+            if ts < min_seen {
+                running_min = Some(ts);
+            }
+        }
+        last_ts = Some(ts);
+        count += 1;
+    }
+
+    let (first, last) = (first_ts?, last_ts?);
+    if count < 2 || first <= last {
+        return None;
+    }
+    Some((first, last))
+}
+
+/// Determines whether scanning further (older) GitHub release pages is provably unnecessary.
+///
+/// Only triggers on chronologically ordered newest-first pages (so unordered or
+/// timestamp-less fixtures preserve full-pagination fail-closed semantics):
+/// 1. At least one eligible candidate has been selected (`best_ver`, `best_ts`), AND
+/// 2. Either:
+///    - The page tail is at least 24 hours older than `best_ts` and the trailing eligible
+///      candidate on this page is strictly lower in version than `best_ver`, OR
+///    - The page tail is at least 7 days older than `best_ts` (covers sparse/mixed-prefix
+///      feeds like `OutlineFoundation/outline-server` where other component tags fill the page).
+fn can_stop_github_release_pagination_early(
+    page: &[GitHubReleaseResponse],
+    best_version: Option<&str>,
+    best_ts: Option<chrono::DateTime<chrono::Utc>>,
+    page_last_eligible_version: Option<&str>,
+) -> bool {
+    let (Some(best_ver), Some(best_ts)) = (best_version, best_ts) else {
+        return false;
+    };
+    let Some((_, last_ts)) = page_chronological_bounds(page) else {
+        return false;
+    };
+    let age_span = best_ts.signed_duration_since(last_ts);
+    if age_span >= chrono::Duration::hours(24)
+        && page_last_eligible_version.is_some_and(|v| {
+            af_release::lifecycle::compare_versions(v, best_ver) == std::cmp::Ordering::Less
+        })
+    {
+        return true;
+    }
+    age_span >= chrono::Duration::days(7)
+}
+
+async fn scan_github_releases_paginated<F>(
     client: &reqwest::Client,
     github_api_base: &str,
     clean_repo: &str,
     allow_latest_fallback: bool,
-) -> anyhow::Result<Vec<GitHubReleaseResponse>> {
-    let mut all_releases: Vec<GitHubReleaseResponse> = Vec::new();
+    mut on_page: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(Vec<GitHubReleaseResponse>) -> bool,
+{
     let mut current_url = format!(
         "{}/repos/{}/releases?per_page={GITHUB_RELEASE_PAGE_SIZE}",
         github_api_base.trim_end_matches('/'),
@@ -522,9 +614,13 @@ async fn fetch_github_releases_paginated(
 
     while page_count < MAX_RELEASE_PAGES {
         page_count += 1;
-        let resp = build_github_api_get_request(client, &current_url, github_api_base)
-            .send()
-            .await?;
+        let etag_key = github_etag_cache_key(github_api_base, clean_repo, &current_url);
+        let cached_conditional = lookup_github_etag_cache(&etag_key);
+        let mut req = build_github_api_get_request(client, &current_url, github_api_base);
+        if let Some(ref cached) = cached_conditional {
+            req = req.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
+        }
+        let resp = req.send().await?;
         let status = resp.status();
 
         if page_count == 1 && status == reqwest::StatusCode::NOT_FOUND && allow_latest_fallback {
@@ -533,52 +629,105 @@ async fn fetch_github_releases_paginated(
                 github_api_base.trim_end_matches('/'),
                 clean_repo
             );
-            let fb_resp = build_github_api_get_request(client, &fb_url, github_api_base)
-                .send()
-                .await?;
+            let fb_etag_key = github_etag_cache_key(github_api_base, clean_repo, &fb_url);
+            let fb_cached = lookup_github_etag_cache(&fb_etag_key);
+            let mut fb_req = build_github_api_get_request(client, &fb_url, github_api_base);
+            if let Some(ref cached) = fb_cached {
+                fb_req = fb_req.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
+            }
+            let fb_resp = fb_req.send().await?;
             let fb_status = fb_resp.status();
             let fb_headers = fb_resp.headers().clone();
-            let fb_bytes = fb_resp.bytes().await?;
-            check_github_rate_limit_response(
-                github_api_base,
-                clean_repo,
-                fb_status,
-                &fb_headers,
-                &fb_bytes,
-            )?;
-
-            if !fb_status.is_success() {
-                anyhow::bail!("GitHub API returned {}", fb_status);
-            }
+            let fb_bytes = if fb_status == reqwest::StatusCode::NOT_MODIFIED {
+                let cached = fb_cached.ok_or_else(|| {
+                    anyhow::anyhow!("GitHub API returned 304 without cached body")
+                })?;
+                let next_etag = fb_headers
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| cached.etag.clone());
+                store_github_etag_cache(fb_etag_key, next_etag, cached.body.clone(), None);
+                cached.body
+            } else {
+                let bytes = fb_resp.bytes().await?.to_vec();
+                check_github_rate_limit_response(
+                    github_api_base,
+                    clean_repo,
+                    fb_status,
+                    &fb_headers,
+                    &bytes,
+                )?;
+                if !fb_status.is_success() {
+                    anyhow::bail!("GitHub API returned {}", fb_status);
+                }
+                if let Some(etag) = fb_headers
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    store_github_etag_cache(fb_etag_key, etag.to_string(), bytes.clone(), None);
+                }
+                bytes
+            };
 
             if let Ok(single) = serde_json::from_slice::<GitHubReleaseResponse>(&fb_bytes) {
-                all_releases.push(single);
+                let _ = on_page(vec![single]);
             }
             break;
         }
 
         let headers = resp.headers().clone();
-        let link_hdr = headers
-            .get("link")
-            .or_else(|| headers.get("Link"))
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+        let (body_bytes, link_hdr) = if status == reqwest::StatusCode::NOT_MODIFIED {
+            let cached = cached_conditional
+                .ok_or_else(|| anyhow::anyhow!("GitHub API returned 304 without cached body"))?;
+            let next_etag = headers
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .unwrap_or_else(|| cached.etag.clone());
+            let next_link = headers
+                .get("link")
+                .or_else(|| headers.get("Link"))
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .or_else(|| cached.link_header.clone());
+            store_github_etag_cache(etag_key, next_etag, cached.body.clone(), next_link.clone());
+            (cached.body, next_link)
+        } else {
+            let link_hdr = headers
+                .get("link")
+                .or_else(|| headers.get("Link"))
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let body_bytes = resp.bytes().await?.to_vec();
+            check_github_rate_limit_response(
+                github_api_base,
+                clean_repo,
+                status,
+                &headers,
+                &body_bytes,
+            )?;
 
-        let body_bytes = resp.bytes().await?;
-        check_github_rate_limit_response(
-            github_api_base,
-            clean_repo,
-            status,
-            &headers,
-            &body_bytes,
-        )?;
-
-        if !status.is_success() {
-            if page_count > 1 {
-                anyhow::bail!("GitHub API returned {} on page {}", status, page_count);
+            if !status.is_success() {
+                if page_count > 1 {
+                    anyhow::bail!("GitHub API returned {} on page {}", status, page_count);
+                }
+                anyhow::bail!("GitHub API returned {}", status);
             }
-            anyhow::bail!("GitHub API returned {}", status);
-        }
+
+            if let Some(etag) = headers
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+            {
+                store_github_etag_cache(
+                    etag_key,
+                    etag.to_string(),
+                    body_bytes.clone(),
+                    link_hdr.clone(),
+                );
+            }
+            (body_bytes, link_hdr)
+        };
 
         let page_releases: Vec<GitHubReleaseResponse> =
             match serde_json::from_slice::<Vec<GitHubReleaseResponse>>(&body_bytes) {
@@ -591,7 +740,9 @@ async fn fetch_github_releases_paginated(
             };
 
         let page_len = page_releases.len();
-        all_releases.extend(page_releases);
+        if on_page(page_releases) {
+            break;
+        }
 
         let next_from_link = link_hdr.as_deref().and_then(parse_github_link_next_url);
         let has_another_page = next_from_link.is_some() || page_len >= GITHUB_RELEASE_PAGE_SIZE;
@@ -629,7 +780,7 @@ async fn fetch_github_releases_paginated(
         }
     }
 
-    Ok(all_releases)
+    Ok(())
 }
 
 /// Discovers the newest eligible official Listenarr release for `host_arch`.
@@ -670,83 +821,93 @@ pub async fn detect_latest_listenarr_release_for_arch(
     }
 
     let is_stable = effective_channel == "stable";
-    let all_releases =
-        fetch_github_releases_paginated(client, github_api_base, clean_repo, false).await?;
+    let mut best_candidate: Option<(String, String, bool, Option<chrono::DateTime<chrono::Utc>>)> =
+        None;
+    scan_github_releases_paginated(client, github_api_base, clean_repo, false, |page| {
+        let mut page_last_eligible_version: Option<String> = None;
+        for rel in &page {
+            if rel.draft {
+                continue;
+            }
+            if is_stable && rel.prerelease {
+                continue;
+            }
+            let version = extract_version_or_normalized(&rel.tag_name);
+            if version.is_empty() {
+                continue;
+            }
+            if !tag_allowed_by_channel_for_source(&version, effective_channel, "github")
+                || !tag_allowed_by_channel_for_source(&rel.tag_name, effective_channel, "github")
+            {
+                continue;
+            }
 
-    let mut best_candidate: Option<(String, String, bool)> = None;
-    for rel in all_releases {
-        if rel.draft {
-            continue;
-        }
-        if is_stable && rel.prerelease {
-            continue;
-        }
-        let version = extract_version_or_normalized(&rel.tag_name);
-        if version.is_empty() {
-            continue;
-        }
-        if !tag_allowed_by_channel_for_source(&version, effective_channel, "github")
-            || !tag_allowed_by_channel_for_source(&rel.tag_name, effective_channel, "github")
-        {
-            continue;
-        }
-
-        let has_checksum_companion = rel.assets.iter().any(|asset| {
-            af_runner::listenarr_is_official_checksum_companion(
+            let has_checksum_companion = rel.assets.iter().any(|asset| {
+                af_runner::listenarr_is_official_checksum_companion(
+                    &rel.tag_name,
+                    &asset.name,
+                    &asset.browser_download_url,
+                )
+            });
+            let matching_assets: Vec<&GitHubReleaseAsset> = rel
+                .assets
+                .iter()
+                .filter(|asset| asset.name.trim().ends_with(asset_suffix))
+                .collect();
+            if matching_assets.len() != 1 {
+                continue;
+            }
+            let asset = matching_assets[0];
+            if !af_runner::listenarr_release_asset_is_eligible(
                 &rel.tag_name,
                 &asset.name,
                 &asset.browser_download_url,
-            )
-        });
-        let matching_assets: Vec<&GitHubReleaseAsset> = rel
-            .assets
-            .iter()
-            .filter(|asset| asset.name.trim().ends_with(asset_suffix))
-            .collect();
-        if matching_assets.len() != 1 {
-            continue;
-        }
-        let asset = matching_assets[0];
-        if !af_runner::listenarr_release_asset_is_eligible(
-            &rel.tag_name,
-            &asset.name,
-            &asset.browser_download_url,
-            asset.digest.as_deref(),
-            has_checksum_companion,
-            asset_suffix,
-        ) {
-            continue;
-        }
-
-        let html_url = if rel.html_url.trim().is_empty() {
-            format!(
-                "https://github.com/{clean_repo}/releases/tag/{}",
-                rel.tag_name.trim()
-            )
-        } else {
-            rel.html_url
-        };
-        let is_pre =
-            rel.prerelease || !tag_allowed_by_channel_for_source(&rel.tag_name, "stable", "github");
-        match &best_candidate {
-            None => {
-                best_candidate = Some((version, html_url, is_pre));
+                asset.digest.as_deref(),
+                has_checksum_companion,
+                asset_suffix,
+            ) {
+                continue;
             }
-            Some((current_ver, _, current_is_pre)) => {
-                let ord = af_release::lifecycle::compare_versions(&version, current_ver);
-                let should_replace = match ord {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => !is_pre && *current_is_pre,
-                    std::cmp::Ordering::Less => false,
-                };
-                if should_replace {
-                    best_candidate = Some((version, html_url, is_pre));
+
+            page_last_eligible_version = Some(version.clone());
+            let html_url = if rel.html_url.trim().is_empty() {
+                format!(
+                    "https://github.com/{clean_repo}/releases/tag/{}",
+                    rel.tag_name.trim()
+                )
+            } else {
+                rel.html_url.clone()
+            };
+            let is_pre = rel.prerelease
+                || !tag_allowed_by_channel_for_source(&rel.tag_name, "stable", "github");
+            let ts = release_timestamp(rel);
+            match &best_candidate {
+                None => {
+                    best_candidate = Some((version, html_url, is_pre, ts));
+                }
+                Some((current_ver, _, current_is_pre, _)) => {
+                    let ord = af_release::lifecycle::compare_versions(&version, current_ver);
+                    let should_replace = match ord {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => !is_pre && *current_is_pre,
+                        std::cmp::Ordering::Less => false,
+                    };
+                    if should_replace {
+                        best_candidate = Some((version, html_url, is_pre, ts));
+                    }
                 }
             }
         }
-    }
+        can_stop_github_release_pagination_early(
+            &page,
+            best_candidate.as_ref().map(|(v, _, _, _)| v.as_str()),
+            best_candidate.as_ref().and_then(|(_, _, _, ts)| *ts),
+            page_last_eligible_version.as_deref(),
+        )
+    })
+    .await?;
 
-    let Some((version, html_url, _)) = best_candidate else {
+    let Some((version, html_url, _, _)) = best_candidate else {
         anyhow::bail!(
             "No eligible official Listenarr release found in '{}' on channel '{}' with a verified {} asset for host architecture '{}'",
             clean_repo,
@@ -807,55 +968,66 @@ pub async fn detect_latest_github_release_for_channel(
     }
 
     let is_stable = effective_channel == "stable";
-    let all_releases =
-        fetch_github_releases_paginated(client, github_api_base, clean_repo, true).await?;
-
-    let mut best_candidate: Option<(String, String, bool)> = None;
-    for rel in all_releases {
-        if rel.draft {
-            continue;
-        }
-        if is_stable && rel.prerelease {
-            continue;
-        }
-        let Some(tag) =
-            af_release::lifecycle::github_package_release_tag(clean_repo, &rel.tag_name)
-        else {
-            continue;
-        };
-        let version = extract_version_or_normalized(tag);
-        if version.is_empty() {
-            continue;
-        }
-
-        if !tag_allowed_by_channel_for_source(&version, effective_channel, "github")
-            || !tag_allowed_by_channel_for_source(tag, effective_channel, "github")
-        {
-            continue;
-        }
-
-        let is_pre = rel.prerelease || !tag_allowed_by_channel_for_source(tag, "stable", "github");
-        match &best_candidate {
-            None => {
-                best_candidate = Some((version, rel.html_url, is_pre));
+    let mut best_candidate: Option<(String, String, bool, Option<chrono::DateTime<chrono::Utc>>)> =
+        None;
+    scan_github_releases_paginated(client, github_api_base, clean_repo, true, |page| {
+        let mut page_last_eligible_version: Option<String> = None;
+        for rel in &page {
+            if rel.draft {
+                continue;
             }
-            Some((current_ver, _, current_is_pre)) => {
-                let ord = af_release::lifecycle::compare_versions(&version, current_ver);
-                let should_replace = match ord {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => {
-                        effective_channel == "prerelease" && is_pre && !*current_is_pre
+            if is_stable && rel.prerelease {
+                continue;
+            }
+            let Some(tag) =
+                af_release::lifecycle::github_package_release_tag(clean_repo, &rel.tag_name)
+            else {
+                continue;
+            };
+            let version = extract_version_or_normalized(tag);
+            if version.is_empty() {
+                continue;
+            }
+
+            if !tag_allowed_by_channel_for_source(&version, effective_channel, "github")
+                || !tag_allowed_by_channel_for_source(tag, effective_channel, "github")
+            {
+                continue;
+            }
+
+            page_last_eligible_version = Some(version.clone());
+            let is_pre =
+                rel.prerelease || !tag_allowed_by_channel_for_source(tag, "stable", "github");
+            let ts = release_timestamp(rel);
+            match &best_candidate {
+                None => {
+                    best_candidate = Some((version, rel.html_url.clone(), is_pre, ts));
+                }
+                Some((current_ver, _, current_is_pre, _)) => {
+                    let ord = af_release::lifecycle::compare_versions(&version, current_ver);
+                    let should_replace = match ord {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => {
+                            effective_channel == "prerelease" && is_pre && !*current_is_pre
+                        }
+                        std::cmp::Ordering::Less => false,
+                    };
+                    if should_replace {
+                        best_candidate = Some((version, rel.html_url.clone(), is_pre, ts));
                     }
-                    std::cmp::Ordering::Less => false,
-                };
-                if should_replace {
-                    best_candidate = Some((version, rel.html_url, is_pre));
                 }
             }
         }
-    }
+        can_stop_github_release_pagination_early(
+            &page,
+            best_candidate.as_ref().map(|(v, _, _, _)| v.as_str()),
+            best_candidate.as_ref().and_then(|(_, _, _, ts)| *ts),
+            page_last_eligible_version.as_deref(),
+        )
+    })
+    .await?;
 
-    let Some((version, html_url, _)) = best_candidate else {
+    let Some((version, html_url, _, _)) = best_candidate else {
         anyhow::bail!(
             "No eligible GitHub release found for repo '{}' on channel '{}'",
             clean_repo,
@@ -902,8 +1074,62 @@ pub fn normalize_tag_or_version_prefix(raw: &str) -> &str {
     s
 }
 
+fn is_iso_or_compact_date(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        let year_ok = bytes[0..4].iter().all(|b| b.is_ascii_digit());
+        let month_ok = bytes[5..7].iter().all(|b| b.is_ascii_digit())
+            && token[5..7]
+                .parse::<u8>()
+                .is_ok_and(|m| (1..=12).contains(&m));
+        let day_ok = bytes[8..10].iter().all(|b| b.is_ascii_digit())
+            && token[8..10]
+                .parse::<u8>()
+                .is_ok_and(|d| (1..=31).contains(&d));
+        return year_ok && month_ok && day_ok;
+    }
+    if bytes.len() == 8 && bytes.iter().all(|b| b.is_ascii_digit()) {
+        let month_ok = token[4..6]
+            .parse::<u8>()
+            .is_ok_and(|m| (1..=12).contains(&m));
+        let day_ok = token[6..8]
+            .parse::<u8>()
+            .is_ok_and(|d| (1..=31).contains(&d));
+        return month_ok && day_ok;
+    }
+    false
+}
+
+/// Recognizes release tags that carry an explicit underscore-delimited stable/release
+/// channel label and optional build date stamp, such as `v2.4.1.2_stable_2026-11-30`.
+/// Hyphens inside the date stamp are NOT SemVer prerelease delimiters.
+fn is_explicit_stable_dated_tag(version_or_tag: &str) -> bool {
+    let clean = af_release::lifecycle::strip_version_prefix(version_or_tag);
+    let Some((core, suffix)) = clean.split_once('_') else {
+        return false;
+    };
+    let core_segments: Vec<&str> = core.split('.').collect();
+    if core_segments.len() < 2
+        || core_segments
+            .iter()
+            .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let suffix_parts: Vec<&str> = suffix.split('_').collect();
+    match suffix_parts.as_slice() {
+        [chan] => chan.eq_ignore_ascii_case("stable") || chan.eq_ignore_ascii_case("release"),
+        [chan, date] => {
+            (chan.eq_ignore_ascii_case("stable") || chan.eq_ignore_ascii_case("release"))
+                && is_iso_or_compact_date(date)
+        }
+        _ => false,
+    }
+}
+
 pub fn is_prerelease_version_for_channel(version_or_tag: &str) -> bool {
-    af_release::lifecycle::is_prerelease_version_for_channel(version_or_tag)
+    !is_explicit_stable_dated_tag(version_or_tag)
+        && af_release::lifecycle::is_prerelease_version_for_channel(version_or_tag)
 }
 
 pub fn tag_allowed_by_channel_for_source(
@@ -914,14 +1140,15 @@ pub fn tag_allowed_by_channel_for_source(
     let effective_channel_owned = normalize_update_channel(channel);
     let effective_channel = effective_channel_owned.as_str();
 
-    let is_pre = af_release::lifecycle::is_prerelease_version_for_channel_with_source(
-        version_or_tag,
-        if update_source.trim().is_empty() {
-            None
-        } else {
-            Some(update_source)
-        },
-    );
+    let is_pre = !is_explicit_stable_dated_tag(version_or_tag)
+        && af_release::lifecycle::is_prerelease_version_for_channel_with_source(
+            version_or_tag,
+            if update_source.trim().is_empty() {
+                None
+            } else {
+                Some(update_source)
+            },
+        );
 
     if effective_channel == "stable" {
         return !is_pre;

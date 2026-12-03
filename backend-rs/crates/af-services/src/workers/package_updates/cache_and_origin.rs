@@ -44,6 +44,84 @@ pub(in crate::workers) static GIT_REMOTE_HEAD_CACHE: Lazy<
 pub(in crate::workers) static GITHUB_RATE_LIMIT_UNTIL: Lazy<Mutex<HashMap<String, Instant>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+pub(in crate::workers) const MAX_GITHUB_ETAG_CACHE_ENTRIES: usize = 128;
+pub(in crate::workers) const MAX_GITHUB_ETAG_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub(in crate::workers) struct GitHubConditionalCacheEntry {
+    pub etag: String,
+    pub body: Vec<u8>,
+    pub link_header: Option<String>,
+    pub stored_at: Instant,
+}
+
+pub(in crate::workers) static GITHUB_RELEASE_ETAG_CACHE: Lazy<
+    Mutex<HashMap<String, GitHubConditionalCacheEntry>>,
+> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+pub(in crate::workers) fn github_etag_cache_key(
+    github_api_base: &str,
+    clean_repo: &str,
+    request_url: &str,
+) -> String {
+    format!(
+        "{}|{}|{}",
+        sanitize_api_base_for_source_key(github_api_base),
+        clean_repo.trim().to_ascii_lowercase(),
+        request_url.trim()
+    )
+}
+
+pub(in crate::workers) fn lookup_github_etag_cache(
+    key: &str,
+) -> Option<GitHubConditionalCacheEntry> {
+    GITHUB_RELEASE_ETAG_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(key).cloned())
+}
+
+pub(in crate::workers) fn store_github_etag_cache(
+    key: String,
+    etag: String,
+    body: Vec<u8>,
+    link_header: Option<String>,
+) {
+    let trimmed_etag = etag.trim();
+    if trimmed_etag.is_empty()
+        || trimmed_etag.len() > 256
+        || body.len() > MAX_GITHUB_ETAG_BODY_BYTES
+    {
+        return;
+    }
+    if let Ok(mut cache) = GITHUB_RELEASE_ETAG_CACHE.lock() {
+        if !cache.contains_key(&key) && cache.len() >= MAX_GITHUB_ETAG_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(
+            key,
+            GitHubConditionalCacheEntry {
+                etag: trimmed_etag.to_string(),
+                body,
+                link_header,
+                stored_at: Instant::now(),
+            },
+        );
+    }
+}
+
+pub fn clear_github_etag_cache() {
+    if let Ok(mut cache) = GITHUB_RELEASE_ETAG_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 pub fn normalize_api_origin(url_or_base: &str) -> String {
     let trimmed = url_or_base.trim();
     if let Ok(parsed) = reqwest::Url::parse(trimmed) {
