@@ -3476,5 +3476,13 @@
   "Key expires in <1m": "Nøgle udløber om <1 min.",
   "Key expires in {n}m": "Nøgle udløber om {n} min.",
   "Key expires in {n}h": "Nøgle udløber om {n} t.",
-  "Key expires in {n}d": "Nøgle udløber om {n} d."
+  "Key expires in {n}d": "Nøgle udløber om {n} d.",
+  "Media library": "Mediebibliotek",
+  "Collections": "Samlinger",
+  "Scheduled tasks": "Planlagte opgaver",
+  "Running tasks: {count}": "Kørende opgaver: {count}",
+  "More scheduled tasks ({count})": "Flere planlagte opgaver ({count})",
+  "Run": "Kør",
+  "Scheduled task started.": "Planlagt opgave startet.",
+  "Scheduled task stop requested.": "Stop af planlagt opgave anmodet."
 }

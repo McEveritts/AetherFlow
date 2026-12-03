@@ -4,12 +4,18 @@ use super::*;
 // Streaming Telemetry Monitor
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct StreamingLibraryCounts {
+    #[serde(default)]
     pub movies: i32,
+    #[serde(default)]
     pub series: i32,
+    #[serde(default)]
     pub episodes: i32,
+    #[serde(default)]
     pub audio: i32,
+    #[serde(default)]
+    pub collections: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -298,12 +304,41 @@ pub struct StreamingAnalytics {
     pub historical_estimates: Vec<StreamingHistoryEstimate>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamingScheduledTask {
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    pub provider: String,
+    #[serde(default)]
+    pub server_name: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub current_progress_pct: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub last_execution_status: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub last_execution_start: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub last_execution_end: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub last_error_message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamingDashboardResponse {
     pub servers: Vec<StreamingServerStatus>,
     pub live_summary: StreamingLiveSummary,
     pub active_sessions: Vec<ActiveStreamSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_tasks: Vec<StreamingScheduledTask>,
     pub analytics: StreamingAnalytics,
     pub updated_at: String,
 }

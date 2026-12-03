@@ -24,7 +24,10 @@ use administration::HistoryAdministration;
 use analytics::{DashboardDistributions, ImportedEstimates};
 use connections::StreamingServerSettings;
 use history::CanonicalHistory;
-use live::{ActiveSessions, DemoTelemetryBanner, ProviderCards, StreamingDetails};
+use live::{
+    ActiveSessions, DemoTelemetryBanner, LibraryOverview, ProviderCards, ScheduledTasksSection,
+    StreamingDetails,
+};
 
 /// Returns `true` when a horizontal scroll strip overflows its visible width and
 /// has not yet been scrolled to the trailing edge (FC3-M4 / OC3-F1 / NC3-6).
@@ -259,6 +262,8 @@ pub fn StreamingTab() -> impl IntoView {
                 <Show when=move || active.get() == "live">
                     <div class="space-y-6">
                     <ActiveSessions dashboard decoded=decoded_dashboard servers on_inspect=inspect />
+                    <LibraryOverview servers />
+                    <ScheduledTasksSection decoded=decoded_dashboard on_changed=changed />
                     <Show when=move || !servers.with(Vec::is_empty)>
                         <details>
                             <summary class="af-disclosure">

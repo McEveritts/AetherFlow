@@ -23,19 +23,21 @@ pub use config::{
 };
 pub use dashboard::build_streaming_dashboard;
 pub use demo::{
-    clear_streaming_demo_data, get_synthetic_demo_sessions, is_demo_mode_active,
-    seed_streaming_demo_data,
+    clear_streaming_demo_data, get_synthetic_demo_scheduled_tasks, get_synthetic_demo_sessions,
+    is_demo_mode_active, seed_streaming_demo_data,
 };
 pub use emby::save_emby_server_configuration;
 pub use handlers::{
-    control_streaming_session, get_streaming_artwork, get_streaming_dashboard_handler,
-    sync_streaming_server_history, test_streaming_server,
+    control_streaming_scheduled_task, control_streaming_session, get_streaming_artwork,
+    get_streaming_dashboard_handler, sync_streaming_server_history, test_streaming_server,
 };
 pub use jellyfin::{
     fetch_jellyfin_live_sessions, send_jellyfin_session_command, test_jellyfin_connection,
+    trigger_jellyfin_scheduled_task,
 };
 pub use models::{
-    JellyfinSummarySyncOutcome, PlexServerConfig, SessionCommandReq, TestStreamingServerReq,
+    JellyfinSummarySyncOutcome, PlexServerConfig, ScheduledTaskCommandReq, SessionCommandReq,
+    TestStreamingServerReq,
 };
 pub(crate) use monitor::enrich_sessions_with_observed_metrics;
 pub use monitor::{

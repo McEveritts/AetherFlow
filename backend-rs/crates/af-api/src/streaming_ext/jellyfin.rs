@@ -2,13 +2,15 @@ use super::config::try_get_stored_jellyfin_config;
 use super::models::{
     build_artwork_http_response, format_audio_layout, format_resolution_label,
     is_private_or_local_ip, mask_api_key, normalize_artwork_content_type, normalize_media_type,
-    normalize_play_method, read_bounded_streaming_body, resolve_session_capabilities,
-    sanitize_emby_token, JellyfinItemCounts, JellyfinSessionRaw, JellyfinSystemInfo,
-    JELLYFIN_CLIENT, JELLYFIN_TICKS_PER_SECOND, MAX_ARTWORK_PAYLOAD_SIZE,
-    MAX_UPSTREAM_PAYLOAD_SIZE,
+    normalize_play_method, normalize_scheduled_task_state, read_bounded_streaming_body,
+    resolve_session_capabilities, sanitize_emby_token, sort_scheduled_tasks, JellyfinItemCounts,
+    JellyfinScheduledTaskRaw, JellyfinSessionRaw, JellyfinSystemInfo, JELLYFIN_CLIENT,
+    JELLYFIN_TICKS_PER_SECOND, MAX_ARTWORK_PAYLOAD_SIZE, MAX_UPSTREAM_PAYLOAD_SIZE,
 };
-use super::monitor::enrich_sessions_with_observed_metrics;
-use af_services::{ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus};
+use super::monitor::{enrich_sessions_with_observed_metrics, verify_monitor_source};
+use af_services::{
+    ActiveStreamSession, StreamingLibraryCounts, StreamingScheduledTask, StreamingServerStatus,
+};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -204,7 +206,7 @@ pub async fn test_jellyfin_connection(
         status.server_id = sys_info.id;
         status.operating_system = sys_info.operating_system;
 
-        if let Ok((counts_body, counts_code, _)) = do_jellyfin_request(
+        match do_jellyfin_request(
             reqwest::Method::GET,
             &format!("{}/Items/Counts", clean_url),
             api_key,
@@ -214,15 +216,30 @@ pub async fn test_jellyfin_connection(
         )
         .await
         {
-            if counts_code == StatusCode::OK {
-                if let Ok(counts) = serde_json::from_slice::<JellyfinItemCounts>(&counts_body) {
-                    status.library_counts = StreamingLibraryCounts {
-                        movies: counts.movie_count,
-                        series: counts.series_count,
-                        episodes: counts.episode_count,
-                        audio: counts.song_count,
-                    };
+            Ok((counts_body, StatusCode::OK, _)) => {
+                match serde_json::from_slice::<JellyfinItemCounts>(&counts_body) {
+                    Ok(counts) => {
+                        status.library_counts = StreamingLibraryCounts {
+                            movies: counts.movie_count.max(0),
+                            series: counts.series_count.max(0),
+                            episodes: counts.episode_count.max(0),
+                            audio: counts.song_count.max(0),
+                            collections: counts.box_set_count.max(0),
+                        };
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "failed to parse Jellyfin /Items/Counts payload");
+                    }
                 }
+            }
+            Ok((_, counts_code, _)) => {
+                tracing::debug!(
+                    status = counts_code.as_u16(),
+                    "Jellyfin /Items/Counts returned non-OK status"
+                );
+            }
+            Err(error) => {
+                tracing::debug!(%error, "failed to fetch Jellyfin /Items/Counts");
             }
         }
 
@@ -815,4 +832,130 @@ pub(super) async fn fetch_jellyfin_live_sessions_for_server(
     }
 
     Ok(active)
+}
+
+pub(super) fn validate_scheduled_task_id(task_id: &str) -> anyhow::Result<&str> {
+    let clean = task_id.trim();
+    if clean.is_empty()
+        || clean.len() > 128
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        anyhow::bail!("valid scheduled task ID is required");
+    }
+    Ok(clean)
+}
+
+pub(super) async fn fetch_jellyfin_scheduled_tasks(
+    server_name: &str,
+    server_url: &str,
+    api_key: &str,
+) -> anyhow::Result<Vec<StreamingScheduledTask>> {
+    if api_key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clean_url = af_services::validate_server_url(server_url)?;
+    let (body, code, _) = do_jellyfin_request(
+        reqwest::Method::GET,
+        &format!("{}/ScheduledTasks?isHidden=false", clean_url),
+        api_key,
+        None,
+        Duration::from_secs(6),
+        MAX_UPSTREAM_PAYLOAD_SIZE,
+    )
+    .await?;
+
+    if !code.is_success() {
+        anyhow::bail!("Jellyfin /ScheduledTasks returned HTTP {}", code.as_u16());
+    }
+
+    let raw_tasks: Vec<JellyfinScheduledTaskRaw> = serde_json::from_slice(&body)?;
+    let mut tasks = Vec::new();
+    for raw in raw_tasks {
+        if raw.is_hidden {
+            continue;
+        }
+        let id = raw.id.trim().to_string();
+        let name = raw.name.trim().to_string();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let state = normalize_scheduled_task_state(&raw.state);
+        let progress = raw
+            .current_progress_percentage
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+        let (last_status, last_start, last_end, last_err) = match raw.last_execution_result {
+            Some(res) => (
+                res.status.trim().to_string(),
+                res.start_time_utc.trim().to_string(),
+                res.end_time_utc.trim().to_string(),
+                res.error_message.trim().to_string(),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        tasks.push(StreamingScheduledTask {
+            id,
+            key: raw.key.trim().to_string(),
+            provider: "jellyfin".to_string(),
+            server_name: server_name.to_string(),
+            name,
+            category: raw.category.trim().to_string(),
+            description: raw.description.trim().to_string(),
+            state,
+            current_progress_pct: progress,
+            last_execution_status: last_status,
+            last_execution_start: last_start,
+            last_execution_end: last_end,
+            last_error_message: last_err,
+        });
+    }
+    sort_scheduled_tasks(&mut tasks);
+    Ok(tasks)
+}
+
+pub async fn trigger_jellyfin_scheduled_task(task_id: &str, action: &str) -> anyhow::Result<()> {
+    let clean_id = validate_scheduled_task_id(task_id)?;
+    let norm_action = action.trim().to_ascii_lowercase();
+    let method = match norm_action.as_str() {
+        "start" => reqwest::Method::POST,
+        "stop" => reqwest::Method::DELETE,
+        other => anyhow::bail!("unsupported scheduled task action: {}", other),
+    };
+    if clean_id.starts_with("demo-") {
+        return Ok(());
+    }
+
+    let (_, server_url, api_key, enabled) = try_get_stored_jellyfin_config()?;
+    if !enabled || api_key.is_empty() {
+        anyhow::bail!("Jellyfin API key is not configured");
+    }
+    let clean_url = af_services::validate_server_url(&server_url)?;
+    let _ = verify_monitor_source("jellyfin", &server_url, &api_key).await?;
+
+    let endpoint = format!(
+        "{}/ScheduledTasks/Running/{}",
+        clean_url,
+        urlencoding::encode(clean_id)
+    );
+    let (_, code, _) = do_jellyfin_request(
+        method,
+        &endpoint,
+        &api_key,
+        None,
+        Duration::from_secs(8),
+        MAX_UPSTREAM_PAYLOAD_SIZE,
+    )
+    .await?;
+
+    if !code.is_success() {
+        anyhow::bail!(
+            "Jellyfin scheduled task {:?} returned HTTP {}",
+            norm_action,
+            code.as_u16()
+        );
+    }
+
+    Ok(())
 }

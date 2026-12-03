@@ -245,17 +245,76 @@ pub(super) struct EmbySystemInfoRaw {
     pub(super) operating_system_display_name: String,
 }
 
+fn deserialize_null_default_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct EmbyItemCountsRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) movie_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) series_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) episode_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) song_count: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
+    pub(super) box_set_count: i32,
+}
+
+fn deserialize_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_default_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct EmbyTaskExecutionResultRaw {
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) start_time_utc: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) end_time_utc: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) error_message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct EmbyScheduledTaskRaw {
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) category: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) state: String,
+    #[serde(default)]
+    pub(super) current_progress_percentage: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    pub(super) is_hidden: bool,
+    #[serde(default)]
+    pub(super) last_execution_result: Option<EmbyTaskExecutionResultRaw>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

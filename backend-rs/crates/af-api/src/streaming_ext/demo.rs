@@ -1,4 +1,4 @@
-use af_services::ActiveStreamSession;
+use af_services::{ActiveStreamSession, StreamingScheduledTask};
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use rusqlite::params;
@@ -49,6 +49,46 @@ pub fn is_demo_mode_active() -> bool {
 
 pub fn get_synthetic_demo_sessions() -> Vec<ActiveStreamSession> {
     build_synthetic_demo_sessions(demo_session_epoch())
+}
+
+pub fn get_synthetic_demo_scheduled_tasks() -> Vec<StreamingScheduledTask> {
+    let now = demo_session_epoch();
+    let ended = (now - chrono::Duration::hours(2)).to_rfc3339();
+    let started = (now - chrono::Duration::hours(2) - chrono::Duration::minutes(6)).to_rfc3339();
+    vec![
+        StreamingScheduledTask {
+            id: "demo-task-trickplay".to_string(),
+            key: "RefreshTrickplayImages".to_string(),
+            provider: "jellyfin".to_string(),
+            server_name: "AetherFlow Media Vault".to_string(),
+            name: "Generate Trickplay Images".to_string(),
+            category: "Library".to_string(),
+            description: "Generates trickplay preview images for videos in the library."
+                .to_string(),
+            state: "Running".to_string(),
+            current_progress_pct: Some(84.0),
+            last_execution_status: "Completed".to_string(),
+            last_execution_start: started.clone(),
+            last_execution_end: ended.clone(),
+            last_error_message: String::new(),
+        },
+        StreamingScheduledTask {
+            id: "demo-task-scan".to_string(),
+            key: "RefreshLibrary".to_string(),
+            provider: "jellyfin".to_string(),
+            server_name: "AetherFlow Media Vault".to_string(),
+            name: "Scan Media Library".to_string(),
+            category: "Library".to_string(),
+            description: "Scans your media library for new files and refreshes metadata."
+                .to_string(),
+            state: "Idle".to_string(),
+            current_progress_pct: None,
+            last_execution_status: "Completed".to_string(),
+            last_execution_start: started,
+            last_execution_end: ended,
+            last_error_message: String::new(),
+        },
+    ]
 }
 
 fn build_synthetic_demo_sessions(epoch: DateTime<Utc>) -> Vec<ActiveStreamSession> {

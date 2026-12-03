@@ -2529,4 +2529,147 @@ test.describe('WASM operator parity workflows', () => {
     await sparseMovieDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
     await expect(sparseMovieDialog).toBeHidden();
   });
+
+  test('renders Jellyfin Media library counts and Scheduled Tasks including Trickplay on the Streaming page', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    const taskCommands: Array<{ path: string; body: unknown }> = [];
+
+    await page.route('**/api/v1/admin/streaming/tasks/*/command', async route => {
+      taskCommands.push({
+        path: new URL(route.request().url()).pathname,
+        body: route.request().postDataJSON(),
+      });
+      return json(route, { ok: true, message: 'Scheduled task stop requested.' });
+    });
+
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route =>
+      json(route, {
+        servers: [
+          {
+            provider: 'jellyfin',
+            name: 'Jellyfin',
+            status: 'connected',
+            serverId: 'jf-home-1',
+            version: '12.4',
+            libraryCounts: {
+              movies: 441,
+              series: 178,
+              episodes: 6506,
+              audio: 0,
+              collections: 58,
+            },
+          },
+          {
+            provider: 'plex',
+            name: 'Plex Media Server',
+            status: 'unconfigured',
+            serverId: '',
+            libraryCounts: {
+              movies: 0,
+              series: 0,
+              episodes: 0,
+              audio: 0,
+              collections: 0,
+            },
+          },
+        ],
+        liveSummary: { activeStreams: 0, isDemoMode: false },
+        activeSessions: [],
+        scheduledTasks: [
+          {
+            id: 'task-trickplay',
+            key: 'RefreshTrickplayImages',
+            provider: 'jellyfin',
+            serverName: 'Jellyfin',
+            name: 'Generate Trickplay Images',
+            category: 'Library',
+            description: 'Generates trickplay preview images for videos in the library.',
+            state: 'Running',
+            currentProgressPct: 84,
+            lastExecutionStatus: 'Completed',
+            lastExecutionEnd: '2026-12-03T04:12:00Z',
+          },
+          {
+            id: 'task-scan',
+            key: 'RefreshLibrary',
+            provider: 'jellyfin',
+            serverName: 'Jellyfin',
+            name: 'Scan Media Library',
+            category: 'Library',
+            description: 'Scans your media library for new files.',
+            state: 'Idle',
+            lastExecutionStatus: 'Completed',
+            lastExecutionEnd: '2026-12-03T04:00:00Z',
+          },
+          {
+            id: 'task-cache',
+            key: 'CleanCache',
+            provider: 'jellyfin',
+            serverName: 'Jellyfin',
+            name: 'Clean Cache Directory',
+            category: 'Maintenance',
+            description: 'Deletes cache files no longer needed.',
+            state: 'Idle',
+            lastExecutionStatus: 'Completed',
+            lastExecutionEnd: '2026-12-03T03:00:00Z',
+          },
+        ],
+        updatedAt: '2026-12-03T06:00:00Z',
+        analytics: { recentHistory: [], historicalEstimates: [] },
+      }),
+    );
+
+    await page.goto('/?tab=streaming');
+
+    const librarySection = page.locator('section.af-section').filter({
+      has: page.getByRole('heading', { name: 'Media library', exact: true }),
+    });
+    await expect(librarySection).toBeVisible();
+    const grid = librarySection.getByTestId('streaming-library-grid');
+    await expect(grid).toHaveAttribute('data-provider', 'jellyfin');
+    await expect(grid.getByTestId('library-count-movies')).toHaveText('441');
+    await expect(grid.getByTestId('library-count-series')).toHaveText('178');
+    await expect(grid.getByTestId('library-count-episodes')).toHaveText('6,506');
+    await expect(grid.getByTestId('library-count-collections')).toHaveText('58');
+    await expect(grid.getByTestId('library-count-audio')).toHaveCount(0);
+
+    // Scheduled tasks section renders Trickplay progress and Scan Media Library directly,
+    // and keeps idle maintenance tasks inside the disclosure.
+    const tasksSection = page.locator('section.af-section').filter({
+      has: page.getByRole('heading', { name: 'Scheduled tasks', exact: true }),
+    });
+    await expect(tasksSection).toBeVisible();
+    await expect(tasksSection).toContainText('Running tasks: 1');
+    const trickplayRow = tasksSection.locator('[data-task-key="RefreshTrickplayImages"]');
+    await expect(trickplayRow).toBeVisible();
+    await expect(trickplayRow).toContainText('Generate Trickplay Images');
+    await expect(trickplayRow.getByTestId('scheduled-task-progress')).toHaveText('84%');
+    await expect(trickplayRow.locator('progress')).toHaveAttribute('value', '84.0');
+
+    const scanRow = tasksSection.locator('[data-task-key="RefreshLibrary"]');
+    await expect(scanRow).toBeVisible();
+    await expect(scanRow).toContainText('Scan Media Library');
+
+    // Stopping the running Trickplay task dispatches the admin task command endpoint.
+    await trickplayRow.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect.poll(() => taskCommands).toEqual([
+      {
+        path: '/api/v1/admin/streaming/tasks/task-trickplay/command',
+        body: { provider: 'jellyfin', action: 'stop' },
+      },
+    ]);
+
+    await tasksSection.locator('summary.af-disclosure', { hasText: 'More scheduled tasks (1)' }).click();
+    await expect(tasksSection.locator('[data-task-key="CleanCache"]')).toBeVisible();
+
+    // Expanding Provider connections also shows the inline library summary on the Jellyfin card.
+    await page.locator('summary.af-disclosure', { hasText: 'Provider connections' }).click();
+    const jellyfinCard = page.locator('details section.af-tile').filter({
+      has: page.getByRole('heading', { name: 'Jellyfin', exact: true }),
+    });
+    await expect(jellyfinCard).toContainText('Movies: 441');
+    await expect(jellyfinCard).toContainText('Series: 178');
+    await expect(jellyfinCard).toContainText('Episodes: 6,506');
+    await expect(jellyfinCard).toContainText('Collections: 58');
+  });
 });

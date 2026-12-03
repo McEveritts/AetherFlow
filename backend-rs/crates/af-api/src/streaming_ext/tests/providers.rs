@@ -3768,3 +3768,178 @@ async fn test_round9_empty_codec_streams_no_ti_and_jellyfin_summary_sync_parity(
     handle.abort();
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
+
+#[tokio::test]
+async fn jellyfin_connection_and_dashboard_report_library_counts_including_collections() {
+    let _guard = TEST_STREAMING_DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = init_isolated_streaming_db("jellyfin_library_counts");
+
+    let router = axum::Router::new()
+        .route(
+            "/System/Info",
+            axum::routing::get(|| async {
+                Json(serde_json::json!({
+                    "Id": "jf-lib-001",
+                    "ServerName": "Home Jellyfin",
+                    "Version": "10.11.4",
+                    "OperatingSystem": "Linux"
+                }))
+            }),
+        )
+        .route(
+            "/System/Info/Public",
+            axum::routing::get(|| async {
+                Json(serde_json::json!({
+                    "Id": "jf-lib-001",
+                    "ServerName": "Home Jellyfin",
+                    "Version": "10.11.4"
+                }))
+            }),
+        )
+        .route(
+            "/Items/Counts",
+            axum::routing::get(|| async {
+                Json(serde_json::json!({
+                    "MovieCount": 441,
+                    "SeriesCount": 178,
+                    "EpisodeCount": 6506,
+                    "SongCount": null,
+                    "BoxSetCount": 58
+                }))
+            }),
+        )
+        .route(
+            "/Sessions",
+            axum::routing::get(|| async { Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/ScheduledTasks",
+            axum::routing::get(|| async {
+                Json(serde_json::json!([
+                    {
+                        "Id": "task-clean",
+                        "Key": "CleanCache",
+                        "Name": "Clean Cache Directory",
+                        "Category": "Maintenance",
+                        "Description": "Deletes cache files no longer needed.",
+                        "State": "Idle",
+                        "CurrentProgressPercentage": null,
+                        "IsHidden": false
+                    },
+                    {
+                        "Id": "task-trickplay",
+                        "Key": "RefreshTrickplayImages",
+                        "Name": "Generate Trickplay Images",
+                        "Category": "Library",
+                        "Description": "Generates trickplay images for videos in the library.",
+                        "State": "Running",
+                        "CurrentProgressPercentage": 84.0,
+                        "IsHidden": false,
+                        "LastExecutionResult": {
+                            "StartTimeUtc": "2026-12-03T04:00:00Z",
+                            "EndTimeUtc": "2026-12-03T04:15:00Z",
+                            "Status": "Completed",
+                            "ErrorMessage": null
+                        }
+                    },
+                    {
+                        "Id": "task-hidden",
+                        "Key": "HiddenInternal",
+                        "Name": "Hidden Task",
+                        "Category": "Maintenance",
+                        "State": "Idle",
+                        "IsHidden": true
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/ScheduledTasks/Running/:taskId",
+            axum::routing::post(|| async { StatusCode::NO_CONTENT })
+                .delete(|| async { StatusCode::NO_CONTENT }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let status = test_jellyfin_connection(&url, "jf-lib-secret")
+        .await
+        .expect("jellyfin connection with library counts");
+    assert_eq!(status.status, "connected");
+    assert_eq!(status.library_counts.movies, 441);
+    assert_eq!(status.library_counts.series, 178);
+    assert_eq!(status.library_counts.episodes, 6506);
+    assert_eq!(status.library_counts.audio, 0);
+    assert_eq!(status.library_counts.collections, 58);
+
+    {
+        let conn = af_db::get_conn().unwrap();
+        let enc_key = af_db::encrypt_key("jf-lib-secret").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO streaming_servers (provider, name, url, api_key, server_id, enabled) VALUES ('jellyfin', 'Home Jellyfin', ?1, ?2, 'jf-lib-001', 1)",
+            params![url, enc_key],
+        )
+        .unwrap();
+    }
+
+    let dash = build_streaming_dashboard("30", "all", "all", true).await;
+    let jf = dash
+        .servers
+        .iter()
+        .find(|s| s.provider == "jellyfin")
+        .expect("jellyfin server in dashboard");
+    assert_eq!(jf.status, "connected");
+    assert_eq!(jf.library_counts.movies, 441);
+    assert_eq!(jf.library_counts.series, 178);
+    assert_eq!(jf.library_counts.episodes, 6506);
+    assert_eq!(jf.library_counts.audio, 0);
+    assert_eq!(jf.library_counts.collections, 58);
+
+    // Scheduled tasks exclude hidden tasks and sort running trickplay first
+    assert_eq!(dash.scheduled_tasks.len(), 2);
+    assert_eq!(dash.scheduled_tasks[0].id, "task-trickplay");
+    assert_eq!(dash.scheduled_tasks[0].key, "RefreshTrickplayImages");
+    assert_eq!(dash.scheduled_tasks[0].state, "Running");
+    assert_eq!(dash.scheduled_tasks[0].current_progress_pct, Some(84.0));
+    assert_eq!(dash.scheduled_tasks[1].id, "task-clean");
+    assert_eq!(dash.scheduled_tasks[1].state, "Idle");
+
+    // Admin can start and stop scheduled tasks via the handler
+    let admin = AuthUser {
+        user_id: 1,
+        username: "admin".into(),
+        role: "admin".into(),
+        jti: "fixture-admin".into(),
+        plugin_id: None,
+        plugin_scopes: vec![],
+    };
+    let stop_resp = crate::streaming_ext::control_streaming_scheduled_task(
+        Extension(admin.clone()),
+        HeaderMap::new(),
+        Path("task-trickplay".to_string()),
+        Json(crate::streaming_ext::ScheduledTaskCommandReq {
+            provider: "jellyfin".to_string(),
+            action: "stop".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+    let start_resp = crate::streaming_ext::control_streaming_scheduled_task(
+        Extension(admin),
+        HeaderMap::new(),
+        Path("task-trickplay".to_string()),
+        Json(crate::streaming_ext::ScheduledTaskCommandReq {
+            provider: "jellyfin".to_string(),
+            action: "start".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(start_resp.status(), StatusCode::OK);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

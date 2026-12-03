@@ -3476,5 +3476,13 @@
   "Key expires in <1m": "Schlüssel läuft in <1 Min. ab",
   "Key expires in {n}m": "Schlüssel läuft in {n} Min. ab",
   "Key expires in {n}h": "Schlüssel läuft in {n} Std. ab",
-  "Key expires in {n}d": "Schlüssel läuft in {n} T. ab"
+  "Key expires in {n}d": "Schlüssel läuft in {n} T. ab",
+  "Media library": "Mediathek",
+  "Collections": "Sammlungen",
+  "Scheduled tasks": "Geplante Aufgaben",
+  "Running tasks: {count}": "Laufende Aufgaben: {count}",
+  "More scheduled tasks ({count})": "Weitere geplante Aufgaben ({count})",
+  "Run": "Ausführen",
+  "Scheduled task started.": "Geplante Aufgabe gestartet.",
+  "Scheduled task stop requested.": "Stoppen der geplanten Aufgabe angefordert."
 }

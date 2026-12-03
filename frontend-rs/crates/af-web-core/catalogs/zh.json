@@ -3476,5 +3476,13 @@
   "Key expires in <1m": "密钥将在 1 分钟内过期",
   "Key expires in {n}m": "密钥将在 {n} 分钟后过期",
   "Key expires in {n}h": "密钥将在 {n} 小时后过期",
-  "Key expires in {n}d": "密钥将在 {n} 天后过期"
+  "Key expires in {n}d": "密钥将在 {n} 天后过期",
+  "Media library": "媒体库",
+  "Collections": "合集",
+  "Scheduled tasks": "计划任务",
+  "Running tasks: {count}": "正在运行的任务：{count}",
+  "More scheduled tasks ({count})": "更多计划任务（{count}）",
+  "Run": "运行",
+  "Scheduled task started.": "计划任务已启动。",
+  "Scheduled task stop requested.": "已请求停止计划任务。"
 }

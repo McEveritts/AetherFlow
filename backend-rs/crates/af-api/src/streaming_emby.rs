@@ -32,6 +32,7 @@ pub use normalize::{
 pub use operations::fetch_emby_item_summaries;
 pub(crate) use operations::fetch_emby_live_sessions_raw;
 pub use operations::{
-    fetch_emby_artwork, fetch_emby_live_sessions, probe_emby_optional_event_capability,
-    send_emby_session_command, test_emby_connection,
+    fetch_emby_artwork, fetch_emby_live_sessions, fetch_emby_scheduled_tasks,
+    probe_emby_optional_event_capability, send_emby_session_command, test_emby_connection,
+    trigger_emby_scheduled_task,
 };

@@ -49,8 +49,8 @@ use crate::storage::{
     set_backup_schedule, update_user_quota, upload_backup_chunk, upload_file,
 };
 use crate::streaming_ext::{
-    control_streaming_session, get_streaming_artwork, sync_streaming_server_history,
-    test_streaming_server,
+    control_streaming_scheduled_task, control_streaming_session, get_streaming_artwork,
+    sync_streaming_server_history, test_streaming_server,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -888,6 +888,10 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route(
             "/streaming/sessions/:sessionId/command",
             post(control_streaming_session),
+        )
+        .route(
+            "/streaming/tasks/:taskId/command",
+            post(control_streaming_scheduled_task),
         )
         .route("/streaming/demo", post(handle_streaming_demo));
     let admin_routes = if include_peer_routes {

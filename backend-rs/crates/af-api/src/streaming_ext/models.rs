@@ -47,6 +47,14 @@ pub struct SessionCommandReq {
     pub provider: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskCommandReq {
+    #[serde(default)]
+    pub provider: String,
+    pub action: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JellyfinSummarySyncOutcome {
     pub imported: usize,
@@ -82,17 +90,113 @@ pub(super) struct JellyfinSystemInfo {
     pub(super) operating_system: String,
 }
 
+fn deserialize_null_default_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct JellyfinItemCounts {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) movie_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) series_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) episode_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
     pub(super) song_count: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default_i32")]
+    pub(super) box_set_count: i32,
+}
+
+fn deserialize_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_default_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct JellyfinTaskExecutionResultRaw {
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) start_time_utc: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) end_time_utc: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) error_message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct JellyfinScheduledTaskRaw {
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) category: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub(super) state: String,
+    #[serde(default)]
+    pub(super) current_progress_percentage: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    pub(super) is_hidden: bool,
+    #[serde(default)]
+    pub(super) last_execution_result: Option<JellyfinTaskExecutionResultRaw>,
+}
+
+pub(super) fn normalize_scheduled_task_state(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" => "Running".to_string(),
+        "cancelling" | "canceling" => "Cancelling".to_string(),
+        _ => "Idle".to_string(),
+    }
+}
+
+pub(super) fn sort_scheduled_tasks(tasks: &mut [af_services::StreamingScheduledTask]) {
+    let rank = |task: &af_services::StreamingScheduledTask| -> (u8, u8, String, String) {
+        let state_rank = match task.state.as_str() {
+            "Running" => 0,
+            "Cancelling" => 1,
+            _ => 2,
+        };
+        let key_lower = task.key.trim().to_ascii_lowercase();
+        let name_lower = task.name.trim().to_ascii_lowercase();
+        let feature_rank =
+            if key_lower == "refreshtrickplayimages" || name_lower.contains("trickplay") {
+                0
+            } else if key_lower == "refreshlibrary" {
+                1
+            } else if task.category.trim().eq_ignore_ascii_case("library") {
+                2
+            } else {
+                3
+            };
+        (
+            state_rank,
+            feature_rank,
+            task.category.trim().to_ascii_lowercase(),
+            name_lower,
+        )
+    };
+    tasks.sort_by_key(rank);
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

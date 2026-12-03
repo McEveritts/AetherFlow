@@ -284,7 +284,8 @@ async fn test_mock_http_server_validation_and_coming_soon_support_stage() {
                     "MovieCount": 310,
                     "SeriesCount": 64,
                     "EpisodeCount": 2410,
-                    "SongCount": 980
+                    "SongCount": 980,
+                    "BoxSetCount": 19
                 }))
             }),
         )
@@ -321,6 +322,7 @@ async fn test_mock_http_server_validation_and_coming_soon_support_stage() {
     assert_eq!(st.library_counts.series, 64);
     assert_eq!(st.library_counts.episodes, 2410);
     assert_eq!(st.library_counts.audio, 980);
+    assert_eq!(st.library_counts.collections, 19);
 
     // 2. Wrong expected_server_id fails closed
     let wrong_id = test_emby_connection(&server_url, "valid-emby-key-9876", Some("wrong-srv-id"))

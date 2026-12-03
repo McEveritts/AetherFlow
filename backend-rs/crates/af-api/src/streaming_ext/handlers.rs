@@ -3,12 +3,13 @@ use super::config::{
     try_get_stored_jellyfin_config, try_get_stored_plex_config_fail_closed,
     try_get_stored_provider_config,
 };
-use super::dashboard::try_build_streaming_dashboard;
+use super::dashboard::{invalidate_provider_telemetry_cache, try_build_streaming_dashboard};
 use super::emby::{fetch_emby_artwork_response, finalize_emby_server_test};
 use super::jellyfin::{
     fetch_jellyfin_artwork_response, send_jellyfin_session_command, test_jellyfin_connection,
+    trigger_jellyfin_scheduled_task, validate_scheduled_task_id,
 };
-use super::models::{SessionCommandReq, TestStreamingServerReq};
+use super::models::{ScheduledTaskCommandReq, SessionCommandReq, TestStreamingServerReq};
 use super::monitor::{
     parse_observed_session_key, sanitize_session_key_part, verify_monitor_source,
 };
@@ -811,7 +812,144 @@ pub async fn control_streaming_session(
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// 5. GET /streaming/dashboard
+// 5. POST /streaming/tasks/:taskId/command
+// ──────────────────────────────────────────────────────────────────────────────
+
+pub async fn control_streaming_scheduled_task(
+    Extension(auth_user): Extension<AuthUser>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(req): Json<ScheduledTaskCommandReq>,
+) -> Response {
+    let clean_task_id = match validate_scheduled_task_id(&task_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", error.to_string()),
+    };
+
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "start" | "stop") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "action must be start or stop",
+        );
+    }
+
+    let provider = if req.provider.trim().is_empty() {
+        "jellyfin".to_string()
+    } else {
+        req.provider.trim().to_ascii_lowercase()
+    };
+    if provider != "jellyfin" && provider != crate::streaming_emby::EMBY_PROVIDER_ID {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_streaming_provider",
+            "Scheduled task control is supported for Jellyfin and Emby",
+        );
+    }
+
+    if provider == crate::streaming_emby::EMBY_PROVIDER_ID {
+        let emby_cfg = match try_get_stored_emby_config_fail_closed() {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("Failed to load Emby configuration: {error}"),
+                );
+            }
+        };
+        if !emby_cfg.enabled || emby_cfg.api_key.is_empty() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "STREAMING_NOT_CONFIGURED",
+                "Emby server is not configured or disabled",
+            );
+        }
+        if let Err(error) = verify_monitor_source(&provider, &emby_cfg.url, &emby_cfg.api_key).await
+        {
+            if is_sqlite_storage_error(&error) {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("Failed to verify Emby server identity: {error}"),
+                );
+            }
+            return api_error(
+                StatusCode::CONFLICT,
+                "streaming_identity_changed",
+                error.to_string(),
+            );
+        }
+        if let Err(error) = crate::streaming_emby::trigger_emby_scheduled_task(
+            &emby_cfg.url,
+            &emby_cfg.api_key,
+            &clean_task_id,
+            &action,
+        )
+        .await
+        {
+            let (status, code) = error.http_status_and_code();
+            return api_error(status, code, error.to_string());
+        }
+    } else if let Err(error) = trigger_jellyfin_scheduled_task(&clean_task_id, &action).await {
+        if is_sqlite_storage_error(&error) {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                format!("Failed to verify Jellyfin server identity: {error}"),
+            );
+        }
+        let msg = error.to_string();
+        let status = if msg.contains("identity") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return api_error(status, "STREAMING_TASK_COMMAND_FAILED", msg);
+    }
+
+    invalidate_provider_telemetry_cache(&provider).await;
+
+    let ip = extract_client_ip(&headers);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let audit_action = if action == "stop" {
+        "streaming_task_stop"
+    } else {
+        "streaming_task_start"
+    };
+    af_db::record_audit(
+        auth_user.user_id,
+        &auth_user.username,
+        audit_action,
+        "streaming_scheduled_task",
+        &clean_task_id,
+        &format!("provider={provider} action={action}"),
+        &ip,
+        ua,
+    );
+
+    let message = if action == "stop" {
+        "Scheduled task stop requested."
+    } else {
+        "Scheduled task started."
+    };
+
+    Json(serde_json::json!({
+        "ok": true,
+        "message": message,
+        "provider": provider,
+        "taskId": clean_task_id,
+        "action": action,
+    }))
+    .into_response()
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 6. GET /streaming/dashboard
 // ──────────────────────────────────────────────────────────────────────────────
 
 pub async fn get_streaming_dashboard_handler(

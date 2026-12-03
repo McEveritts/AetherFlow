@@ -3476,5 +3476,13 @@
   "Key expires in <1m": "Clé expirant dans <1 min",
   "Key expires in {n}m": "Clé expirant dans {n} min",
   "Key expires in {n}h": "Clé expirant dans {n} h",
-  "Key expires in {n}d": "Clé expirant dans {n} j"
+  "Key expires in {n}d": "Clé expirant dans {n} j",
+  "Media library": "Médiathèque",
+  "Collections": "Collections",
+  "Scheduled tasks": "Tâches planifiées",
+  "Running tasks: {count}": "Tâches en cours : {count}",
+  "More scheduled tasks ({count})": "Autres tâches planifiées ({count})",
+  "Run": "Exécuter",
+  "Scheduled task started.": "Tâche planifiée démarrée.",
+  "Scheduled task stop requested.": "Arrêt de la tâche planifiée demandé."
 }

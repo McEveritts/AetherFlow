@@ -3476,5 +3476,13 @@
   "Key expires in <1m": "Key expires in <1m",
   "Key expires in {n}m": "Key expires in {n}m",
   "Key expires in {n}h": "Key expires in {n}h",
-  "Key expires in {n}d": "Key expires in {n}d"
+  "Key expires in {n}d": "Key expires in {n}d",
+  "Media library": "Media library",
+  "Collections": "Collections",
+  "Scheduled tasks": "Scheduled tasks",
+  "Running tasks: {count}": "Running tasks: {count}",
+  "More scheduled tasks ({count})": "More scheduled tasks ({count})",
+  "Run": "Run",
+  "Scheduled task started.": "Scheduled task started.",
+  "Scheduled task stop requested.": "Scheduled task stop requested."
 }

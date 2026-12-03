@@ -3,8 +3,8 @@ use super::client::{
 };
 use super::models::{
     EmbyAdapterError, EmbyArtworkPayload, EmbyCommandKind, EmbyCommandOutcome, EmbyCommandTarget,
-    EmbyItemCountsRaw, EmbyOptionalEventCapability, EmbyPluginInfoRaw, EmbySessionRaw,
-    EmbySystemInfoRaw,
+    EmbyItemCountsRaw, EmbyOptionalEventCapability, EmbyPluginInfoRaw, EmbyScheduledTaskRaw,
+    EmbySessionRaw, EmbySystemInfoRaw,
 };
 #[cfg(test)]
 use super::models::{EmbyItemSummaryRecord, EmbyItemsEnvelopeRaw, EmbyUserRaw};
@@ -17,7 +17,9 @@ use super::{
     EMBY_DEFAULT_NAME, EMBY_PROVIDER_ID, EMBY_SUPPORT_STAGE, MAX_EMBY_ARTWORK_PAYLOAD_BYTES,
     MAX_EMBY_JSON_PAYLOAD_BYTES,
 };
-use af_services::{ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus};
+use af_services::{
+    ActiveStreamSession, StreamingLibraryCounts, StreamingScheduledTask, StreamingServerStatus,
+};
 use axum::http::StatusCode;
 #[cfg(test)]
 use chrono::DateTime;
@@ -121,6 +123,7 @@ pub async fn test_emby_connection(
                     series: counts.series_count.max(0),
                     episodes: counts.episode_count.max(0),
                     audio: counts.song_count.max(0),
+                    collections: counts.box_set_count.max(0),
                 };
             }
         }
@@ -975,4 +978,135 @@ pub async fn fetch_emby_item_summaries(
     }
 
     Ok(records)
+}
+
+pub async fn fetch_emby_scheduled_tasks(
+    server_name: &str,
+    server_url: &str,
+    api_key: &str,
+) -> Result<Vec<StreamingScheduledTask>, EmbyAdapterError> {
+    let clean_key = sanitize_emby_token(api_key);
+    if clean_key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clean_url = validate_emby_server_url(server_url)?;
+    let (body, code, _) = do_emby_request(
+        reqwest::Method::GET,
+        &format!("{}/ScheduledTasks?isHidden=false", clean_url),
+        &clean_key,
+        None,
+        Duration::from_secs(6),
+        MAX_EMBY_JSON_PAYLOAD_BYTES,
+    )
+    .await?;
+
+    if !code.is_success() {
+        return Err(EmbyAdapterError::UpstreamStatus {
+            status: code.as_u16(),
+            message: "Emby /ScheduledTasks request failed".to_string(),
+        });
+    }
+
+    let raw_tasks: Vec<EmbyScheduledTaskRaw> = serde_json::from_slice(&body).map_err(|e| {
+        EmbyAdapterError::InvalidPayload(format!("malformed Emby /ScheduledTasks JSON: {}", e))
+    })?;
+
+    let mut tasks = Vec::new();
+    for raw in raw_tasks {
+        if raw.is_hidden {
+            continue;
+        }
+        let id = raw.id.trim().to_string();
+        let name = raw.name.trim().to_string();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let state = match raw.state.trim().to_ascii_lowercase().as_str() {
+            "running" => "Running".to_string(),
+            "cancelling" | "canceling" => "Cancelling".to_string(),
+            _ => "Idle".to_string(),
+        };
+        let progress = raw
+            .current_progress_percentage
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+        let (last_status, last_start, last_end, last_err) = match raw.last_execution_result {
+            Some(res) => (
+                res.status.trim().to_string(),
+                res.start_time_utc.trim().to_string(),
+                res.end_time_utc.trim().to_string(),
+                res.error_message.trim().to_string(),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        tasks.push(StreamingScheduledTask {
+            id,
+            key: raw.key.trim().to_string(),
+            provider: EMBY_PROVIDER_ID.to_string(),
+            server_name: server_name.to_string(),
+            name,
+            category: raw.category.trim().to_string(),
+            description: raw.description.trim().to_string(),
+            state,
+            current_progress_pct: progress,
+            last_execution_status: last_status,
+            last_execution_start: last_start,
+            last_execution_end: last_end,
+            last_error_message: last_err,
+        });
+    }
+    Ok(tasks)
+}
+
+pub async fn trigger_emby_scheduled_task(
+    server_url: &str,
+    api_key: &str,
+    task_id: &str,
+    action: &str,
+) -> Result<(), EmbyAdapterError> {
+    let clean_key = sanitize_emby_token(api_key);
+    if clean_key.is_empty() {
+        return Err(EmbyAdapterError::AuthenticationFailed {
+            status: 401,
+            message: "Emby API key is not configured".to_string(),
+        });
+    }
+    let clean_url = validate_emby_server_url(server_url)?;
+    let method = match action.trim().to_ascii_lowercase().as_str() {
+        "start" => reqwest::Method::POST,
+        "stop" => reqwest::Method::DELETE,
+        _ => {
+            return Err(EmbyAdapterError::InvalidPayload(
+                "unsupported scheduled task action".to_string(),
+            ))
+        }
+    };
+    let endpoint = format!(
+        "{}/ScheduledTasks/Running/{}",
+        clean_url,
+        urlencoding::encode(task_id.trim())
+    );
+    let (_, code, _) = do_emby_request(
+        method,
+        &endpoint,
+        &clean_key,
+        None,
+        Duration::from_secs(8),
+        MAX_EMBY_JSON_PAYLOAD_BYTES,
+    )
+    .await?;
+
+    if code == StatusCode::UNAUTHORIZED || code == StatusCode::FORBIDDEN {
+        return Err(EmbyAdapterError::AuthenticationFailed {
+            status: code.as_u16(),
+            message: "Invalid Emby API key".to_string(),
+        });
+    }
+    if !code.is_success() {
+        return Err(EmbyAdapterError::UpstreamStatus {
+            status: code.as_u16(),
+            message: "Emby scheduled task command failed".to_string(),
+        });
+    }
+    Ok(())
 }

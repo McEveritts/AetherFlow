@@ -682,6 +682,11 @@ const ALLOWED_RULES: &[AllowedRule] = &[
     },
     AllowedRule {
         method: "POST",
+        pattern: "/api/v1/admin/streaming/tasks/:taskId/command",
+        requirement: ScopeRequirement::Area(Area::Services, Mode::Write),
+    },
+    AllowedRule {
+        method: "POST",
         pattern: "/api/v1/admin/streaming/demo",
         requirement: ScopeRequirement::Area(Area::Services, Mode::Write),
     },

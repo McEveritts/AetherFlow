@@ -7,6 +7,78 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+fn non_negative_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    Ok(crate::tabs::contracts::integer_opt(deserializer)?
+        .unwrap_or(0)
+        .max(0) as u64)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct LibraryCounts {
+    #[serde(deserialize_with = "non_negative_count")]
+    pub movies: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub series: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub episodes: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub audio: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub collections: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl LibraryCounts {
+    /// Ordered `(catalog_key, data_key, count)` rows for the library overview grid.
+    /// Always shows Movies, Series, and Episodes; includes Collections when present
+    /// and Audio when present or when Collections is zero.
+    pub fn metric_entries(&self) -> Vec<(&'static str, &'static str, u64)> {
+        let mut entries = vec![
+            ("Movies", "movies", self.movies),
+            ("Series", "series", self.series),
+            ("Episodes", "episodes", self.episodes),
+        ];
+        if self.collections > 0 {
+            entries.push(("Collections", "collections", self.collections));
+        }
+        if self.audio > 0 || self.collections == 0 {
+            entries.push(("Audio", "audio", self.audio));
+        }
+        entries
+    }
+
+    pub fn total(&self) -> u64 {
+        self.movies
+            .saturating_add(self.series)
+            .saturating_add(self.episodes)
+            .saturating_add(self.audio)
+            .saturating_add(self.collections)
+    }
+}
+
+pub(super) fn format_library_count(value: u64, locale: &str) -> String {
+    let sep = match locale {
+        "de" | "dk" | "es" => ".",
+        "fr" => "\u{202f}",
+        _ => ",",
+    };
+    let digits = value.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + ((len - 1) / 3) * sep.len());
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push_str(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct ProviderStatus {
@@ -19,6 +91,8 @@ pub(super) struct ProviderStatus {
     pub version: String,
     pub url: String,
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_counts: Option<LibraryCounts>,
     pub error_message: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -214,11 +288,104 @@ impl PlaybackSession {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
+pub(super) struct ScheduledTask {
+    pub id: String,
+    #[serde(deserialize_with = "string")]
+    pub key: String,
+    pub provider: String,
+    #[serde(deserialize_with = "string")]
+    pub server_name: String,
+    pub name: String,
+    #[serde(deserialize_with = "string")]
+    pub category: String,
+    #[serde(deserialize_with = "string")]
+    pub description: String,
+    pub state: String,
+    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
+    pub current_progress_pct: Option<f64>,
+    #[serde(deserialize_with = "string")]
+    pub last_execution_status: String,
+    #[serde(deserialize_with = "string")]
+    pub last_execution_start: String,
+    #[serde(deserialize_with = "string")]
+    pub last_execution_end: String,
+    #[serde(deserialize_with = "string")]
+    pub last_error_message: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl ScheduledTask {
+    pub fn is_running(&self) -> bool {
+        self.state.eq_ignore_ascii_case("running") || self.is_cancelling()
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.state.eq_ignore_ascii_case("cancelling")
+            || self.state.eq_ignore_ascii_case("canceling")
+    }
+
+    pub fn is_trickplay(&self) -> bool {
+        self.key
+            .trim()
+            .eq_ignore_ascii_case("refreshtrickplayimages")
+            || self.name.to_ascii_lowercase().contains("trickplay")
+    }
+
+    pub fn is_library_scan(&self) -> bool {
+        self.key.trim().eq_ignore_ascii_case("refreshlibrary")
+    }
+
+    pub fn is_highlighted(&self) -> bool {
+        self.is_running() || self.is_trickplay() || self.is_library_scan()
+    }
+
+    pub fn state_key(&self) -> &'static str {
+        if self.state.eq_ignore_ascii_case("running") {
+            "Running"
+        } else if self.is_cancelling() {
+            "Cancelling"
+        } else {
+            "Idle"
+        }
+    }
+
+    pub fn state_tone(&self) -> &'static str {
+        if self.state.eq_ignore_ascii_case("running") {
+            "success"
+        } else if self.is_cancelling() {
+            "warning"
+        } else {
+            "muted"
+        }
+    }
+
+    pub fn progress_clamped(&self) -> Option<f64> {
+        self.current_progress_pct
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0))
+    }
+
+    pub fn format_progress(&self) -> Option<String> {
+        let pct = self.progress_clamped()?;
+        let pct_tenths = (pct * 10.0).round() / 10.0;
+        if pct_tenths.fract() == 0.0 {
+            Some(format!("{:.0}%", pct_tenths))
+        } else {
+            Some(format!("{:.1}%", pct_tenths))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(super) struct Dashboard {
     #[serde(deserialize_with = "nullable")]
     pub servers: Vec<ProviderStatus>,
     #[serde(deserialize_with = "nullable")]
     pub active_sessions: Vec<PlaybackSession>,
+    #[serde(deserialize_with = "nullable")]
+    pub scheduled_tasks: Vec<ScheduledTask>,
     #[serde(deserialize_with = "nullable")]
     pub live_summary: StreamingSummaryContract,
     pub updated_at: String,
@@ -1087,5 +1254,89 @@ mod tests {
             &json!({"isDemoMode": true}),
         );
         assert!(strict_summary_ok.is_demo_mode);
+    }
+
+    #[test]
+    fn provider_status_decodes_library_counts_and_formats_metric_entries() {
+        let missing: ProviderStatus = serde_json::from_value(json!({
+            "provider": "jellyfin",
+            "name": "Jellyfin",
+            "status": "connected"
+        }))
+        .unwrap();
+        assert_eq!(missing.library_counts, None);
+
+        let jellyfin: ProviderStatus = serde_json::from_value(json!({
+            "provider": "jellyfin",
+            "name": "Jellyfin",
+            "status": "connected",
+            "version": "10.11.4",
+            "libraryCounts": {
+                "movies": 441,
+                "series": 178,
+                "episodes": "6506",
+                "audio": -5,
+                "collections": 58
+            }
+        }))
+        .unwrap();
+        let counts = jellyfin.library_counts.expect("library counts decoded");
+        assert_eq!(counts.movies, 441);
+        assert_eq!(counts.series, 178);
+        assert_eq!(counts.episodes, 6506);
+        assert_eq!(counts.audio, 0);
+        assert_eq!(counts.collections, 58);
+        assert_eq!(
+            counts.metric_entries(),
+            vec![
+                ("Movies", "movies", 441),
+                ("Series", "series", 178),
+                ("Episodes", "episodes", 6506),
+                ("Collections", "collections", 58),
+            ]
+        );
+
+        let with_audio_and_collections = LibraryCounts {
+            movies: 1420,
+            series: 318,
+            episodes: 14890,
+            audio: 26400,
+            collections: 64,
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            with_audio_and_collections.metric_entries(),
+            vec![
+                ("Movies", "movies", 1420),
+                ("Series", "series", 318),
+                ("Episodes", "episodes", 14890),
+                ("Collections", "collections", 64),
+                ("Audio", "audio", 26400),
+            ]
+        );
+
+        let plex = LibraryCounts {
+            movies: 412,
+            series: 85,
+            episodes: 0,
+            audio: 980,
+            collections: 0,
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            plex.metric_entries(),
+            vec![
+                ("Movies", "movies", 412),
+                ("Series", "series", 85),
+                ("Episodes", "episodes", 0),
+                ("Audio", "audio", 980),
+            ]
+        );
+
+        assert_eq!(format_library_count(441, "en"), "441");
+        assert_eq!(format_library_count(6506, "en"), "6,506");
+        assert_eq!(format_library_count(6506, "de"), "6.506");
+        assert_eq!(format_library_count(6506, "fr"), "6\u{202f}506");
+        assert_eq!(format_library_count(1_234_567, "en"), "1,234,567");
     }
 }

@@ -2729,6 +2729,409 @@ pub(super) fn StreamingDetails(
     }
 }
 
+pub(super) fn library_servers(servers: &[ProviderStatus]) -> Vec<ProviderStatus> {
+    servers
+        .iter()
+        .filter(|server| {
+            matches!(server.status.as_str(), "connected" | "demo")
+                && server.library_counts.is_some()
+        })
+        .cloned()
+        .collect()
+}
+
+#[component]
+pub(super) fn LibraryOverview(servers: Signal<Vec<ProviderStatus>>) -> impl IntoView {
+    let context = app();
+    let connected_libraries = Memo::new(move |_| servers.with(|list| library_servers(list)));
+    view! {
+        <Show when=move || !connected_libraries.with(Vec::is_empty)>
+            <Section title="Media library">
+                <div class="space-y-6">
+                    {move || {
+                        let locale = crate::tabs::l10n::locale(context);
+                        let list = connected_libraries.get();
+                        list.into_iter()
+                            .filter_map(|server| {
+                                let counts = server.library_counts.clone()?;
+                                let entries = counts.metric_entries();
+                                let grid_cls = if entries.len() >= 5 {
+                                    "af-hairline-grid grid-cols-2 xl:grid-cols-5"
+                                } else {
+                                    "af-hairline-grid grid-cols-2 lg:grid-cols-4"
+                                };
+                                let server_name = if server.name.trim().is_empty() {
+                                    fmt_label(&server.provider)
+                                } else {
+                                    server.name.clone()
+                                };
+                                let provider_label = fmt_label(&server.provider);
+                                let mut meta_parts: Vec<String> = Vec::new();
+                                if !provider_label.is_empty()
+                                    && !server_name.eq_ignore_ascii_case(&provider_label)
+                                {
+                                    meta_parts.push(provider_label);
+                                }
+                                let version = server.version.trim();
+                                if !version.is_empty() {
+                                    meta_parts.push(version.to_string());
+                                }
+                                let provider_attr = server.provider.trim().to_ascii_lowercase();
+                                let locale_copy = locale.clone();
+                                Some(view! {
+                                    <div class="space-y-2">
+                                        <div class="flex flex-wrap items-baseline justify-between gap-2">
+                                            <h3 class="af-item-title min-w-0 break-words">
+                                                {server_name}
+                                            </h3>
+                                            {(!meta_parts.is_empty()).then(|| view! {
+                                                <div class="af-fact-dd text-xs text-slate-400">
+                                                    <div class="af-fact-line">
+                                                        {meta_parts
+                                                            .into_iter()
+                                                            .map(|part| {
+                                                                let tip = part.clone();
+                                                                view! {
+                                                                    <span class="af-fact-token" title=tip>
+                                                                        <span class="af-fact-token-text">{part}</span>
+                                                                    </span>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </div>
+                                                </div>
+                                            })}
+                                        </div>
+                                        <div
+                                            class=grid_cls
+                                            data-testid="streaming-library-grid"
+                                            data-provider=provider_attr
+                                        >
+                                            {entries
+                                                .into_iter()
+                                                .map(|(label, key, count)| {
+                                                    let formatted = format_library_count(count, &locale_copy);
+                                                    let test_id = format!("library-count-{key}");
+                                                    view! {
+                                                        <div class="af-tile">
+                                                            <p class="af-caps">{tt(context, label)}</p>
+                                                            <p
+                                                                class="text-xl font-semibold tabular-nums mt-1"
+                                                                data-testid=test_id
+                                                            >
+                                                                {formatted}
+                                                            </p>
+                                                        </div>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </div>
+                                    </div>
+                                })
+                            })
+                            .collect_view()
+                    }}
+                </div>
+            </Section>
+        </Show>
+    }
+}
+
+pub(super) fn partition_scheduled_tasks(
+    tasks: &[ScheduledTask],
+) -> (Vec<ScheduledTask>, Vec<ScheduledTask>) {
+    let mut highlighted = Vec::new();
+    let mut rest = Vec::new();
+    for task in tasks {
+        if task.is_highlighted() {
+            highlighted.push(task.clone());
+        } else {
+            rest.push(task.clone());
+        }
+    }
+    (highlighted, rest)
+}
+
+#[component]
+fn ScheduledTaskRow(
+    task: ScheduledTask,
+    busy_task: RwSignal<Option<String>>,
+    on_trigger: Callback<(String, String, &'static str)>,
+) -> impl IntoView {
+    let context = app();
+    let task_id = task.id.clone();
+    let provider = task.provider.clone();
+    let row_key = format!("{}:{}", provider, task_id);
+    let is_running = task.is_running();
+    let is_cancelling = task.is_cancelling();
+    let progress = task.progress_clamped();
+    let progress_text = task.format_progress();
+    let state_key = task.state_key();
+    let state_tone = task.state_tone();
+    let task_name = task.name.clone();
+    let task_name_aria = task_name.clone();
+    let task_key_attr = task.key.clone();
+    let description = task.description.trim().to_string();
+    let last_error = task.last_error_message.trim().to_string();
+    let last_failed = task.last_execution_status.eq_ignore_ascii_case("failed");
+    let mut meta_tokens: Vec<String> = Vec::new();
+    if !task.category.trim().is_empty() {
+        meta_tokens.push(task.category.trim().to_string());
+    }
+    if !task.server_name.trim().is_empty() {
+        meta_tokens.push(task.server_name.trim().to_string());
+    } else if !task.provider.trim().is_empty() {
+        meta_tokens.push(fmt_label(&task.provider));
+    }
+    if !task.last_execution_status.trim().is_empty() {
+        let status_label = fmt_label(&task.last_execution_status);
+        let ended = if !task.last_execution_end.trim().is_empty() {
+            fmt_time(context, &task.last_execution_end)
+        } else {
+            String::new()
+        };
+        if !ended.is_empty() && ended != "—" {
+            meta_tokens.push(format!("{status_label} · {ended}"));
+        } else {
+            meta_tokens.push(status_label);
+        }
+    }
+    let can_control = context.is_admin()
+        && matches!(provider.as_str(), "jellyfin" | "emby")
+        && !task_id.is_empty();
+    let row_key_busy = row_key.clone();
+    view! {
+        <div
+            class="af-row py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            data-testid="scheduled-task-row"
+            data-task-key=task_key_attr
+            data-task-state=state_key
+        >
+            <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="af-item-title min-w-0 break-words">{task_name}</span>
+                    <Badge
+                        label=Signal::derive(move || tt(context, state_key))
+                        tone=state_tone
+                    />
+                    {progress_text.map(|pct| view! {
+                        <span
+                            class="text-xs font-mono text-slate-300 tabular-nums"
+                            data-testid="scheduled-task-progress"
+                        >
+                            {pct}
+                        </span>
+                    })}
+                </div>
+                {progress.filter(|_| is_running).map(|pct| view! {
+                    <progress
+                        class="w-full"
+                        max="100"
+                        value=format!("{pct:.1}")
+                        aria-label=task_name_aria
+                    ></progress>
+                })}
+                {(!description.is_empty()).then(|| view! {
+                    <p class="text-xs text-slate-400 break-words">{description}</p>
+                })}
+                {(!meta_tokens.is_empty()).then(|| view! {
+                    <div class="af-fact-dd text-xs text-slate-400">
+                        <div class="af-fact-line">
+                            {meta_tokens
+                                .into_iter()
+                                .map(|token| {
+                                    let tip = token.clone();
+                                    view! {
+                                        <span class="af-fact-token" title=tip>
+                                            <span class="af-fact-token-text">{token}</span>
+                                        </span>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    </div>
+                })}
+                {(last_failed && !last_error.is_empty()).then(|| view! {
+                    <p role="status" class="text-xs text-rose-300 break-words">{last_error}</p>
+                })}
+            </div>
+            {can_control.then(|| {
+                let id_click = task_id.clone();
+                let provider_click = provider.clone();
+                let busy_key = row_key_busy.clone();
+                let action: &'static str = if is_running { "stop" } else { "start" };
+                let tone_attr = if is_running { "danger" } else { "accent" };
+                let label_key = if is_cancelling {
+                    "Cancelling"
+                } else if is_running {
+                    "Stop"
+                } else {
+                    "Run"
+                };
+                view! {
+                    <div class="af-actions shrink-0">
+                        <button
+                            type="button"
+                            class="af-btn"
+                            data-tone=tone_attr
+                            disabled=move || {
+                                is_cancelling
+                                    || busy_task.with(|b| b.as_deref() == Some(busy_key.as_str()))
+                                    || !context.can_write_area(crate::state::PeerArea::Services)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                on_trigger.run((provider_click.clone(), id_click.clone(), action));
+                            }
+                        >
+                            {move || tt(context, label_key)}
+                        </button>
+                    </div>
+                }
+            })}
+        </div>
+    }
+}
+
+#[component]
+pub(super) fn ScheduledTasksSection(
+    decoded: Memo<Dashboard>,
+    on_changed: Callback<()>,
+) -> impl IntoView {
+    let context = app();
+    let tasks = Memo::new(move |_| decoded.with(|d| d.scheduled_tasks.clone()));
+    let busy_task = RwSignal::new(None::<String>);
+    let generation = RwSignal::new(0u64);
+    Effect::new(move |_| {
+        context.session_epoch.track();
+        context.server_epoch.track();
+        context.area_revocation_epoch(crate::state::PeerArea::Services);
+        generation.update(|n| *n = n.wrapping_add(1));
+        busy_task.set(None);
+    });
+    let trigger = Callback::new(
+        move |(provider, task_id, action): (String, String, &'static str)| {
+            if !context.is_admin_untracked()
+                || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+                || busy_task.with_untracked(Option::is_some)
+            {
+                return;
+            }
+            let session_epoch = context.session_epoch.get_untracked();
+            let server_epoch = context.server_epoch.get_untracked();
+            let grant_epoch =
+                context.area_revocation_epoch_untracked(crate::state::PeerArea::Services);
+            generation.update(|n| *n = n.wrapping_add(1));
+            let ticket = generation.get_untracked();
+            let key = format!("{provider}:{task_id}");
+            busy_task.set(Some(key));
+            let encoded_id = percent_encode_header_component(&task_id);
+            let path = format!("/api/v1/admin/streaming/tasks/{encoded_id}/command");
+            let body = json!({
+                "provider": provider,
+                "action": action,
+            });
+            spawn_local(async move {
+                let result = ApiClient.post(&path, Some(&body)).await;
+                let is_current = generation.try_get_untracked() == Some(ticket)
+                    && context.session_epoch.try_get_untracked() == Some(session_epoch)
+                    && context.server_epoch.try_get_untracked() == Some(server_epoch)
+                    && context.area_revocation_epoch_untracked(crate::state::PeerArea::Services)
+                        == grant_epoch;
+                if !is_current {
+                    return;
+                }
+                busy_task.set(None);
+                match result {
+                    Ok(data) => {
+                        let msg = data["message"].as_str().unwrap_or(if action == "stop" {
+                            "Scheduled task stop requested."
+                        } else {
+                            "Scheduled task started."
+                        });
+                        context.toast(tt(context, msg), false);
+                        on_changed.run(());
+                    }
+                    Err(error) => {
+                        context.toast(tt(context, &error.message), true);
+                    }
+                }
+            });
+        },
+    );
+
+    view! {
+        <Show when=move || !tasks.with(Vec::is_empty)>
+            <Section title="Scheduled tasks">
+                {move || {
+                    let all_tasks = tasks.get();
+                    let (highlighted, rest) = partition_scheduled_tasks(&all_tasks);
+                    let rest_count = rest.len();
+                    let running_count = all_tasks.iter().filter(|t| t.is_running()).count();
+                    view! {
+                        <div class="space-y-4">
+                            {(running_count > 0).then(|| view! {
+                                <p class="text-xs text-slate-400 tabular-nums" role="status">
+                                    {tt_with(
+                                        context,
+                                        "Running tasks: {count}",
+                                        &[("count", &running_count.to_string())],
+                                    )}
+                                </p>
+                            })}
+                            {(!highlighted.is_empty()).then(|| view! {
+                                <div>
+                                    {highlighted
+                                        .into_iter()
+                                        .map(|task| {
+                                            view! {
+                                                <ScheduledTaskRow
+                                                    task
+                                                    busy_task
+                                                    on_trigger=trigger
+                                                />
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            })}
+                            {(rest_count > 0).then(|| view! {
+                                <details>
+                                    <summary class="af-disclosure">
+                                        {tt_with(
+                                            context,
+                                            "More scheduled tasks ({count})",
+                                            &[("count", &rest_count.to_string())],
+                                        )}
+                                    </summary>
+                                    <div>
+                                        {rest
+                                            .into_iter()
+                                            .map(|task| {
+                                                view! {
+                                                    <ScheduledTaskRow
+                                                        task
+                                                        busy_task
+                                                        on_trigger=trigger
+                                                    />
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                </details>
+                            })}
+                        </div>
+                    }
+                }}
+            </Section>
+        </Show>
+    }
+}
+
 #[component]
 pub(super) fn ProviderCards(
     servers: Signal<Vec<ProviderStatus>>,
@@ -2771,6 +3174,52 @@ pub(super) fn ProviderCards(
                                                 .join(" · ");
                                             (!facts.is_empty())
                                                 .then(|| view! { <p class="text-xs text-slate-400 break-all">{facts}</p> })
+                                        }}
+                                        {move || {
+                                            let locale = crate::tabs::l10n::locale(context);
+                                            let summary_tokens = server.with_value(|server| {
+                                                if !matches!(server.status.as_str(), "connected" | "demo") {
+                                                    return Vec::new();
+                                                }
+                                                server
+                                                    .library_counts
+                                                    .as_ref()
+                                                    .filter(|counts| counts.total() > 0)
+                                                    .map(|counts| {
+                                                        counts
+                                                            .metric_entries()
+                                                            .into_iter()
+                                                            .filter(|(_, _, count)| *count > 0)
+                                                            .map(|(label, _, count)| {
+                                                                format!(
+                                                                    "{}: {}",
+                                                                    tt(context, label),
+                                                                    format_library_count(count, &locale)
+                                                                )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                    })
+                                                    .unwrap_or_default()
+                                            });
+                                            (!summary_tokens.is_empty()).then(|| {
+                                                view! {
+                                                    <div class="af-fact-dd text-xs text-slate-300 tabular-nums">
+                                                        <div class="af-fact-line">
+                                                            {summary_tokens
+                                                                .into_iter()
+                                                                .map(|token| {
+                                                                    let tip = token.clone();
+                                                                    view! {
+                                                                        <span class="af-fact-token" title=tip>
+                                                                            <span class="af-fact-token-text">{token}</span>
+                                                                        </span>
+                                                                    }
+                                                                })
+                                                                .collect_view()}
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })
                                         }}
                                         {move || {
                                             // The explanation takes the colour of the status
@@ -5355,5 +5804,91 @@ mod tests {
             let context = crate::state::AppContext::new();
             assert_eq!(detail_label(context, "containerPipeline"), "Container");
         });
+    }
+
+    #[test]
+    fn library_servers_selects_only_connected_or_demo_providers_with_reported_counts() {
+        let counts = LibraryCounts {
+            movies: 441,
+            series: 178,
+            episodes: 6506,
+            audio: 0,
+            collections: 58,
+            extra: Default::default(),
+        };
+        let servers = vec![
+            ProviderStatus {
+                provider: "jellyfin".into(),
+                name: "Jellyfin".into(),
+                status: "connected".into(),
+                library_counts: Some(counts.clone()),
+                ..Default::default()
+            },
+            ProviderStatus {
+                provider: "plex".into(),
+                name: "Plex".into(),
+                status: "connected".into(),
+                library_counts: None,
+                ..Default::default()
+            },
+            ProviderStatus {
+                provider: "emby".into(),
+                name: "Emby".into(),
+                status: "unconfigured".into(),
+                library_counts: Some(counts.clone()),
+                ..Default::default()
+            },
+            ProviderStatus {
+                provider: "jellyfin".into(),
+                name: "Jellyfin (Demo Mode)".into(),
+                status: "demo".into(),
+                library_counts: Some(counts),
+                ..Default::default()
+            },
+        ];
+        let visible = library_servers(&servers);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].name, "Jellyfin");
+        assert_eq!(visible[1].name, "Jellyfin (Demo Mode)");
+    }
+
+    #[test]
+    fn partition_scheduled_tasks_highlights_running_trickplay_and_library_scan() {
+        let tasks = vec![
+            ScheduledTask {
+                id: "t-trickplay".into(),
+                key: "RefreshTrickplayImages".into(),
+                provider: "jellyfin".into(),
+                name: "Generate Trickplay Images".into(),
+                state: "Running".into(),
+                current_progress_pct: Some(84.0),
+                ..Default::default()
+            },
+            ScheduledTask {
+                id: "t-scan".into(),
+                key: "RefreshLibrary".into(),
+                provider: "jellyfin".into(),
+                name: "Scan Media Library".into(),
+                state: "Idle".into(),
+                ..Default::default()
+            },
+            ScheduledTask {
+                id: "t-cache".into(),
+                key: "CleanCache".into(),
+                provider: "jellyfin".into(),
+                name: "Clean Cache Directory".into(),
+                state: "Idle".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(tasks[0].format_progress().as_deref(), Some("84%"));
+        assert!(tasks[0].is_running());
+        assert!(tasks[0].is_trickplay());
+        let (highlighted, rest) = partition_scheduled_tasks(&tasks);
+        assert_eq!(highlighted.len(), 2);
+        assert_eq!(highlighted[0].id, "t-trickplay");
+        assert_eq!(highlighted[1].id, "t-scan");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].id, "t-cache");
     }
 }

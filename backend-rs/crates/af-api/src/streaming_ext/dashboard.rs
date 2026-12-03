@@ -4,33 +4,50 @@ use super::config::{
     try_get_stored_jellyfin_config, try_get_stored_plex_config_fail_closed,
     try_get_stored_provider_config,
 };
-use super::demo::{get_synthetic_demo_sessions, is_demo_mode_active, seed_streaming_demo_data};
-use super::jellyfin::{fetch_jellyfin_live_sessions_for_server, test_jellyfin_connection};
-use super::models::mask_api_key;
+use super::demo::{
+    get_synthetic_demo_scheduled_tasks, get_synthetic_demo_sessions, is_demo_mode_active,
+    seed_streaming_demo_data,
+};
+use super::jellyfin::{
+    fetch_jellyfin_live_sessions_for_server, fetch_jellyfin_scheduled_tasks,
+    test_jellyfin_connection,
+};
+use super::models::{mask_api_key, sort_scheduled_tasks};
 use super::monitor::enrich_all_sessions_with_observed_metrics;
 use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
 use af_services::{
     ActiveStreamSession, StreamingDashboardResponse, StreamingLibraryCounts, StreamingLiveSummary,
-    StreamingServerStatus,
+    StreamingScheduledTask, StreamingServerStatus,
 };
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::time::Duration;
 
+type CachedTelemetryPayload = (
+    StreamingServerStatus,
+    Vec<ActiveStreamSession>,
+    Vec<StreamingScheduledTask>,
+);
+
 #[derive(Clone)]
 struct CachedTelemetry {
     fingerprint: String,
     sampled_at: std::time::Instant,
-    result: Result<(StreamingServerStatus, Vec<ActiveStreamSession>), String>,
+    result: Result<CachedTelemetryPayload, String>,
 }
 
 static TELEMETRY_CACHE: Lazy<tokio::sync::Mutex<HashMap<String, CachedTelemetry>>> =
     Lazy::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
+pub(super) async fn invalidate_provider_telemetry_cache(provider: &str) {
+    let mut cache = TELEMETRY_CACHE.lock().await;
+    cache.remove(provider.trim().to_ascii_lowercase().as_str());
+}
+
 pub(super) async fn cached_provider_telemetry(
     provider: &str,
-) -> anyhow::Result<(StreamingServerStatus, Vec<ActiveStreamSession>)> {
+) -> anyhow::Result<CachedTelemetryPayload> {
     use sha2::Digest;
     let (name, url, key, enabled) = try_get_stored_provider_config(provider)?;
     anyhow::ensure!(
@@ -74,6 +91,25 @@ pub(super) async fn cached_provider_telemetry(
             crate::streaming_emby::fetch_emby_live_sessions_raw(&name, &url, &key, Some(&server_id))
                 .await?
         };
+        let scheduled_tasks = if provider == "jellyfin" {
+            match fetch_jellyfin_scheduled_tasks(&name, &url, &key).await {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    tracing::debug!(%error, "failed to fetch Jellyfin /ScheduledTasks");
+                    Vec::new()
+                }
+            }
+        } else if provider == crate::streaming_emby::EMBY_PROVIDER_ID {
+            match crate::streaming_emby::fetch_emby_scheduled_tasks(&name, &url, &key).await {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    tracing::debug!(%error, "failed to fetch Emby /ScheduledTasks");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let (_, current_url, current_key, current_enabled) =
             try_get_stored_provider_config(provider)?;
         let current_server_id = {
@@ -88,7 +124,7 @@ pub(super) async fn cached_provider_telemetry(
             "Provider source changed during telemetry read"
         );
         status.name = name;
-        Ok((status, sessions))
+        Ok((status, sessions, scheduled_tasks))
     }
     .await
     .map_err(|error: anyhow::Error| error.to_string());
@@ -192,6 +228,7 @@ pub(super) async fn try_build_streaming_dashboard(
     };
 
     let mut active_sessions: Vec<ActiveStreamSession> = Vec::new();
+    let mut scheduled_tasks: Vec<StreamingScheduledTask> = Vec::new();
     let mut use_demo = is_demo_mode_active();
     if (emby_cfg.enabled && emby_configured) || (plex_cfg.enabled && plex_configured) {
         use_demo = false;
@@ -200,9 +237,10 @@ pub(super) async fn try_build_streaming_dashboard(
     if jf_enabled && !jf_key.is_empty() {
         use_demo = false;
         match cached_provider_telemetry("jellyfin").await {
-            Ok((status, sessions)) => {
+            Ok((status, sessions, tasks)) => {
                 jf_status = status;
                 active_sessions = sessions;
+                scheduled_tasks.extend(tasks);
             }
             Err(error) => {
                 jf_status.status = "unavailable".into();
@@ -233,6 +271,7 @@ pub(super) async fn try_build_streaming_dashboard(
             }
         }
         active_sessions = get_synthetic_demo_sessions();
+        scheduled_tasks = get_synthetic_demo_scheduled_tasks();
         jf_status.status = "demo".to_string();
         jf_status.configured = true;
         jf_status.name = format!("{} (Demo Mode)", jf_name);
@@ -243,6 +282,7 @@ pub(super) async fn try_build_streaming_dashboard(
             series: 318,
             episodes: 14890,
             audio: 26400,
+            collections: 64,
         };
     } else {
         jf_status.status = if jf_enabled {
@@ -255,9 +295,10 @@ pub(super) async fn try_build_streaming_dashboard(
 
     if plex_cfg.enabled && plex_configured {
         match cached_provider_telemetry("plex").await {
-            Ok((status, sessions)) => {
+            Ok((status, sessions, tasks)) => {
                 plex_status = status;
                 active_sessions.extend(sessions);
+                scheduled_tasks.extend(tasks);
             }
             Err(error) => {
                 plex_status.status = "unavailable".into();
@@ -268,9 +309,10 @@ pub(super) async fn try_build_streaming_dashboard(
 
     if emby_cfg.enabled && emby_configured {
         match cached_provider_telemetry("emby").await {
-            Ok((status, sessions)) => {
+            Ok((status, sessions, tasks)) => {
                 emby_status = status;
                 active_sessions.extend(sessions);
+                scheduled_tasks.extend(tasks);
             }
             Err(error) => {
                 emby_status.status = "unavailable".into();
@@ -278,6 +320,8 @@ pub(super) async fn try_build_streaming_dashboard(
             }
         }
     }
+
+    sort_scheduled_tasks(&mut scheduled_tasks);
 
     if !use_demo {
         enrich_all_sessions_with_observed_metrics(&mut active_sessions);
@@ -290,6 +334,9 @@ pub(super) async fn try_build_streaming_dashboard(
         for s in &mut active_sessions {
             s.ip_address.clear();
             s.device_id.clear();
+        }
+        for task in &mut scheduled_tasks {
+            task.last_error_message.clear();
         }
     }
 
@@ -312,6 +359,7 @@ pub(super) async fn try_build_streaming_dashboard(
         servers,
         live_summary,
         active_sessions,
+        scheduled_tasks,
         analytics,
         updated_at: Utc::now().to_rfc3339(),
     })

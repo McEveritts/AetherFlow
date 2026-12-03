@@ -101,7 +101,8 @@ pub use streaming::{
     supports_server_buffer_method, validate_server_url, ActiveStreamSession, BreakdownEntry,
     StreamTypeDistribution, StreamingAnalytics, StreamingDashboardResponse,
     StreamingHistoryEstimate, StreamingHistoryItem, StreamingLibraryCounts, StreamingLiveSummary,
-    StreamingServerStatus, StreamingTimeSeriesPoint, StreamingTitleStat, StreamingUserStat,
+    StreamingScheduledTask, StreamingServerStatus, StreamingTimeSeriesPoint, StreamingTitleStat,
+    StreamingUserStat,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

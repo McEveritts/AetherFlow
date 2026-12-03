@@ -3476,5 +3476,13 @@
   "Key expires in <1m": "La clave vence en <1 min",
   "Key expires in {n}m": "La clave vence en {n} min",
   "Key expires in {n}h": "La clave vence en {n} h",
-  "Key expires in {n}d": "La clave vence en {n} d"
+  "Key expires in {n}d": "La clave vence en {n} d",
+  "Media library": "Biblioteca multimedia",
+  "Collections": "Colecciones",
+  "Scheduled tasks": "Tareas programadas",
+  "Running tasks: {count}": "Tareas en ejecución: {count}",
+  "More scheduled tasks ({count})": "Más tareas programadas ({count})",
+  "Run": "Ejecutar",
+  "Scheduled task started.": "Tarea programada iniciada.",
+  "Scheduled task stop requested.": "Se solicitó detener la tarea programada."
 }
