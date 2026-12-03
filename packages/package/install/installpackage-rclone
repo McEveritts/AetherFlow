@@ -477,9 +477,18 @@ chmod 0644 /etc/systemd/system/rclone-vfs.service
 af_logged systemctl daemon-reload
 af_logged systemctl enable --now rclone
 af_logged systemctl restart rclone
-af_logged systemctl enable rclone-vfs || true
-if [[ "$VFS_WAS_ACTIVE" == 1 ]]; then
-    af_logged systemctl start rclone-vfs
+# rclone-vfs mounts the `remote:` section. Without it, `rclone mount` exits 1
+# and an enabled unit restart-loops every RestartSec from the next boot, so only
+# enable the mount once that remote exists (same rule as the lifecycle coordinator).
+if [[ -f /etc/rclone/rclone.conf ]] && grep -qiE '^[[:space:]]*\[remote\][[:space:]]*$' /etc/rclone/rclone.conf; then
+    af_logged systemctl enable rclone-vfs || true
+    if [[ "$VFS_WAS_ACTIVE" == 1 ]]; then
+        af_logged systemctl start rclone-vfs
+    fi
+else
+    af_logged systemctl disable rclone-vfs || true
+    af_logged systemctl reset-failed rclone-vfs || true
+    log_info "rclone-vfs left disabled: /etc/rclone/rclone.conf has no [remote] section to mount."
 fi
 finish_app_archive_update "$PACKAGE_NAME" "$APP_PORT" "/"
 if [[ ! -e "$RCLONE_OWNER" ]]; then

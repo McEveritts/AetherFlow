@@ -1649,6 +1649,31 @@ curl() {
         self.assertIn(" --rc-enable-metrics ", start)
         self.assertIn("--api-addr=127.0.0.1:25473", start)
 
+    def test_rclone_vfs_enabled_only_when_remote_is_configured(self):
+        """An enabled rclone-vfs without a `[remote]` section restart-loops from the next boot."""
+        self.prepare_rclone_fixture()
+        commands = self.root / "mock_commands.log"
+
+        def vfs_calls():
+            lines = commands.read_text().splitlines() if commands.exists() else []
+            return [line for line in lines if line.startswith("systemctl ") and line.endswith(" rclone-vfs")]
+
+        result = self.run_script("rclone", AF_TARGET_VERSION="1.75.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = vfs_calls()
+        self.assertIn("systemctl disable rclone-vfs", calls)
+        self.assertNotIn("systemctl enable rclone-vfs", calls)
+        self.assertNotIn("systemctl start rclone-vfs", calls)
+
+        config = self.root / "etc/rclone/rclone.conf"
+        config.write_text("[Remote]\ntype = drive\n")
+        commands.write_text("")
+        result = self.run_script("rclone", AF_TARGET_VERSION="1.75.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = vfs_calls()
+        self.assertIn("systemctl enable rclone-vfs", calls)
+        self.assertNotIn("systemctl disable rclone-vfs", calls)
+
     def test_rclone_gui_default_api_port_does_not_collide(self):
         self.prepare_rclone_fixture()
         env = {
