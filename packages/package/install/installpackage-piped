@@ -191,46 +191,46 @@ owner_user = sys.argv[4] if len(sys.argv) > 4 else "root"
 expected_src_user = sys.argv[5] if len(sys.argv) > 5 else "piped"
 
 if not src_path or not src_path.startswith("/") or not dst_path or not dst_path.startswith("/"):
-    sys.exit(1)
+    sys.exit("source and destination paths must be absolute")
 
 src_dir, src_name = os.path.split(src_path)
 dst_dir, dst_name = os.path.split(dst_path)
 
 if not src_name or not dst_name or "/" in src_name or "/" in dst_name:
-    sys.exit(1)
+    sys.exit("source and destination filenames must be valid basenames")
 if src_name in (".", "..") or dst_name in (".", ".."):
-    sys.exit(1)
+    sys.exit("source and destination filenames cannot be dot entries")
 
 def open_dir_safely(dir_path):
     parts = [p for p in dir_path.split("/") if p]
     if any(p in (".", "..") for p in parts):
-        sys.exit(1)
+        sys.exit(f"refusing path traversal in directory {dir_path}")
     try:
         fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        sys.exit(1)
+    except OSError as exc:
+        sys.exit(f"failed to open root directory: {exc.strerror or exc}")
     for part in parts:
         try:
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
-        except OSError:
+        except OSError as exc:
             try:
                 os.close(fd)
             except Exception:
                 pass
-            sys.exit(1)
+            sys.exit(f"failed to open directory component {part!r} in {dir_path}: {exc.strerror or exc}")
         os.close(fd)
         fd = next_fd
         try:
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
                 os.close(fd)
-                sys.exit(1)
-        except OSError:
+                sys.exit(f"path component {part!r} in {dir_path} is not a directory")
+        except OSError as exc:
             try:
                 os.close(fd)
             except Exception:
                 pass
-            sys.exit(1)
+            sys.exit(f"failed to stat directory component {part!r} in {dir_path}: {exc.strerror or exc}")
     return fd
 
 src_dir_fd = None
@@ -263,8 +263,8 @@ try:
 
     try:
         pre_st = os.stat(src_name, dir_fd=src_dir_fd, follow_symlinks=False)
-    except OSError:
-        sys.exit(1)
+    except OSError as exc:
+        sys.exit(f"failed to stat source file {src_path}: {exc.strerror or exc}")
 
     validate_source(pre_st)
 
@@ -274,30 +274,30 @@ try:
             os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
             dir_fd=src_dir_fd,
         )
-    except OSError:
-        sys.exit(1)
+    except OSError as exc:
+        sys.exit(f"failed to open source file {src_path}: {exc.strerror or exc}")
 
     st = os.fstat(src_fd)
     validate_source(st)
 
     if (st.st_dev, st.st_ino) != (pre_st.st_dev, pre_st.st_ino):
-        sys.exit(1)
+        sys.exit(f"source file {src_path} changed during open")
 
     try:
         dst_st = os.stat(dst_name, dir_fd=dst_dir_fd, follow_symlinks=False)
         if not stat.S_ISREG(dst_st.st_mode):
-            sys.exit(1)
+            sys.exit(f"existing destination {dst_path} is not a regular file")
     except FileNotFoundError:
         pass
-    except OSError:
-        sys.exit(1)
+    except OSError as exc:
+        sys.exit(f"failed to stat destination {dst_path}: {exc.strerror or exc}")
 
     mode_int = int(mode_str, 8)
     tmp_name = f".tmp_{dst_name}_{secrets.token_hex(8)}"
     try:
         tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode_int, dir_fd=dst_dir_fd)
-    except OSError:
-        sys.exit(1)
+    except OSError as exc:
+        sys.exit(f"failed to create temporary file in {dst_dir}: {exc.strerror or exc}")
 
     src_hasher = hashlib.sha256()
     while True:
@@ -346,7 +346,7 @@ try:
         dst_check_fd = os.open(dst_name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=dst_dir_fd)
         dst_check_st = os.fstat(dst_check_fd)
         if not stat.S_ISREG(dst_check_st.st_mode) or dst_check_st.st_nlink != 1:
-            sys.exit(1)
+            sys.exit(f"published destination {dst_path} failed regular-file/single-link verification")
         dst_hasher = hashlib.sha256()
         while True:
             c = os.read(dst_check_fd, 65536)
@@ -354,7 +354,7 @@ try:
                 break
             dst_hasher.update(c)
         if dst_hasher.hexdigest() != src_digest:
-            sys.exit(1)
+            sys.exit(f"published destination {dst_path} SHA-256 verification mismatch")
     finally:
         if dst_check_fd >= 0:
             try:
@@ -363,7 +363,7 @@ try:
                 pass
 
     print(src_digest)
-except Exception:
+except Exception as exc:
     if tmp_fd >= 0:
         try:
             os.close(tmp_fd)
@@ -375,7 +375,7 @@ except Exception:
             os.unlink(tmp_name, dir_fd=dst_dir_fd)
         except OSError:
             pass
-    sys.exit(1)
+    sys.exit(f"artifact publication failed for {dst_path}: {exc}")
 finally:
     if tmp_fd >= 0:
         try:
@@ -632,6 +632,24 @@ fail_piped_publication() {
     exit 1
 }
 
+cleanup_piped_rust_toolchain() {
+    local dir="${1:-${RUST_TOOLCHAIN_DIR:-}}"
+    [[ -n "$dir" ]] || return 0
+    local cleanup_err=""
+    if [[ -e "$dir" || -L "$dir" ]]; then
+        if ! cleanup_err="$(safe_rm_rf "$dir" 2>&1)"; then
+            if [[ -z "$cleanup_err" ]] && ! command -v mountpoint >/dev/null 2>&1; then
+                cleanup_err="mountpoint command not found"
+            fi
+            print_warn "Could not remove temporary Rust toolchain copy at ${dir}${cleanup_err:+ (${cleanup_err})}; continuing and leaving cleanup for a later run."
+        fi
+    fi
+    if [[ "$dir" == "${RUST_TOOLCHAIN_DIR:-}" ]]; then
+        RUST_TOOLCHAIN_DIR=""
+    fi
+    return 0
+}
+
 TARGET_FRONTEND_REF=""
 TARGET_BACKEND_REF=""
 TARGET_PROXY_REF=""
@@ -779,6 +797,7 @@ PIPED_INSTALL_COMPLETED=0
 PIPED_CERTIFIED=0
 [[ ! -f "$INSTALL_DIR/piped.jar" ]] || RUNTIME_HAD_PREVIOUS=true
 BUILD_DIR=""
+RUST_TOOLCHAIN_DIR=""
 PIPED_FAILURE_SUMMARY=""
 cleanup_piped_install() {
     local rc=$?
@@ -813,6 +832,20 @@ cleanup_piped_install() {
         fi
     fi
     [[ -z "$BUILD_DIR" ]] || rm -rf -- "$BUILD_DIR"
+    if [[ -n "${RUST_TOOLCHAIN_DIR:-}" && ( -e "$RUST_TOOLCHAIN_DIR" || -L "$RUST_TOOLCHAIN_DIR" ) ]]; then
+        local _toolchain_cleanup_err=""
+        if declare -F safe_rm_rf >/dev/null 2>&1; then
+            if ! _toolchain_cleanup_err="$(safe_rm_rf "$RUST_TOOLCHAIN_DIR" 2>&1)"; then
+                if [[ -z "$_toolchain_cleanup_err" ]] && ! command -v mountpoint >/dev/null 2>&1; then
+                    _toolchain_cleanup_err="mountpoint command not found"
+                fi
+                print_warn "Could not remove temporary Rust toolchain copy at ${RUST_TOOLCHAIN_DIR}${_toolchain_cleanup_err:+ (${_toolchain_cleanup_err})}; leaving cleanup for a later run."
+            fi
+        else
+            rm -rf -- "$RUST_TOOLCHAIN_DIR" || true
+        fi
+        RUST_TOOLCHAIN_DIR=""
+    fi
     if [[ "${PIPED_INSTALL_COMPLETED:-0}" -ne 1 || "${PIPED_CERTIFIED:-0}" -ne 1 ]]; then
         rc=1
         if [[ -n "${AF_JOB_SCRATCH_DIR:-}" && "${RUNTIME_BACKUP:-}" == "${AF_JOB_SCRATCH_DIR}"/* ]]; then
@@ -898,6 +931,10 @@ _piped_version_ge() {
 RUST_VERSION=0
 RUST_BUILD_PATH="$PATH"
 RUST_TOOLCHAIN_DIR=""
+for _stale_toolchain in "${DATA_DIR}"/rust-toolchain-*; do
+    [[ -e "$_stale_toolchain" || -L "$_stale_toolchain" ]] || continue
+    cleanup_piped_rust_toolchain "$_stale_toolchain"
+done
 if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 && \
    [[ "$(stat -c '%u' "$(command -v cargo)" 2>/dev/null || stat -f '%u' "$(command -v cargo)" 2>/dev/null || true)" == "0" && \
       "$(stat -c '%u' "$(command -v rustc)" 2>/dev/null || stat -f '%u' "$(command -v rustc)" 2>/dev/null || true)" == "0" ]]; then
@@ -923,28 +960,41 @@ if ! _piped_version_ge "${RUST_VERSION:-0}" 1.89; then
         if [[ "$cargo_owner" != "0" ]]; then
             continue
         fi
-        RUST_TOOLCHAIN_DIR="$(mktemp -d "${DATA_DIR}/rust-toolchain-XXXXXX")"
-        cp -a -- "${RUST_COMPILER%/bin/rustc}/." "$RUST_TOOLCHAIN_DIR/"
-        chmod -R a+rX "$RUST_TOOLCHAIN_DIR"
+        _rust_toolchain_tmp=""
+        if ! _rust_toolchain_tmp="$(mktemp -d "${DATA_DIR}/rust-toolchain-XXXXXX" 2>&1)" || [[ -z "$_rust_toolchain_tmp" ]]; then
+            fail_piped_publication "Could not create temporary Rust toolchain directory under ${DATA_DIR}: ${_rust_toolchain_tmp:-mktemp failed}"
+        fi
+        RUST_TOOLCHAIN_DIR="$_rust_toolchain_tmp"
+        if ! cp -a -- "${RUST_COMPILER%/bin/rustc}/." "$RUST_TOOLCHAIN_DIR/"; then
+            cleanup_piped_rust_toolchain "$RUST_TOOLCHAIN_DIR"
+            fail_piped_publication "Could not copy Rust toolchain from ${RUST_COMPILER%/bin/rustc} into ${DATA_DIR}"
+        fi
+        if ! chmod -R a+rX "$RUST_TOOLCHAIN_DIR"; then
+            cleanup_piped_rust_toolchain "$RUST_TOOLCHAIN_DIR"
+            fail_piped_publication "Could not set readable permissions on temporary Rust toolchain copy ${RUST_TOOLCHAIN_DIR}"
+        fi
         RUST_VERSION="$(run_as_piped_clean_env "$DATA_DIR" "$RUST_TOOLCHAIN_DIR/bin/rustc" --version 2>/dev/null | awk '{print $2}')" || RUST_VERSION=0
         if ! _piped_version_ge "${RUST_VERSION:-0}" 1.89; then
-            safe_rm_rf "$RUST_TOOLCHAIN_DIR"
-            RUST_TOOLCHAIN_DIR=""
+            cleanup_piped_rust_toolchain "$RUST_TOOLCHAIN_DIR"
             continue
         fi
         RUST_BUILD_PATH="$RUST_TOOLCHAIN_DIR/bin:$PATH"
         break
     done
     if [[ -z "$RUST_TOOLCHAIN_DIR" ]]; then
-        print_error "Piped-Proxy requires Rust >= 1.89; install a current rustup toolchain before retrying."
-        exit 1
+        fail_piped_publication "Piped-Proxy requires Rust >= 1.89; install a current rustup toolchain before retrying."
     fi
 fi
 rm -f "${INSTALL_DIR}/proxy/target/release/piped-proxy" 2>/dev/null || run_as_piped_clean_env "$DATA_DIR" rm -f "${INSTALL_DIR}/proxy/target/release/piped-proxy" 2>/dev/null || true
-af_logged run_as_piped_clean_env "$DATA_DIR" env CARGO_HOME="${DATA_DIR}/.cargo" RUSTC=rustc PATH="$RUST_BUILD_PATH" cargo build --locked --release --manifest-path "${INSTALL_DIR}/proxy/Cargo.toml"
-[[ -z "$RUST_TOOLCHAIN_DIR" ]] || safe_rm_rf "$RUST_TOOLCHAIN_DIR"
+if ! af_logged run_as_piped_clean_env "$DATA_DIR" env CARGO_HOME="${DATA_DIR}/.cargo" RUSTC=rustc PATH="$RUST_BUILD_PATH" cargo build --locked --release --manifest-path "${INSTALL_DIR}/proxy/Cargo.toml"; then
+    cleanup_piped_rust_toolchain "$RUST_TOOLCHAIN_DIR"
+    fail_piped_publication "Piped-Proxy cargo build failed; see ${LOGFILE}."
+fi
+cleanup_piped_rust_toolchain "$RUST_TOOLCHAIN_DIR"
 af_set_stage "publish_artifacts" 68
-stop_systemd_unit af-piped-api af-piped-proxy
+if ! stop_systemd_unit af-piped-api af-piped-proxy; then
+    fail_piped_publication "Could not stop Piped services before publishing artifacts"
+fi
 
 BUILT_JAR="$(find "${BUILD_DIR}/build/libs" -maxdepth 2 -type f \( -name 'piped-*-all.jar' -o -name 'piped.jar' \) -print -quit 2>/dev/null || true)"
 if [[ -z "$BUILT_JAR" && -f "${BUILD_DIR}/build/libs/piped-1.0-all.jar" && ! -L "${BUILD_DIR}/build/libs/piped-1.0-all.jar" ]]; then
