@@ -1349,6 +1349,14 @@ fn css_radius_violations(css: &str) -> Vec<String> {
     violations
 }
 
+fn selector_requires_v2_scope(sel: &str) -> bool {
+    sel.contains(".af-v2-") || sel.contains(".af-ov-")
+}
+
+fn selector_leaks_v2_scope(sel: &str) -> bool {
+    selector_requires_v2_scope(sel) && !is_v2_scoped_selector(sel)
+}
+
 #[test]
 fn v2_primitives_are_scoped_to_data_ui_v2() {
     let css = strip_css_comments(&read_input_css());
@@ -1378,9 +1386,9 @@ fn v2_primitives_are_scoped_to_data_ui_v2() {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if sel.contains(".af-v2-") && !is_v2_scoped_selector(sel) {
+            if selector_leaks_v2_scope(sel) {
                 violations.push(format!(
-                    "[v2-scope-leak] frontend-rs/styles/input.css:{} styles `{sel}` outside `[data-ui=\"v2\"]` — every `.af-v2-*` selector must be prefixed with `[data-ui=\"v2\"]` (or `html[...] [data-ui=\"v2\"]`) so UI v2 never leaks to one-surface pages (see {DESIGN_DOC_REF})",
+                    "[v2-scope-leak] frontend-rs/styles/input.css:{} styles `{sel}` outside `[data-ui=\"v2\"]` — every `.af-v2-*` and `.af-ov-*` selector must be prefixed with `[data-ui=\"v2\"]` (or `html[...] [data-ui=\"v2\"]`) so UI v2 never leaks to one-surface pages (see {DESIGN_DOC_REF})",
                     rule.selector_line
                 ));
             }
@@ -1680,6 +1688,17 @@ const ALLOWED_V2_BOX_BORDER_COLORS: &[&str] = &[
     "var(--af-v2-bad-hairline)",
     "transparent",
 ];
+
+// Dashboard shared addition to upstream to FlowAI at merge: the Dashboard tone
+// left-rule tokens are accepted only on left-rule declarations (`border-left`,
+// `border-left-color`, `border-inline-start*`), never on a full box outline.
+const DASHBOARD_V2_LEFT_RULE_BORDER_COLORS: &[&str] =
+    &["var(--af-v2-ok-rule)", "var(--af-v2-accent-rule)"];
+
+fn is_v2_left_rule_border_property(property: &str) -> bool {
+    matches!(property, "border-left" | "border-left-color")
+        || property.starts_with("border-inline-start")
+}
 
 fn split_css_value_tokens(value: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
@@ -2011,11 +2030,16 @@ fn rule_is_v2_focus(selector_list: &str) -> bool {
     !parts.is_empty() && parts.iter().all(|sel| selector_has_focus_pseudo(sel))
 }
 
-fn is_allowed_v2_border_color(token: &str, allow_focus_accent: bool) -> bool {
+fn is_allowed_v2_border_color(token: &str, allow_focus_accent: bool, property: &str) -> bool {
     if token.eq_ignore_ascii_case("transparent") {
         return true;
     }
     if allow_focus_accent && token == "var(--af-v2-accent)" {
+        return true;
+    }
+    if is_v2_left_rule_border_property(property)
+        && DASHBOARD_V2_LEFT_RULE_BORDER_COLORS.contains(&token)
+    {
         return true;
     }
     ALLOWED_V2_BOX_BORDER_COLORS.contains(&token)
@@ -2055,7 +2079,7 @@ fn is_allowed_v2_box_border(selector_list: &str, property: &str, value: &str) ->
     if property == "border-color" || property.ends_with("-color") {
         return tokens
             .iter()
-            .all(|tok| is_allowed_v2_border_color(tok, allow_focus_accent));
+            .all(|tok| is_allowed_v2_border_color(tok, allow_focus_accent, property));
     }
 
     if matches!(
@@ -2094,7 +2118,7 @@ fn is_allowed_v2_box_border(selector_list: &str, property: &str, value: &str) ->
         }
         return color_tokens
             .iter()
-            .all(|tok| is_allowed_v2_border_color(tok, allow_focus_accent));
+            .all(|tok| is_allowed_v2_border_color(tok, allow_focus_accent, property));
     }
 
     if property == "border-width" || property.ends_with("-width") {
@@ -2132,7 +2156,7 @@ fn css_box_line_violations(css: &str) -> Vec<String> {
         for (line_no, property, value) in &rule.declarations {
             if !is_allowed_v2_box_border(&rule.selector, property, value) {
                 violations.push(format!(
-                    "[v2-subtle-box-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 non-overlay borders may only use `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, `var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`), or a `<= 1.5px` `var(--af-fg-muted)` ring on `.af-v2-dot` (see {DESIGN_DOC_REF})",
+                    "[v2-subtle-box-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 non-overlay borders may only use `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, `var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`), a `<= 1.5px` `var(--af-fg-muted)` ring on `.af-v2-dot`, or (Dashboard shared addition) `var(--af-v2-ok-rule)`/`var(--af-v2-accent-rule)` on left-rule declarations only (`border-left`, `border-left-color`, `border-inline-start*`) (see {DESIGN_DOC_REF})",
                     rule.selector
                 ));
             }
@@ -2159,6 +2183,13 @@ fn v2_contract_helpers_enforce_boundaries() {
     assert!(rule_is_v2_scoped(
         r#"html[data-reduced-motion="true"] [data-ui="v2"] *"#
     ));
+    assert!(selector_leaks_v2_scope(".af-v2-panel"));
+    assert!(selector_leaks_v2_scope(".af-ov-kpi"));
+    assert!(!selector_leaks_v2_scope(r#"[data-ui="v2"] .af-ov-kpi"#));
+    assert!(!selector_leaks_v2_scope(
+        r#"html[data-touch-mode="true"] [data-ui="v2"].af-overview .af-ov-kpi"#
+    ));
+    assert!(!selector_leaks_v2_scope(".af-section"));
 
     // Radius scale checks (Softened A: 0, 4px, 50%, sm 6 / md 8 / lg 12; xl & pill retired)
     assert!(is_allowed_v2_radius_value("4px"));
@@ -2419,6 +2450,37 @@ fn v2_contract_helpers_enforce_boundaries() {
         r#"[data-ui="v2"] .af-v2-panel:focus-visible"#,
         "border-color",
         "var(--af-v2-accent)"
+    ));
+    // Dashboard shared addition: `*-rule` tone tokens only on left-rule declarations.
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-notice"#,
+        "border-left",
+        "2px solid var(--af-v2-accent-rule)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-notice-ok"#,
+        "border-left-color",
+        "var(--af-v2-ok-rule)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-grid table:focus-visible tr > td:first-child"#,
+        "border-inline-start",
+        "2px solid var(--af-v2-accent-rule)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid var(--af-v2-accent-rule)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border-color",
+        "var(--af-v2-ok-rule)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border-top",
+        "2px solid var(--af-v2-ok-rule)"
     ));
     assert!(is_allowed_v2_box_border(
         r#"[data-ui="v2"] .af-v2-input:not(:disabled):focus-visible"#,

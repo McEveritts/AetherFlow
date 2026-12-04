@@ -13,6 +13,9 @@ import os
 from ..framework import TestCase, CodebaseInspector, AetherFlowApiClient
 
 OVERVIEW_WIDGETS = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets.rs"
+OVERVIEW_CAPACITY = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets/capacity.rs"
+OVERVIEW_SUMMARY = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets/summary.rs"
+OVERVIEW_SERVICE_HEALTH = "frontend-rs/crates/af-web-app/src/tabs/overview/service_health.rs"
 OVERVIEW_TELEMETRY = "frontend-rs/crates/af-web-app/src/tabs/overview/telemetry.rs"
 OVERVIEW_MOD = "frontend-rs/crates/af-web-app/src/tabs/overview/mod.rs"
 METADATA_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/metadata.rs"
@@ -32,9 +35,9 @@ class TestB19EmptyMetricsHistoryHandled(TestCase):
         super().__init__("T2_B19_01", "F19", 2, "CapacityPredictions handles empty 30-day metrics history cleanly")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        widgets = inspector.read_file(OVERVIEW_WIDGETS)
+        capacity = inspector.read_file(OVERVIEW_CAPACITY)
         self.assert_true(
-            bool(widgets and "No 30-day history samples recorded" in widgets),
+            bool(capacity and "No 30-day history samples recorded" in capacity),
             "B19: CapacityPredictions must handle empty metrics history",
         )
 
@@ -45,9 +48,9 @@ class TestB19MemoryZeroTotalSafeguard(TestCase):
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         telemetry = inspector.read_file(OVERVIEW_TELEMETRY)
-        widgets = inspector.read_file(OVERVIEW_WIDGETS)
+        summary = inspector.read_file(OVERVIEW_SUMMARY)
         self.assert_true(
-            bool(telemetry and "is_finite()" in telemetry and "*total > 0.0" in telemetry and "mem_total_gb" in telemetry and widgets and "total > 0.0" in widgets),
+            bool(telemetry and "is_finite()" in telemetry and "*total > 0.0" in telemetry and "mem_total_gb" in telemetry and summary and "total > 0.0" in summary),
             "B19: Overview telemetry must guard memory and float calculations",
         )
 
@@ -57,9 +60,9 @@ class TestB19PredictionsApiFailureRetry(TestCase):
         super().__init__("T2_B19_03", "F19", 2, "CapacityPredictions surfaces API error state cleanly")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        widgets = inspector.read_file(OVERVIEW_WIDGETS)
+        capacity = inspector.read_file(OVERVIEW_CAPACITY)
         self.assert_true(
-            bool(widgets and "report.error.get().is_some()" in widgets and "Err(e)" in widgets),
+            bool(capacity and "report.error.get().is_some()" in capacity and "Err(e)" in capacity),
             "B19: CapacityPredictions must handle API errors",
         )
 
@@ -69,9 +72,9 @@ class TestB19BandwidthApplyLoadingState(TestCase):
         super().__init__("T2_B19_04", "F19", 2, "Bandwidth apply button disables and shows loading status during request")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        widgets = inspector.read_file(OVERVIEW_WIDGETS)
+        capacity = inspector.read_file(OVERVIEW_CAPACITY)
         self.assert_true(
-            bool(widgets and "applying.get()" in widgets and "disabled=" in widgets),
+            bool(capacity and "applying.get()" in capacity and "disabled=" in capacity),
             "B19: CapacityPredictions must manage apply loading state",
         )
 
@@ -285,9 +288,10 @@ class TestB23TopologyApiFailureFallback(TestCase):
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         overview = inspector.read_file(OVERVIEW_MOD)
+        service_health = inspector.read_file(OVERVIEW_SERVICE_HEALTH)
         self.assert_true(
-            bool(overview and "topology.error.get().is_some()" in overview),
-            "B23: overview/mod.rs must handle topology fetch failure",
+            bool(overview and "<ServiceHealth" in overview and service_health and "topology.error.get().is_some()" in service_health),
+            "B23: overview/service_health.rs must handle topology fetch failure",
         )
 
 
@@ -333,7 +337,9 @@ class TestB23TopologyResizeRecalculates(TestCase):
             bool(
                 topology
                 and 'format!("0 0 {} {}", current.width, current.height)' in topology
-                and 'preserveAspectRatio="xMidYMid meet"' in topology
+                and "preserveAspectRatio=" in topology
+                and '"xMidYMid meet"' in topology
+                and '"xMidYMin meet"' in topology
                 and 'ui_t("Reset view")' in topology
             ),
             "B23: Topology map must use responsive SVG viewBox and reset controls",

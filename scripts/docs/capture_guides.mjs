@@ -236,10 +236,13 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
       throw new Error(`Annotation #${ann.num} could not resolve a visible bounding box for ${outPath}`);
     }
     const pad = ann.pad ?? 6;
-    const rx = clamp(rawBox.x - pad, 4, vp.width - 8);
-    const ry = clamp(rawBox.y - pad, 4, vp.height - 8);
-    const rw = clamp(rawBox.width + pad * 2, 16, vp.width - rx - 4);
-    const rh = clamp(rawBox.height + pad * 2, 16, vp.height - ry - 4);
+    const padX = ann.padX ?? pad;
+    const padTop = ann.padTop ?? ann.padY ?? pad;
+    const padBottom = ann.padBottom ?? ann.padY ?? pad;
+    const rx = clamp(rawBox.x - padX, 4, vp.width - 8);
+    const ry = clamp(rawBox.y - padTop, 4, vp.height - 8);
+    const rw = clamp(rawBox.width + padX * 2, 16, vp.width - rx - 4);
+    const rh = clamp(rawBox.height + padTop + padBottom, 16, vp.height - ry - 4);
     const rect = { x: rx, y: ry, width: rw, height: rh };
 
     const placement = ann.placement || 'top-left';
@@ -307,6 +310,9 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
 
     if (ann.dx) bx += ann.dx;
     if (ann.dy) by += ann.dy;
+    // Optional connector-anchor nudge (moves the leader-line end dot, not the ring).
+    if (ann.adx) ax += ann.adx;
+    if (ann.ady) ay += ann.ady;
 
     bx = clamp(bx, badgeRadius + 8, vp.width - badgeRadius - 8);
     by = clamp(by, badgeRadius + 8, vp.height - badgeRadius - 8);
@@ -747,9 +753,9 @@ const GUIDE_STEPS = [
           annotations: [
             { num: 1, box: navSlice, placement: 'right' },
             { num: 2, locator: switcher, placement: 'bottom' },
-            { num: 3, locator: apiPill, placement: 'bottom', dy: 24 },
+            { num: 3, locator: apiPill, placement: 'right', dx: 8, padX: 5, padTop: 0, padBottom: 2, adx: 5 },
             { num: 4, locator: searchBtn, placement: 'bottom' },
-            { num: 5, locator: themeBtn, placement: 'bottom', dy: 24 },
+            { num: 5, locator: themeBtn, placement: 'bottom' },
           ],
           clipOverride: { x: 0, y: 0, width: 2560, height: 920 },
         }, optimize);

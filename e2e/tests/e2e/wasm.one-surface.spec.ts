@@ -164,6 +164,13 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
     resolveRootColor('--af-v2-warn-hairline'),
     resolveRootColor('--af-v2-bad-hairline'),
   ].filter((c): c is [number, number, number, number] => Boolean(c));
+  // Dashboard shared addition (mirrors design_contract.rs): the Dashboard `*-rule` tone
+  // tokens are legal on the inline-start (Left) side only, e.g. ok/accent notice and callout
+  // rules and the focused selected-row cell of an Overview DataGrid.
+  const dashboardLeftRuleColors = [
+    resolveRootColor('--af-v2-ok-rule'),
+    resolveRootColor('--af-v2-accent-rule'),
+  ].filter((c): c is [number, number, number, number] => Boolean(c));
   const v2AccentColor = resolveRootColor('--af-v2-accent');
   const v2DotRingColor = resolveRootColor('--af-fg-muted');
   const checkV2BoxLines = (el: Element, s: CSSStyleDeclaration, isOverlay: boolean, prefix: string) => {
@@ -182,7 +189,9 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
       if (parsed && parsed[3] === 0) continue;
       const matchesAllowed = allowedV2BorderColors.some((allowedColor) => colorsMatch(parsed, allowedColor));
       const matchesFocusAccent = isFocused && colorsMatch(parsed, v2AccentColor);
-      if (!matchesAllowed && !matchesFocusAccent) {
+      const matchesDashboardLeftRule = side === 'Left'
+        && dashboardLeftRuleColors.some((c) => colorsMatch(parsed, c));
+      if (!matchesAllowed && !matchesFocusAccent && !matchesDashboardLeftRule) {
         v2BoxLines.push(describe(
           el,
           `${prefix}non-overlay v2 border${side} color ${rawColor} is not --af-v2-border-subtle, a tone rule token, or transparent`,
@@ -238,7 +247,7 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
           }
         }
       }
-      const isOverlay = el.matches('[popover], dialog, .af-menu, .af-v2-popover, .af-v2-convos-drawer');
+      const isOverlay = el.matches('[popover], dialog, .af-menu, .af-popover, .af-v2-popover, .af-v2-convos-drawer, .af-topo-help-popover, .af-chart-tooltip');
       checkV2SurfaceStyle(el, style, isOverlay, '');
       for (const pseudo of ['::before', '::after'] as const) {
         const pStyle = getComputedStyle(el, pseudo);
@@ -779,13 +788,100 @@ test('audit attributes approvals, filters and exports to the correct page', asyn
 test('aligns the four Overview plots with and without optional readings', async ({ page }) => {
   await installAetherFlowMocks(page);
   await page.setViewportSize({ width: 1440, height: 900 });
+  const runs: Array<Array<{
+    cardTop: number;
+    cardBottom: number;
+    sparkTop: number;
+    sparkBottom: number;
+    footTop: number;
+    footBottom: number;
+  }>> = [];
+
   for (const readings of [{ cpu_freq_mhz: 3400, load_average: [0.2, 0.3, 0.4] }, {}]) {
     await page.route('**/api/v1/auth/system/metrics', route => route.fulfill({ json: { cpu_usage: 25, ...readings } }));
     await page.goto('/');
-    const plots = page.locator('.af-metric-grid section > .my-4');
-    await expect(plots).toHaveCount(4);
-    const tops = await plots.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
-    expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(1);
+    const root = page.locator('.af-overview[data-ui="v2"]');
+    await expect(root).toBeVisible();
+    const cards = root.locator('.af-ov-kpis > article.af-ov-kpi');
+    await expect(cards).toHaveCount(4);
+    await expect(cards.locator('.af-ov-spark')).toHaveCount(4);
+    await expect(cards.locator('.af-ov-kpi-foot')).toHaveCount(4);
+
+    const metrics = await cards.evaluateAll(nodes => nodes.map(node => {
+      const card = node.getBoundingClientRect();
+      const spark = node.querySelector('.af-ov-spark')!.getBoundingClientRect();
+      const foot = node.querySelector('.af-ov-kpi-foot')!.getBoundingClientRect();
+      return {
+        cardTop: card.top,
+        cardBottom: card.bottom,
+        sparkTop: spark.top,
+        sparkBottom: spark.bottom,
+        footTop: foot.top,
+        footBottom: foot.bottom,
+      };
+    }));
+    runs.push(metrics);
+
+    // All four KPI cards share one horizontal row and anchor their footers to the card baseline.
+    expect(Math.max(...metrics.map(m => m.cardTop)) - Math.min(...metrics.map(m => m.cardTop))).toBeLessThanOrEqual(1);
+    expect(Math.max(...metrics.map(m => m.cardBottom)) - Math.min(...metrics.map(m => m.cardBottom))).toBeLessThanOrEqual(1);
+    expect(Math.max(...metrics.map(m => m.footBottom)) - Math.min(...metrics.map(m => m.footBottom))).toBeLessThanOrEqual(1);
+    // INT-r4 (OpusXH-code #4): every card in the visual row shares one footer divider y.
+    expect(Math.max(...metrics.map(m => m.footTop)) - Math.min(...metrics.map(m => m.footTop))).toBeLessThanOrEqual(1);
+    for (const m of metrics) {
+      expect(m.cardBottom - m.footBottom).toBeLessThanOrEqual(20);
+      expect(m.sparkBottom).toBeLessThanOrEqual(m.footTop + 1);
+    }
+  }
+
+  // Omitting optional CPU readings (frequency / load average) must not shift any card's sparkline or footer.
+  const [withReadings, withoutReadings] = runs;
+  for (let i = 0; i < 4; i += 1) {
+    expect(Math.abs(withReadings[i].sparkTop - withoutReadings[i].sparkTop)).toBeLessThanOrEqual(1);
+    expect(Math.abs(withReadings[i].footTop - withoutReadings[i].footTop)).toBeLessThanOrEqual(1);
+    expect(Math.abs(withReadings[i].footBottom - withoutReadings[i].footBottom)).toBeLessThanOrEqual(1);
+  }
+});
+
+test('keeps one KPI footer divider per visual row at 1024 when the Network footer wraps', async ({ page }) => {
+  // INT-r4 (OpusXH-code #4): 2x2 KPI layout at 1024 with since-boot counters in German, so the
+  // Network footer (since-boot totals + "Aufschlüsselung nach Schnittstelle") needs two lines.
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  await page.addInitScript(() => localStorage.setItem('aetherflow-language', 'de'));
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await page.route('**/api/v1/auth/system/metrics', route => route.fulfill({ json: {
+    cpu_usage: 34.2,
+    memory: { used: 48.6, total: 128.0 },
+    network: { down: '84.6MB/s', up: '31.2MB/s' },
+    disk_io: { read_bytes_sec: 142_800_000, write_bytes_sec: 58_400_000 },
+    net_rx_bytes: 14.8 * 1024 ** 4,
+    net_tx_bytes: 9.2 * 1024 ** 4,
+  } }));
+  await page.goto('/?tab=overview');
+  const cards = page.locator('.af-overview[data-ui="v2"] .af-ov-kpis > article.af-ov-kpi');
+  await expect(cards).toHaveCount(4);
+  await expect(cards.nth(2).locator('.af-ov-kpi-foot')).toContainText(/RX/);
+  await expect(cards.nth(2).locator('.af-ov-kpi-foot button')).toContainText('Aufschlüsselung');
+  const measure = () => cards.evaluateAll(nodes => nodes.map(node => {
+    const card = node.getBoundingClientRect();
+    const foot = node.querySelector('.af-ov-kpi-foot')!.getBoundingClientRect();
+    return { cardTop: card.top, footTop: foot.top, footHeight: foot.height };
+  }));
+  await expect.poll(async () => {
+    const m = await measure();
+    return m[2].footHeight > Math.min(m[0].footHeight, m[1].footHeight) + 8;
+  }, { message: 'the Network footer wraps at 1024' }).toBe(true);
+  const metrics = await measure();
+  const rows: Array<typeof metrics> = [];
+  for (const m of metrics) {
+    const row = rows.find(r => Math.abs(r[0].cardTop - m.cardTop) <= 1);
+    if (row) row.push(m);
+    else rows.push([m]);
+  }
+  expect(rows.length).toBe(2);
+  for (const row of rows) {
+    expect(row.length).toBe(2);
+    expect(Math.max(...row.map(m => m.footTop)) - Math.min(...row.map(m => m.footTop))).toBeLessThanOrEqual(1);
   }
 });
 

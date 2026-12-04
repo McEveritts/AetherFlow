@@ -132,6 +132,9 @@ fn all_catalogs_have_matching_keys_placeholders_and_translated_nonempty_values()
         "Tailscale Mesh VPN",
         "WireGuard (wg0) VPN",
     ];
+    // Unit-symbol column headers kept identical on purpose (Dashboard UI v2 r5: the processes
+    // and live-telemetry "CPU %" header is the same short label in de/es/fr/zh).
+    let symbol_labels = ["CPU %"];
     let mut english = BTreeMap::new();
     for (locale, json) in CATALOGS {
         let mut translated = BTreeMap::new();
@@ -159,7 +162,8 @@ fn all_catalogs_have_matching_keys_placeholders_and_translated_nonempty_values()
                 locale == "en"
                     || value != english[&key]
                     || value.split_whitespace().count() < 2
-                    || brand_names.contains(&value.as_str()),
+                    || brand_names.contains(&value.as_str())
+                    || symbol_labels.contains(&value.as_str()),
                 "untranslated English phrase: {locale}/{key}: {value}"
             );
         }

@@ -3095,11 +3095,15 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   // Seed theme, expanded desktop sidebar, FlowAI sessions, and visual polish styles.
   const skipInlineStyle = Boolean(options.skipInlineStyle);
   const sidebarPinned = options.sidebarPinned !== undefined ? Boolean(options.sidebarPinned) : true;
-  await page.addInitScript(({ threads, themeMode, skipStyle, pinned, userId }) => {
+  const touchMode = options.touchMode !== undefined ? Boolean(options.touchMode) : null;
+  await page.addInitScript(({ threads, themeMode, skipStyle, pinned, touch, userId }) => {
     if (window !== window.top) return;
     window.localStorage.setItem('aetherflow-theme', themeMode);
     window.localStorage.setItem('aetherflow-language', 'en');
     window.localStorage.setItem('aetherflow-sidebar-pinned', pinned ? 'true' : 'false');
+    if (touch !== null) {
+      window.localStorage.setItem('aetherflow-touch-mode', touch ? 'on' : 'off');
+    }
     if (Array.isArray(threads)) {
       window.sessionStorage.setItem(`aetherflow-ai-sessions:${userId}`, JSON.stringify(threads));
     }
@@ -3123,7 +3127,8 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     themeMode: theme,
     skipStyle: skipInlineStyle,
     pinned: sidebarPinned,
-    userId: fixtures.user?.id ?? 1,
+    touch: touchMode,
+    userId: fixtures?.user?.id ?? 1,
   });
 
   // Keep WebSocket open so the header status pill displays "API connected" (emerald).

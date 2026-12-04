@@ -112,8 +112,85 @@ pub(super) fn metrics_memory(value: &Value) -> Option<f64> {
 }
 pub(super) fn percent(value: Option<f64>) -> String {
     value
-        .map(|n| format!("{n:.1}%"))
+        .filter(|n| n.is_finite())
+        .map(|n| {
+            let tenths = (n * 10.0).round() / 10.0;
+            let clean = if tenths == 0.0 {
+                0.0
+            } else if tenths.is_finite() {
+                tenths
+            } else {
+                n
+            };
+            format!("{clean:.1}%")
+        })
         .unwrap_or_else(|| "—".into())
+}
+pub(super) fn core_percent(value: Option<f64>) -> String {
+    value
+        .filter(|n| n.is_finite())
+        .map(|n| format!("{:.0}%", n.clamp(0.0, 100.0).round()))
+        .unwrap_or_else(|| "—".into())
+}
+pub(super) fn split_value_unit(formatted: &str) -> (&str, Option<&str>) {
+    let trimmed = formatted.trim();
+    if trimmed.is_empty() {
+        return ("", None);
+    }
+    if let Some(prefix) = trimmed.strip_suffix('%') {
+        let num = prefix.trim_end();
+        if !num.is_empty() && num.as_bytes()[0].is_ascii_digit() {
+            return (num, Some("%"));
+        }
+        return (trimmed, None);
+    }
+    if let Some((num, unit)) = trimmed.rsplit_once(char::is_whitespace) {
+        let num = num.trim_end();
+        let unit = unit.trim();
+        if !num.is_empty()
+            && !unit.is_empty()
+            && num.as_bytes()[0].is_ascii_digit()
+            && !unit.as_bytes()[0].is_ascii_digit()
+        {
+            return (num, Some(unit));
+        }
+    }
+    (trimmed, None)
+}
+pub(super) fn cpu_thread_count(hardware: &Value, metrics: &Value) -> Option<usize> {
+    number(hardware, &["/cpu/threads", "/cpu_threads"])
+        .filter(|n| *n >= 1.0)
+        .or_else(|| number(metrics, &["/cpu/threads", "/cpu_threads"]).filter(|n| *n >= 1.0))
+        .map(|n| n.round() as usize)
+        .or_else(|| {
+            let count = list(metrics, &["/per_core_cpu", "/cpu/cores", "/cpu_cores"]).len();
+            (count > 0).then_some(count)
+        })
+}
+pub(super) fn collecting_samples_label(
+    context: crate::state::AppContext,
+    count: usize,
+    window_label: &str,
+) -> String {
+    let count_str = count.to_string();
+    if count == 1 {
+        crate::tabs::l10n::tt_with(
+            context,
+            "Collecting · {count} sample · {window}",
+            &[("count", &count_str), ("window", window_label)],
+        )
+    } else {
+        crate::tabs::l10n::tt_with(
+            context,
+            "Collecting · {count} samples · {window}",
+            &[("count", &count_str), ("window", window_label)],
+        )
+    }
+}
+pub(super) fn cpu_frequency_mhz(metrics: &Value) -> Option<String> {
+    number(metrics, &["/cpu_freq_mhz", "/cpu/frequency_mhz"])
+        .filter(|n| *n > 0.0)
+        .map(|freq| format!("{:.0} MHz", freq.round()))
 }
 pub(super) fn ratio(used: Option<f64>, total: Option<f64>) -> Option<f64> {
     used.zip(total)
@@ -256,6 +333,17 @@ impl TelemetryWindow {
         match self {
             Self::H24 => af_web_core::charts::ChartTimeFormat::DateTime,
             _ => af_web_core::charts::ChartTimeFormat::Time,
+        }
+    }
+
+    pub(super) fn last_label_key(self) -> &'static str {
+        match self {
+            Self::M1 => "Last 1 minute",
+            Self::M5 => "Last 5 minutes",
+            Self::M15 => "Last 15 minutes",
+            Self::H1 => "Last 1 hour",
+            Self::H6 => "Last 6 hours",
+            Self::H24 => "Last 24 hours",
         }
     }
 }
@@ -1333,5 +1421,142 @@ mod tests {
         assert_eq!(cap.memory.len(), 30);
         assert_eq!(cap.disk_io.len(), 30);
         assert_eq!(cap.network.len(), 29);
+    }
+
+    #[test]
+    fn split_value_unit_handles_percents_localized_rates_and_placeholders() {
+        assert_eq!(split_value_unit("34.2%"), ("34.2", Some("%")));
+        assert_eq!(split_value_unit("90.0 %"), ("90.0", Some("%")));
+        assert_eq!(split_value_unit("1 024,5 %"), ("1 024,5", Some("%")));
+        assert_eq!(split_value_unit("84.6 MiB/s"), ("84.6", Some("MiB/s")));
+        assert_eq!(split_value_unit("12,3 Mio/s"), ("12,3", Some("Mio/s")));
+        assert_eq!(
+            split_value_unit("1 024,5 Mio/s"),
+            ("1 024,5", Some("Mio/s"))
+        );
+        assert_eq!(
+            split_value_unit("1\u{00a0}024,5\u{00a0}Mio/s"),
+            ("1\u{00a0}024,5", Some("Mio/s"))
+        );
+        assert_eq!(split_value_unit("0 B/s"), ("0", Some("B/s")));
+        assert_eq!(split_value_unit("1 024"), ("1 024", None));
+        assert_eq!(split_value_unit("—"), ("—", None));
+        assert_eq!(split_value_unit("Unavailable"), ("Unavailable", None));
+        assert_eq!(split_value_unit("%"), ("%", None));
+        assert_eq!(split_value_unit(""), ("", None));
+    }
+
+    #[test]
+    fn percent_rejects_non_finite_and_normalizes_negative_zero() {
+        assert_eq!(percent(Some(34.24)), "34.2%");
+        assert_eq!(percent(Some(0.0)), "0.0%");
+        assert_eq!(percent(Some(-0.0)), "0.0%");
+        assert_eq!(percent(Some(-0.04)), "0.0%");
+        assert_eq!(percent(Some(-0.049)), "0.0%");
+        assert_eq!(percent(Some(-0.05)), "-0.1%");
+        assert_eq!(percent(Some(f64::NAN)), "—");
+        assert_eq!(percent(Some(f64::INFINITY)), "—");
+        assert_eq!(percent(Some(f64::NEG_INFINITY)), "—");
+        assert_eq!(percent(None), "—");
+    }
+
+    #[test]
+    fn cpu_kpi_helpers_format_threads_frequency_core_percent_and_window_labels() {
+        let empty = json!({});
+        assert_eq!(cpu_thread_count(&empty, &empty), None);
+        assert_eq!(
+            cpu_thread_count(&empty, &json!({"per_core_cpu": [10, 20, 30, 40]})),
+            Some(4)
+        );
+        assert_eq!(
+            cpu_thread_count(
+                &empty,
+                &json!({"cpu_threads": 64, "per_core_cpu": [10, 20]})
+            ),
+            Some(64)
+        );
+        assert_eq!(
+            cpu_thread_count(&empty, &json!({"cpu": {"threads": 32}})),
+            Some(32)
+        );
+        // Hardware thread count overrides per-core count and metrics thread count.
+        assert_eq!(
+            cpu_thread_count(
+                &json!({"cpu": {"threads": 64}}),
+                &json!({"per_core_cpu": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]})
+            ),
+            Some(64)
+        );
+        assert_eq!(
+            cpu_thread_count(
+                &json!({"cpu": {"threads": 64}}),
+                &json!({"cpu_threads": 16, "per_core_cpu": [10, 20]})
+            ),
+            Some(64)
+        );
+        // Zero or negative hardware thread counts fall back to metrics / per-core count.
+        assert_eq!(
+            cpu_thread_count(
+                &json!({"cpu": {"threads": 0}}),
+                &json!({"per_core_cpu": [10, 20, 30, 40]})
+            ),
+            Some(4)
+        );
+        assert_eq!(
+            cpu_thread_count(
+                &json!({"cpu": {"threads": 0}}),
+                &json!({"cpu_threads": 32, "per_core_cpu": [10, 20]})
+            ),
+            Some(32)
+        );
+        assert_eq!(
+            cpu_thread_count(&json!({"cpu": {"threads": -4}}), &empty),
+            None
+        );
+
+        assert_eq!(
+            cpu_frequency_mhz(&json!({"cpu_freq_mhz": 3185.0})),
+            Some("3185 MHz".into())
+        );
+        assert_eq!(
+            cpu_frequency_mhz(&json!({"cpu": {"frequency_mhz": 2400.4}})),
+            Some("2400 MHz".into())
+        );
+        assert_eq!(cpu_frequency_mhz(&json!({"cpu_freq_mhz": 0.0})), None);
+        assert_eq!(cpu_frequency_mhz(&json!({})), None);
+
+        assert_eq!(core_percent(Some(38.4)), "38%");
+        assert_eq!(core_percent(Some(38.6)), "39%");
+        assert_eq!(core_percent(Some(120.0)), "100%");
+        assert_eq!(core_percent(Some(-5.0)), "0%");
+        assert_eq!(core_percent(Some(f64::NAN)), "—");
+        assert_eq!(core_percent(None), "—");
+
+        assert_eq!(TelemetryWindow::M1.last_label_key(), "Last 1 minute");
+        assert_eq!(TelemetryWindow::M5.last_label_key(), "Last 5 minutes");
+        assert_eq!(TelemetryWindow::M15.last_label_key(), "Last 15 minutes");
+        assert_eq!(TelemetryWindow::H1.last_label_key(), "Last 1 hour");
+        assert_eq!(TelemetryWindow::H6.last_label_key(), "Last 6 hours");
+        assert_eq!(TelemetryWindow::H24.last_label_key(), "Last 24 hours");
+    }
+
+    #[test]
+    fn collecting_samples_label_uses_singular_only_for_one_sample() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let context = crate::state::AppContext::new();
+            assert_eq!(
+                collecting_samples_label(context, 1, "5m"),
+                "Collecting · 1 sample · 5m"
+            );
+            assert_eq!(
+                collecting_samples_label(context, 0, "5m"),
+                "Collecting · 0 samples · 5m"
+            );
+            assert_eq!(
+                collecting_samples_label(context, 2, "15m"),
+                "Collecting · 2 samples · 15m"
+            );
+        });
     }
 }

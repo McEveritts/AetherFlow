@@ -193,6 +193,87 @@ const DENSE_PAD_BOTTOM: f64 = 40.0;
 const DENSE_TARGET_ASPECT: f64 = 2.40;
 const BUS_CORNER_RADIUS: f64 = 8.0;
 
+// Opt-in compact spacing (UI v2 `fit_content` maps that cannot fit at the v1 spacing). Card
+// sizes and pitches are unchanged; only the outer side padding and the tier gutters shrink so a
+// typical dashboard map (natural width 1010) fits a ~933px canvas at a legible scale, also with a
+// classic 10–17px page scrollbar. The v1 constants above stay the default.
+const COMPACT_PAD_X: f64 = 24.0;
+const COMPACT_GAP_GATEWAY_TO_SERVICE: f64 = 136.0;
+const COMPACT_GAP_SERVICE_TO_DEPENDENCY: f64 = 112.0;
+const COMPACT_GAP_GATEWAY_TO_DEPENDENCY: f64 = 136.0;
+// Dense: the side padding and the label-free Gateway→Services bus gutter give up width; the
+// labelled gutters keep room for a chip with 6px clear of the "+" connector and the target.
+const COMPACT_DENSE_PAD_X: f64 = 4.0;
+const COMPACT_DENSE_GAP_GATEWAY_TO_SERVICE: f64 = 48.0;
+const COMPACT_DENSE_GAP_SERVICE_TO_DEPENDENCY: f64 = 90.0;
+const COMPACT_DENSE_GAP_GATEWAY_TO_DEPENDENCY: f64 = 90.0;
+/// Compact dense chips end this far before the target card edge, so the arrowhead (≈7.5px)
+/// stays visible and the chip keeps >= 6px clear of the card.
+const COMPACT_PILL_TARGET_GAP: f64 = 8.0;
+/// Bus lane offset of standby/two-way/exception rails from the active rail under `compact`
+/// (v1: 3.5), so two 2px rails sharing a lane keep a >= 4px gap.
+const COMPACT_BUS_LANE_OFFSET: f64 = 6.0;
+
+/// Opt-in layout options for [`compute_tiered_topology_layout_with`].
+/// `Default` reproduces the v1 geometry of [`compute_tiered_topology_layout`] exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopologyLayoutOptions {
+    /// Tighter side padding and tier gutters (same card sizes) for UI v2 fit-content maps,
+    /// with wider bus lanes and edge chips anchored before their target card.
+    pub compact: bool,
+    /// Snap orthogonal bus waypoints to whole units, so 2px straight runs land on whole device
+    /// pixels at scale 1 without `shape-rendering: crispEdges` (which also aliases the corners).
+    pub snap_runs: bool,
+}
+
+/// Horizontal spacing of the tier columns: outer side padding and the gutter between tiers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TierSpacing {
+    pad_x: f64,
+    gateway_to_service: f64,
+    service_to_dependency: f64,
+    gateway_to_dependency: f64,
+}
+
+impl TierSpacing {
+    fn for_layout(dense: bool, compact: bool) -> Self {
+        match (dense, compact) {
+            (true, false) => Self {
+                pad_x: DENSE_PAD_X,
+                gateway_to_service: DENSE_GAP_GATEWAY_TO_SERVICE,
+                service_to_dependency: DENSE_GAP_SERVICE_TO_DEPENDENCY,
+                gateway_to_dependency: DENSE_GAP_GATEWAY_TO_DEPENDENCY,
+            },
+            (false, false) => Self {
+                pad_x: PAD_X,
+                gateway_to_service: GAP_GATEWAY_TO_SERVICE,
+                service_to_dependency: GAP_SERVICE_TO_DEPENDENCY,
+                gateway_to_dependency: GAP_GATEWAY_TO_DEPENDENCY,
+            },
+            (true, true) => Self {
+                pad_x: COMPACT_DENSE_PAD_X,
+                gateway_to_service: COMPACT_DENSE_GAP_GATEWAY_TO_SERVICE,
+                service_to_dependency: COMPACT_DENSE_GAP_SERVICE_TO_DEPENDENCY,
+                gateway_to_dependency: COMPACT_DENSE_GAP_GATEWAY_TO_DEPENDENCY,
+            },
+            (false, true) => Self {
+                pad_x: COMPACT_PAD_X,
+                gateway_to_service: COMPACT_GAP_GATEWAY_TO_SERVICE,
+                service_to_dependency: COMPACT_GAP_SERVICE_TO_DEPENDENCY,
+                gateway_to_dependency: COMPACT_GAP_GATEWAY_TO_DEPENDENCY,
+            },
+        }
+    }
+
+    fn gap(self, left: TopologyTier, right: TopologyTier) -> f64 {
+        match (left, right) {
+            (TopologyTier::Gateway, TopologyTier::Service) => self.gateway_to_service,
+            (TopologyTier::Service, TopologyTier::Dependency) => self.service_to_dependency,
+            _ => self.gateway_to_dependency,
+        }
+    }
+}
+
 fn normalize_slug(slug: &str) -> String {
     slug.to_lowercase()
         .chars()
@@ -711,22 +792,6 @@ fn tier_pitch(tier: TopologyTier, dense: bool) -> f64 {
     }
 }
 
-fn column_gap(left: TopologyTier, right: TopologyTier, dense: bool) -> f64 {
-    if dense {
-        match (left, right) {
-            (TopologyTier::Gateway, TopologyTier::Service) => DENSE_GAP_GATEWAY_TO_SERVICE,
-            (TopologyTier::Service, TopologyTier::Dependency) => DENSE_GAP_SERVICE_TO_DEPENDENCY,
-            _ => DENSE_GAP_GATEWAY_TO_DEPENDENCY,
-        }
-    } else {
-        match (left, right) {
-            (TopologyTier::Gateway, TopologyTier::Service) => GAP_GATEWAY_TO_SERVICE,
-            (TopologyTier::Service, TopologyTier::Dependency) => GAP_SERVICE_TO_DEPENDENCY,
-            _ => GAP_GATEWAY_TO_DEPENDENCY,
-        }
-    }
-}
-
 fn choose_subcolumns(
     count: usize,
     fixed_other_width: f64,
@@ -845,15 +910,58 @@ fn edge_draw_priority(kind: TopologyEdgeKind) -> u8 {
     }
 }
 
-fn bus_lane_offsets(kind: TopologyEdgeKind) -> (f64, f64) {
+fn bus_lane_offsets(kind: TopologyEdgeKind, compact: bool) -> (f64, f64) {
     // Separate exception and standby rails slightly from the primary active bus so
     // broken (red dashed) or standby paths are never occluded beneath green active rails.
+    let lane = if compact {
+        COMPACT_BUS_LANE_OFFSET
+    } else {
+        3.5
+    };
     match kind {
         TopologyEdgeKind::Active => (0.0, 0.0),
-        TopologyEdgeKind::Standby => (-3.5, -3.5),
-        TopologyEdgeKind::TwoWay => (-3.5, -3.5),
-        TopologyEdgeKind::Exception => (3.5, 3.5),
+        TopologyEdgeKind::Standby => (-lane, -lane),
+        TopologyEdgeKind::TwoWay => (-lane, -lane),
+        TopologyEdgeKind::Exception => (lane, lane),
     }
+}
+
+/// Snaps orthogonal waypoints to whole units when `snap` is set (UI v2 fit layouts).
+fn snap_waypoints(points: &[(f64, f64)], snap: bool) -> Vec<(f64, f64)> {
+    if snap {
+        points
+            .iter()
+            .map(|&(x, y)| (x.round(), y.round()))
+            .collect()
+    } else {
+        points.to_vec()
+    }
+}
+
+/// Width of a UI v2 (`fit_content`) edge chip: 11px Inter text plus 8px side padding. Wide
+/// (CJK) glyphs count as a full em. Calibrated at or above the rendered width.
+pub fn compact_edge_pill_width(label: &str) -> f64 {
+    let text: f64 = label
+        .chars()
+        .map(|ch| if u32::from(ch) >= 0x2E80 { 11.5 } else { 6.4 })
+        .sum();
+    (text + 16.0).max(36.0)
+}
+
+/// Parameter `t` where a monotonic cubic Bézier's x reaches `x` (bisection).
+fn cubic_bezier_t_at_x(x0: f64, x1: f64, x2: f64, x3: f64, x: f64) -> f64 {
+    let increasing = x3 >= x0;
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        let at = cubic_bezier_point(x0, x1, x2, x3, mid);
+        if (at < x) == increasing {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
 }
 
 fn cubic_bezier_point(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
@@ -882,6 +990,16 @@ struct CanonicalEdge {
 pub fn compute_tiered_topology_layout(
     services: &[(String, Value)],
     links: &[(String, String)],
+) -> TieredTopologyLayout {
+    compute_tiered_topology_layout_with(services, links, TopologyLayoutOptions::default())
+}
+
+/// [`compute_tiered_topology_layout`] with opt-in [`TopologyLayoutOptions`]; the default
+/// options produce byte-identical output.
+pub fn compute_tiered_topology_layout_with(
+    services: &[(String, Value)],
+    links: &[(String, String)],
+    options: TopologyLayoutOptions,
 ) -> TieredTopologyLayout {
     if services.is_empty() {
         return TieredTopologyLayout {
@@ -1183,7 +1301,8 @@ pub fn compute_tiered_topology_layout(
         tier_subcols.insert(*tier, cols);
     }
 
-    let pad_x = if dense { DENSE_PAD_X } else { PAD_X };
+    let spacing = TierSpacing::for_layout(dense, options.compact);
+    let pad_x = spacing.pad_x;
     let top_content_y = if dense {
         DENSE_TOP_CONTENT_Y
     } else {
@@ -1212,7 +1331,7 @@ pub fn compute_tiered_topology_layout(
     let mut prev_tier: Option<TopologyTier> = None;
     for (tier, _) in &active_tiers {
         if let Some(prev) = prev_tier {
-            cursor_x += column_gap(prev, *tier, dense);
+            cursor_x += spacing.gap(prev, *tier);
         }
         let (card_w, _) = card_dimensions(*tier, dense);
         let subcols = tier_subcols[tier];
@@ -1696,7 +1815,10 @@ pub fn compute_tiered_topology_layout(
                         )
                     };
                     let waypoints = [(x1, y1), (x1, bus_y), (x2, bus_y), (x2, y2)];
-                    let path_d = rounded_orthogonal_path(&waypoints, BUS_CORNER_RADIUS);
+                    let path_d = rounded_orthogonal_path(
+                        &snap_waypoints(&waypoints, options.snap_runs),
+                        BUS_CORNER_RADIUS,
+                    );
                     routes.push(TopologyEdgeRoute {
                         source: edge.source.clone(),
                         target: edge.target.clone(),
@@ -1802,9 +1924,22 @@ pub fn compute_tiered_topology_layout(
                 let cx1 = round1(x1 + dx * 0.42);
                 let cx2 = round1(x1 + dx * 0.48);
                 let path_d = format!("M {x1},{y1} C {cx1},{y1} {cx2},{y2} {x2},{y2}");
-                let t_label = 0.54;
-                let label_x = round1(cubic_bezier_point(x1, cx1, cx2, x2, t_label));
-                let label_y = round1(cubic_bezier_point(y1, y1, y2, y2, t_label));
+                let (label_x, label_y) = if options.compact {
+                    // Compact gutters are barely wider than a chip: end the chip a fixed gap
+                    // before the target card and centre it on this edge's own curve, so it
+                    // clears the source "+" and reads as belonging to its own edge after the
+                    // fan-out (crossing edges get distinct chips).
+                    let chip_w = compact_edge_pill_width(&label);
+                    let label_x = round1(x2 - COMPACT_PILL_TARGET_GAP - chip_w / 2.0);
+                    let t = cubic_bezier_t_at_x(x1, cx1, cx2, x2, label_x);
+                    (label_x, round1(cubic_bezier_point(y1, y1, y2, y2, t)))
+                } else {
+                    let t_label = 0.54;
+                    (
+                        round1(cubic_bezier_point(x1, cx1, cx2, x2, t_label)),
+                        round1(cubic_bezier_point(y1, y1, y2, y2, t_label)),
+                    )
+                };
                 let show_pill = out_ports[&edge.source].len() <= 6;
 
                 routes.push(TopologyEdgeRoute {
@@ -1839,7 +1974,7 @@ pub fn compute_tiered_topology_layout(
                 } else {
                     0.0
                 };
-                let (spine_dx, rail_dy) = bus_lane_offsets(kind);
+                let (spine_dx, rail_dy) = bus_lane_offsets(kind, options.compact);
                 let spine_x =
                     round1(gw_right + (svc_left - gw_right) * 0.48 + gw_offset + spine_dx);
                 let dst_top = round1(dst.y - dst.height / 2.0);
@@ -1879,7 +2014,10 @@ pub fn compute_tiered_topology_layout(
                     )
                 };
 
-                let path_d = rounded_orthogonal_path(&waypoints, BUS_CORNER_RADIUS);
+                let path_d = rounded_orthogonal_path(
+                    &snap_waypoints(&waypoints, options.snap_runs),
+                    BUS_CORNER_RADIUS,
+                );
                 routes.push(TopologyEdgeRoute {
                     source: edge.source.clone(),
                     target: edge.target.clone(),
@@ -1899,13 +2037,13 @@ pub fn compute_tiered_topology_layout(
             } else {
                 // Multi-column fallback (inner Service -> Dependency, Gateway -> Dependency over Services,
                 // or reverse cross-tier edges): route through horizontal row corridors and tier gap spines.
-                let (spine_dx, rail_dy) = bus_lane_offsets(kind);
+                let (spine_dx, rail_dy) = bus_lane_offsets(kind, options.compact);
                 let dst_left = shifted_left(dst.tier);
                 let src_right = shifted_right(src.tier);
                 let spine_x = if src.x < dst.x {
-                    round1(dst_left - DENSE_GAP_SERVICE_TO_DEPENDENCY * 0.45 + spine_dx)
+                    round1(dst_left - spacing.service_to_dependency * 0.45 + spine_dx)
                 } else {
-                    round1(src_right + DENSE_GAP_GATEWAY_TO_SERVICE * 0.45 + spine_dx)
+                    round1(src_right + spacing.gateway_to_service * 0.45 + spine_dx)
                 };
 
                 let (x1, y1, start_rail_y) = if skips_middle {
@@ -1943,7 +2081,13 @@ pub fn compute_tiered_topology_layout(
                 let mut waypoints = Vec::with_capacity(6);
                 waypoints.push((x1, y1));
                 if skips_middle {
-                    let left_spine = round1(shifted_right(src.tier) + 32.0 + spine_dx);
+                    // v1 keeps its fixed 32px; compact gutters keep the spine clear of the bus trunk.
+                    let left_spine_dx = if options.compact {
+                        spacing.gateway_to_service * 0.75
+                    } else {
+                        32.0
+                    };
+                    let left_spine = round1(shifted_right(src.tier) + left_spine_dx + spine_dx);
                     waypoints.push((left_spine, y1));
                     waypoints.push((left_spine, start_rail_y));
                     waypoints.push((spine_x, start_rail_y));
@@ -1955,7 +2099,10 @@ pub fn compute_tiered_topology_layout(
                 }
                 waypoints.extend(end_waypoints);
 
-                let path_d = rounded_orthogonal_path(&waypoints, BUS_CORNER_RADIUS);
+                let path_d = rounded_orthogonal_path(
+                    &snap_waypoints(&waypoints, options.snap_runs),
+                    BUS_CORNER_RADIUS,
+                );
                 routes.push(TopologyEdgeRoute {
                     source: edge.source.clone(),
                     target: edge.target.clone(),
@@ -2617,5 +2764,457 @@ mod tests {
         let layout = compute_tiered_topology_layout(&services, &links);
         assert!(!layout.dense);
         assert!(layout.edges.iter().all(|e| e.show_pill));
+    }
+
+    type Fixture = (Vec<(String, Value)>, Vec<(String, String)>);
+
+    fn dashboard_fixture() -> Fixture {
+        let nodes: [(&str, &str, &str); 16] = [
+            ("aetherflow-api", "running", "Rust control plane · v4.0.1"),
+            ("aetherflow-runner", "running", "Privileged socket daemon"),
+            (
+                "af-transcode-worker",
+                "running",
+                "Distributed FFmpeg dispatcher",
+            ),
+            ("jellyfin", "running", "12.4.0 · 2 active streams"),
+            ("plex", "running", "1.41.5 · 1 active stream"),
+            ("sonarr", "running", "4.0.12 · TV automation"),
+            ("radarr", "running", "5.19.3 · Movie automation"),
+            ("prowlarr", "running", "1.31.2 · Indexer proxy"),
+            ("qbittorrent", "running", "5.0.4 · WireGuard routed"),
+            ("grafana", "running", "11.5.1 · Dashboards"),
+            ("prometheus", "running", "3.2.1 · Metrics store"),
+            ("bazarr", "running", "Port 6767"),
+            ("lidarr", "running", "Port 8686"),
+            ("overseerr", "running", "Port 5055"),
+            ("tautulli", "running", "Port 8181"),
+            ("nextcloud", "running", "Port 8443"),
+        ];
+        let services = nodes
+            .iter()
+            .map(|(id, status, details)| {
+                (
+                    (*id).to_string(),
+                    json!({"status": status, "details": details}),
+                )
+            })
+            .collect();
+        let links = [
+            ("aetherflow-api", "aetherflow-runner"),
+            ("aetherflow-api", "af-transcode-worker"),
+            ("aetherflow-api", "jellyfin"),
+            ("aetherflow-api", "plex"),
+            ("jellyfin", "af-transcode-worker"),
+            ("sonarr", "prowlarr"),
+            ("radarr", "prowlarr"),
+            ("sonarr", "qbittorrent"),
+            ("radarr", "qbittorrent"),
+            ("grafana", "prometheus"),
+            ("prometheus", "aetherflow-api"),
+        ]
+        .iter()
+        .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+        .collect();
+        (services, links)
+    }
+
+    fn dense_forty_fixture() -> Fixture {
+        let mut services: Vec<(String, Value)> = vec![
+            (
+                "Apache2 Web Server".into(),
+                json!({"service_id":"apache2","status":"running","details":"Port 443"}),
+            ),
+            (
+                "AetherFlow API".into(),
+                json!({"service_id":"aetherflow-api","status":"running","details":"Port 8080"}),
+            ),
+            (
+                "AetherFlow Runner".into(),
+                json!({"service_id":"aetherflow-runner","status":"running","details":"Privileged runner socket"}),
+            ),
+            (
+                "SQLite WAL".into(),
+                json!({"status":"running","details":"SQLite (WAL mode)"}),
+            ),
+        ];
+        let mut links: Vec<(String, String)> = vec![
+            ("Apache2 Web Server".into(), "AetherFlow API".into()),
+            ("AetherFlow API".into(), "AetherFlow Runner".into()),
+            ("AetherFlow API".into(), "SQLite WAL".into()),
+        ];
+        for i in 1..=26 {
+            let id = format!("App {i:02}");
+            let status = match i {
+                1..=4 => "failed",
+                5 | 6 => "stopped",
+                _ => "running",
+            };
+            services.push((
+                id.clone(),
+                json!({"status": status, "details": format!("Port {}", 8100 + i)}),
+            ));
+            links.push(("Apache2 Web Server".into(), id));
+        }
+        for i in 1..=10 {
+            services.push((
+                format!("Solo {i:02}"),
+                json!({"status":"running","details":"Port 9100"}),
+            ));
+        }
+        (services, links)
+    }
+
+    fn seven_node_fixture() -> Fixture {
+        let services = vec![
+            (
+                "Apache2 Web Server".into(),
+                json!({"service_id":"apache2","status":"running","details":"Port 443"}),
+            ),
+            (
+                "AetherFlow API".into(),
+                json!({"service_id":"aetherflow-api","status":"running","details":"Port 8080"}),
+            ),
+            (
+                "Jellyfin".into(),
+                json!({"status":"running","details":"Port 8096 | media.example.com"}),
+            ),
+            (
+                "LibreSpeed".into(),
+                json!({"status":"running","details":"Port 8081"}),
+            ),
+            (
+                "Nextcloud".into(),
+                json!({"status":"degraded","details":"Port 8443"}),
+            ),
+            (
+                "AetherFlow Runner".into(),
+                json!({"service_id":"aetherflow-runner","status":"running","details":"Privileged runner socket"}),
+            ),
+            (
+                "SQLite WAL".into(),
+                json!({"status":"running","details":"SQLite (WAL mode)"}),
+            ),
+        ];
+        let links = vec![
+            ("Apache2 Web Server".into(), "AetherFlow API".into()),
+            ("Apache2 Web Server".into(), "Jellyfin".into()),
+            ("Apache2 Web Server".into(), "LibreSpeed".into()),
+            ("Apache2 Web Server".into(), "Nextcloud".into()),
+            ("AetherFlow API".into(), "AetherFlow Runner".into()),
+            ("AetherFlow API".into(), "SQLite WAL".into()),
+        ];
+        (services, links)
+    }
+
+    /// FNV-1a (64-bit) over every node position and every edge route of a layout, so any
+    /// change to v1 geometry (spacing, routing, lanes, label placement) changes the hash.
+    fn layout_fingerprint(layout: &TieredTopologyLayout) -> u64 {
+        let mut text = format!(
+            "{}x{} dense={}\n",
+            layout.width, layout.height, layout.dense
+        );
+        for column in &layout.columns {
+            text.push_str(&format!(
+                "col {:?} {} {} {} {}\n",
+                column.tier, column.x, column.y, column.count, column.span_width
+            ));
+        }
+        for node in &layout.nodes {
+            text.push_str(&format!(
+                "node {} {:?} {} {} {} {}\n",
+                node.id, node.tier, node.x, node.y, node.width, node.height
+            ));
+        }
+        for edge in &layout.edges {
+            text.push_str(&format!(
+                "edge {}>{} {:?} {} {} {} {} {} {} {} {} {} {} {}\n",
+                edge.source,
+                edge.target,
+                edge.kind,
+                edge.label,
+                edge.x1,
+                edge.y1,
+                edge.x2,
+                edge.y2,
+                edge.path_d,
+                edge.label_x,
+                edge.label_y,
+                edge.show_pill,
+                edge.has_arrow,
+                edge.is_two_way
+            ));
+        }
+        text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn default_layout_options_keep_v1_geometry_byte_identical() {
+        assert_eq!(
+            TopologyLayoutOptions::default(),
+            TopologyLayoutOptions {
+                compact: false,
+                snap_runs: false
+            }
+        );
+        // v1 golden: every node position, edge route (`path_d`), lane and label position of the
+        // three fixtures, pinned from the r4 (pre-r5) build. Any change to the v1 constants,
+        // `TierSpacing::for_layout`'s v1 arms, lanes or routing changes these hashes.
+        for ((services, links), golden) in [
+            (seven_node_fixture(), 0x6e18_d384_3427_d0b3_u64),
+            (dashboard_fixture(), 0xfd11_361a_29ca_e2ae_u64),
+            (dense_forty_fixture(), 0x4791_e6a6_99ac_368d_u64),
+        ] {
+            let v1 = compute_tiered_topology_layout(&services, &links);
+            assert_eq!(
+                layout_fingerprint(&v1),
+                golden,
+                "v1 geometry changed ({} nodes)",
+                v1.nodes.len()
+            );
+        }
+        // Pin the v1 natural widths so a constant change cannot slip through unnoticed.
+        let (services, links) = seven_node_fixture();
+        let v1 = compute_tiered_topology_layout(&services, &links);
+        assert!(!v1.dense);
+        assert_eq!(
+            v1.width,
+            PAD_X * 2.0
+                + GATEWAY_WIDTH
+                + GAP_GATEWAY_TO_SERVICE
+                + SERVICE_WIDTH
+                + GAP_SERVICE_TO_DEPENDENCY
+                + DEPENDENCY_WIDTH
+        );
+        assert_eq!(v1.width, 1100.0);
+        let (services, links) = dashboard_fixture();
+        let v1 = compute_tiered_topology_layout(&services, &links);
+        assert!(v1.dense);
+        assert_eq!(v1.width, 1172.0);
+    }
+
+    #[test]
+    fn compact_layout_only_tightens_horizontal_gutters_and_keeps_pills_clear_of_cards() {
+        for (services, links) in [
+            seven_node_fixture(),
+            dashboard_fixture(),
+            dense_forty_fixture(),
+        ] {
+            let v1 = compute_tiered_topology_layout(&services, &links);
+            let compact = compute_tiered_topology_layout_with(
+                &services,
+                &links,
+                TopologyLayoutOptions {
+                    compact: true,
+                    snap_runs: true,
+                },
+            );
+            assert_eq!(compact.dense, v1.dense);
+            assert_eq!(compact.height, v1.height);
+            assert_eq!(compact.nodes.len(), v1.nodes.len());
+            assert_eq!(compact.edges.len(), v1.edges.len());
+            let v1_spacing = TierSpacing::for_layout(v1.dense, false);
+            let spacing = TierSpacing::for_layout(v1.dense, true);
+            let tiers: Vec<TopologyTier> = v1.columns.iter().map(|c| c.tier).collect();
+            let mut saved = 2.0 * (v1_spacing.pad_x - spacing.pad_x);
+            for pair in tiers.windows(2) {
+                saved += v1_spacing.gap(pair[0], pair[1]) - spacing.gap(pair[0], pair[1]);
+            }
+            if v1.width > MIN_CANVAS_WIDTH {
+                assert!(
+                    (v1.width - compact.width - saved).abs() < 0.11,
+                    "saved {saved}"
+                );
+            }
+            // Same nodes, same tiers, same rows; only x shifts.
+            for (a, b) in v1.nodes.iter().zip(&compact.nodes) {
+                assert_eq!(a.id, b.id);
+                assert_eq!(a.tier, b.tier);
+                assert_eq!(a.y, b.y);
+                assert_eq!((a.width, a.height), (b.width, b.height));
+            }
+            // No two cards overlap, and every card stays inside the canvas.
+            for (i, a) in compact.nodes.iter().enumerate() {
+                assert!(a.x - a.width / 2.0 >= 0.0 && a.x + a.width / 2.0 <= compact.width);
+                for b in compact.nodes.iter().skip(i + 1) {
+                    let overlap_x = (a.x - b.x).abs() < (a.width + b.width) / 2.0;
+                    let overlap_y = (a.y - b.y).abs() < (a.height + b.height) / 2.0;
+                    assert!(!(overlap_x && overlap_y), "{} overlaps {}", a.id, b.id);
+                }
+            }
+            // Pills shown at rest never sit on a card.
+            for edge in compact.edges.iter().filter(|e| e.show_pill) {
+                let half_w = estimate_pill_width(&edge.label) / 2.0 - 4.0;
+                for card in &compact.nodes {
+                    let overlap_x = (edge.label_x - card.x).abs() < half_w + card.width / 2.0;
+                    let overlap_y = (edge.label_y - card.y).abs() < 9.5 + card.height / 2.0;
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "pill {} ({}→{}) overlaps {}",
+                        edge.label,
+                        edge.source,
+                        edge.target,
+                        card.id
+                    );
+                }
+            }
+        }
+        // The dashboard map fits a 941.9px canvas (1280px window with a classic 10px page
+        // scrollbar) at the 12px title floor; its floor is 1010 x 0.924 = 933.3px.
+        let (services, links) = dashboard_fixture();
+        let compact = compute_tiered_topology_layout_with(
+            &services,
+            &links,
+            TopologyLayoutOptions {
+                compact: true,
+                snap_runs: true,
+            },
+        );
+        assert_eq!(compact.width, 1010.0);
+        assert!(compact.width * (12.0 / 13.0) <= 941.9 - 8.0);
+    }
+
+    /// The "+" connector on a dense service card: radius 9.5 plus half its 1.5px ring.
+    const DENSE_PLUS_EXTENT: f64 = 9.5 + 0.75;
+
+    #[test]
+    fn compact_chips_clear_the_connector_and_target_and_sit_on_their_own_edge() {
+        for (services, links) in [dashboard_fixture(), dense_forty_fixture()] {
+            let layout = compute_tiered_topology_layout_with(
+                &services,
+                &links,
+                TopologyLayoutOptions {
+                    compact: true,
+                    snap_runs: true,
+                },
+            );
+            assert!(layout.dense);
+            let pills: Vec<&TopologyEdgeRoute> =
+                layout.edges.iter().filter(|e| e.show_pill).collect();
+            for edge in &pills {
+                let half = compact_edge_pill_width(&edge.label) / 2.0;
+                let left = edge.label_x - half;
+                let right = edge.label_x + half;
+                assert!(
+                    left >= edge.x1 + DENSE_PLUS_EXTENT + 6.0,
+                    "{}→{} chip starts {:.1}px after the connector",
+                    edge.source,
+                    edge.target,
+                    left - edge.x1 - DENSE_PLUS_EXTENT
+                );
+                assert!(
+                    right <= edge.x2 - 6.0,
+                    "{}→{} chip ends {:.1}px before the target",
+                    edge.source,
+                    edge.target,
+                    edge.x2 - right
+                );
+                // Centred on its own S-curve (chips 22px tall), so crossing edges keep distinct
+                // chips: the curve passes through the chip's middle band.
+                let (x1, x2) = (edge.x1, edge.x2);
+                let dx = x2 - x1;
+                let t = cubic_bezier_t_at_x(x1, x1 + dx * 0.42, x1 + dx * 0.48, x2, edge.label_x);
+                let on_curve = cubic_bezier_point(edge.y1, edge.y1, edge.y2, edge.y2, t);
+                assert!(
+                    (on_curve - edge.label_y).abs() <= 4.0,
+                    "{}→{} chip is {:.1}px off its edge",
+                    edge.source,
+                    edge.target,
+                    on_curve - edge.label_y
+                );
+            }
+            // Two chips never overlap.
+            for (i, a) in pills.iter().enumerate() {
+                for b in pills.iter().skip(i + 1) {
+                    let overlap_x = (a.label_x - b.label_x).abs()
+                        < (compact_edge_pill_width(&a.label) + compact_edge_pill_width(&b.label))
+                            / 2.0;
+                    let overlap_y = (a.label_y - b.label_y).abs() < 22.0;
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "{} and {} chips overlap",
+                        a.target,
+                        b.target
+                    );
+                }
+            }
+        }
+        let (services, links) = dashboard_fixture();
+        let layout = compute_tiered_topology_layout_with(
+            &services,
+            &links,
+            TopologyLayoutOptions {
+                compact: true,
+                snap_runs: true,
+            },
+        );
+        assert_eq!(layout.edges.iter().filter(|e| e.show_pill).count(), 4);
+    }
+
+    #[test]
+    fn fit_layouts_snap_bus_runs_and_widen_lanes_only_when_opted_in() {
+        let (services, links) = dense_forty_fixture();
+        let v1 = compute_tiered_topology_layout(&services, &links);
+        let roomy = compute_tiered_topology_layout_with(
+            &services,
+            &links,
+            TopologyLayoutOptions {
+                compact: false,
+                snap_runs: true,
+            },
+        );
+        // Roomy fit layouts keep the v1 spacing: same size, same cards, same labels.
+        assert_eq!((roomy.width, roomy.height), (v1.width, v1.height));
+        assert_eq!(roomy.nodes, v1.nodes);
+        for (a, b) in roomy.edges.iter().zip(&v1.edges) {
+            assert_eq!((&a.source, &a.target), (&b.source, &b.target));
+            assert_eq!((a.label_x, a.label_y), (b.label_x, b.label_y));
+        }
+        // Every straight run of a snapped bus route sits on whole units.
+        for layout in [
+            &roomy,
+            &compute_tiered_topology_layout_with(
+                &services,
+                &links,
+                TopologyLayoutOptions {
+                    compact: true,
+                    snap_runs: true,
+                },
+            ),
+        ] {
+            for edge in layout.edges.iter().filter(|e| e.path_d.contains(" L ")) {
+                // Walk the commands; each `L` run keeps its constant coordinate whole.
+                let mut last = (f64::NAN, f64::NAN);
+                let mut command = "";
+                for token in edge.path_d.split(' ') {
+                    if matches!(token, "M" | "L" | "C") {
+                        command = token;
+                        continue;
+                    }
+                    let (x, y) = token.split_once(',').unwrap();
+                    let point: (f64, f64) = (x.parse().unwrap(), y.parse().unwrap());
+                    if command == "L" {
+                        if (point.1 - last.1).abs() < 1e-9 {
+                            assert_eq!(point.1.fract(), 0.0, "{}", edge.path_d);
+                        } else if (point.0 - last.0).abs() < 1e-9 {
+                            assert_eq!(point.0.fract(), 0.0, "{}", edge.path_d);
+                        }
+                    }
+                    last = point;
+                }
+            }
+        }
+        assert_eq!(
+            bus_lane_offsets(TopologyEdgeKind::Exception, false),
+            (3.5, 3.5)
+        );
+        assert_eq!(
+            bus_lane_offsets(TopologyEdgeKind::Standby, false),
+            (-3.5, -3.5)
+        );
+        assert!(bus_lane_offsets(TopologyEdgeKind::Exception, true).0 >= 6.0);
+        assert!(bus_lane_offsets(TopologyEdgeKind::TwoWay, true).0 <= -6.0);
     }
 }

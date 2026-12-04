@@ -2,7 +2,7 @@ use af_web_core::charts::{
     build_area_path_in_domain, build_line_path_in_domain, build_sparkline_path,
     compute_value_scale, compute_x_domain, format_chart_axis_tick, format_chart_timestamp,
     format_chart_value, format_short_axis_time, nearest_point_index_by_x, project_x, project_y,
-    target_x_for_cursor, ChartTimeFormat, ChartValueFormat, Point,
+    target_x_for_cursor, utc_components_from_ms, ChartTimeFormat, ChartValueFormat, Point,
 };
 use leptos::prelude::*;
 use wasm_bindgen::{closure::Closure, JsCast};
@@ -11,6 +11,59 @@ const PLOT_LEFT_PAD: f64 = 76.0;
 const PLOT_RIGHT_PAD: f64 = 16.0;
 const PLOT_TOP_PAD: f64 = 12.0;
 const PLOT_BOTTOM_PAD: f64 = 32.0;
+const COMPACT_AXIS_GAP_PX: f64 = 9.0;
+const COMPACT_MIN_LEFT_PAD: f64 = 28.0;
+const COMPACT_MAX_LEFT_PAD: f64 = 88.0;
+
+fn estimate_axis_label_px(label: &str) -> f64 {
+    label
+        .chars()
+        .map(|ch| match ch {
+            ' ' | '\u{00a0}' => 3.5,
+            '.' | ',' | ':' | ';' | '!' | 'i' | 'l' | 'I' | '|' => 3.5,
+            '/' | '-' | 't' | 'f' | 'r' | 'j' => 4.8,
+            '0'..='9' => 7.4,
+            '%' => 10.8,
+            'M' | 'W' | 'm' | 'w' => 10.2,
+            'A'..='Z' => 8.4,
+            'a'..='z' => 6.6,
+            c if !c.is_ascii() => 12.0,
+            _ => 7.5,
+        })
+        .sum()
+}
+
+/// Computes `(left_pad, right_pad)` for `AreaChart` / `LineChart`.
+/// When `compact_insets` is `false` (default), preserves the legacy v1 pads exactly.
+/// When `compact_insets` is `true`, fits the left pad to the rendered Y-axis tick labels
+/// and runs the plot flush to the right content edge (`right_pad = 0.0`).
+pub(crate) fn resolve_plot_pads(
+    compact_insets: bool,
+    ticks: &[f64],
+    scale_max: f64,
+    format: ChartValueFormat,
+    locale: &str,
+) -> (f64, f64) {
+    if !compact_insets {
+        return (PLOT_LEFT_PAD, PLOT_RIGHT_PAD);
+    }
+    let max_label_px = if ticks.is_empty() {
+        estimate_axis_label_px(&format_chart_axis_tick(
+            scale_max, scale_max, format, locale,
+        ))
+    } else {
+        ticks
+            .iter()
+            .map(|&tick| {
+                estimate_axis_label_px(&format_chart_axis_tick(tick, scale_max, format, locale))
+            })
+            .fold(0.0, f64::max)
+    };
+    let left_pad = (max_label_px + COMPACT_AXIS_GAP_PX)
+        .ceil()
+        .clamp(COMPACT_MIN_LEFT_PAD, COMPACT_MAX_LEFT_PAD);
+    (left_pad, 0.0)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverSnapshot {
@@ -177,6 +230,67 @@ pub fn Sparkline(
     }
 }
 
+/// CSS-hook-only class (`af-chart-endpoints`, unstyled on v1) plus unchanged v1 utilities.
+const SPARKLINE_ENDPOINTS_CLASS: &str =
+    "af-chart-endpoints flex justify-between gap-2 text-[11px] font-mono text-slate-400 tabular-nums pt-1";
+
+/// Endpoints of a date-span sparkline (format `Date`, or `Auto` over two days or more) resolve
+/// to whole days, the case where an opt-in short month name can replace `11/04`.
+fn sparkline_endpoint_is_date(timestamp_ms: f64, format: ChartTimeFormat, span_ms: f64) -> bool {
+    timestamp_ms.is_finite()
+        && match format {
+            ChartTimeFormat::Date => true,
+            ChartTimeFormat::Auto => timestamp_ms >= 60_000.0 && span_ms >= 86_400_000.0 * 2.0,
+            ChartTimeFormat::Time | ChartTimeFormat::DateTime => false,
+        }
+}
+
+/// Short month and day in the viewer's language for a UTC day (`Nov 4`, `4. Nov.`, `11月4日`).
+/// UTC keeps the same calendar day the numeric v1 endpoint showed.
+fn short_month_day(timestamp_ms: f64, locale: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
+        let options = js_sys::Object::new();
+        for (key, value) in [("month", "short"), ("day", "numeric"), ("timeZone", "UTC")] {
+            let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
+        }
+        let text = String::from(
+            date.to_locale_date_string(af_web_core::i18n::bcp47_tag(locale), &options),
+        );
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    // Host builds have no Intl: English names only, other languages keep the numeric form.
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if locale != "en" {
+        return None;
+    }
+    let (_, month, day, _, _, _) = utc_components_from_ms(timestamp_ms)?;
+    let name = MONTHS.get(month.checked_sub(1)? as usize)?;
+    Some(format!("{name} {day}"))
+}
+
+/// Text for one sparkline endpoint. With `month_names` off (the default) this is exactly the
+/// v1 `format_short_axis_time` output.
+fn sparkline_endpoint_label(
+    timestamp_ms: f64,
+    format: ChartTimeFormat,
+    span_ms: f64,
+    locale: &str,
+    month_names: bool,
+) -> String {
+    if month_names && sparkline_endpoint_is_date(timestamp_ms, format, span_ms) {
+        if let Some(text) = short_month_day(timestamp_ms, locale) {
+            return text;
+        }
+    }
+    format_short_axis_time(timestamp_ms, format, span_ms, locale)
+}
+
 /// True-time single or paired sparkline with shared scaling, gap breaks,
 /// magnitude references, endpoints, and nearest-timestamp hover.
 #[component]
@@ -198,6 +312,9 @@ pub fn TimeSparkline(
     #[prop(default = true)] show_area: bool,
     #[prop(default = false)] show_references: bool,
     #[prop(default = false)] show_endpoints: bool,
+    /// Opt-in: date-span endpoints use a short month name (`Nov 4`) instead of `11/04`.
+    #[prop(default = false)]
+    endpoint_month_names: bool,
     #[prop(default = false)] mini: bool,
 ) -> impl IntoView {
     let container = NodeRef::<leptos::html::Div>::new();
@@ -396,10 +513,22 @@ pub fn TimeSparkline(
                         let locale = current_ui_locale();
                         let span_ms = (x_dom[1] - x_dom[0]).abs();
                         let t_fmt = time_format.get();
-                        let start = format_short_axis_time(x_dom[0], t_fmt, span_ms, &locale);
-                        let end = format_short_axis_time(x_dom[1], t_fmt, span_ms, &locale);
+                        let start = sparkline_endpoint_label(
+                            x_dom[0],
+                            t_fmt,
+                            span_ms,
+                            &locale,
+                            endpoint_month_names,
+                        );
+                        let end = sparkline_endpoint_label(
+                            x_dom[1],
+                            t_fmt,
+                            span_ms,
+                            &locale,
+                            endpoint_month_names,
+                        );
                         view! {
-                            <div class="flex justify-between gap-2 text-[11px] font-mono text-slate-400 tabular-nums pt-1">
+                            <div class=SPARKLINE_ENDPOINTS_CLASS>
                                 <span>{start}</span>
                                 <span>{end}</span>
                             </div>
@@ -428,6 +557,7 @@ pub fn AreaChart(
     #[prop(optional, into)] x_domain: Signal<Option<[f64; 2]>>,
     #[prop(default = false)] show_dots: bool,
     #[prop(default = 240.0)] height: f64,
+    #[prop(default = false)] compact_insets: bool,
 ) -> impl IntoView {
     view! {
         <TelemetryChart
@@ -446,6 +576,7 @@ pub fn AreaChart(
             x_domain
             show_dots
             height
+            compact_insets
             area=true
         />
     }
@@ -468,6 +599,7 @@ pub fn LineChart(
     #[prop(optional, into)] x_domain: Signal<Option<[f64; 2]>>,
     #[prop(default = false)] show_dots: bool,
     #[prop(default = 240.0)] height: f64,
+    #[prop(default = false)] compact_insets: bool,
 ) -> impl IntoView {
     view! {
         <TelemetryChart
@@ -486,6 +618,7 @@ pub fn LineChart(
             x_domain
             show_dots
             height
+            compact_insets
             area=false
         />
     }
@@ -508,6 +641,7 @@ fn TelemetryChart(
     x_domain: Signal<Option<[f64; 2]>>,
     show_dots: bool,
     height: f64,
+    compact_insets: bool,
     area: bool,
 ) -> impl IntoView {
     let container = NodeRef::<leptos::html::Div>::new();
@@ -515,7 +649,6 @@ fn TelemetryChart(
     let plot_height = (svg_height - PLOT_TOP_PAD - PLOT_BOTTOM_PAD).max(60.0);
     let size = use_element_size(container, (800.0, svg_height));
     let hover_x = RwSignal::new(None::<f64>);
-    let plot_width = move || (size.get().0 - PLOT_LEFT_PAD - PLOT_RIGHT_PAD).max(40.0);
 
     let domain = Memo::new(move |_| {
         points.with(|p| secondary.with(|s| effective_x_domain(p, s, x_domain.get())))
@@ -532,6 +665,16 @@ fn TelemetryChart(
         });
         compute_value_scale(max_y, value_format.get())
     });
+    let plot_pads = Memo::new(move |_| {
+        let sc = scale.get();
+        let fmt = value_format.get();
+        let locale = current_ui_locale();
+        resolve_plot_pads(compact_insets, &sc.ticks, sc.domain[1], fmt, &locale)
+    });
+    let plot_width = move || {
+        let (left_pad, right_pad) = plot_pads.get();
+        (size.get().0 - left_pad - right_pad).max(40.0)
+    };
     let hovered = Memo::new(move |_| {
         let target = hover_x.get()?;
         let x_dom = domain.get()?;
@@ -553,13 +696,14 @@ fn TelemetryChart(
                 class="w-full block"
                 on:mousemove=move |event| {
                     if let (Some(node), Some(x_dom)) = (container.get(), domain.get()) {
+                        let left_pad = plot_pads.get().0;
                         let cursor_x =
-                            event.client_x() as f64 - node.get_bounding_client_rect().left() - PLOT_LEFT_PAD;
+                            event.client_x() as f64 - node.get_bounding_client_rect().left() - left_pad;
                         hover_x.set(Some(target_x_for_cursor(cursor_x, plot_width(), x_dom)));
                     }
                 }
             >
-                <g transform=format!("translate({PLOT_LEFT_PAD:.0},{PLOT_TOP_PAD:.0})")>
+                <g transform=move || format!("translate({:.0},{PLOT_TOP_PAD:.0})", plot_pads.get().0)>
                     {move || {
                         let sc = scale.get();
                         let scale_max = sc.domain[1];
@@ -869,5 +1013,175 @@ mod tests {
         ];
         assert_eq!(visible_dots(&points, false, Some(120_000.0)).len(), 3);
         assert_eq!(visible_dots(&[points[0]], false, None).len(), 1);
+    }
+
+    #[test]
+    fn plot_pads_preserve_v1_defaults_when_compact_insets_is_disabled() {
+        let formats = [
+            (ChartValueFormat::Percent, 100.0),
+            (ChartValueFormat::Bytes, 800.0 * 1_073_741_824.0),
+            (ChartValueFormat::BytesPerSec, 200.0 * 1_048_576.0),
+            (ChartValueFormat::Count, 12.0),
+            (ChartValueFormat::Number, 10.0),
+        ];
+        for (format, max_y) in formats {
+            let scale = compute_value_scale(max_y, format);
+            for locale in ["en", "de", "dk", "es", "fr", "zh"] {
+                assert_eq!(
+                    resolve_plot_pads(false, &scale.ticks, scale.domain[1], format, locale),
+                    (PLOT_LEFT_PAD, PLOT_RIGHT_PAD),
+                    "v1 default pads must stay unchanged for {format:?}/{locale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plot_pads_fit_axis_labels_and_drop_right_pad_when_compact_insets_is_enabled() {
+        let pct_scale = compute_value_scale(100.0, ChartValueFormat::Percent);
+        let (pct_en_l, pct_en_r) = resolve_plot_pads(
+            true,
+            &pct_scale.ticks,
+            pct_scale.domain[1],
+            ChartValueFormat::Percent,
+            "en",
+        );
+        assert_eq!(pct_en_r, 0.0);
+        assert!(
+            (40.0..=46.0).contains(&pct_en_l),
+            "expected compact en percent left pad ~42px, got {pct_en_l}"
+        );
+
+        let (pct_fr_l, pct_fr_r) = resolve_plot_pads(
+            true,
+            &pct_scale.ticks,
+            pct_scale.domain[1],
+            ChartValueFormat::Percent,
+            "fr",
+        );
+        assert_eq!(pct_fr_r, 0.0);
+        assert!(pct_fr_l >= pct_en_l);
+
+        let gib_scale = compute_value_scale(800.0 * 1_073_741_824.0, ChartValueFormat::Bytes);
+        let (gib_l, gib_r) = resolve_plot_pads(
+            true,
+            &gib_scale.ticks,
+            gib_scale.domain[1],
+            ChartValueFormat::Bytes,
+            "en",
+        );
+        assert_eq!(gib_r, 0.0);
+        assert!(
+            (50.0..=62.0).contains(&gib_l),
+            "expected compact GiB left pad ~55px, got {gib_l}"
+        );
+
+        let rate_scale = compute_value_scale(200.0 * 1_048_576.0, ChartValueFormat::BytesPerSec);
+        let (rate_l, rate_r) = resolve_plot_pads(
+            true,
+            &rate_scale.ticks,
+            rate_scale.domain[1],
+            ChartValueFormat::BytesPerSec,
+            "en",
+        );
+        assert_eq!(rate_r, 0.0);
+        assert!(
+            rate_l >= gib_l && rate_l <= COMPACT_MAX_LEFT_PAD,
+            "expected compact MiB/s left pad >= GiB pad, got {rate_l}"
+        );
+
+        let count_scale = compute_value_scale(4.0, ChartValueFormat::Count);
+        let (count_l, count_r) = resolve_plot_pads(
+            true,
+            &count_scale.ticks,
+            count_scale.domain[1],
+            ChartValueFormat::Count,
+            "en",
+        );
+        assert_eq!(count_r, 0.0);
+        assert!(count_l >= COMPACT_MIN_LEFT_PAD && count_l < pct_en_l);
+    }
+
+    #[test]
+    fn sparkline_endpoints_hook_preserves_v1_utility_classes() {
+        assert_eq!(
+            SPARKLINE_ENDPOINTS_CLASS.strip_prefix("af-chart-endpoints "),
+            Some(
+                "flex justify-between gap-2 text-[11px] font-mono text-slate-400 tabular-nums pt-1"
+            ),
+            "v1 TimeSparkline endpoint classes must remain identical"
+        );
+    }
+
+    #[test]
+    fn sparkline_endpoints_default_matches_v1_axis_time_for_every_format_and_locale() {
+        let nov_4 = 1_793_793_600_000.0; // 2026-11-04T12:00:00Z
+        let spans = [
+            0.0,
+            3_600_000.0,
+            43_200_000.0,
+            86_400_000.0 * 2.0,
+            86_400_000.0 * 30.0,
+        ];
+        let formats = [
+            ChartTimeFormat::Auto,
+            ChartTimeFormat::Time,
+            ChartTimeFormat::DateTime,
+            ChartTimeFormat::Date,
+        ];
+        for locale in ["en", "de", "dk", "es", "fr", "zh"] {
+            for ts in [nov_4, 30_000.0, f64::NAN] {
+                for format in formats {
+                    for span in spans {
+                        assert_eq!(
+                            sparkline_endpoint_label(ts, format, span, locale, false),
+                            format_short_axis_time(ts, format, span, locale),
+                            "opt-out endpoint text must equal v1 ({locale}, {format:?}, {span})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparkline_endpoints_opt_in_uses_short_month_only_for_date_spans() {
+        let nov_4 = 1_793_793_600_000.0; // 2026-11-04T12:00:00Z
+        let dec_3 = nov_4 + 86_400_000.0 * 29.0;
+        let month = 86_400_000.0 * 30.0;
+        let auto = ChartTimeFormat::Auto;
+        assert_eq!(
+            sparkline_endpoint_label(nov_4, auto, month, "en", true),
+            "Nov 4"
+        );
+        assert_eq!(
+            sparkline_endpoint_label(dec_3, auto, month, "en", true),
+            "Dec 3"
+        );
+        assert_eq!(
+            sparkline_endpoint_label(nov_4, ChartTimeFormat::Date, 0.0, "en", true),
+            "Nov 4"
+        );
+        // Sub-two-day Auto spans and explicit time formats keep their v1 text.
+        for (format, span) in [
+            (auto, 43_200_000.0),
+            (ChartTimeFormat::Time, month),
+            (ChartTimeFormat::DateTime, month),
+        ] {
+            assert_eq!(
+                sparkline_endpoint_label(nov_4, format, span, "en", true),
+                format_short_axis_time(nov_4, format, span, "en")
+            );
+        }
+        // Host builds have no Intl: other languages fall back to the v1 numeric form.
+        assert_eq!(
+            sparkline_endpoint_label(nov_4, auto, month, "de", true),
+            format_short_axis_time(nov_4, auto, month, "de")
+        );
+        assert!(!sparkline_endpoint_is_date(
+            f64::NAN,
+            ChartTimeFormat::Date,
+            month
+        ));
     }
 }

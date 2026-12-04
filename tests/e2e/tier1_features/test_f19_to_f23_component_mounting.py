@@ -8,12 +8,18 @@ Features:
 - F23: Real App Topology Map
 """
 
+import os
 import re
 
 from ..framework import TestCase, CodebaseInspector, AetherFlowApiClient
 
+OVERVIEW_DIR = "frontend-rs/crates/af-web-app/src/tabs/overview"
+
 OVERVIEW_MOD = "frontend-rs/crates/af-web-app/src/tabs/overview/mod.rs"
+OVERVIEW_SERVICE_HEALTH = "frontend-rs/crates/af-web-app/src/tabs/overview/service_health.rs"
 OVERVIEW_WIDGETS = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets.rs"
+OVERVIEW_SUMMARY = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets/summary.rs"
+OVERVIEW_CAPACITY = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets/capacity.rs"
 OVERVIEW_TELEMETRY = "frontend-rs/crates/af-web-app/src/tabs/overview/telemetry.rs"
 METADATA_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/metadata.rs"
 LOCAL_STORAGE_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/local_storage.rs"
@@ -34,10 +40,10 @@ class TestF19BandwidthCardMountedInOverview(TestCase):
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         overview = inspector.read_file(OVERVIEW_MOD)
-        widgets = inspector.read_file(OVERVIEW_WIDGETS)
+        summary = inspector.read_file(OVERVIEW_SUMMARY)
         self.assert_true(
-            bool(overview and "CapacityPredictions" in overview and widgets and "Overview.networkBandwidth" in widgets),
-            "F19: Bandwidth & CapacityPredictions must be mounted in overview/mod.rs",
+            bool(overview and "CapacityPredictions" in overview and summary and "Overview.networkBandwidth" in summary),
+            "F19: Bandwidth & CapacityPredictions must be mounted in overview/mod.rs and overview/widgets/summary.rs",
         )
 
 
@@ -64,10 +70,17 @@ class TestF19ZeroFakeSineWaveMathematics(TestCase):
         super().__init__("T1_F19_04", "F19", 1, "Overview telemetry contains zero synthetic Math.sin() trend data generation")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        widgets = inspector.read_file(OVERVIEW_WIDGETS)
+        overview_sources = []
+        overview_root = os.path.join(inspector.root, OVERVIEW_DIR)
+        for root_d, _, files in os.walk(overview_root):
+            for fn in sorted(files):
+                if fn.endswith(".rs"):
+                    rel = os.path.relpath(os.path.join(root_d, fn), inspector.root)
+                    overview_sources.append((rel, inspector.read_file(rel) or ""))
         telemetry = inspector.read_file(OVERVIEW_TELEMETRY)
-        self.assert_true(bool(widgets and telemetry), "F19: overview modules must exist")
-        self.assert_not_in("Math.sin", widgets or "", "F19: widgets.rs must not contain synthetic Math.sin() waves")
+        self.assert_true(bool(overview_sources and telemetry), "F19: overview modules must exist")
+        for rel, src in overview_sources:
+            self.assert_not_in("Math.sin", src, f"F19: {rel} must not contain synthetic Math.sin() waves")
         self.assert_not_in("sin(", telemetry or "", "F19: telemetry.rs must not synthesize sine wave trends")
 
 
@@ -76,8 +89,8 @@ class TestF19PredictionsMountLoadsInitialReport(TestCase):
         super().__init__("T1_F19_05", "F19", 1, "CapacityPredictions loads the prediction report on mount when Settings read is granted")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        widgets = inspector.read_file(OVERVIEW_WIDGETS) or ""
-        component = widgets.partition("fn CapacityPredictions(")[2].split("#[component]", 1)[0]
+        capacity = inspector.read_file(OVERVIEW_CAPACITY) or ""
+        component = capacity.partition("fn CapacityPredictions(")[2].split("#[component]", 1)[0]
         permission = r"let\s+can_read_settings\s*=\s*Signal::derive\(move\s*\|\|\s*context\.can_read_area\(PeerArea::Settings\)\)"
         report = r'use_api_when\(\s*can_read_settings\s*,\s*"/api/v1/admin/ai/predictions"'
         self.assert_true(
@@ -253,13 +266,20 @@ class TestF22ProfileZeroSecurityMockupComments(TestCase):
 
 class TestF23TopologyWidgetFetchesBackend(TestCase):
     def __init__(self):
-        super().__init__("T1_F23_01", "F23", 1, "overview/mod.rs queries /api/v1/auth/system/topology for AppTopologyMap")
+        super().__init__("T1_F23_01", "F23", 1, "Overview queries /api/v1/auth/system/topology for AppTopologyMap")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         overview = inspector.read_file(OVERVIEW_MOD)
+        service_health = inspector.read_file(OVERVIEW_SERVICE_HEALTH)
         self.assert_true(
-            bool(overview and "/api/v1/auth/system/topology" in overview and "<AppTopologyMap" in overview),
-            "F23: overview/mod.rs must fetch live runtime topology and pass to AppTopologyMap",
+            bool(
+                overview
+                and "/api/v1/auth/system/topology" in overview
+                and "<ServiceHealth" in overview
+                and service_health
+                and "<AppTopologyMap" in service_health
+            ),
+            "F23: overview/mod.rs must fetch live runtime topology and pass it through ServiceHealth to AppTopologyMap",
         )
 
 

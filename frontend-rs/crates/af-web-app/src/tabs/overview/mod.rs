@@ -1,22 +1,55 @@
 //! System overview, history controls, and service topology.
+mod hardware;
+mod live;
+mod processes;
+mod service_health;
 mod telemetry;
 mod widgets;
 
+use self::hardware::HardwareProfile;
+use self::live::LiveTelemetry;
+use self::processes::TopProcesses;
+use self::service_health::ServiceHealth;
 pub(crate) use self::telemetry::Sample;
 use self::telemetry::*;
 use self::widgets::{CapacityPredictions, DataUsageHistory, StorageGpuTelemetry, TelemetrySummary};
 use super::contracts::{grid_resource, use_api_typed, HardwareEnvelope, TopologyEnvelope};
 use crate::state::{app, json_rows, use_api, TabId};
-use crate::tabs::l10n::Section;
-use crate::tabs::l10n::{tt, tt_with, DataGrid};
+use crate::tabs::l10n::{tt, tt_with};
 use af_web_core::{
-    charts::{format_duration_span, lttb, ChartValueFormat, Point},
-    topology::{is_core_service, is_service_exception},
+    charts::{lttb, Point},
+    topology::is_service_exception,
     ws::ConnectionState,
 };
-use af_web_ui::{AppTopologyMap, AreaChart, GridColumn};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
+
+fn telemetry_status_tone(state: ConnectionState) -> Option<&'static str> {
+    match state {
+        ConnectionState::Connected => None,
+        _ => Some("warn"),
+    }
+}
+
+fn telemetry_status_key(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Connected => "Overview.liveTelemetry",
+        ConnectionState::Offline => "Telemetry offline",
+        ConnectionState::Fallback => "Degraded telemetry",
+        ConnectionState::Reconnecting => "Reconnecting telemetry",
+        ConnectionState::Connecting => "Connecting telemetry",
+    }
+}
+
+fn format_exception_list(items: &[String]) -> String {
+    let head = items.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if items.len() > 5 {
+        format!("{head} (+{})", items.len() - 5)
+    } else {
+        head
+    }
+}
 
 fn append_topology_nodes(services: &mut Vec<(String, Value)>, topology: &Value) {
     for node in list(topology, &["/nodes"]) {
@@ -40,7 +73,6 @@ fn append_topology_nodes(services: &mut Vec<(String, Value)>, topology: &Value) 
 pub fn OverviewTab() -> impl IntoView {
     let context = app();
     let window = RwSignal::new(TelemetryWindow::from_url_or_default());
-    let series = RwSignal::new("cpu".to_string());
     let hardware = grid_resource(use_api_typed::<HardwareEnvelope>(Signal::derive(|| {
         "/api/v1/auth/system/hardware".to_string()
     })));
@@ -73,70 +105,12 @@ pub fn OverviewTab() -> impl IntoView {
         });
         lttb(&points, 600)
     };
-    let chart_primary = Signal::derive(move || match series.get().as_str() {
-        "network" => points("rx"),
-        "disk" => points("read"),
-        other => points(other),
-    });
-    let chart_secondary = Signal::derive(move || match series.get().as_str() {
-        "network" => points("tx"),
-        "disk" => points("write"),
-        _ => vec![],
-    });
-    let cpu_points = Signal::derive(move || points("cpu"));
-    let memory_points = Signal::derive(move || points("memory"));
-    let rx_points = Signal::derive(move || points("rx"));
-    let tx_points = Signal::derive(move || points("tx"));
-    let read_points = Signal::derive(move || points("read"));
-    let write_points = Signal::derive(move || points("write"));
-    let chart_format = Signal::derive(move || {
-        if matches!(series.get().as_str(), "cpu" | "memory") {
-            ChartValueFormat::Percent
-        } else {
-            ChartValueFormat::BytesPerSec
-        }
-    });
-    let chart_time_format = Signal::derive(move || window.get().time_format());
-    let chart_gap = Signal::derive(|| Some(GAP_THRESHOLD_MS));
-    let chart_primary_label = Signal::derive(move || match series.get().as_str() {
-        "memory" => "Memory %".to_string(),
-        "network" | "rx" => "Network RX".to_string(),
-        "tx" => "Network TX".to_string(),
-        "disk" | "read" => "Disk Read".to_string(),
-        "write" => "Disk Write".to_string(),
-        _ => "CPU %".to_string(),
-    });
-    let chart_secondary_label = Signal::derive(move || match series.get().as_str() {
-        "network" => "Network TX".to_string(),
-        "disk" => "Disk Write".to_string(),
-        _ => String::new(),
-    });
-    let chart_primary_stroke = Signal::derive(move || match series.get().as_str() {
-        "memory" => "#22d3ee".to_string(),
-        "network" | "rx" => "#06b6d4".to_string(),
-        "tx" => "#6366f1".to_string(),
-        "disk" | "read" => "#a78bfa".to_string(),
-        "write" => "#38bdf8".to_string(),
-        _ => "var(--af-chart-stroke)".to_string(),
-    });
-    let chart_primary_fill = Signal::derive(move || match series.get().as_str() {
-        "memory" => "rgba(34, 211, 238, 0.16)".to_string(),
-        "network" | "rx" => "rgba(6, 182, 212, 0.16)".to_string(),
-        "tx" => "rgba(99, 102, 241, 0.16)".to_string(),
-        "disk" | "read" => "rgba(167, 139, 250, 0.16)".to_string(),
-        "write" => "rgba(56, 189, 248, 0.16)".to_string(),
-        _ => "var(--af-chart-area-fill)".to_string(),
-    });
-    let chart_secondary_stroke = Signal::derive(move || match series.get().as_str() {
-        "disk" => "#38bdf8".to_string(),
-        _ => "#6366f1".to_string(),
-    });
-    let chart_secondary_fill = Signal::derive(move || match series.get().as_str() {
-        "disk" => "rgba(56, 189, 248, 0.14)".to_string(),
-        _ => "rgba(99, 102, 241, 0.14)".to_string(),
-    });
-    let chart_coverage =
-        Memo::new(move |_| chart_primary.with(|p| summarize_coverage(p, window.get())));
+    let cpu_points = Signal::from(Memo::new(move |_| points("cpu")));
+    let memory_points = Signal::from(Memo::new(move |_| points("memory")));
+    let rx_points = Signal::from(Memo::new(move |_| points("rx")));
+    let tx_points = Signal::from(Memo::new(move |_| points("tx")));
+    let read_points = Signal::from(Memo::new(move |_| points("read")));
+    let write_points = Signal::from(Memo::new(move |_| points("write")));
     let cpu = Signal::derive(move || context.metrics.with(metrics_cpu));
     let memory = Signal::derive(move || context.metrics.with(metrics_memory));
     let services = Memo::new(move |_| {
@@ -193,243 +167,105 @@ pub fn OverviewTab() -> impl IntoView {
         rows
     });
     view! {
-        <section class="af-page">
-            <header class="af-page-intro">
-                <div class="min-w-0">
-                    <p class="text-xs uppercase tracking-[.2em] text-indigo-300">
+        <section class="af-page af-overview" data-ui="v2">
+            <header class="af-ov-intro">
+                <div class="af-ov-intro-copy">
+                    <p class="af-ov-eyebrow">
                         {move || tt(context, "AetherNexus / System pulse")}
                     </p>
-                    <h2 class="af-page-title">
+                    <h2 class="af-ov-title">
                         {move || tt(context, "Tabs.overviewHeading")}
                     </h2>
-                    <p class="af-page-lede break-words">
+                    <p class="af-ov-lede">
                         {move || hardware_view.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/cpu/model"]))}
                     </p>
                 </div>
-                <div class="af-actions">
+                <div class="af-ov-intro-actions">
+                    <span class="af-ov-live-note">
+                        <span
+                            class="af-v2-dot"
+                            data-tone=move || telemetry_status_tone(context.connection.get())
+                            aria-hidden="true"
+                        ></span>
+                        <span>
+                            {move || tt(context, telemetry_status_key(context.connection.get()))}
+                        </span>
+                    </span>
                     <button
                         type="button"
-                        class="af-btn shrink-0"
+                        class="af-v2-btn shrink-0"
                         data-testid="overview-configure-button"
                         on:click=move |_| context.navigate_to_subtab(TabId::Settings, "appearance")
                     >
-                        {move || tt(context, "Configure")}
+                        <Icon name=IconName::SlidersHorizontal />
+                        <span>{move || tt(context, "Configure")}</span>
                     </button>
                 </div>
             </header>
             <Show when=move || !service_exceptions.with(Vec::is_empty)>
                 <div
                     role="alert"
-                    class="af-notice af-notice-danger flex flex-wrap items-center justify-between gap-4"
+                    class="af-v2-callout"
+                    data-tone="bad"
                     data-testid="overview-service-exception-banner"
                 >
-                    <div class="min-w-0 space-y-1">
-                        <p class="font-semibold text-sm">
-                            {move || {
-                                let count = service_exceptions.with(Vec::len);
-                                tt_with(
-                                    context,
-                                    "{count} services require attention",
-                                    &[("count", &count.to_string())],
-                                )
-                            }}
-                        </p>
-                        <p class="text-xs opacity-90 break-words font-mono">
-                            {move || {
-                                service_exceptions.with(|items| {
-                                    let head = items
-                                        .iter()
-                                        .take(5)
-                                        .cloned()
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    if items.len() > 5 {
-                                        format!("{head} (+{})", items.len() - 5)
-                                    } else {
-                                        head
-                                    }
-                                })
-                            }}
-                        </p>
+                    <div class="af-v2-callout-main">
+                        <Icon name=IconName::CircleAlert />
+                        <div class="af-v2-callout-content">
+                            <p class="af-v2-callout-title">
+                                {move || {
+                                    let count = service_exceptions.with(Vec::len);
+                                    tt_with(
+                                        context,
+                                        "{count} services require attention",
+                                        &[("count", &count.to_string())],
+                                    )
+                                }}
+                            </p>
+                            <p class="af-v2-callout-body af-v2-callout-body--mono">
+                                {move || service_exceptions.with(|items| format_exception_list(items))}
+                            </p>
+                        </div>
                     </div>
                     <button
                         type="button"
-                        class="af-btn shrink-0"
+                        class="af-v2-btn af-v2-btn--sm shrink-0"
+                        data-tone="danger"
                         data-testid="overview-triage-services-button"
                         on:click=move |_| context.navigate_to_subtab(TabId::Services, "attention")
                     >
-                        {move || tt(context, "Triage in Services")}
+                        <span>{move || tt(context, "Triage in Services")}</span>
+                        <Icon name=IconName::ChevronRight />
                     </button>
                 </div>
             </Show>
             <Show when=move || !context.metrics.with(Value::is_object)>
-                <div role="status" class="af-notice af-notice-warn">
-                    <h3 class="font-semibold">
-                        {move || tt(
-                            context,
-                            match context.connection.get() {
-                                ConnectionState::Offline => "Telemetry offline",
-                                ConnectionState::Fallback => "Degraded telemetry",
-                                ConnectionState::Reconnecting => "Reconnecting telemetry",
-                                _ => "Connecting telemetry",
-                            },
-                        )}
-                    </h3>
-                    <p class="text-sm text-slate-400 mt-1">
-                        {move || tt(
-                            context,
-                            "Waiting for a measured system snapshot. History and service health remain available.",
-                        )}
-                    </p>
+                <div role="status" class="af-v2-callout" data-tone="warn">
+                    <div class="af-v2-callout-main">
+                        <Icon name=IconName::CircleAlert />
+                        <div class="af-v2-callout-content">
+                            <h3 class="af-v2-callout-title">
+                                {move || tt(
+                                    context,
+                                    match context.connection.get() {
+                                        ConnectionState::Offline => "Telemetry offline",
+                                        ConnectionState::Fallback => "Degraded telemetry",
+                                        ConnectionState::Reconnecting => "Reconnecting telemetry",
+                                        _ => "Connecting telemetry",
+                                    },
+                                )}
+                            </h3>
+                            <p class="af-v2-callout-body">
+                                {move || tt(
+                                    context,
+                                    "Waiting for a measured system snapshot. History and service health remain available.",
+                                )}
+                            </p>
+                        </div>
+                    </div>
                 </div>
             </Show>
-            <details class="af-canvas-section pb-2">
-                <summary class="af-disclosure">
-                    {move || tt(context, "Overview.hardwareProfile")}
-                </summary>
-                <Show when=move || hardware.loading.get()>
-                    <p role="status" class="text-slate-400 py-3">
-                        {move || tt(context, "Reading hardware…")}
-                    </p>
-                </Show>
-                <Show when=move || hardware.error.get().is_some()>
-                    <p role="alert" class="text-amber-300">
-                        {move || tt(context, "Hardware report unavailable.")}
-                        <button
-                            type="button"
-                            class="af-btn ml-2"
-                            data-tone="accent"
-                            on:click=move |_| hardware.refresh()
-                        >
-                            {move || tt(context, "Retry")}
-                        </button>
-                    </p>
-                </Show>
-                <dl class="af-subsection grid sm:grid-cols-2 xl:grid-cols-4 gap-5 text-sm mt-2 mb-3">
-                    <div>
-                        <dt class="af-caps">{move || tt(context, "Processor")}</dt>
-                        <dd class="mt-2 break-words">
-                            {move || {
-                                hardware_view
-                                    .with(|v| {
-                                        let locale = crate::tabs::l10n::locale(context);
-                                        let mhz = context.metrics.with(|m| number(m, &["/cpu_freq_mhz"]))
-                                            .filter(|mhz| *mhz > 0.0)
-                                            .or_else(|| number(v, &["/cpu/frequency_mhz", "/cpu/freq_mhz", "/cpu/mhz"]))
-                                            .map(|mhz| format!("{mhz:.0}")).unwrap_or_else(|| tt(context, "Unavailable"));
-                                        tt_with(context, "{model} · {cores} cores / {threads} threads · {mhz} MHz", &[
-                                            ("model", &text(&locale, v, &["/cpu/model"])),
-                                            ("cores", &text(&locale, v, &["/cpu/cores"])),
-                                            ("threads", &text(&locale, v, &["/cpu/threads"])), ("mhz", &mhz)])
-                                    })
-                            }}
-                        </dd>
-                    </div>
-                    <div>
-                        <dt class="af-caps">{move || tt(context, "Memory banks")}</dt>
-                        <dd class="mt-2">
-                            {move || {
-                                hardware_view
-                                    .with(|v| {
-                                        tt_with(context, "{type} · {capacity} GiB · {banks} banks", &[("type", &(tt(context, &(text(&crate::tabs::l10n::locale(context), v, &["/memory/type", "/ram/type"])).to_string())).to_string()), ("capacity", &(text(&crate::tabs::l10n::locale(context), v, &["/memory/total_gb", "/ram/total_gb"])).to_string()), ("banks", &(text(&crate::tabs::l10n::locale(context), v, &["/memory/bank_count"])).to_string())])
-                                    })
-                            }}
-                        </dd>
-                        {move || {
-                            hardware_view
-                                .with(|v| {
-                                    list(v, &["/memory/banks", "/ram/banks", "/memory_banks"])
-                                        .into_iter()
-                                        .map(|bank| {
-                                            view! {
-                                                <dd class="text-xs text-slate-400 mt-1">
-                                                    {move || format!(
-                                                        "{} · {} · {} GB",
-                                                        text(&crate::tabs::l10n::locale(context), &bank, &["/locator", "/slot"]),
-                                                        text(&crate::tabs::l10n::locale(context), &bank, &["/type"]),
-                                                        text(&crate::tabs::l10n::locale(context), &bank, &["/size_gb", "/capacity_gb"]),
-                                                    )}
-                                                </dd>
-                                            }
-                                        })
-                                        .collect_view()
-                                })
-                        }}
-                    </div>
-                    <div>
-                        <dt class="af-caps">{move || tt(context, "Accelerators & NICs")}</dt>
-                        {move || {
-                            hardware_view
-                                .with(|v| {
-                                    let mut items = list(v, &["/gpus"]);
-                                    items
-                                        .extend(
-                                            list(
-                                                v,
-                                                &[
-                                                    "/network_interfaces",
-                                                    "/network/interfaces",
-                                                    "/nics",
-                                                    "/network",
-                                                ],
-                                            ),
-                                        );
-                                    items
-                                        .into_iter()
-                                        .map(|item| {
-                                            view! {
-                                                <dd class="mt-2 break-words">
-                                                    {move || {
-                                                        let name = raw_text(&item, &["/name", "/interface"]);
-                                                        let model = raw_text(&item, &["/product", "/model"]).filter(|label| label != "Unknown");
-                                                        match (name, model) {
-                                                            (Some(name), Some(model)) if name != model => format!("{name} · {model}"),
-                                                            (Some(name), _) => name,
-                                                            (_, Some(model)) => model,
-                                                            _ => tt(context, "Unavailable"),
-                                                        }
-                                                    }}
-                                                </dd>
-                                            }
-                                        })
-                                        .collect_view()
-                                })
-                        }}
-                    </div>
-                    <div>
-                        <dt class="af-caps">
-                            {move || tt(context, "Physical drives / uptime")}
-                        </dt>
-                        <dd class="mt-2">
-                            {move || context.metrics.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/uptime"]))}
-                        </dd>
-                        {move || {
-                            hardware_view
-                                .with(|v| {
-                                    list(v, &["/storage", "/disks", "/storage/drives", "/drives"])
-                                        .into_iter()
-                                        .map(|drive| {
-                                            view! {
-                                                <dd class="text-xs text-slate-400 mt-2 break-words">
-                                                    {move || format!(
-                                                        "{} · {}",
-                                                        text(&crate::tabs::l10n::locale(context), &drive, &["/model", "/name", "/device"]),
-                                                        number(&drive, &["/size_bytes"])
-                                                            .map(|n| bytes(&crate::tabs::l10n::locale(context), Some(n)))
-                                                            .unwrap_or_else(|| text(&crate::tabs::l10n::locale(context),
-                                                                &drive,
-                                                                &["/size", "/size_gb", "/capacity_gb"],
-                                                            )),
-                                                    )}
-                                                </dd>
-                                            }
-                                        })
-                                        .collect_view()
-                                })
-                        }}
-                    </div>
-                </dl>
-            </details>
+            <HardwareProfile hardware hardware_view />
             <TelemetrySummary
                 cpu
                 memory
@@ -441,316 +277,22 @@ pub fn OverviewTab() -> impl IntoView {
                 write_points
                 samples
                 window
+                hardware_view
             />
-            <Section>
-                <div class="af-section-head">
-                    <h2>
-                        {move || tt(context, "Overview.liveTelemetry")}
-                    </h2>
-                    <div
-                        role="group"
-                        aria-label=move || tt(context, "Telemetry History Window")
-                        class="af-segmented"
-                    >
-                        {TelemetryWindow::ALL
-                            .into_iter()
-                            .map(|option| {
-                                let key = option.key();
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="af-tab"
-                                        class:af-tab-active=move || window.get() == option
-                                        aria-pressed=move || (window.get() == option).to_string()
-                                        data-testid=format!("history-window-{key}")
-                                        on:click=move |_| window.set(option)
-                                    >
-                                        {move || tt(context, key)}
-                                    </button>
-                                }
-                            })
-                            .collect_view()}
-                    </div>
-                </div>
-                <div
-                    role="group"
-                    aria-label=move || tt(context, "Telemetry metric series")
-                    class="af-segmented mb-4"
-                >
-                    {[
-                        ("cpu", "CPU %"),
-                        ("memory", "Memory %"),
-                        ("network", "Network RX / TX"),
-                        ("disk", "Disk Read / Write"),
-                        ("rx", "Network RX"),
-                        ("tx", "Network TX"),
-                        ("read", "Disk Read"),
-                        ("write", "Disk Write"),
-                    ]
-                        .into_iter()
-                        .map(|(key, label)| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-tab"
-                                    class:af-tab-active=move || series.get() == key
-                                    aria-pressed=move || (series.get() == key).to_string()
-                                    data-testid=format!("telemetry-series-{key}")
-                                    on:click=move |_| series.set(key.into())
-                                >
-                                    {move || tt(context, label)}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
-                </div>
-                <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 mb-2">
-                    <div class="flex flex-wrap items-center gap-3">
-                        <span>
-                            {move || {
-                                if matches!(series.get().as_str(), "cpu" | "memory") {
-                                    tt(context, "Overview.percentUtilization")
-                                } else {
-                                    tt(context, "Overview.bytesPerSecond")
-                                }
-                            }}
-                        </span>
-                        <Show when=move || !chart_secondary_label.get().is_empty()>
-                            <span class="inline-flex items-center gap-1.5 text-slate-200 font-medium">
-                                <span class=move || {
-                                    if series.get() == "disk" {
-                                        "inline-block w-2 h-2 rounded-full bg-violet-400"
-                                    } else {
-                                        "inline-block w-2 h-2 rounded-full bg-cyan-400"
-                                    }
-                                }></span>
-                                {move || tt(context, &chart_primary_label.get())}
-                            </span>
-                            <span class="inline-flex items-center gap-1.5 text-slate-200 font-medium">
-                                <span class=move || {
-                                    if series.get() == "disk" {
-                                        "inline-block w-2 h-2 rounded-full bg-sky-400"
-                                    } else {
-                                        "inline-block w-2 h-2 rounded-full bg-indigo-400"
-                                    }
-                                }></span>
-                                {move || tt(context, &chart_secondary_label.get())}
-                            </span>
-                        </Show>
-                    </div>
-                    <p class="font-mono tabular-nums" data-testid="telemetry-coverage-summary">
-                        {move || {
-                            let cov = chart_coverage.get();
-                            let locale = crate::tabs::l10n::locale(context);
-                            let win_label = tt(context, window.get().key());
-                            if cov.sample_count == 0 {
-                                tt_with(
-                                    context,
-                                    "0 samples ({window} window)",
-                                    &[("window", &win_label)],
-                                )
-                            } else if cov.is_sparse() {
-                                tt_with(
-                                    context,
-                                    "Collecting · {count} samples · {window}",
-                                    &[
-                                        ("count", &cov.sample_count.to_string()),
-                                        ("window", &win_label),
-                                    ],
-                                )
-                            } else {
-                                let span_str = format_duration_span(
-                                    (cov.observed_span_ms / 1000.0).round() as u64,
-                                    &locale,
-                                );
-                                let base = tt_with(
-                                    context,
-                                    "{count} samples · {span} observed of {window}",
-                                    &[
-                                        ("count", &cov.sample_count.to_string()),
-                                        ("span", &span_str),
-                                        ("window", &win_label),
-                                    ],
-                                );
-                                if cov.gap_count > 0 {
-                                    format!(
-                                        "{base} · {}",
-                                        tt_with(
-                                            context,
-                                            "{count} gaps",
-                                            &[("count", &cov.gap_count.to_string())],
-                                        )
-                                    )
-                                } else {
-                                    base
-                                }
-                            }
-                        }}
-                    </p>
-                </div>
-                <AreaChart
-                    points=chart_primary
-                    secondary=chart_secondary
-                    label="Historical and live system telemetry"
-                    primary_label=chart_primary_label
-                    secondary_label=chart_secondary_label
-                    stroke=chart_primary_stroke
-                    fill=chart_primary_fill
-                    secondary_stroke=chart_secondary_stroke
-                    secondary_fill=chart_secondary_fill
-                    value_format=chart_format
-                    time_format=chart_time_format
-                    gap_threshold_x=chart_gap
-                />
-                <Show when=move || history.loading.get()>
-                    <p role="status" class="text-xs text-slate-400">
-                        {move || tt(context, "Loading selected history window…")}
-                    </p>
+            <LiveTelemetry samples window history />
+            <div class="af-ov-row">
+                <StorageGpuTelemetry />
+            </div>
+            <ServiceHealth services topology />
+            <div
+                class="af-ov-row"
+                class:af-ov-row--single=move || !context.show_transfer_history.get()
+            >
+                <Show when=move || context.show_transfer_history.get()>
+                    <DataUsageHistory />
                 </Show>
-                <Show when=move || history.error.get().is_some()>
-                    <p role="status" class="text-sm text-amber-300">
-                        {move || tt(
-                            context,
-                            "History unavailable. Showing measured live telemetry.",
-                        )}
-                        <button
-                            type="button"
-                            class="af-btn ml-2"
-                            data-tone="accent"
-                            on:click=move |_| history.refresh()
-                        >
-                            {move || tt(context, "Retry")}
-                        </button>
-                    </p>
-                </Show>
-                <Show when=move || !history.loading.get() && chart_primary.with(Vec::is_empty) && chart_secondary.with(Vec::is_empty)>
-                    <p class="text-xs text-slate-400">
-                        {move || tt(context, "No samples for this series in the selected window.")}
-                    </p>
-                </Show>
-            </Section>
-            <StorageGpuTelemetry />
-            {
-                let topology_mode = RwSignal::new("graph".to_string());
-                view! {
-                    <Section>
-                        <div class="af-section-head">
-                            <div class="flex flex-wrap items-center gap-x-5 gap-y-1">
-                                <h2 class="text-[15px] font-semibold leading-snug">
-                                    {move || tt(context, "Overview.serviceHealth")}
-                                </h2>
-                                <af_web_ui::TopologyModeSwitcher active=topology_mode />
-                            </div>
-                            <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-                                <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-                                    {[
-                                        (
-                                            "Core Platform",
-                                            "Overview.corePlatformCount",
-                                            "af-topo-stat-dot af-topo-stat-dot-core",
-                                        ),
-                                        (
-                                            "Running",
-                                            "Overview.runningCount",
-                                            "af-topo-stat-dot af-topo-stat-dot-active",
-                                        ),
-                                        (
-                                            "Stopped",
-                                            "Overview.stoppedCount",
-                                            "af-topo-stat-dot af-topo-stat-dot-stopped",
-                                        ),
-                                        (
-                                            "Exceptions",
-                                            "Overview.exceptionsCount",
-                                            "af-topo-stat-dot af-topo-stat-dot-exception",
-                                        ),
-                                    ]
-                                        .into_iter()
-                                        .map(|(label, key, dot_class)| {
-                                            view! {
-                                                <span class="af-topo-stat">
-                                                    <span aria-hidden="true" class=dot_class></span>
-                                                    <span>{move || tt(context, key)}</span>
-                                                    <strong>
-                                                        {move || {
-                                                            services
-                                                                .with(|rows| {
-                                                                    rows.iter()
-                                                                        .filter(|(id, v)| match label {
-                                                                            "Core Platform" => {
-                                                                                is_core_service(id)
-                                                                                    || id.trim_end_matches(".service")
-                                                                                        == "aetherflow-runner"
-                                                                            }
-                                                                            "Exceptions" => is_service_exception(v),
-                                                                            "Running" => {
-                                                                                matches!(
-                                                                                    v["status"].as_str(),
-                                                                                    Some("running" | "active")
-                                                                                )
-                                                                            }
-                                                                            _ => {
-                                                                                matches!(
-                                                                                    v["status"].as_str(),
-                                                                                    Some(
-                                                                                        "stopped"
-                                                                                            | "inactive"
-                                                                                            | "disabled"
-                                                                                    )
-                                                                                )
-                                                                            }
-                                                                        })
-                                                                        .count()
-                                                                })
-                                                        }}
-                                                    </strong>
-                                                </span>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </div>
-                                <button
-                                    type="button"
-                                    class="af-btn af-flush-start af-flush-end"
-                                    on:click=move |_| context.select_tab(TabId::Services)
-                                >
-                                    {move || tt(context, "Inspect Units")}
-                                </button>
-                            </div>
-                        </div>
-                        <AppTopologyMap
-                            services=Signal::derive(move || services.get())
-                            links=Signal::derive(move || topology.data.with(|v| {
-                                list(v, &["/edges", "/links"]).iter().filter_map(|edge| Some((raw_text(edge, &["/source", "/from"])?, raw_text(edge, &["/target", "/to"])?))).collect::<Vec<_>>()
-                            }))
-                            mode=topology_mode
-                        />
-                        <Show when=move || topology.error.get().is_some()>
-                            <p class="text-xs text-amber-300 mt-3">
-                                {move || tt(
-                                    context,
-                                    "Topology discovery unavailable; showing live service inventory.",
-                                )}
-                            </p>
-                        </Show>
-                    </Section>
-                }
-            }
-            <Show when=move || context.show_transfer_history.get()>
-                <DataUsageHistory />
-            </Show>
-            <Section title=Signal::derive(move || tt(context, "Overview.topProcesses"))>
-                <DataGrid
-                    label="System processes"
-                    rows=processes
-                    columns=vec![
-                        GridColumn::numeric("pid", "PID").narrow(),
-                        GridColumn::new("name", "Process").wide(),
-                        GridColumn::numeric("cpu", "CPU %").narrow(),
-                        GridColumn::numeric("mem", "Memory %").narrow(),
-                    ]
-                />
-            </Section>
+                <TopProcesses processes />
+            </div>
             <Show when=move || context.is_admin()>
                 <crate::tabs::GrantInvalidationBoundary areas=&[crate::state::PeerArea::Settings]>
                     <CapacityPredictions />
@@ -776,5 +318,38 @@ mod tests {
             assert_eq!(services.len(), 1, "{locale}");
             assert_eq!(services[0].0, "valid-service");
         }
+    }
+
+    #[test]
+    fn telemetry_status_note_reflects_connection_state() {
+        assert_eq!(telemetry_status_tone(ConnectionState::Connected), None);
+        assert_eq!(
+            telemetry_status_key(ConnectionState::Connected),
+            "Overview.liveTelemetry"
+        );
+        for (state, key) in [
+            (ConnectionState::Offline, "Telemetry offline"),
+            (ConnectionState::Fallback, "Degraded telemetry"),
+            (ConnectionState::Reconnecting, "Reconnecting telemetry"),
+            (ConnectionState::Connecting, "Connecting telemetry"),
+        ] {
+            assert_eq!(telemetry_status_tone(state), Some("warn"));
+            assert_eq!(telemetry_status_key(state), key);
+        }
+    }
+
+    #[test]
+    fn exception_list_caps_at_five_with_overflow_count() {
+        assert_eq!(format_exception_list(&[]), "");
+        let two = vec!["sonarr.service".into(), "prowlarr.service".into()];
+        assert_eq!(
+            format_exception_list(&two),
+            "sonarr.service, prowlarr.service"
+        );
+        let seven: Vec<String> = (1..=7).map(|i| format!("svc-{i}")).collect();
+        assert_eq!(
+            format_exception_list(&seven),
+            "svc-1, svc-2, svc-3, svc-4, svc-5 (+2)"
+        );
     }
 }

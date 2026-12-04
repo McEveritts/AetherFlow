@@ -164,9 +164,9 @@ class TestComboAiTelemetryPredictions(TestCase):
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         overview = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/overview/mod.rs")
-        widgets = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/overview/widgets.rs")
+        summary = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/overview/widgets/summary.rs")
         telemetry = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/overview/telemetry.rs")
-        has_cards = bool(overview and "<CapacityPredictions" in overview and widgets and "Overview.networkBandwidth" in widgets)
+        has_cards = bool(overview and "<CapacityPredictions" in overview and summary and "Overview.networkBandwidth" in summary)
         has_history = bool(telemetry and "/api/v1/admin/ai/predictions/history" in telemetry)
         self.assert_true(has_cards and has_history, "Combo 10: Overview AI predictions & bandwidth with real history must be satisfied")
 
