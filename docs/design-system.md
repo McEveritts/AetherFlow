@@ -187,14 +187,106 @@ Chart (`--af-chart-*`) and topology (`--af-topo-*`) use separate token sets. Leg
 
 ---
 
+## UI v2 (pilot: FlowAI)
+
+UI v2 is still flat: a cleanup, not decoration. Boxes are defined by soft fills, not outlines. Piloted on **FlowAI** (`/?tab=ai`), UI v2 introduces fill-first surfaces, a restrained three-step radius scale (`6px` / `8px` / `12px`), tonal controls, stroke icons, and a self-hosted geometric sans face—strictly confined to subtrees that opt in via `data-ui="v2"`. Every other tab and standalone route keeps the one-surface rules unchanged. See [UI v2 Foundation](./designs/ui-v2-foundation.md) for the rationale and page-by-page migration plan.
+
+### Design rules
+
+1. **Fill-first, faint lines.** A container that must read as a box gets a faint fill (`--af-v2-surface-1`, or `--af-v2-surface-2` on `surface-1`) and at most a 1px `--af-v2-border-subtle` line—never default or strong borders around page boxes. Controls (chips, secondary and ghost buttons, search and popover inputs, keyboard hints, inline code) are filled (`surface-2`, `surface-1` on dark canvas for search, or tone-soft for toned chips) with no border. Floating overlays (`.af-v2-popover`, `.af-menu`) keep a 1px `--af-v2-border-default` outline. Structural dividers (conversations column right edge, chat header bottom edge, table row lines, popover separators) use `--af-v2-border-subtle`.
+2. **Three-step radius scale.** Inside `[data-ui="v2"]`, only `0`, `4px`, `50%` (dots and truly round elements), and `--af-radius-sm` (`6px`) / `--af-radius-md` (`8px`) / `--af-radius-lg` (`12px`) are allowed.
+3. **No gradients anywhere in v2.** No decorative gradients, no dock fades, and a solid accent bar for active conversation rows.
+4. **No shadows on page content.** Only floating overlays (`.af-v2-popover`, `.af-menu`, and the narrow conversations drawer `<dialog>`) use `var(--af-v2-shadow-popover)`. No `text-shadow`, `filter: drop-shadow(...)`, or `backdrop-filter`.
+5. **Focus without halos.** Never draw `box-shadow` focus rings. A focus ring is a 2px `var(--af-v2-accent)` outline with a 2px outset (`outline: 2px solid var(--af-v2-accent); outline-offset: 2px`) on `:focus-visible` for buttons, chips, rows, and tiles. Use an inset ring (`outline-offset: -2px`) only where a scroll container would otherwise clip the outset ring. Text fields and the composer switch `border-color` to `var(--af-v2-accent)` on `:focus`/`:focus-within` (borderless fields hold a 1px transparent border at rest so focus never shifts layout). Focus color meets >= 3:1 contrast in both themes.
+6. **Callouts use a left rule.** Approval (amber) and failure (rose) callouts have radius `0`, a tone-soft fill, no outer border except a 2px left rule using `--af-v2-warn-rule` / `--af-v2-bad-rule` (>= 3:1 against the callout fill), an untiled icon, faint tone hairlines (16–18% alpha) between facts, and tonal action buttons (14–16% alpha tone tint fill, tone text, no border, radius `sm`, weight `500`).
+7. **One filled solid button per view.** In chat view it is the enabled Send button. On the admin no-provider welcome—once the provider catalog has loaded with no ready provider and Settings is writable—the welcome view omits its composer so "Set up a provider" (`.af-v2-btn-primary`) is the view's only solid button. On a read-only peer where Settings is not writable, the welcome view keeps its composer with a disabled Send button (and shows neither the setup card nor the member help panel). Everything else is a soft fill or ghost.
+8. **Color semantics are unchanged.** Green means working, amber means needs a person, rose means broken, and indigo means selection or primary.
+9. **The FlowAI mark is the only icon tile.** `.af-v2-mark` uses `--af-v2-accent-soft` with an accent icon (`--af-v2-accent`). Suggestion icons are neutral (`--af-fg-muted`) with no tile.
+
+### Scope rule & how a page opts in
+
+1. Set `data-ui="v2"` on the tab's root container (for example, `<section class="af-page af-flowai" data-ui="v2">`).
+2. Compose screens from the `.af-v2-*` primitives and `<Icon name=IconName::… />` (`af_web_ui::icons`).
+3. Prefix every v2 stylesheet rule with `[data-ui="v2"]` (or `html[data-theme="light"] [data-ui="v2"]` / `html[data-touch-mode="true"] [data-ui="v2"]` / `html[data-reduced-motion="true"] [data-ui="v2"]`). Unscoped `.af-v2-*` selectors fail CI.
+   - **Frame hook exception:** A full-height v2 workspace may use ancestor shell selectors gated on `:has(...)` containing `[data-ui="v2"]` (for example, `[data-dashboard-main="true"]:has(> #dashboard-content > .af-flowai[data-ui="v2"])` and `#dashboard-content:has(> .af-flowai[data-ui="v2"])`) solely to lock outer layout/scroll while that v2 tab is mounted without leaking to one-surface tabs. Frame hooks never style `.af-v2-*` primitives, do not unlock the v2 radius scale on shell elements, and are treated as v2 by the gradient, shadow, and box-line contract guards (`rule_touches_v2`).
+4. Keep strict CSP (`style-src 'self'` — no `style="..."` attributes), keep Tailwind `rounded-*` utilities out of Rust templates (radii belong in v2 CSS classes), and keep at most one filled solid primary CTA per active view.
+
+### Font
+
+UI v2 loads the self-hosted **Inter** variable font (`frontend-rs/public/fonts/Inter-latin.woff2` and `Inter-latin-ext.woff2`, licensed under SIL OFL 1.1 in `frontend-rs/public/fonts/LICENSE-Inter.txt`) under the isolated family name **`"AF Inter"`** (`font-weight: 100 900`, `font-display: swap`). The UI v2 icon shapes (`frontend-rs/crates/af-web-ui/src/icons.rs`) follow Lucide; their ISC text, with the MIT notice for the Feather-derived icons, ships in `frontend-rs/public/LICENSE-Lucide.txt`.
+
+- `--af-font-ui: "AF Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`
+- `[data-ui="v2"]` activates `font-family: var(--af-font-ui); font-feature-settings: "cv11", "ss01";`.
+- Naming the face `"AF Inter"` (not `"Inter"`) guarantees the legacy app-wide `--obs-font-sans` stack on one-surface pages is never altered.
+- **Mobile code size:** on phones (viewports ≤760px; the rule is the `@container dashboard (max-width: 46rem)` block), Markdown `<pre>` code in FlowAI is `11.5px`. That keeps a common 46–47 character config line inside the 358px block; longer lines scroll behind the dropped-right-border cue.
+
+### Radius scale
+
+Inside `[data-ui="v2"]` (and `html[data-theme="light"] [data-ui="v2"]`) rules, `border-radius` may use only `0`, `4px` (`var(--obs-radius-control)`), `50%`, and the three v2 tokens below.
+
+| Token | Value | Use |
+| :--- | :--- | :--- |
+| `--af-radius-sm` | `6px` | Controls: buttons, chips, inputs, conversation & picker rows, send button, provider icon tiles, scrollbar thumb. |
+| `--af-radius-md` | `8px` | Popovers, `.af-menu`, Markdown table frames, 28px FlowAI mark, code blocks. |
+| `--af-radius-lg` | `12px` | Composer, user bubble, suggestion tiles, 44px welcome mark, setup card, panels. |
+
+### UI v2 tokens
+
+Every `--af-v2-*` and `--af-radius-*` token is declared in `:root` (dark) and mirrored one-for-one in `html[data-theme="light"]`. Shared tokens (`--af-bg-canvas`, `--af-fg-primary`, `--af-fg-secondary`, `--af-fg-muted`, `--af-status-ok/warn/bad`) are reused directly where they match.
+
+| Token | Dark | Light | Role |
+| :--- | :--- | :--- | :--- |
+| `--af-v2-surface-1` | `#0c1018` | `#ffffff` | Primary box fill (composer, suggestion tiles, popovers, panels, dark search input). |
+| `--af-v2-surface-2` | `#121826` | `#eef1f6` | Secondary fill (chips, secondary buttons, hover/active rows, user bubble, light/popover inputs, keycaps, inline code). |
+| `--af-v2-surface-3` | `#182032` | `#e5e9f1` | Hover/expanded fill for chips & secondary buttons, disabled Send/primary fill, provider icon tiles. |
+| `--af-v2-surface-sunken` | `#090c13` | `#f7f8fb` | Recessed monospace blocks (fenced code, proposal JSON). |
+| `--af-v2-border-subtle` | `#161d2b` | `#e6eaf1` | Faint dividers and the maximum border allowed on page boxes (composer, table frames, panels). |
+| `--af-v2-border-default` | `#1f2839` | `#dbe1ea` | Floating overlay border (`.af-v2-popover`, `.af-menu`, narrow drawer). |
+| `--af-v2-border-strong` | `#2c3850` | `#c3ccd9` | Scrollbar thumb fill only; forbidden on page-box borders in v2. |
+| `--af-v2-fg-body` / `--af-v2-fg-faint` | `#d5dbe5` / `#78869c` | `#1e293b` / `#5b6b82` | Long-form prose body and quiet metadata (tuned to >= 4.5:1 WCAG AA on canvas, surface-1, and surface-2). |
+| `--af-v2-accent` / `-strong` / `-strong-hover` / `-fg` | `#818cf8` / `#5856eb` / `#4f46e5` / `#c7d2fe` | `#4f46e5` / `#4f46e5` / `#4338ca` / `#3730a3` | Focus outline/border (>= 6:1), active bar, FlowAI mark icon, solid primary CTA (>= 5.3:1 with white text). |
+| `--af-v2-accent-soft` | `rgba(99,102,241,.14)` | `rgba(79,70,229,.09)` | FlowAI mark tile fill and accent chip fill. |
+| `--af-v2-ok-soft` / `-tint` / `-fg` | `rgba(52,211,153,.10)` / `.16` / `#a7f3d0` | `rgba(5,150,105,.08)` / `.14` / `#065f46` | Healthy/live status chips and switches (rest & hover fills). |
+| `--af-v2-warn-soft` / `-tint` / `-tint-hover` / `-hairline` / `-rule` / `-fg` | `rgba(251,191,36,.07)` / `.14` / `.22` / `.16` / `#fbbf24` / `#fde68a` | `rgba(245,158,11,.08)` / `.16` / `.24` / `rgba(217,119,6,.18)` / `#b45309` / `#92400e` | Warning chips, approval callouts, fact hairlines, 2px approval left rule (>= 3:1 vs fill), and tonal amber buttons. |
+| `--af-v2-bad-soft` / `-tint` / `-tint-hover` / `-hairline` / `-rule` / `-fg` | `rgba(251,113,133,.10)` / `.15` / `.23` / `.18` / `#fb7185` / `#fecdd3` | `rgba(225,29,72,.08)` / `.14` / `.22` / `rgba(190,18,60,.16)` / `#be123c` / `#9f1239` | Failure callouts, fact hairlines, 2px failure left rule (>= 3:1 vs fill), and tonal rose buttons. |
+| `--af-v2-shadow-popover` | `0 24px 60px -20px rgba(0,0,0,.9)` | `0 16px 40px -20px rgba(15,23,42,.18)` | Overlay shadow ONLY (`.af-v2-popover`, `.af-menu`, narrow drawer `<dialog>`). |
+
+### UI v2 primitives
+
+Every primitive is defined inside `@layer components` under `[data-ui="v2"]`, uses crisp `:focus-visible` outlines or accent input borders without halos (`>= 3:1`), expands interactive hit targets to `>= 44px` in Touch Mode and on coarse pointers, and suppresses all transitions/animations under reduced motion.
+
+| Class | Modifiers | Role |
+| :--- | :--- | :--- |
+| `.af-v2-panel` | — | Flat container (`surface-1`, optional 1px `border-subtle`, `radius-lg`, no shadow). |
+| `.af-v2-chip` | `--sm`, `data-tone="ok\|warn\|accent\|bad"` | Borderless filled chip (`radius-sm`, `surface-2` neutral or `*-soft` toned, `32px` / `30px` tall, `white-space: nowrap`). |
+| `.af-v2-icon-btn` | `--sm`, `--round` | Square (`32px` / `30px`, `radius-sm`) or round (`50%`) borderless icon-only button (`surface-2` hover). |
+| `.af-v2-btn` | `--sm`, `--lg`, `data-variant="ghost"`, `data-tone="warn\|danger"` | Borderless button (`radius-sm`, `36px` default): `surface-2` secondary, soft-filled ghost (`surface-2` rest, `--af-fg-secondary`, `surface-3` hover), or tonal amber/rose (`*-tint`, weight `500`). |
+| `.af-v2-btn-primary` | `--sm`, `--lg` | View's single filled solid accent CTA (`--af-v2-accent-strong`, white text, `radius-sm`, no shadow). |
+| `.af-v2-kbd` | — | Borderless keyboard hint (`4px` radius, `surface-2` fill). |
+| `.af-v2-input` | `--mono`, `.af-v2-input-wrap` | Filled 34px input (`radius-sm`, 1px transparent resting border; `surface-1` dark / `surface-2` light & inside popovers; `border-color: var(--af-v2-accent)` on focus). |
+| `.af-v2-card` | — | Borderless interactive tile (`surface-1` fill, `surface-2` hover, `radius-lg`, no shadow). |
+| `.af-v2-mark` | `--sm` (24px / `sm`), default (28px / `md`), `--lg` (44px / `lg`) | Soft accent FlowAI tile (`--af-v2-accent-soft` fill, `--af-v2-accent` icon, no gradient or shadow). |
+| `.af-v2-popover` | `.af-v2-popover-anchor`, `data-align="start"` | Native `popover="auto"` floating overlay (`surface-1`, `1px solid var(--af-v2-border-default)`, `radius-md`, `--af-v2-shadow-popover`, `position-area` anchoring). |
+| `.af-v2-scroll` | — | Subtle 6px / thin themed scrollbar (`radius-sm` thumb). |
+| `.af-v2-divider` | — | 1px subtle horizontal separator (`--af-v2-border-subtle`). |
+| `.af-v2-dot` | `data-tone="warn\|bad\|accent\|muted"` | 7×7 circular (`50%`) status dot (defaults to `--af-status-ok`). |
+
+---
+
 ## Enforcement
 
 1. **Rust contract tests** (`frontend-rs/crates/af-web-ui/tests/design_contract.rs`, run by `cargo test --workspace`):
-   - `css_has_no_cards_wells_or_pills_and_only_three_radii` rejects retired selectors and any radius outside the three allowed values.
-   - `rust_templates_have_no_cards_wells_or_pills` scans every template for retired classes and disallowed `rounded*` utilities.
+   - `css_has_no_cards_wells_or_pills_and_only_three_radii` rejects retired selectors and enforces selector-aware radii: non-v2 CSS allows only `0`, `var(--obs-radius-control)`, and `50%`; `[data-ui="v2"]` (and `html[data-theme="light"] [data-ui="v2"]`) rules allow `0`, `4px`, `50%`, `var(--obs-radius-control)`, and `var(--af-radius-sm|md|lg)`.
+   - `v2_primitives_are_scoped_to_data_ui_v2` ensures every `.af-v2-*` selector is prefixed with `[data-ui="v2"]` and all required v2 primitives are declared inside `@layer components`.
+   - `v2_radius_scale_tokens_are_exact` locks `--af-radius-sm` (`6px`), `--af-radius-md` (`8px`), and `--af-radius-lg` (`12px`) in both `:root` and `html[data-theme="light"]` and rejects any extra `--af-radius-*` tokens.
+   - `css_gradients_are_strictly_bounded` forbids all gradients inside `[data-ui="v2"]` rules and `:has(... [data-ui="v2"])` frame hooks while preserving existing v1 structural switch/grid/topology/edge-fade uses.
+   - `v2_shadows_are_overlay_only` ensures v2 `box-shadow` (including `:has(... [data-ui="v2"])` frame hooks) is only `none` or `var(--af-v2-shadow-popover)` on overlay selectors (popovers, `.af-menu`, `dialog`/drawers), and forbids `text-shadow`, `drop-shadow()`, and `backdrop-filter` in v2.
+   - `v2_boxes_use_subtle_lines` enforces an allowlist on border declarations in non-overlay v2 rules and `:has(... [data-ui="v2"])` frame hooks: visible border colors may only be `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, or `var(--af-v2-accent)` where the styled element itself holds focus (overlays — popovers, `.af-menu`, `dialog`/drawers — remain exempt, and `.af-v2-dot` status glyphs are exempt only for the `<= 1.5px` `var(--af-fg-muted)` off-state ring). Focus counts only when `:focus`/`:focus-visible`/`:focus-within` sits on the subject compound, or inside a `:has(...)` on it; inside `:is()`/`:where()` every alternative must be one of those three, and focus on an ancestor or sibling compound or inside `:not(...)` does not count.
+   - The radius, gradient, shadow, and box-line guards also read `@keyframes` steps: steps of an `af-v2-*` animation follow the v2 rules, all others the one-surface rules.
+   - `rust_templates_have_no_cards_wells_or_pills` scans every template for retired classes and disallowed `rounded*` utilities (`af-v2-*` classes are allowed; Tailwind `rounded-*` utilities remain forbidden; only Rust doc-comment lines `///` and `//!` are skipped so prose mentioning "rounded" does not false-positive).
    - `overlays_never_combine_with_page_surface_classes` keeps overlays and page surfaces apart.
-   - `semantic_tokens_have_complete_dark_light_parity` requires every `--af-*` token in both themes.
-   - `css_forbids_glass_and_legacy_atmosphere_rules`, `rust_templates_forbid_blur_and_dead_classes`, and `rust_templates_forbid_legacy_glass_classes` keep the earlier glass styling out.
+   - `semantic_tokens_have_complete_dark_light_parity` requires every `--af-*` token (including all `--af-v2-*` and `--af-radius-*` tokens) in both themes.
+   - `css_forbids_glass_and_legacy_atmosphere_rules`, `rust_templates_forbid_blur_and_dead_classes`, and `rust_templates_forbid_legacy_glass_classes` keep `backdrop-filter` and earlier glass styling out everywhere.
    - `rust_templates_never_emit_a_style_attribute` rejects inline HTML `style="..."` attributes in Rust UI templates under strict `style-src 'self'` CSP.
-2. **Playwright suites** (`e2e/tests/e2e/`): `wasm.one-surface.spec.ts` opens every tab in both themes and fails if the browser paints a box, a pill, or an off-scale radius in page content (the bounded surfaces listed above are the only allowance); `wasm.display.spec.ts` checks computed tokens, touch targets, and the mobile header budget; `wasm.parity.spec.ts` and `wasm.mcbrowser-parity.spec.ts` check overlays, sidebar fit, and editor contrast; `wasm.a11y.spec.ts` runs axe WCAG AA scans in both themes. Specs reach actions inside a menu through `support/menus.ts` (`clickAction`, `revealAction`), which opens the owning menu first.
+2. **Playwright suites** (`e2e/tests/e2e/`): `wasm.one-surface.spec.ts` opens every tab in both themes and fails if the browser paints a box, a pill, or an off-scale radius in one-surface content, while verifying that `[data-ui="v2"]` subtrees stick strictly to the `{0, 4px, 6px, 8px, 12px, 50%}` radius set, have no page shadows or gradients, and pass the runtime subtle box-line audit (`checkV2BoxLines`: non-overlay v2 borders only paint `--af-v2-border-subtle`, v2 tone rule/hairline tokens, `transparent`, or `--af-v2-accent` when focused; the only `.af-v2-dot` exemption is the off-state ring, with every visible side at most 1.5px in `--af-fg-muted`); `wasm.display.spec.ts` checks computed tokens, touch targets, and the mobile header budget; `wasm.parity.spec.ts` and `wasm.mcbrowser-parity.spec.ts` check overlays, sidebar fit, and editor contrast; `wasm.a11y.spec.ts` runs axe WCAG AA scans in both themes. Specs reach actions inside a menu through `support/menus.ts` (`clickAction`, `revealAction`), which opens the owning menu first.
 3. **Python contract suite** (`python3 -m tests.e2e.runner --mode contract`; see [Testing AetherFlow](./testing.md)): F13–F18 feature contracts and B13–B18 boundaries, including the boxless section, tile, and row rules.

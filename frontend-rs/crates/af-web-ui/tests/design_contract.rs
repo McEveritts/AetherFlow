@@ -812,6 +812,467 @@ const RETIRED_BOX_AND_PILL_CLASSES: &[(&str, &str)] = &[
     ("obs-touch-pills", ".obs-touch-strip"),
 ];
 
+#[derive(Debug)]
+struct CssRule {
+    selector: String,
+    selector_line: usize,
+    at_rules: Vec<String>,
+    declarations: Vec<(usize, String, String)>,
+}
+
+enum CssFrame {
+    AtRule {
+        header: String,
+    },
+    StyleRule {
+        selector: String,
+        selector_line: usize,
+        declarations: Vec<(usize, String, String)>,
+    },
+}
+
+fn push_css_declaration(target: &mut Vec<(usize, String, String)>, raw: &str, line_no: usize) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((prop, val)) = trimmed.split_once(':') {
+        let prop = prop.trim();
+        let val = val.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !prop.is_empty() {
+            target.push((line_no, prop.to_string(), val));
+        }
+    }
+}
+
+/// The animation name when `header` opens a `@keyframes` block (vendor-prefixed
+/// forms included).
+fn keyframes_name(header: &str) -> Option<&str> {
+    let (keyword, name) = header.split_once(' ')?;
+    keyword
+        .ends_with("keyframes")
+        .then(|| name.trim().trim_matches(|c| c == '"' || c == '\''))
+}
+
+/// Gives an `af-v2-*` keyframe step (`0%, 80%`) the v2 scope prefix, so every
+/// guard holds it to the v2 rules. Steps of other animations stay unprefixed
+/// and are held to the one-surface rules.
+fn scope_keyframe_step(selector: String, at_rules: &[String]) -> String {
+    let is_v2 = at_rules
+        .iter()
+        .filter_map(|header| keyframes_name(header))
+        .any(|name| name.starts_with("af-v2-"));
+    if !is_v2 {
+        return selector;
+    }
+    split_top_level_commas(&selector)
+        .into_iter()
+        .map(|step| format!(r#"[data-ui="v2"] {}"#, step.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parses comment-stripped CSS into flat style-rule blocks with their enclosing
+/// at-rules (`@layer`, `@media`, `@supports`, `@container`, `@keyframes`) and
+/// 1-based line numbers for both selectors and declarations. `@keyframes` steps
+/// are rules too; see `scope_keyframe_step` for their selector.
+fn parse_css_rules(css: &str) -> Vec<CssRule> {
+    let mut rules = Vec::new();
+    let mut stack: Vec<CssFrame> = Vec::new();
+    let mut buf = String::new();
+    let mut buf_start_line: usize = 1;
+    let mut line_no: usize = 1;
+    let mut paren_depth: usize = 0;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in css.chars() {
+        if ch == '\n' {
+            line_no += 1;
+        }
+        if let Some(quote) = in_string {
+            buf.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if buf.trim().is_empty() {
+                buf_start_line = line_no;
+            }
+            in_string = Some(ch);
+            buf.push(ch);
+            continue;
+        }
+
+        match ch {
+            '(' => {
+                if buf.trim().is_empty() {
+                    buf_start_line = line_no;
+                }
+                paren_depth += 1;
+                buf.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                buf.push(ch);
+            }
+            '{' if paren_depth == 0 => {
+                let normalized = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                if normalized.starts_with('@') {
+                    stack.push(CssFrame::AtRule { header: normalized });
+                } else {
+                    stack.push(CssFrame::StyleRule {
+                        selector: normalized,
+                        selector_line: buf_start_line,
+                        declarations: Vec::new(),
+                    });
+                }
+                buf.clear();
+            }
+            ';' if paren_depth == 0 => {
+                if let Some(CssFrame::StyleRule { declarations, .. }) = stack.last_mut() {
+                    push_css_declaration(declarations, &buf, buf_start_line);
+                }
+                buf.clear();
+            }
+            '}' if paren_depth == 0 => {
+                if let Some(CssFrame::StyleRule { declarations, .. }) = stack.last_mut() {
+                    push_css_declaration(declarations, &buf, buf_start_line);
+                }
+                buf.clear();
+
+                if let Some(CssFrame::StyleRule {
+                    selector,
+                    selector_line,
+                    declarations,
+                }) = stack.pop()
+                {
+                    let at_rules: Vec<String> = stack
+                        .iter()
+                        .filter_map(|f| match f {
+                            CssFrame::AtRule { header } => Some(header.clone()),
+                            CssFrame::StyleRule { .. } => None,
+                        })
+                        .collect();
+                    rules.push(CssRule {
+                        selector: scope_keyframe_step(selector, &at_rules),
+                        selector_line,
+                        at_rules,
+                        declarations,
+                    });
+                }
+            }
+            _ => {
+                if buf.trim().is_empty() && !ch.is_whitespace() {
+                    buf_start_line = line_no;
+                }
+                buf.push(ch);
+            }
+        }
+    }
+
+    rules
+}
+
+fn selector_starts_with_v2_attr(sel: &str) -> bool {
+    let Some(rest) = sel.strip_prefix(r#"[data-ui="v2"]"#) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(' ')
+        || rest.starts_with('>')
+        || rest.starts_with('+')
+        || rest.starts_with('~')
+        || rest.starts_with(':')
+        || rest.starts_with('.')
+        || rest.starts_with('[')
+}
+
+/// Returns true if a single selector starts with `[data-ui="v2"]` or
+/// `html[data-theme="light"|"dark"] [data-ui="v2"]`, which is the required scope
+/// for the UI v2 radius scale (`var(--af-radius-sm|md|lg)`).
+fn is_v2_radius_selector(sel: &str) -> bool {
+    let sel = sel.trim();
+    if selector_starts_with_v2_attr(sel) {
+        return true;
+    }
+    for prefix in [
+        r#"html[data-theme="light"] "#,
+        r#"html[data-theme="dark"] "#,
+    ] {
+        if let Some(rest) = sel.strip_prefix(prefix) {
+            return selector_starts_with_v2_attr(rest.trim_start());
+        }
+    }
+    false
+}
+
+/// Returns true if a single selector is scoped under `[data-ui="v2"]`, optionally
+/// preceded by a root `html[...]` theme, touch-mode, or reduced-motion qualifier.
+fn is_v2_scoped_selector(sel: &str) -> bool {
+    let sel = sel.trim();
+    if is_v2_radius_selector(sel) {
+        return true;
+    }
+    for prefix in [
+        r#"html[data-touch-mode="true"] "#,
+        r#"html:not([data-touch-mode="false"]) "#,
+        r#"html[data-reduced-motion="true"] "#,
+    ] {
+        if let Some(rest) = sel.strip_prefix(prefix) {
+            return selector_starts_with_v2_attr(rest.trim_start());
+        }
+    }
+    false
+}
+
+fn rule_is_v2_radius_scoped(selector_list: &str) -> bool {
+    let parts: Vec<&str> = split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|sel| is_v2_radius_selector(sel))
+}
+
+fn rule_is_v2_scoped(selector_list: &str) -> bool {
+    let parts: Vec<&str> = split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|sel| is_v2_scoped_selector(sel))
+}
+
+fn is_allowed_v1_radius_value(value: &str) -> bool {
+    let value = value.trim().trim_end_matches(';').trim();
+    let value = value.trim_end_matches("!important").trim();
+    !value.is_empty()
+        && value.split_whitespace().all(|part| {
+            matches!(
+                part,
+                "0" | "0px" | "50%" | "inherit" | "var(--obs-radius-control)"
+            )
+        })
+}
+
+fn is_allowed_v2_radius_value(value: &str) -> bool {
+    let value = value.trim().trim_end_matches(';').trim();
+    let value = value.trim_end_matches("!important").trim();
+    !value.is_empty()
+        && value.split_whitespace().all(|part| {
+            matches!(
+                part,
+                "0" | "0px"
+                    | "4px"
+                    | "50%"
+                    | "inherit"
+                    | "var(--obs-radius-control)"
+                    | "var(--af-radius-sm)"
+                    | "var(--af-radius-md)"
+                    | "var(--af-radius-lg)"
+            )
+        })
+}
+
+/// Returns true if a single CSS selector contains `[data-ui="v2"]` inside a
+/// `:has(...)` pseudo-class (such as a shell frame hook like
+/// `[data-dashboard-main="true"]:has(> #dashboard-content > .af-flowai[data-ui="v2"])`).
+fn is_v2_frame_hook_selector(sel: &str) -> bool {
+    let mut rest = sel;
+    while let Some(pos) = rest.find(":has(") {
+        let after = &rest[pos + ":has(".len()..];
+        let mut depth: usize = 1;
+        let mut in_string: Option<char> = None;
+        let mut escaped = false;
+        let mut end = None;
+        for (idx, ch) in after.char_indices() {
+            if let Some(quote) = in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    in_string = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => in_string = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end_idx) = end else {
+            break;
+        };
+        let args = &after[..end_idx];
+        if args.contains(r#"[data-ui="v2"]"#) || args.contains("[data-ui='v2']") {
+            return true;
+        }
+        rest = &after[end_idx + 1..];
+    }
+    false
+}
+
+fn rule_touches_v2(selector_list: &str) -> bool {
+    split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|sel| is_v2_scoped_selector(sel) || is_v2_frame_hook_selector(sel))
+}
+
+/// Splits a single selector into its compound selectors at top-level
+/// combinators (descendant, `>`, `+`, `~`).
+fn selector_compounds(sel: &str) -> Vec<&str> {
+    let mut compounds = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+    let mut last_split: usize = 0;
+
+    for (idx, ch) in sel.char_indices() {
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_string = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ' ' | '\t' | '\n' | '>' | '+' | '~' if paren_depth == 0 && bracket_depth == 0 => {
+                compounds.push(&sel[last_split..idx]);
+                last_split = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    compounds.push(&sel[last_split..]);
+    compounds.retain(|compound| !compound.is_empty());
+    compounds
+}
+
+/// Extracts the rightmost compound selector (subject) from a single CSS selector.
+fn selector_subject(sel: &str) -> &str {
+    selector_compounds(sel.trim()).last().copied().unwrap_or("")
+}
+
+/// Returns true if a single CSS selector targets a floating overlay surface
+/// (popover, `.af-menu`, `dialog`, or drawer) rather than page content.
+fn is_v2_overlay_selector(sel: &str) -> bool {
+    let subject = selector_subject(sel);
+    if subject.is_empty() {
+        return false;
+    }
+
+    for wrapper in [":is(", ":where("] {
+        if let Some(rest) = subject.strip_prefix(wrapper) {
+            if let Some(inner) = rest.strip_suffix(')') {
+                let parts: Vec<&str> = split_top_level_commas(inner)
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                return !parts.is_empty() && parts.iter().all(|s| is_v2_overlay_selector(s));
+            }
+        }
+    }
+
+    // Separate attribute selectors from tag/class parts and drop pseudo-classes/elements.
+    let mut base = String::new();
+    let mut has_popover_attr = false;
+    let mut bracket_depth: usize = 0;
+    let mut attr_buf = String::new();
+    for ch in subject.chars() {
+        match ch {
+            '[' => {
+                bracket_depth += 1;
+                if bracket_depth == 1 {
+                    attr_buf.clear();
+                }
+            }
+            ']' => {
+                if bracket_depth == 1 {
+                    let attr = attr_buf.trim();
+                    if attr == "popover" || attr.starts_with("popover=") {
+                        has_popover_attr = true;
+                    }
+                }
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            ':' if bracket_depth == 0 => break,
+            _ if bracket_depth > 0 => attr_buf.push(ch),
+            _ => base.push(ch),
+        }
+    }
+
+    if has_popover_attr {
+        return true;
+    }
+
+    let mut pieces = base.split('.');
+    if let Some(tag) = pieces.next() {
+        if tag.eq_ignore_ascii_case("dialog") {
+            return true;
+        }
+    }
+
+    for cls in pieces {
+        if cls == "af-menu"
+            || cls == "af-popover"
+            || cls == "af-v2-popover"
+            || cls.ends_with("-popover")
+            || cls == "af-drawer"
+            || cls == "af-v2-drawer"
+            || cls.ends_with("-drawer")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn rule_is_v2_overlay(selector_list: &str) -> bool {
+    let parts: Vec<&str> = split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|sel| is_v2_overlay_selector(sel))
+}
+
+fn is_allowed_v2_box_shadow(selector_list: &str, value: &str) -> bool {
+    let val = value.trim().trim_end_matches("!important").trim();
+    if val == "none" {
+        return true;
+    }
+    val == "var(--af-v2-shadow-popover)" && rule_is_v2_overlay(selector_list)
+}
+
 #[test]
 fn css_has_no_cards_wells_or_pills_and_only_three_radii() {
     let css = strip_css_comments(&read_input_css());
@@ -827,42 +1288,1396 @@ fn css_has_no_cards_wells_or_pills_and_only_three_radii() {
             }
         }
 
-        // Corners are square, the 4px control radius, or a circle. Nothing else.
-        let Some((property, value)) = line.split_once(':') else {
-            continue;
-        };
-        let property = property.trim();
-        if property.starts_with("--obs-radius-") && property != "--obs-radius-control" {
-            violations.push(format!(
-                "[single-radius-token] frontend-rs/styles/input.css:{line_no} defines `{property}` — `--obs-radius-control` is the only radius token (see {DESIGN_DOC_REF})"
-            ));
+        if let Some((property, _value)) = line.split_once(':') {
+            let property = property.trim();
+            if property.starts_with("--obs-radius-") && property != "--obs-radius-control" {
+                violations.push(format!(
+                    "[single-radius-token] frontend-rs/styles/input.css:{line_no} defines `{property}` — `--obs-radius-control` is the only `--obs-radius-*` token (see {DESIGN_DOC_REF})"
+                ));
+            }
         }
-        let is_radius = property == "border-radius"
-            || (property.starts_with("border-") && property.ends_with("-radius"));
-        if !is_radius {
-            continue;
+    }
+
+    violations.extend(css_radius_violations(&css));
+
+    assert!(
+        violations.is_empty(),
+        "One-surface & UI v2 radius CSS contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+/// Selector-aware radius violations in comment-stripped CSS.
+fn css_radius_violations(css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    // Selector-aware radius enforcement:
+    // - One-surface CSS: only `0`, `var(--obs-radius-control)` (4px), or `50%`.
+    // - UI v2 CSS (every selector starts with `[data-ui="v2"]` or
+    //   `html[data-theme="light"] [data-ui="v2"]`): permits `0`, `4px`, `50%`,
+    //   `var(--obs-radius-control)`, and `var(--af-radius-sm|md|lg)` (6/8/12px).
+    for rule in parse_css_rules(css) {
+        let in_v2_scope = rule_is_v2_radius_scoped(&rule.selector);
+        for (line_no, property, value) in &rule.declarations {
+            let is_radius = property == "border-radius"
+                || (property.starts_with("border-") && property.ends_with("-radius"));
+            if !is_radius {
+                continue;
+            }
+            let allowed = if in_v2_scope {
+                is_allowed_v2_radius_value(value)
+            } else {
+                is_allowed_v1_radius_value(value)
+            };
+            if !allowed {
+                if in_v2_scope {
+                    violations.push(format!(
+                        "[v2-radius-scale] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 corners must use `0`, `4px`, `50%`, `var(--obs-radius-control)`, or `var(--af-radius-sm|md|lg)` (see {DESIGN_DOC_REF})",
+                        rule.selector
+                    ));
+                } else {
+                    violations.push(format!(
+                        "[three-radii] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — one-surface corners are `0`, `var(--obs-radius-control)` or `50%`; UI v2 radii require a `[data-ui=\"v2\"]` selector prefix (see {DESIGN_DOC_REF})",
+                        rule.selector
+                    ));
+                }
+            }
         }
-        let value = value.trim().trim_end_matches(';').trim();
-        let value = value.trim_end_matches("!important").trim();
-        let allowed = value.split_whitespace().all(|part| {
-            matches!(
-                part,
-                "0" | "0px" | "50%" | "inherit" | "var(--obs-radius-control)"
-            )
-        });
-        if !allowed {
+    }
+
+    violations
+}
+
+#[test]
+fn v2_primitives_are_scoped_to_data_ui_v2() {
+    let css = strip_css_comments(&read_input_css());
+    let rules = parse_css_rules(&css);
+    let mut violations = Vec::new();
+
+    let required_v2_primitives = [
+        ".af-v2-panel",
+        ".af-v2-chip",
+        ".af-v2-icon-btn",
+        ".af-v2-btn",
+        ".af-v2-btn-primary",
+        ".af-v2-kbd",
+        ".af-v2-input",
+        ".af-v2-card",
+        ".af-v2-mark",
+        ".af-v2-popover",
+        ".af-v2-scroll",
+        ".af-v2-divider",
+    ];
+    let mut found_in_layer: BTreeSet<&str> = BTreeSet::new();
+
+    for rule in &rules {
+        let in_components = rule.at_rules.iter().any(|at| at == "@layer components");
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if sel.contains(".af-v2-") && !is_v2_scoped_selector(sel) {
+                violations.push(format!(
+                    "[v2-scope-leak] frontend-rs/styles/input.css:{} styles `{sel}` outside `[data-ui=\"v2\"]` — every `.af-v2-*` selector must be prefixed with `[data-ui=\"v2\"]` (or `html[...] [data-ui=\"v2\"]`) so UI v2 never leaks to one-surface pages (see {DESIGN_DOC_REF})",
+                    rule.selector_line
+                ));
+            }
+            if in_components && is_v2_scoped_selector(sel) {
+                for &prim in &required_v2_primitives {
+                    if line_has_token_boundary(sel, prim) {
+                        found_in_layer.insert(prim);
+                    }
+                }
+            }
+        }
+    }
+
+    for &prim in &required_v2_primitives {
+        if !found_in_layer.contains(prim) {
             violations.push(format!(
-                "[three-radii] frontend-rs/styles/input.css:{line_no} sets `{property}: {value}` — corners are `0`, `var(--obs-radius-control)` or `50%` (see {DESIGN_DOC_REF})"
+                "[missing-v2-primitive] frontend-rs/styles/input.css is missing `{prim}` under `[data-ui=\"v2\"]` inside `@layer components` (see {DESIGN_DOC_REF})"
             ));
         }
     }
 
     assert!(
         violations.is_empty(),
-        "One-surface CSS contract violations ({}):\n{}",
+        "UI v2 scoping contract violations ({}):\n{}",
         violations.len(),
         violations.join("\n")
     );
+}
+
+#[test]
+fn v2_radius_scale_tokens_are_exact() {
+    let css = strip_css_comments(&read_input_css());
+    let expected: [(&str, &str); 3] = [
+        ("--af-radius-sm", "6px"),
+        ("--af-radius-md", "8px"),
+        ("--af-radius-lg", "12px"),
+    ];
+
+    let mut violations = Vec::new();
+    let mut root_found: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut light_found: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for rule in parse_css_rules(&css) {
+        let is_root = rule.selector == ":root";
+        let is_light = rule.selector == r#"html[data-theme="light"]"#;
+        for (line_no, prop, val) in rule.declarations {
+            if !prop.starts_with("--af-radius-") {
+                continue;
+            }
+            if is_root {
+                root_found.insert(prop, val);
+            } else if is_light {
+                light_found.insert(prop, val);
+            } else {
+                violations.push(format!(
+                    "[v2-radius-token-scope] frontend-rs/styles/input.css:{line_no} defines `{prop}: {val}` inside `{}` — `--af-radius-*` tokens belong only in `:root` and `html[data-theme=\"light\"]` (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+        }
+    }
+
+    for (theme, found) in [
+        (":root", &root_found),
+        (r#"html[data-theme="light"]"#, &light_found),
+    ] {
+        for &(name, expected_val) in &expected {
+            match found.get(name) {
+                Some(actual) if actual == expected_val => {}
+                Some(actual) => violations.push(format!(
+                    "[v2-radius-scale-value] `{name}` in `{theme}` is `{actual}`, expected `{expected_val}` (see {DESIGN_DOC_REF})"
+                )),
+                None => violations.push(format!(
+                    "[v2-radius-scale-missing] `{name}` (`{expected_val}`) is missing from `{theme}` (see {DESIGN_DOC_REF})"
+                )),
+            }
+        }
+        for name in found.keys() {
+            if !expected.iter().any(|(exp, _)| exp == &name.as_str()) {
+                violations.push(format!(
+                    "[v2-radius-scale-extra] unexpected token `{name}` in `{theme}` — only `--af-radius-sm|md|lg` (6/8/12px) are allowed; `--af-radius-xl` and `--af-radius-pill` are retired (see {DESIGN_DOC_REF})"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 radius scale token violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn extract_first_fn_args<'a>(value: &'a str, fn_prefix: &str) -> Option<&'a str> {
+    let start = value.find(fn_prefix)? + fn_prefix.len();
+    let rest = &value[start..];
+    let mut depth: usize = 1;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn has_css_gradient_fn(value: &str) -> bool {
+    value.contains("linear-gradient(")
+        || value.contains("radial-gradient(")
+        || value.contains("conic-gradient(")
+        || value.contains("repeating-linear-gradient(")
+        || value.contains("repeating-radial-gradient(")
+        || value.contains("repeating-conic-gradient(")
+}
+
+fn is_allowed_v1_gradient_declaration(selector: &str, property: &str, value: &str) -> bool {
+    if rule_touches_v2(selector) {
+        return false;
+    }
+
+    // 1. Single-color solid-token linear-gradient used for the flat switch thumb
+    //    and inset DataGrid hairline rules (`linear-gradient(var(--af-x), var(--af-x))`).
+    if let Some(args) = extract_first_fn_args(value, "linear-gradient(") {
+        let stops: Vec<&str> = split_top_level_commas(args)
+            .into_iter()
+            .map(str::trim)
+            .collect();
+        if stops.len() == 2 && stops[0].starts_with("var(--af-") && stops[0] == stops[1] {
+            return true;
+        }
+    }
+
+    // 2. Topology dot-grid canvas (`radial-gradient(circle, var(--af-topo-dot-color) ...)`).
+    if selector.contains(".af-topology-map")
+        && value.starts_with("radial-gradient(circle, var(--af-topo-dot-color)")
+    {
+        return true;
+    }
+
+    // 3. Directional canvas fade overlays (`linear-gradient(to <dir>, transparent, var(--af-bg-canvas))`
+    //    or reverse order) used on overflowing v1 tab strips.
+    let allowed_canvas_fades = [
+        "linear-gradient(to right, transparent, var(--af-bg-canvas))",
+        "linear-gradient(to left, transparent, var(--af-bg-canvas))",
+        "linear-gradient(to top, transparent, var(--af-bg-canvas))",
+        "linear-gradient(to bottom, transparent, var(--af-bg-canvas))",
+        "linear-gradient(to right, var(--af-bg-canvas), transparent)",
+        "linear-gradient(to left, var(--af-bg-canvas), transparent)",
+        "linear-gradient(to top, var(--af-bg-canvas), transparent)",
+        "linear-gradient(to bottom, var(--af-bg-canvas), transparent)",
+    ];
+    if allowed_canvas_fades.contains(&value) {
+        return true;
+    }
+
+    // 4. Alpha-only scroll strip edge fade mask (`mask-image: linear-gradient(...)` with #000 / transparent).
+    if property == "mask-image" && value.starts_with("linear-gradient(to right, transparent, #000")
+    {
+        return true;
+    }
+
+    false
+}
+
+#[test]
+fn css_gradients_are_strictly_bounded() {
+    let css = strip_css_comments(&read_input_css());
+    let violations = css_gradient_violations(&css);
+
+    assert!(
+        violations.is_empty(),
+        "CSS gradient contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn css_gradient_violations(css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for rule in parse_css_rules(css) {
+        let touches_v2 = rule_touches_v2(&rule.selector);
+        for (line_no, property, value) in &rule.declarations {
+            if property == "--af-v2-brand-gradient" || value.contains("--af-v2-brand-gradient") {
+                violations.push(format!(
+                    "[no-v2-brand-gradient] frontend-rs/styles/input.css:{line_no} (`{}`) defines or references retired `--af-v2-brand-gradient` — UI v2 is flat and forbids gradients (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+                continue;
+            }
+
+            if has_css_gradient_fn(value) {
+                if touches_v2 {
+                    violations.push(format!(
+                        "[no-v2-gradients] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — gradients are forbidden inside `[data-ui=\"v2\"]` (see {DESIGN_DOC_REF})",
+                        rule.selector
+                    ));
+                } else if !is_allowed_v1_gradient_declaration(&rule.selector, property, value) {
+                    violations.push(format!(
+                        "[bounded-gradients] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — decorative gradients are forbidden (see {DESIGN_DOC_REF})",
+                        rule.selector
+                    ));
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn v2_shadows_are_overlay_only() {
+    let css = strip_css_comments(&read_input_css());
+    let violations = css_shadow_violations(&css);
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 shadow contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn css_shadow_violations(css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for rule in parse_css_rules(css) {
+        let touches_v2 = rule_touches_v2(&rule.selector);
+        for (line_no, property, value) in &rule.declarations {
+            for retired in ["--af-v2-shadow-raised", "--af-v2-shadow-composer"] {
+                if property == retired || value.contains(retired) {
+                    violations.push(format!(
+                        "[v2-retired-shadow-token] frontend-rs/styles/input.css:{line_no} (`{}`) defines or references retired `{retired}` — page content has no shadows; only overlays use `var(--af-v2-shadow-popover)` (see {DESIGN_DOC_REF})",
+                        rule.selector
+                    ));
+                }
+            }
+
+            if !touches_v2 {
+                continue;
+            }
+
+            if property == "box-shadow" && !is_allowed_v2_box_shadow(&rule.selector, value) {
+                violations.push(format!(
+                    "[v2-overlay-only-shadow] frontend-rs/styles/input.css:{line_no} (`{}`) sets `box-shadow: {value}` — inside `[data-ui=\"v2\"]`, `box-shadow` must be `none` or `var(--af-v2-shadow-popover)` on overlays (popover, `.af-menu`, `dialog`/drawer) only (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+
+            if property == "text-shadow"
+                && value.trim().trim_end_matches("!important").trim() != "none"
+            {
+                violations.push(format!(
+                    "[v2-no-text-shadow] frontend-rs/styles/input.css:{line_no} (`{}`) sets `text-shadow: {value}` — `text-shadow` is forbidden in UI v2 (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+
+            if matches!(
+                property.as_str(),
+                "backdrop-filter" | "-webkit-backdrop-filter"
+            ) {
+                violations.push(format!(
+                    "[v2-no-backdrop-filter] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — `backdrop-filter` is forbidden in UI v2 (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+
+            if matches!(property.as_str(), "filter" | "-webkit-filter")
+                && value.contains("drop-shadow(")
+            {
+                violations.push(format!(
+                    "[v2-no-drop-shadow] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — `drop-shadow()` is forbidden in UI v2 (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+const ALLOWED_V2_BOX_BORDER_COLORS: &[&str] = &[
+    "var(--af-v2-border-subtle)",
+    "var(--af-v2-warn-rule)",
+    "var(--af-v2-bad-rule)",
+    "var(--af-v2-warn-hairline)",
+    "var(--af-v2-bad-hairline)",
+    "transparent",
+];
+
+fn split_css_value_tokens(value: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut paren_depth: usize = 0;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in value.char_indices() {
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                in_string = Some(ch);
+            }
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                paren_depth += 1;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            c if c.is_whitespace() && paren_depth == 0 => {
+                if let Some(s) = start.take() {
+                    tokens.push(&value[s..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&value[s..]);
+    }
+    tokens
+}
+
+fn parse_css_length(tok: &str) -> Option<f64> {
+    let lower = tok.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut idx = 0;
+    let mut has_digit = false;
+    let mut has_dot = false;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'0'..=b'9' => {
+                has_digit = true;
+                idx += 1;
+            }
+            b'.' if !has_dot => {
+                has_dot = true;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    let num: f64 = lower[..idx].parse().ok()?;
+    let unit = &lower[idx..];
+    if unit.is_empty() {
+        return (num == 0.0).then_some(0.0);
+    }
+    let valid_unit = matches!(
+        unit,
+        "px" | "rem"
+            | "em"
+            | "ch"
+            | "ex"
+            | "vw"
+            | "vh"
+            | "vmin"
+            | "vmax"
+            | "cqi"
+            | "cqb"
+            | "cqw"
+            | "cqh"
+            | "pt"
+            | "pc"
+            | "cm"
+            | "mm"
+            | "in"
+            | "q"
+    );
+    valid_unit.then_some(num)
+}
+
+fn parse_css_px_length(tok: &str) -> Option<f64> {
+    let num = parse_css_length(tok)?;
+    if num == 0.0 || tok.to_ascii_lowercase().ends_with("px") {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+fn is_css_zero_length(tok: &str) -> bool {
+    parse_css_length(tok) == Some(0.0)
+}
+
+fn is_css_border_width_token(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "thin" | "medium" | "thick"
+    ) || parse_css_length(tok).is_some()
+}
+
+fn is_css_border_style_token(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "none"
+            | "hidden"
+            | "dotted"
+            | "dashed"
+            | "solid"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}
+
+fn is_css_none_border_style(tok: &str) -> bool {
+    matches!(tok.to_ascii_lowercase().as_str(), "none" | "hidden")
+}
+
+/// Returns true if a single CSS selector targets the `.af-v2-dot` status glyph.
+/// Status glyphs are not boxes: the Live telemetry switch's off state draws
+/// `.af-v2-dot` as a deliberate 1.5px hollow ring in `var(--af-fg-muted)`.
+fn is_v2_status_glyph_selector(sel: &str) -> bool {
+    let subject = selector_subject(sel);
+    if subject.is_empty() {
+        return false;
+    }
+
+    for wrapper in [":is(", ":where("] {
+        if let Some(rest) = subject.strip_prefix(wrapper) {
+            if let Some(inner) = rest.strip_suffix(')') {
+                let parts: Vec<&str> = split_top_level_commas(inner)
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                return !parts.is_empty() && parts.iter().all(|s| is_v2_status_glyph_selector(s));
+            }
+        }
+    }
+
+    let mut base = String::new();
+    let mut bracket_depth: usize = 0;
+    for ch in subject.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ':' if bracket_depth == 0 => break,
+            _ if bracket_depth > 0 => {}
+            _ => base.push(ch),
+        }
+    }
+
+    base.split('.').skip(1).any(|cls| cls == "af-v2-dot")
+}
+
+fn rule_is_v2_status_glyph(selector_list: &str) -> bool {
+    let parts: Vec<&str> = split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|sel| is_v2_status_glyph_selector(sel))
+}
+
+/// Returns true only for the documented `.af-v2-dot` off-state hollow ring:
+/// a `border` shorthand with an explicit px width of at most 1.5px and color `var(--af-fg-muted)`.
+fn is_allowed_v2_status_glyph_border(property: &str, tokens: &[&str]) -> bool {
+    if property != "border" {
+        return false;
+    }
+    let mut width_px: Option<f64> = None;
+    let mut has_style = false;
+    let mut color_token: Option<&str> = None;
+    for &tok in tokens {
+        if is_css_border_style_token(tok) {
+            if has_style || is_css_none_border_style(tok) {
+                return false;
+            }
+            has_style = true;
+        } else if is_css_border_width_token(tok) {
+            if width_px.is_some() {
+                return false;
+            }
+            let Some(px) = parse_css_px_length(tok) else {
+                return false;
+            };
+            width_px = Some(px);
+        } else {
+            if color_token.is_some() {
+                return false;
+            }
+            color_token = Some(tok);
+        }
+    }
+    width_px.is_some_and(|px| px <= 1.5) && color_token == Some("var(--af-fg-muted)")
+}
+
+/// The top-level pseudo-classes of one compound selector, each with its
+/// functional argument if it has one. Pseudo-elements, attribute selectors,
+/// strings and escapes are skipped, and arguments are not descended into.
+fn compound_pseudo_classes(compound: &str) -> Vec<(String, Option<&str>)> {
+    let bytes = compound.as_bytes();
+    let mut pseudo_classes = Vec::new();
+    let mut i = 0;
+    let mut bracket_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut in_string: Option<u8> = None;
+    // The pseudo-class whose argument is open: (name, argument start).
+    let mut open: Option<(String, usize)> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if let Some(quote) = in_string {
+            if b == quote {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_string = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if paren_depth == 0 {
+                    if let Some((name, start)) = open.take() {
+                        pseudo_classes.push((name, Some(&compound[start..i])));
+                    }
+                }
+            }
+            b':' if bracket_depth == 0 && paren_depth == 0 => {
+                let is_element = bytes.get(i + 1) == Some(&b':');
+                let name_start = i + if is_element { 2 } else { 1 };
+                let mut name_end = name_start;
+                while bytes.get(name_end).is_some_and(|&c| is_css_ident_char(c)) {
+                    name_end += 1;
+                }
+                let name = compound[name_start..name_end].to_ascii_lowercase();
+                if !is_element {
+                    if bytes.get(name_end) == Some(&b'(') {
+                        open = Some((name, name_end + 1));
+                    } else {
+                        pseudo_classes.push((name, None));
+                    }
+                }
+                i = name_end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    pseudo_classes
+}
+
+fn is_focus_pseudo_class(simple_selector: &str) -> bool {
+    [":focus", ":focus-visible", ":focus-within"]
+        .iter()
+        .any(|pseudo| simple_selector.eq_ignore_ascii_case(pseudo))
+}
+
+/// Returns true if the compound can only match while it holds focus: a focus
+/// pseudo-class of its own; `:is()`/`:where()` whose every alternative is a
+/// focus pseudo-class; or `:has()` whose every alternative requires focus.
+/// `:not()` and any other pseudo-class never count.
+fn compound_requires_focus(compound: &str) -> bool {
+    compound_pseudo_classes(compound)
+        .into_iter()
+        .any(|(name, argument)| match argument {
+            None => is_focus_pseudo_class(&format!(":{name}")),
+            Some(list) if name == "is" || name == "where" => split_top_level_commas(list)
+                .into_iter()
+                .all(|alternative| is_focus_pseudo_class(alternative.trim())),
+            Some(list) if name == "has" => {
+                split_top_level_commas(list).into_iter().all(|relative| {
+                    selector_compounds(relative.trim())
+                        .into_iter()
+                        .any(compound_requires_focus)
+                })
+            }
+            Some(_) => false,
+        })
+}
+
+/// Returns true if a single CSS selector's subject requires focus. Focus on an
+/// ancestor or sibling compound does not count.
+fn selector_has_focus_pseudo(sel: &str) -> bool {
+    compound_requires_focus(selector_subject(sel))
+}
+
+fn rule_is_v2_focus(selector_list: &str) -> bool {
+    let parts: Vec<&str> = split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|sel| selector_has_focus_pseudo(sel))
+}
+
+fn is_allowed_v2_border_color(token: &str, allow_focus_accent: bool) -> bool {
+    if token.eq_ignore_ascii_case("transparent") {
+        return true;
+    }
+    if allow_focus_accent && token == "var(--af-v2-accent)" {
+        return true;
+    }
+    ALLOWED_V2_BOX_BORDER_COLORS.contains(&token)
+}
+
+fn is_allowed_v2_box_border(selector_list: &str, property: &str, value: &str) -> bool {
+    if !rule_touches_v2(selector_list) || rule_is_v2_overlay(selector_list) {
+        return true;
+    }
+    if !(property == "border" || property.starts_with("border-")) {
+        return true;
+    }
+    // Radii are checked by the radius scale guard; table collapse/spacing are layout properties.
+    if property == "border-radius"
+        || property.ends_with("-radius")
+        || property == "border-collapse"
+        || property == "border-spacing"
+    {
+        return true;
+    }
+
+    let val = value.trim().trim_end_matches(';').trim();
+    let val = val.trim_end_matches("!important").trim();
+    let tokens = split_css_value_tokens(val);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    if rule_is_v2_status_glyph(selector_list)
+        && is_allowed_v2_status_glyph_border(property, &tokens)
+    {
+        return true;
+    }
+
+    let allow_focus_accent = rule_is_v2_focus(selector_list);
+
+    if property == "border-color" || property.ends_with("-color") {
+        return tokens
+            .iter()
+            .all(|tok| is_allowed_v2_border_color(tok, allow_focus_accent));
+    }
+
+    if matches!(
+        property,
+        "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-block"
+            | "border-block-start"
+            | "border-block-end"
+    ) {
+        let mut has_zero_or_none = false;
+        let mut color_tokens = Vec::new();
+        for tok in &tokens {
+            if is_css_border_style_token(tok) {
+                if is_css_none_border_style(tok) {
+                    has_zero_or_none = true;
+                }
+            } else if is_css_border_width_token(tok) {
+                if is_css_zero_length(tok) {
+                    has_zero_or_none = true;
+                }
+            } else {
+                color_tokens.push(*tok);
+            }
+        }
+        if color_tokens.is_empty() {
+            // `border: 0` / `border: none` / `border-left: 0` draw no line;
+            // `border: 1px solid` omits the color (implicitly `currentColor`) and fails.
+            return has_zero_or_none;
+        }
+        return color_tokens
+            .iter()
+            .all(|tok| is_allowed_v2_border_color(tok, allow_focus_accent));
+    }
+
+    if property == "border-width" || property.ends_with("-width") {
+        return tokens.iter().all(|tok| is_css_zero_length(tok));
+    }
+    if property == "border-style" || property.ends_with("-style") {
+        return tokens.iter().all(|tok| is_css_none_border_style(tok));
+    }
+    if property == "border-image" || property.starts_with("border-image-") {
+        return tokens
+            .iter()
+            .all(|tok| is_css_none_border_style(tok) || is_css_zero_length(tok));
+    }
+
+    false
+}
+
+#[test]
+fn v2_boxes_use_subtle_lines() {
+    let css = strip_css_comments(&read_input_css());
+    let violations = css_box_line_violations(&css);
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 subtle-border contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn css_box_line_violations(css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for rule in parse_css_rules(css) {
+        for (line_no, property, value) in &rule.declarations {
+            if !is_allowed_v2_box_border(&rule.selector, property, value) {
+                violations.push(format!(
+                    "[v2-subtle-box-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 non-overlay borders may only use `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, `var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`), or a `<= 1.5px` `var(--af-fg-muted)` ring on `.af-v2-dot` (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn v2_contract_helpers_enforce_boundaries() {
+    // v2 scope helpers
+    assert!(rule_is_v2_radius_scoped(r#"[data-ui="v2"] .af-v2-panel"#));
+    assert!(rule_is_v2_radius_scoped(
+        r#"html[data-theme="light"] [data-ui="v2"] .af-v2-panel"#
+    ));
+    assert!(!rule_is_v2_radius_scoped(".af-v2-panel"));
+    assert!(!rule_is_v2_radius_scoped(
+        r#"[data-ui="v2"] .af-v2-panel, .af-section"#
+    ));
+    assert!(rule_is_v2_scoped(
+        r#"html[data-touch-mode="true"] [data-ui="v2"] .af-v2-btn"#
+    ));
+    assert!(rule_is_v2_scoped(
+        r#"html[data-reduced-motion="true"] [data-ui="v2"] *"#
+    ));
+
+    // Radius scale checks (Softened A: 0, 4px, 50%, sm 6 / md 8 / lg 12; xl & pill retired)
+    assert!(is_allowed_v2_radius_value("4px"));
+    assert!(is_allowed_v2_radius_value(
+        "0 var(--af-radius-lg) var(--af-radius-lg) 0"
+    ));
+    assert!(is_allowed_v2_radius_value("var(--af-radius-sm)"));
+    assert!(is_allowed_v2_radius_value("var(--af-radius-md)"));
+    assert!(is_allowed_v2_radius_value("50%"));
+    assert!(!is_allowed_v2_radius_value("var(--af-radius-xl)"));
+    assert!(!is_allowed_v2_radius_value("var(--af-radius-pill)"));
+    assert!(!is_allowed_v2_radius_value("18px"));
+    assert!(!is_allowed_v1_radius_value("var(--af-radius-lg)"));
+
+    // Template token boundary: `af-v2-card` does not trip retired `af-card`.
+    assert!(!line_has_token_boundary(r#"class="af-v2-card""#, "af-card"));
+    assert!(line_has_token_boundary(r#"class="af-card""#, "af-card"));
+
+    // Gradients: forbidden everywhere inside v2 (including dock fades); v1 canvas fades remain allowed.
+    assert!(!is_allowed_v1_gradient_declaration(
+        r#"[data-ui="v2"] .af-v2-mark"#,
+        "background",
+        "linear-gradient(135deg, #6366f1, #06b6d4)"
+    ));
+    assert!(!is_allowed_v1_gradient_declaration(
+        r#"[data-ui="v2"] .af-v2-chat-dock::before"#,
+        "background",
+        "linear-gradient(to top, var(--af-bg-canvas), transparent)"
+    ));
+    assert!(is_allowed_v1_gradient_declaration(
+        ".af-tabs-wrap::after",
+        "background",
+        "linear-gradient(to left, var(--af-bg-canvas), transparent)"
+    ));
+
+    // Overlay detection & shadow rules
+    assert!(is_v2_overlay_selector(r#"[data-ui="v2"] .af-v2-popover"#));
+    assert!(is_v2_overlay_selector(
+        r#"[data-ui="v2"] .af-v2-popover[data-align="start"]"#
+    ));
+    assert!(is_v2_overlay_selector(r#"[data-ui="v2"] .af-menu"#));
+    assert!(is_v2_overlay_selector(
+        r#"[data-ui="v2"] .af-v2-convos-drawer"#
+    ));
+    assert!(is_v2_overlay_selector(r#"[data-ui="v2"] dialog.af-modal"#));
+    assert!(!is_v2_overlay_selector(
+        r#"[data-ui="v2"] .af-v2-popover-anchor"#
+    ));
+    assert!(!is_v2_overlay_selector(
+        r#"[data-ui="v2"] .af-v2-popover .af-v2-input"#
+    ));
+    assert!(!is_v2_overlay_selector(r#"[data-ui="v2"] .af-v2-panel"#));
+    assert!(!is_v2_overlay_selector(
+        r#"[data-ui="v2"] .af-v2-drawer-head"#
+    ));
+
+    assert!(is_allowed_v2_box_shadow(
+        r#"[data-ui="v2"] .af-v2-popover"#,
+        "var(--af-v2-shadow-popover)"
+    ));
+    assert!(is_allowed_v2_box_shadow(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "none"
+    ));
+    assert!(!is_allowed_v2_box_shadow(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "var(--af-v2-shadow-popover)"
+    ));
+    assert!(!is_allowed_v2_box_shadow(
+        r#"[data-ui="v2"] .af-v2-input:focus-visible"#,
+        "0 0 0 3px var(--af-v2-accent-soft)"
+    ));
+
+    // Box-line allowlist: non-overlay v2 borders may only use `--af-v2-border-subtle`,
+    // v2 tone rule/hairline tokens, `transparent`/`0`/`none`, `--af-v2-accent` on selectors whose
+    // subject holds `:focus`/`:focus-visible`/`:focus-within`, or a `<= 1.5px` `var(--af-fg-muted)` ring on
+    // `.af-v2-dot`. Overlays remain exempt.
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid var(--af-v2-border-strong)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-composer"#,
+        "border",
+        "1px solid var(--af-v2-border-default)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-card"#,
+        "border-color",
+        "var(--af-v2-border-default)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-popover .af-v2-input"#,
+        "border",
+        "1px solid var(--af-border-control)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border-inline-end",
+        "1px solid var(--af-border-overlay)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-popover, [data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid var(--af-v2-border-default)"
+    ));
+    // Negative allowlist fixtures: raw hex, currentColor (explicit and implicit), rgba(...),
+    // v1 tokens, and non-focus accent borders must all fail.
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid #2c3850"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border-color",
+        "#2c3850"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid currentColor"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid rgba(255, 255, 255, .2)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border-color",
+        "rgba(15, 23, 42, 0.25)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid var(--af-border-hairline)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid var(--af-fg-muted)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel, [data-ui="v2"] .af-v2-input:focus"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel:not(:focus-visible)"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel:not(:is(:focus-visible, :hover))"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel:is(:hover, :focus-visible)"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"]:focus-within .af-v2-panel"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot[data-tone="warn"]"#,
+        "border",
+        "3px solid #f59e0b"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot[data-tone="warn"]"#,
+        "border",
+        "1.5px solid #f59e0b"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot"#,
+        "border",
+        "2px solid var(--af-fg-muted)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot"#,
+        "border",
+        "solid var(--af-fg-muted)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot"#,
+        "border",
+        "1.5rem solid var(--af-fg-muted)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot, [data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1.5px solid var(--af-fg-muted)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-dot-wrap"#,
+        "border",
+        "1.5px solid var(--af-fg-muted)"
+    ));
+    // Positive allowlist fixtures: subtle, tone rules/hairlines, transparent/0/none,
+    // focus-scoped accent, table layout properties, `.af-v2-dot` off-state ring, overlays, v1.
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel"#,
+        "border",
+        "1px solid var(--af-v2-border-subtle)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-approval"#,
+        "border-left",
+        "2px solid var(--af-v2-warn-rule)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-failure"#,
+        "border-left",
+        "2px solid var(--af-v2-bad-rule)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-fact"#,
+        "border-left",
+        "1px solid var(--af-v2-warn-hairline)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-failure-fact"#,
+        "border-left",
+        "1px solid var(--af-v2-bad-hairline)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-input"#,
+        "border",
+        "1px solid transparent"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-btn"#,
+        "border",
+        "0"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-btn"#,
+        "border",
+        "none"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-panel:focus-visible"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-input:not(:disabled):focus-visible"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-input:focus, [data-ui="v2"] .af-v2-input:focus-visible"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-composer:focus-within"#,
+        "border-color",
+        "var(--af-v2-accent)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-telemetry-switch[aria-checked="false"] .af-v2-dot"#,
+        "border",
+        "1.5px solid var(--af-fg-muted)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-md .af-v2-md-body table"#,
+        "border-collapse",
+        "separate"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-md .af-v2-md-body table"#,
+        "border-spacing",
+        "0"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-scroll::-webkit-scrollbar-thumb"#,
+        "background-color",
+        "var(--af-v2-border-strong)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-popover"#,
+        "border",
+        "1px solid var(--af-v2-border-default)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-menu"#,
+        "border",
+        "1px solid var(--af-v2-border-default)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] .af-v2-convos-drawer"#,
+        "border-inline-end",
+        "1px solid var(--af-v2-border-default)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"] dialog.af-modal"#,
+        "border",
+        "1px solid var(--af-border-overlay)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        ".af-btn",
+        "border",
+        "1px solid var(--af-border-control)"
+    ));
+
+    // Doc-comment scope helper for `rust_templates_have_no_cards_wells_or_pills`.
+    assert!(is_rust_doc_comment_line("/// Renders a rounded card."));
+    assert!(is_rust_doc_comment_line(
+        "    //! Module doc mentioning rounded."
+    ));
+    assert!(!is_rust_doc_comment_line(
+        "// Regular comment with rounded."
+    ));
+    assert!(!is_rust_doc_comment_line(
+        "//// Banner comment with rounded."
+    ));
+    assert!(!is_rust_doc_comment_line(r#"class="rounded-md""#));
+
+    // Frame hooks: ancestor shell selectors gated on `:has(... [data-ui="v2"])` are
+    // treated as v2 by gradient, shadow, and box-line guards without unlocking v2 radii.
+    let frame_hook_main =
+        r#"[data-dashboard-main="true"]:has(> #dashboard-content > .af-flowai[data-ui="v2"])"#;
+    let frame_hook_siblings = r#"[data-dashboard-main="true"]:has(> #dashboard-content > .af-flowai[data-ui="v2"]) > :not(#dashboard-content)"#;
+    let frame_hook_content = r#"#dashboard-content:has(> .af-flowai[data-ui="v2"])"#;
+    assert!(rule_touches_v2(frame_hook_main));
+    assert!(rule_touches_v2(frame_hook_siblings));
+    assert!(rule_touches_v2(frame_hook_content));
+    assert!(!rule_touches_v2(
+        r#"[data-dashboard-main="true"]:has(> #dashboard-content > .af-settings)"#
+    ));
+    assert!(!rule_touches_v2(
+        ".af-file-editor .af-editor-body:has(> .af-markdown-preview)"
+    ));
+    assert!(!rule_is_v2_radius_scoped(frame_hook_main));
+    assert!(!is_allowed_v1_gradient_declaration(
+        frame_hook_main,
+        "background",
+        "linear-gradient(to top, var(--af-bg-canvas), transparent)"
+    ));
+    assert!(!is_allowed_v2_box_shadow(
+        frame_hook_main,
+        "var(--af-v2-shadow-popover)"
+    ));
+    assert!(!is_allowed_v2_box_shadow(
+        frame_hook_content,
+        "0 4px 12px rgba(0, 0, 0, 0.25)"
+    ));
+    assert!(is_allowed_v2_box_shadow(frame_hook_main, "none"));
+    assert!(!is_allowed_v2_box_border(
+        frame_hook_main,
+        "border",
+        "1px solid var(--af-v2-border-default)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        frame_hook_siblings,
+        "border-bottom",
+        "1px solid var(--af-border-control)"
+    ));
+    assert!(is_allowed_v2_box_border(
+        frame_hook_content,
+        "border-top",
+        "1px solid var(--af-v2-border-subtle)"
+    ));
+}
+
+#[test]
+fn v2_focus_accent_requires_a_focused_subject() {
+    let accent_line_allowed =
+        |selector: &str| is_allowed_v2_box_border(selector, "border-color", "var(--af-v2-accent)");
+
+    // Selectors that can match while the styled element does not hold focus.
+    let rejected = [
+        r#"[data-ui="v2"] .af-v2-panel:is(:hover, :focus-visible)"#,
+        r#"[data-ui="v2"] .af-v2-panel:where(:focus, .is-active)"#,
+        r#"[data-ui="v2"]:focus-within .af-v2-panel"#,
+        r#"[data-ui="v2"] .af-v2-input-wrap:focus-within > .af-v2-panel"#,
+        r#"[data-ui="v2"] .af-v2-input:focus + .af-v2-panel"#,
+        r#"[data-ui="v2"] .af-v2-panel:has(> .a:focus-visible, > .b:hover)"#,
+        r#"[data-ui="v2"] .af-v2-panel:has(> :not(:focus-visible))"#,
+        r#"[data-ui="v2"]:has(:focus-visible) .af-v2-panel"#,
+    ];
+    let wrongly_allowed: Vec<&str> = rejected
+        .into_iter()
+        .filter(|selector| accent_line_allowed(selector))
+        .collect();
+    assert!(
+        wrongly_allowed.is_empty(),
+        "accent box lines allowed without a focused subject: {wrongly_allowed:#?}"
+    );
+
+    // Selectors that only match while the subject (or something it `:has`) holds focus.
+    let allowed = [
+        r#"[data-ui="v2"] .af-v2-input-wrap:focus-within"#,
+        r#"[data-ui="v2"] .af-v2-convo-item:has(> .af-v2-convo-btn:focus-visible)"#,
+        r#"[data-ui="v2"] .af-v2-panel:is(:focus, :focus-visible)"#,
+        r#"[data-ui="v2"] .af-v2-panel:where(:focus-within)"#,
+        r#"[data-ui="v2"] .af-v2-panel:hover:focus-visible"#,
+        r#"[data-ui="v2"] .af-v2-panel:focus-visible::after"#,
+    ];
+    let wrongly_rejected: Vec<&str> = allowed
+        .into_iter()
+        .filter(|selector| !accent_line_allowed(selector))
+        .collect();
+    assert!(
+        wrongly_rejected.is_empty(),
+        "focused-subject accent box lines rejected: {wrongly_rejected:#?}"
+    );
+}
+
+#[test]
+fn keyframe_steps_are_held_to_the_same_guards() {
+    type Guard = fn(&str) -> Vec<String>;
+    let negative: [(&str, Guard, &str); 6] = [
+        (
+            "v2 keyframe radius",
+            css_radius_violations,
+            "@keyframes af-v2-pop { to { border-radius: 24px; } }",
+        ),
+        (
+            "v2 keyframe gradient",
+            css_gradient_violations,
+            "@keyframes af-v2-pop { 0%, 50% { background: linear-gradient(red, blue); } }",
+        ),
+        (
+            "v2 keyframe shadow",
+            css_shadow_violations,
+            "@keyframes af-v2-pop { 40% { box-shadow: 0 0 24px #000; } }",
+        ),
+        (
+            "v2 keyframe box line",
+            css_box_line_violations,
+            "@layer components { @keyframes af-v2-pop { from { border-color: #f00; } } }",
+        ),
+        (
+            "v1 keyframe radius",
+            css_radius_violations,
+            "@keyframes pop { to { border-radius: var(--af-radius-lg); } }",
+        ),
+        (
+            "v1 keyframe gradient",
+            css_gradient_violations,
+            "@-webkit-keyframes pop { to { background: radial-gradient(red, blue); } }",
+        ),
+    ];
+    let wrongly_passed: Vec<&str> = negative
+        .iter()
+        .filter(|(_, guard, css)| guard(css).is_empty())
+        .map(|(name, _, _)| *name)
+        .collect();
+    assert!(
+        wrongly_passed.is_empty(),
+        "keyframe steps that escaped their guard: {wrongly_passed:?}"
+    );
+
+    // Every animation the stylesheet declares is parsed into steps (none dropped), and each
+    // step lands on the side of the v2 scope its name implies. Only the global v1
+    // `toast-slide-up` is required: page sections bring their own `af-v2-*` animations (FlowAI's
+    // `af-v2-dot-pulse`, for example), and a branch that syncs this contract without them must
+    // still pass.
+    let css = strip_css_comments(&read_input_css());
+    let rules = parse_css_rules(&css);
+    let declared: Vec<String> = css
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('@'))
+        .filter_map(|line| {
+            let header = line.split('{').next()?.trim();
+            keyframes_name(header).map(str::to_string)
+        })
+        .collect();
+    assert!(
+        declared.iter().any(|name| name == "toast-slide-up"),
+        "`@keyframes toast-slide-up` is missing from input.css"
+    );
+    for name in &declared {
+        let steps: Vec<&CssRule> = rules
+            .iter()
+            .filter(|rule| {
+                rule.at_rules
+                    .iter()
+                    .any(|at| keyframes_name(at) == Some(name.as_str()))
+            })
+            .collect();
+        assert!(
+            !steps.is_empty(),
+            "`@keyframes {name}` steps were dropped by the parser"
+        );
+        for step in steps {
+            assert_eq!(
+                rule_touches_v2(&step.selector),
+                name.starts_with("af-v2-"),
+                "`@keyframes {name}` step `{}` is on the wrong side of the v2 scope",
+                step.selector
+            );
+        }
+    }
+}
+
+/// Returns true only for Rust outer (`///`, not `////`) and inner (`//!`) doc-comment lines.
+fn is_rust_doc_comment_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    (trimmed.starts_with("///") && !trimmed.starts_with("////")) || trimmed.starts_with("//!")
 }
 
 /// Splits a source line into class-like tokens (`w-2.5`, `rounded-full`, `md:h-4`).
@@ -884,6 +2699,9 @@ fn rust_templates_have_no_cards_wells_or_pills() {
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
         for (idx, line) in src.lines().enumerate() {
             let line_no = idx + 1;
+            if is_rust_doc_comment_line(line) {
+                continue;
+            }
             for &(retired, replacement) in RETIRED_BOX_AND_PILL_CLASSES {
                 if line_has_token_boundary(line, retired) {
                     violations.push(format!(

@@ -1507,13 +1507,22 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         const prompt = 'Reply with a brief greeting for the ordinary-user live route test.';
         await member.getByRole('textbox', { name: 'Message FlowAI', exact: true }).fill(prompt);
         const send = member.getByRole('button', { name: 'Send', exact: true });
-        const provider = member.getByRole('combobox', { name: 'Provider', exact: true });
-        await expect(provider).toBeVisible();
-        await expect(provider.locator('option[value="gemini"]')).toHaveCount(0);
+        const modelChip = member.locator('#flowai-model-chip');
+        await expect(modelChip).toBeVisible();
+        await modelChip.click();
+        const picker = member.locator('#flowai-model-popover');
+        await expect(picker).toBeVisible();
+        const providerGroup = picker.getByRole('radiogroup', { name: 'Provider', exact: true });
+        await expect(providerGroup).toBeVisible();
+        await expect(providerGroup.locator('button[role="radio"][data-provider="gemini"]')).toHaveCount(0);
         // A member whose server default is off limits starts on a provider they may use.
-        await expect(provider).toHaveValue('ollama');
-        await provider.selectOption('ollama');
+        const ollama = providerGroup.locator('button[role="radio"][data-provider="ollama"]');
+        await expect(ollama).toHaveAttribute('aria-checked', 'true');
+        await ollama.click();
+        await member.keyboard.press('Escape');
+        await expect(picker).toBeHidden();
         await expect(send).toBeEnabled();
+        await expect(member.getByRole('switch', { name: 'Attach live telemetry and service health' })).toHaveCount(0);
         await expect(member.getByLabel('Attach live telemetry and service health')).toHaveCount(0);
         expect(aiRequests).toEqual([]);
 

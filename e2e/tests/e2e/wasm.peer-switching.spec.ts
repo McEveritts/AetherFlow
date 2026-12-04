@@ -3115,10 +3115,49 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   // Optimistic turn rolled back and busy cleared immediately on Settings:Write loss.
   await expect(page.getByText('FlowAI is analyzing…')).toHaveCount(0);
   await expect(chatLog.getByText('Check cluster health')).toHaveCount(0);
+  // B4-1 / B3-1 (r6): Read-only Settings keeps the welcome composer visible with a
+  // disabled Send button carrying the area block reason, and shows neither setup/member
+  // panels nor suggestion cards.
+  const welcomeComposer = page.locator('.af-v2-welcome-composer');
+  // B4-2 / B3-2 (r7): the read-only composer says why sending is off and names the peer.
+  const readOnlyHint = welcomeComposer.getByText('Read-only on Cross-Area Peer — sending is off');
+  await expect(welcomeComposer).toBeVisible();
+  await expect(composer).toBeVisible();
+  await expect(readOnlyHint).toBeVisible();
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toBeDisabled();
+  await expect(sendBtn).toHaveAttribute('title', /.+/);
+  await expect(page.locator('.af-v2-setup-card')).toHaveCount(0);
+  await expect(page.locator('.af-v2-member-help')).toHaveCount(0);
+  await expect(page.locator('.af-v2-sugg-card')).toHaveCount(0);
+  const rolledBackDraft = await composer.inputValue();
+  if (rolledBackDraft.length > 0) {
+    expect(rolledBackDraft).toBe('Check cluster health');
+  }
 
   settingsGrant = 'write';
   await syncPeers();
   await composer.fill('Fresh prompt');
+  await expect(sendBtn).toBeEnabled();
+  await expect(readOnlyHint).toHaveCount(0);
+
+  // Revoking Settings:Write while holding a first-message draft keeps the welcome composer
+  // mounted with the draft intact and Send disabled with a non-empty block reason.
+  settingsGrant = 'read';
+  await syncPeers();
+  await expect(welcomeComposer).toBeVisible();
+  await expect(composer).toBeVisible();
+  await expect(composer).toHaveValue('Fresh prompt');
+  await expect(readOnlyHint).toBeVisible();
+  await expect(sendBtn).toBeDisabled();
+  await expect(sendBtn).toHaveAttribute('title', /.+/);
+  await expect(page.locator('.af-v2-setup-card')).toHaveCount(0);
+  await expect(page.locator('.af-v2-member-help')).toHaveCount(0);
+  await expect(page.locator('.af-v2-sugg-card')).toHaveCount(0);
+
+  settingsGrant = 'write';
+  await syncPeers();
+  await expect(composer).toHaveValue('Fresh prompt');
   await expect(sendBtn).toBeEnabled();
 
   releaseChat.resolve();

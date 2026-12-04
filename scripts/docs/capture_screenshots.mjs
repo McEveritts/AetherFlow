@@ -2025,34 +2025,58 @@ function buildFixtures(options = {}) {
     { name: 'network-topology-diagram.png', path: 'network-topology-diagram.png', kind: 'file', size: 648_192, modified: isoAgo(4 * 86_400_000) },
   ];
 
-  // FlowAI pre-seeded sessionStorage conversations
+  // FlowAI pre-seeded sessionStorage conversations across Today / Yesterday / Previous 7 days / Older.
+  const localMidnightMs = new Date(
+    new Date(nowMs).getFullYear(),
+    new Date(nowMs).getMonth(),
+    new Date(nowMs).getDate(),
+  ).getTime();
+  const todayIso = (msAgo) => new Date(Math.max(nowMs - msAgo, localMidnightMs + 60_000)).toISOString();
+  const yesterdayIso = (hoursBeforeMidnight) =>
+    new Date(localMidnightMs - hoursBeforeMidnight * 3600_000).toISOString();
+
   const flowAiThreads = [
     {
       id: 'thread-transcode-balance',
       title: 'Evening transcode offload & cache tuning',
-      createdAt: isoAgo(18 * 60_000),
+      createdAt: todayIso(18 * 60_000),
       messages: [
         {
           role: 'user',
+          at: todayIso(18 * 60_000),
           text: 'Analyze evening 4K transcode pressure across atlas, nova, and vega. Should we rebalance worker weights and prune scratch cache?',
         },
         {
           role: 'assistant',
+          at: todayIso(17 * 60_000),
+          model: 'gemini-4-carbon',
+          provider: 'gemini',
           text: [
             '### Cluster Transcode & Scratch Cache Analysis',
             '',
             'Based on live host telemetry and the 30-day capacity baseline across **atlas.example.com**, **nova.example.com**, and **vega.example.com**:',
             '',
-            '| Node | Accelerator | Active Jobs | Utilization | Weight | Headroom |',
-            '| --- | --- | --- | --- | --- | --- |',
-            '| `atlas.example.com` | RTX 4000 SFF Ada | 1 local | 42.5% GPU · 54 °C | Dispatcher | High |',
-            '| `vega.example.com` | RTX 4000 Ada (NVENC) | 2 / 6 | 31.0% GPU · 49 °C | 100 | Very High |',
-            '| `nova.example.com` | Intel QuickSync QSV | 1 / 4 | 28.4% GPU · 44 °C | 70 | Moderate |',
+            '| Node | Accelerator | Active Jobs | Utilization | Weight | Headroom | Path Parity |',
+            '| --- | --- | --- | --- | --- | --- | --- |',
+            '| `atlas.example.com` | RTX 4000 SFF Ada | 1 local | 42.5% (54\u00a0°C) | Dispatcher | High | Verified |',
+            '| `vega.example.com` | RTX 4000 Ada (NVENC) | 2 / 6 | 31.0% (49\u00a0°C) | 100 | Very High | Verified |',
+            '| `nova.example.com` | Intel Arc A380 | 1 / 4 | 28.4% (44\u00a0°C) | 70 | Moderate | Verified |',
+            '| `orion.example.com` | AMD Radeon Pro W6400 | 0 / 2 | 12.1% (41\u00a0°C) | 40 | Standby | Verified |',
             '',
             '**Findings:**',
-            '- All three nodes run aligned `jellyfin-ffmpeg8 8.1.3-1-trixie` builds with passing path-parity verification.',
-            '- `/mnt/nvme-cache` is healthy at **20.6%** (412 GB / 2.0 TB), with ~68 GB of stale HLS segments older than 48 hours.',
+            '- All four nodes run aligned `jellyfin-ffmpeg8 8.1.3-1-trixie` builds with passing path-parity verification.',
+            '- `/mnt/nvme-cache` is healthy at **20.6%** (412 GB / 2.0 TB), with ~68.4 GB of stale HLS segments older than 48 hours.',
             '- Routing burst HEVC→H.264 sessions preferentially to `vega.example.com` keeps local NVENC headroom free for interactive 4K streams.',
+            '',
+            'Recommended dispatch policy snippet for `/etc/aetherflow/transcode.toml`:',
+            '',
+            '```toml',
+            '[transcode.dispatch]',
+            'prefer_remote_hevc = true',
+            'max_local_concurrent_4k = 2',
+            'prune_cache_path = "/mnt/nvme-cache/transcodes"',
+            'prune_older_than_hours = 48',
+            '```',
             '',
             'I prepared a **human-gated remediation proposal** to clean expired transcode cache segments and pin burst policy limits. Review and approve it in the **Approval Inbox** before execution.',
           ].join('\n'),
@@ -2078,30 +2102,160 @@ function buildFixtures(options = {}) {
     {
       id: 'thread-storage-forecast',
       title: 'ZFS media pool 90-day capacity projection',
-      createdAt: isoAgo(5 * 3600_000),
+      createdAt: todayIso(2 * 3600_000),
       messages: [
         {
           role: 'user',
+          at: todayIso(2 * 3600_000),
           text: 'Project storage growth on /mnt/media over the next quarter.',
         },
         {
           role: 'assistant',
+          at: todayIso(2 * 3600_000 - 45_000),
+          model: 'gemini-4-carbon',
+          provider: 'gemini',
           text: '`/mnt/media` is currently at **59.2%** (28.4 / 48.0 TB). At the observed 30-day growth rate of ~240 GB/week, it will reach 65% in roughly 90 days.',
+        },
+        {
+          role: 'user',
+          at: todayIso(115 * 60_000),
+          text: 'Does snapshot retention need adjustment before then?',
+        },
+        {
+          role: 'assistant',
+          at: todayIso(114 * 60_000),
+          model: 'gemini-4-carbon',
+          provider: 'gemini',
+          text: 'Current 14-day rolling ZFS snapshots consume **310 GB** (0.6% of pool). No retention change is needed yet.',
+        },
+      ],
+    },
+    {
+      id: 'thread-jellyfin-restart',
+      title: 'Why did jellyfin restart at 03:12?',
+      createdAt: todayIso(4 * 3600_000),
+      messages: [
+        {
+          role: 'user',
+          at: todayIso(4 * 3600_000),
+          text: 'Why did jellyfin restart at 03:12 on atlas.example.com?',
+        },
+        {
+          role: 'assistant',
+          at: todayIso(4 * 3600_000 - 30_000),
+          model: 'claude-fable-5-2',
+          provider: 'anthropic',
+          text: 'A scheduled package upgrade moved `jellyfin` to `12.4.0` at `03:11:48 UTC` and triggered a clean `systemctl restart jellyfin`. Startup completed in 4.2 s with zero dropped streams.',
         },
       ],
     },
     {
       id: 'thread-wg-audit',
       title: 'WireGuard peer handshake & DNS review',
-      createdAt: isoAgo(26 * 3600_000),
+      createdAt: yesterdayIso(6),
       messages: [
         {
           role: 'user',
+          at: yesterdayIso(6),
           text: 'Verify all WireGuard and Peer Cluster tunnels have fresh handshakes.',
         },
         {
           role: 'assistant',
-          text: 'All 4 `wg0` remote access peers and 3 peer-cluster WireGuard mesh links (`nova`, `vega`, `orion`) completed handshakes within the last 3 minutes with zero packet loss.',
+          at: yesterdayIso(5.98),
+          model: 'gemini-4-carbon',
+          provider: 'gemini',
+          text: 'All 4 `wg0` remote access peers and 3 peer-cluster WireGuard mesh links (`nova.example.com`, `vega.example.com`, `orion.example.com`) completed handshakes within the last 3 minutes with zero packet loss.',
+        },
+      ],
+    },
+    {
+      id: 'thread-security-audit',
+      title: 'Audit recent security events across cluster',
+      createdAt: yesterdayIso(14),
+      messages: [
+        {
+          role: 'user',
+          at: yesterdayIso(14),
+          text: 'Summarize recent security events and failed sign-ins on atlas.example.com.',
+        },
+        {
+          role: 'assistant',
+          at: yesterdayIso(13.97),
+          model: 'gpt-6.2-sol',
+          provider: 'openai',
+          text: 'All interactive logins over the past 24 hours completed OIDC PKCE + TOTP verification. Two expired API tokens from `198.51.100.77` were rejected with `401 Unauthorized`.',
+        },
+      ],
+    },
+    {
+      id: 'thread-rclone-quota',
+      title: 'Rclone upload quota planning for archive sync',
+      createdAt: isoAgo(3 * 86_400_000),
+      messages: [
+        {
+          role: 'user',
+          at: isoAgo(3 * 86_400_000),
+          text: 'Estimate daily bandwidth caps for syncing cold backups to archive.example.com.',
+        },
+        {
+          role: 'assistant',
+          at: isoAgo(3 * 86_400_000 - 40_000),
+          model: 'gemini-4-carbon',
+          provider: 'gemini',
+          text: 'With `--bwlimit 50M` and nightly 4-hour windows, the 1.2 TB archive delta finishes in 3 nights without saturating the `enp5s0` uplink.',
+        },
+      ],
+    },
+    {
+      id: 'thread-systemd-units',
+      title: 'Inspect failing systemd units on nova.example.com',
+      createdAt: isoAgo(5 * 86_400_000),
+      messages: [
+        {
+          role: 'user',
+          at: isoAgo(5 * 86_400_000),
+          text: 'Check if any systemd units are degraded on nova.example.com.',
+        },
+        {
+          role: 'assistant',
+          at: isoAgo(5 * 86_400_000 - 25_000),
+          model: 'llama3.2:latest',
+          provider: 'ollama',
+          text: 'All 14 tracked units on `nova.example.com` are `active (running)`. `af-transcode-worker.service` last reloaded cleanly 5 days ago.',
+        },
+      ],
+    },
+    {
+      id: 'thread-tls-renewal',
+      title: 'ACME SAN certificate renewal on atlas.example.com',
+      createdAt: isoAgo(14 * 86_400_000),
+      messages: [
+        {
+          role: 'user',
+          at: isoAgo(14 * 86_400_000),
+          text: 'Confirm the next ACME renewal date for atlas.example.com ingress routes.',
+        },
+        {
+          role: 'assistant',
+          at: isoAgo(14 * 86_400_000 - 30_000),
+          model: 'gemini-4-carbon',
+          provider: 'gemini',
+          text: 'The SAN certificate covering 5 `*.example.com` subdomains is valid for 76 more days; `af-certbot-sync` will auto-renew at 30 days remaining.',
+        },
+      ],
+    },
+    {
+      id: 'thread-legacy-baseline',
+      title: 'Initial cluster baseline & SMART health check',
+      createdAt: isoAgo(26 * 86_400_000),
+      messages: [
+        {
+          role: 'user',
+          text: 'Run an initial SMART and NVMe wear baseline across atlas.example.com disks.',
+        },
+        {
+          role: 'assistant',
+          text: 'All NVMe and ZFS RaidZ2 drives on `atlas.example.com` report **PASSED** SMART status with 2% NVMe wear and zero reallocated sectors.',
         },
       ],
     },
@@ -2939,26 +3093,38 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     });
 
   // Seed theme, expanded desktop sidebar, FlowAI sessions, and visual polish styles.
-  await page.addInitScript(({ threads, themeMode }) => {
+  const skipInlineStyle = Boolean(options.skipInlineStyle);
+  const sidebarPinned = options.sidebarPinned !== undefined ? Boolean(options.sidebarPinned) : true;
+  await page.addInitScript(({ threads, themeMode, skipStyle, pinned, userId }) => {
     if (window !== window.top) return;
     window.localStorage.setItem('aetherflow-theme', themeMode);
     window.localStorage.setItem('aetherflow-language', 'en');
-    window.localStorage.setItem('aetherflow-sidebar-pinned', 'true');
-    window.sessionStorage.setItem('aetherflow-ai-sessions:1', JSON.stringify(threads));
-    const installStyle = () => {
-      if (document.head && !document.head.querySelector('style[data-af-shot-polish]')) {
-        const style = document.createElement('style');
-        style.setAttribute('data-af-shot-polish', 'true');
-        style.textContent = `
-          * { caret-color: transparent !important; }
-          html { scroll-behavior: auto !important; }
-        `;
-        document.head.appendChild(style);
-      }
-    };
-    if (document.head) installStyle();
-    else window.addEventListener('DOMContentLoaded', installStyle, { once: true });
-  }, { threads: fixtures.flowAiThreads, themeMode: theme });
+    window.localStorage.setItem('aetherflow-sidebar-pinned', pinned ? 'true' : 'false');
+    if (Array.isArray(threads)) {
+      window.sessionStorage.setItem(`aetherflow-ai-sessions:${userId}`, JSON.stringify(threads));
+    }
+    if (!skipStyle) {
+      const installStyle = () => {
+        if (document.head && !document.head.querySelector('style[data-af-shot-polish]')) {
+          const style = document.createElement('style');
+          style.setAttribute('data-af-shot-polish', 'true');
+          style.textContent = `
+            * { caret-color: transparent !important; }
+            html { scroll-behavior: auto !important; }
+          `;
+          document.head.appendChild(style);
+        }
+      };
+      if (document.head) installStyle();
+      else window.addEventListener('DOMContentLoaded', installStyle, { once: true });
+    }
+  }, {
+    threads: fixtures.flowAiThreads,
+    themeMode: theme,
+    skipStyle: skipInlineStyle,
+    pinned: sidebarPinned,
+    userId: fixtures.user?.id ?? 1,
+  });
 
   // Keep WebSocket open so the header status pill displays "API connected" (emerald).
   await page.routeWebSocket(/\/api\/v1\/auth\/ws/, (ws) => {
@@ -3440,6 +3606,28 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   );
 }
 
+/**
+ * FlowAI's MarkdownView first paints a plain `<pre class="whitespace-pre-wrap">` fallback and then
+ * swaps in the af-web-worker rendering; the two differ in height, so a shot (or an annotation box
+ * measured for one) taken before the swap is framed against a layout that is about to move. Wait
+ * until no message body is still a lone, element-free fallback pre. Rendered code blocks keep
+ * element children, so they never match.
+ */
+async function waitForMarkdownRendered(page, timeout = 20_000) {
+  await page
+    .waitForFunction(
+      () => Array.from(document.querySelectorAll('.af-v2-md-body')).every((body) => {
+        const only = body.childElementCount === 1 ? body.firstElementChild : null;
+        return !(only && only.matches('pre.whitespace-pre-wrap') && only.childElementCount === 0);
+      }),
+      undefined,
+      { timeout },
+    )
+    .catch(() => {
+      console.warn('[capture] FlowAI Markdown still showed the worker fallback after', timeout, 'ms');
+    });
+}
+
 async function waitForSettle(page) {
   await page.evaluate(async () => {
     if (document.fonts && document.fonts.ready) {
@@ -3459,6 +3647,50 @@ async function waitForSettle(page) {
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   });
   await page.waitForTimeout(450);
+}
+
+const PARK_INTERACTIVE_SELECTOR = [
+  'a', 'button', 'input', 'select', 'textarea', 'summary', 'label',
+  '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
+  '[role="radio"]', '[role="switch"]', '[role="option"]', '[role="checkbox"]',
+  '[tabindex]:not([tabindex="-1"])', '.af-v2-convo-item', '.af-v2-sugg-card',
+  '.af-v2-card', '.af-v2-picker-row', '.af-row', '.af-tile',
+].join(', ');
+
+async function parkPointer(page) {
+  const spot = await page.evaluate((interactiveSel) => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const isNonInteractive = (x, y) => {
+      if (x < 0 || y < 0 || x >= vw || y >= vh) return false;
+      const el = document.elementFromPoint(x, y);
+      if (!el) return false;
+      return !el.closest(interactiveSel);
+    };
+    const candidates = [
+      [2, 2],
+      [vw - 2, 2],
+      [2, vh - 2],
+      [vw - 2, vh - 2],
+      [Math.floor(vw / 2), 2],
+      [vw - 12, Math.floor(vh / 2)],
+      [Math.floor(vw * 0.85), Math.floor(vh * 0.25)],
+      [Math.floor(vw * 0.5), Math.floor(vh * 0.5)],
+    ];
+    for (const [x, y] of candidates) {
+      if (isNonInteractive(x, y)) return { x, y };
+    }
+    const steps = 12;
+    for (let yi = 1; yi < steps; yi += 1) {
+      for (let xi = 1; xi < steps; xi += 1) {
+        const x = Math.floor((vw * xi) / steps);
+        const y = Math.floor((vh * yi) / steps);
+        if (isNonInteractive(x, y)) return { x, y };
+      }
+    }
+    return { x: 0, y: 0 };
+  }, PARK_INTERACTIVE_SELECTOR);
+  await page.mouse.move(spot.x, spot.y);
 }
 
 const SHOTS = [
@@ -3534,8 +3766,19 @@ const SHOTS = [
   {
     name: 'flowai',
     url: '/?tab=ai',
+    // Deliberate docs hero framing (B4-4): keep FlowAI's natural resting scroll position at
+    // the end of the transcript instead of resetting `.af-v2-chat-scroll` to `scrollTop = 0`.
+    // At 2560x1440, resetting to the top slices through the approval callout's button row,
+    // whereas the resting scroll puts the top cut cleanly inside the gap between the user turn
+    // and the FlowAI assistant turn and shows the entire "Human approval required" callout
+    // (plus the Copy action) cleanly above the composer dock — matching what `docs/flowai.md`
+    // documents and what users see on load.
+    preserveScroll: true,
     ready: async (page) => {
-      await page.getByText('HUMAN APPROVAL REQUIRED').first().waitFor({ timeout: 20_000 });
+      await page.getByText('Human approval required', { exact: true }).first().waitFor({ timeout: 20_000 });
+      await page.getByRole('button', { name: 'Review in Approval Inbox', exact: true }).first().waitFor({ timeout: 15_000 });
+      await waitForMarkdownRendered(page);
+      await waitForSettle(page);
     },
   },
   {
@@ -4144,6 +4387,9 @@ async function main() {
             await unauthPage.locator(`html[data-theme="${theme}"]`).waitFor({ timeout: 15_000 });
             await shot.ready(unauthPage);
             await waitForSettle(unauthPage);
+            if (!shot.keepPointer) {
+              await parkPointer(unauthPage);
+            }
             await unauthPage.waitForTimeout(150);
             await unauthPage.screenshot({ path: outPath, type: 'png', fullPage: Boolean(shot.fullPage) });
           } finally {
@@ -4190,12 +4436,16 @@ async function main() {
             await shot.ready(activePage);
             await waitForSettle(activePage);
             if (!shot.preserveScroll) {
-              // Scroll main dashboard container to top to guarantee consistent framing.
+              // Scroll the main dashboard container to top for consistent framing (targets such as
+              // `flowai` set `preserveScroll: true` to keep their deliberate resting scroll position).
               await activePage.evaluate(() => {
                 const main = document.querySelector('#main-content');
                 if (main) main.scrollTop = 0;
                 window.scrollTo(0, 0);
               });
+            }
+            if (!shot.keepPointer) {
+              await parkPointer(activePage);
             }
             await activePage.waitForTimeout(150);
             await activePage.screenshot({ path: outPath, type: 'png', fullPage: Boolean(shot.fullPage) });
@@ -4268,6 +4518,8 @@ export {
   buildFixtures,
   installMocks,
   waitForSettle,
+  waitForMarkdownRendered,
+  parkPointer,
   optimizePng,
   commandExists,
 };

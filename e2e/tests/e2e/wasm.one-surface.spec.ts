@@ -1,9 +1,14 @@
-import { expect, test } from '@playwright/test';
-import { installAetherFlowMocks, installOutlineMocks } from './support/mockAetherFlow';
+import { expect, test, type Page } from '@playwright/test';
+import { aiCatalog, installAetherFlowMocks, installOutlineMocks } from './support/mockAetherFlow';
 
 // Runtime guard for the one-surface design (docs/design-system.md): page content
-// is never boxed and never pill-shaped. The static Rust contract tests reject the
-// retired class names; this checks what the browser actually paints.
+// outside UI v2 subtrees (`[data-ui="v2"]`) is never boxed and never pill-shaped.
+// Inside `[data-ui="v2"]` ("Softened A"), surfaces stay flat (no gradients, no
+// non-overlay box-shadows, no text-shadow/drop-shadow/backdrop-filter), non-overlay
+// visible borders use only `--af-v2-border-subtle`, tone rule/hairline tokens, or
+// focus accent, and every painted corner radius must belong to the v2 radius scale
+// {0, 4px, 6px, 8px, 12px} or 50% on near-square circles (no pills). The static Rust
+// contract tests reject retired class names; this checks what the browser actually paints.
 
 const TABS = [
   'overview', 'inbox', 'services', 'marketplace', 'mcbrowser', 'fileshare', 'streaming', 'mediaflow',
@@ -23,14 +28,68 @@ type Finding = { tag: string; cls: string; text: string; size: string; why: stri
 
 function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: string[] }) {
   const root = document.querySelector(scope);
-  if (!root) return { pills: [] as Finding[], boxes: [] as Finding[], radii: [] as Finding[] };
+  if (!root) {
+    return {
+      pills: [] as Finding[],
+      boxes: [] as Finding[],
+      radii: [] as Finding[],
+      v2Radii: [] as Finding[],
+      v2Shadows: [] as Finding[],
+      v2Effects: [] as Finding[],
+      v2Gradients: [] as Finding[],
+      v2BoxLines: [] as Finding[],
+    };
+  }
 
+  const parseColor = (raw: string): [number, number, number, number] | null => {
+    const value = raw.trim().toLowerCase();
+    if (!value || value === 'transparent') return [0, 0, 0, 0];
+    const hex = value.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/);
+    if (hex) {
+      const d = hex[1];
+      if (d.length === 3 || d.length === 4) {
+        return [
+          parseInt(d[0] + d[0], 16),
+          parseInt(d[1] + d[1], 16),
+          parseInt(d[2] + d[2], 16),
+          d.length === 4 ? parseInt(d[3] + d[3], 16) / 255 : 1,
+        ];
+      }
+      return [
+        parseInt(d.slice(0, 2), 16),
+        parseInt(d.slice(2, 4), 16),
+        parseInt(d.slice(4, 6), 16),
+        d.length === 8 ? parseInt(d.slice(6, 8), 16) / 255 : 1,
+      ];
+    }
+    const rgb = value.match(/^rgba?\(([^)]+)\)$/);
+    if (rgb) {
+      const parts = rgb[1].split(/[ ,/]+/).filter(Boolean);
+      if (parts.length >= 3) {
+        const r = parseFloat(parts[0]);
+        const g = parseFloat(parts[1]);
+        const b = parseFloat(parts[2]);
+        const a = parts.length >= 4
+          ? (parts[3].endsWith('%') ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]))
+          : 1;
+        if ([r, g, b, a].every(Number.isFinite)) return [r, g, b, a];
+      }
+    }
+    return null;
+  };
+  const colorsMatch = (
+    a: [number, number, number, number] | null,
+    b: [number, number, number, number] | null,
+  ) => Boolean(
+    a && b
+    && Math.abs(a[0] - b[0]) <= 1
+    && Math.abs(a[1] - b[1]) <= 1
+    && Math.abs(a[2] - b[2]) <= 1
+    && Math.abs(a[3] - b[3]) <= 0.02,
+  );
   const alpha = (color: string) => {
-    if (!color || color === 'transparent') return 0;
-    const match = color.match(/rgba?\(([^)]+)\)/);
-    if (!match) return 1;
-    const parts = match[1].split(/[ ,/]+/).filter(Boolean);
-    return parts.length >= 4 ? parseFloat(parts[3]) : 1;
+    const parsed = parseColor(color);
+    return parsed ? parsed[3] : 1;
   };
   const visible = (el: Element) => {
     if (!el.checkVisibility({ checkOpacity: true, visibilityProperty: true })) return false;
@@ -64,11 +123,95 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
     };
   };
   const sides = ['Top', 'Right', 'Bottom', 'Left'] as const;
+  const cornerProps = [
+    'borderTopLeftRadius',
+    'borderTopRightRadius',
+    'borderBottomRightRadius',
+    'borderBottomLeftRadius',
+  ] as const;
+  const v2Scale = [0, 4, 6, 8, 12];
+  const parseCorner = (raw: string, width: number, height: number): [number, number] => {
+    const parts = raw.trim().split(/\s+/).filter(Boolean);
+    const toPx = (token: string, dim: number) =>
+      token.endsWith('%') ? (parseFloat(token) / 100) * dim : parseFloat(token) || 0;
+    const rx = toPx(parts[0] || '0', width);
+    const ry = toPx(parts[1] || parts[0] || '0', height);
+    return [rx, ry];
+  };
+  const isAllowedV2Corner = (raw: string, width: number, height: number) => {
+    const [rx, ry] = parseCorner(raw, width, height);
+    const inScale = Math.abs(rx - ry) <= 0.5 && v2Scale.some((allowedPx) => Math.abs(rx - allowedPx) <= 0.5);
+    const isNearSquare = Math.abs(width - height) <= 0.5;
+    const isHalfPercent = isNearSquare && Math.abs(rx - width / 2) <= 0.5 && Math.abs(ry - height / 2) <= 0.5;
+    return inScale || isHalfPercent;
+  };
   const controlRadius = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--obs-radius-control')) * 16;
 
   const pills: Finding[] = [];
   const boxes: Finding[] = [];
   const radii: Finding[] = [];
+  const v2Radii: Finding[] = [];
+  const v2Shadows: Finding[] = [];
+  const v2Effects: Finding[] = [];
+  const v2Gradients: Finding[] = [];
+  const v2BoxLines: Finding[] = [];
+  const rootStyle = getComputedStyle(document.documentElement);
+  const resolveRootColor = (token: string) => parseColor(rootStyle.getPropertyValue(token));
+  const allowedV2BorderColors = [
+    resolveRootColor('--af-v2-border-subtle'),
+    resolveRootColor('--af-v2-warn-rule'),
+    resolveRootColor('--af-v2-bad-rule'),
+    resolveRootColor('--af-v2-warn-hairline'),
+    resolveRootColor('--af-v2-bad-hairline'),
+  ].filter((c): c is [number, number, number, number] => Boolean(c));
+  const v2AccentColor = resolveRootColor('--af-v2-accent');
+  const v2DotRingColor = resolveRootColor('--af-fg-muted');
+  const checkV2BoxLines = (el: Element, s: CSSStyleDeclaration, isOverlay: boolean, prefix: string) => {
+    if (isOverlay) return;
+    // Matching the static rule in design_contract.rs: the only exempt dot outline is the
+    // Live telemetry switch's off-state ring (each visible side at most 1.5px, in
+    // `--af-fg-muted`). Any other dot border gets the normal box-line check.
+    if (el.matches('.af-v2-dot') && sides.filter((side) => sideVisible(s, side)).every((side) =>
+      parseFloat(s[`border${side}Width`]) <= 1.5
+        && colorsMatch(parseColor(s[`border${side}Color`]), v2DotRingColor))) return;
+    const isFocused = el.matches(':focus, :focus-visible, :focus-within');
+    for (const side of sides) {
+      if (!sideVisible(s, side)) continue;
+      const rawColor = s[`border${side}Color`];
+      const parsed = parseColor(rawColor);
+      if (parsed && parsed[3] === 0) continue;
+      const matchesAllowed = allowedV2BorderColors.some((allowedColor) => colorsMatch(parsed, allowedColor));
+      const matchesFocusAccent = isFocused && colorsMatch(parsed, v2AccentColor);
+      if (!matchesAllowed && !matchesFocusAccent) {
+        v2BoxLines.push(describe(
+          el,
+          `${prefix}non-overlay v2 border${side} color ${rawColor} is not --af-v2-border-subtle, a tone rule token, or transparent`,
+        ));
+        break;
+      }
+    }
+  };
+  const readBackdropFilter = (s: CSSStyleDeclaration) =>
+    s.backdropFilter || (s as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter || '';
+  const checkV2SurfaceStyle = (el: Element, s: CSSStyleDeclaration, isOverlay: boolean, prefix: string) => {
+    if (!isOverlay && s.boxShadow && s.boxShadow !== 'none') {
+      v2Shadows.push(describe(el, `${prefix}non-overlay v2 box-shadow ${s.boxShadow}`));
+    }
+    if (s.textShadow && s.textShadow !== 'none') {
+      v2Shadows.push(describe(el, `${prefix}v2 text-shadow ${s.textShadow}`));
+    }
+    if (s.filter && /drop-shadow\(/i.test(s.filter)) {
+      v2Effects.push(describe(el, `${prefix}v2 filter ${s.filter}`));
+    }
+    const backdrop = readBackdropFilter(s);
+    if (backdrop && backdrop !== 'none') {
+      v2Effects.push(describe(el, `${prefix}v2 backdrop-filter ${backdrop}`));
+    }
+    if (s.backgroundImage && /gradient\(/i.test(s.backgroundImage)) {
+      v2Gradients.push(describe(el, `${prefix}v2 gradient ${s.backgroundImage}`));
+    }
+    checkV2BoxLines(el, s, isOverlay, prefix);
+  };
   for (const el of root.querySelectorAll('*')) {
     // SVG shapes use their own geometry; native range and progress widgets draw their own tracks.
     if (el instanceof SVGElement || el.closest('svg')) continue;
@@ -78,6 +221,50 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
     const rect = el.getBoundingClientRect();
     const filled = alpha(style.backgroundColor) > 0;
     const anyBorder = sides.some((side) => sideVisible(style, side));
+
+    // UI v2 ("Softened A") subtrees enforce the v2 radius scale {0, 4, 6, 8, 12}
+    // (plus 50% on near-square boxes), overlay-only box-shadows, no text-shadow /
+    // drop-shadow / backdrop-filter, and no gradients (including ::before/::after).
+    if (el.closest('[data-ui="v2"]')) {
+      if (filled || anyBorder) {
+        for (const prop of cornerProps) {
+          const raw = style[prop];
+          if (!isAllowedV2Corner(raw, rect.width, rect.height)) {
+            v2Radii.push(describe(
+              el,
+              `${prop} ${raw} is not in v2 radius scale {0, 4px, 6px, 8px, 12px, square 50%}`,
+            ));
+            break;
+          }
+        }
+      }
+      const isOverlay = el.matches('[popover], dialog, .af-menu, .af-v2-popover, .af-v2-convos-drawer');
+      checkV2SurfaceStyle(el, style, isOverlay, '');
+      for (const pseudo of ['::before', '::after'] as const) {
+        const pStyle = getComputedStyle(el, pseudo);
+        if (!pStyle.content || pStyle.content === 'none' || pStyle.content === 'normal') continue;
+        if (pStyle.display === 'none' || pStyle.visibility === 'hidden' || parseFloat(pStyle.opacity) === 0) continue;
+        checkV2SurfaceStyle(el, pStyle, isOverlay, `${pseudo} `);
+        const pFilled = alpha(pStyle.backgroundColor) > 0;
+        const pAnyBorder = sides.some((side) => sideVisible(pStyle, side));
+        const pWidth = parseFloat(pStyle.width);
+        const pHeight = parseFloat(pStyle.height);
+        if ((pFilled || pAnyBorder) && Number.isFinite(pWidth) && Number.isFinite(pHeight) && pWidth > 0 && pHeight > 0) {
+          for (const prop of cornerProps) {
+            const raw = pStyle[prop];
+            if (!isAllowedV2Corner(raw, pWidth, pHeight)) {
+              v2Radii.push(describe(
+                el,
+                `${pseudo} ${prop} ${raw} is not in v2 radius scale {0, 4px, 6px, 8px, 12px, square 50%}`,
+              ));
+              break;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
     const allBorders = sides.every((side) => sideVisible(style, side));
     const corner = style.borderTopLeftRadius.split(' ')[0];
     const radius = corner.endsWith('%') ? (parseFloat(corner) / 100) * rect.height : parseFloat(corner) || 0;
@@ -94,7 +281,112 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
       if (allBorders || tinted) boxes.push(describe(el, allBorders ? 'four-sided border' : `fill ${style.backgroundColor}`));
     }
   }
-  return { pills, boxes, radii };
+  return { pills, boxes, radii, v2Radii, v2Shadows, v2Effects, v2Gradients, v2BoxLines };
+}
+
+function buildSeededFlowAiAuditThreads() {
+  const now = Date.now();
+  const created = new Date(now - 10 * 60_000).toISOString();
+  const replied = new Date(now - 9 * 60_000).toISOString();
+  const earlier = new Date(now - 26 * 3600_000).toISOString();
+  return [
+    {
+      id: 'thread-v2-audit-main',
+      title: 'Balance NVENC transcodes on atlas.example.com',
+      createdAt: created,
+      messages: [
+        {
+          role: 'user',
+          at: created,
+          text: 'Check NVENC saturation and transcode cache pressure on atlas.example.com.',
+        },
+        {
+          role: 'assistant',
+          at: replied,
+          model: 'gemini-4-argon',
+          provider: 'gemini',
+          text: [
+            '## Transcode summary',
+            '',
+            'Stale HLS segments occupy **41.6 GiB** on `/mnt/nvme-cache`.',
+            '',
+            '| Node | GPU | Active Streams | Cache Free | NVENC Queue | Headroom | Path Parity |',
+            '| --- | --- | --- | --- | --- | --- | --- |',
+            '| atlas.example.com | RTX 4000 Ada | 6 | 14.2 GiB | 2 | 48% | OK |',
+            '| vega.example.com | RTX A2000 | 2 | 112.8 GiB | 0 | 82% | OK |',
+            '',
+            '```toml',
+            '[transcode.cache]',
+            'prune_older_than_hours = 48',
+            '```',
+          ].join('\n'),
+          payload: {
+            action: 'prune_transcode_cache',
+            target: 'atlas.example.com',
+            risk_level: 'low',
+          },
+          pending_actions: [
+            { id: 412, action: 'prune_transcode_cache', status: 'pending', risk_level: 'low' },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'thread-v2-audit-other',
+      title: 'Inspect ZFS scrub latency on vega.example.com',
+      createdAt: earlier,
+      messages: [
+        { role: 'user', at: earlier, text: 'Why did ZFS scrub latency spike?' },
+        { role: 'assistant', at: earlier, model: 'gemini-4-argon', provider: 'gemini', text: 'Scrub overlapped with nightly backup sync.' },
+      ],
+    },
+  ];
+}
+
+async function setupSeededFlowAiAudit(
+  page: Page,
+  options: { theme: 'dark' | 'light'; touchMode?: boolean },
+) {
+  await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await installOutlineMocks(page, { variant: 'running' });
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({
+    json: {
+      aiProvider: 'gemini',
+      aiModel: 'gemini-4-argon',
+      geminiApiKey: '****',
+      openaiApiKey: '****',
+      ollamaEndpoint: 'http://127.0.0.1:11434',
+      configuredAiProviders: ['gemini', 'openai', 'ollama'],
+      language: 'en',
+      timezone: 'UTC',
+      setupCompleted: true,
+    },
+  }));
+  await page.route('**/api/v1/auth/ai/catalog', route => route.fulfill({
+    json: aiCatalog([
+      { id: 'gemini', kind: 'cloud', models: ['gemini-4-argon', 'gemini-3.8-flash'] },
+      { id: 'openai', kind: 'cloud', models: ['gpt-6.2-sol', 'chat-latest'] },
+      { id: 'ollama', kind: 'local', models: ['llama3.2:latest', 'qwen2.5-coder:7b'] },
+    ], 'gemini'),
+  }));
+  await page.route(/\/api\/v1\/auth\/ai\/(chat|support)(?:\?.*)?$/, route => route.fulfill({
+    status: 503,
+    json: {
+      code: 'PROVIDER_UNAVAILABLE',
+      message: 'Upstream inference gateway timed out (503 Service Unavailable).',
+    },
+  }));
+  const threads = buildSeededFlowAiAuditThreads();
+  await page.addInitScript(({ theme, touchMode, seededThreads }) => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.localStorage.setItem('aetherflow-theme', theme);
+    if (touchMode) {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    }
+    window.sessionStorage.setItem('aetherflow-ai-sessions:1', JSON.stringify(seededThreads));
+  }, { theme: options.theme, touchMode: Boolean(options.touchMode), seededThreads: threads });
 }
 
 test.describe('one-surface layout', () => {
@@ -181,6 +473,149 @@ test.describe('one-surface layout', () => {
         });
       }
       expect(findings).toEqual([]);
+    });
+
+    test(`FlowAI v2 populated state passes flat surface audit in ${theme} mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setupSeededFlowAiAudit(page, { theme });
+      await page.goto('/?tab=ai');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+      const log = page.getByRole('log', { name: 'FlowAI conversation', exact: true });
+      await expect(log.locator('table').first()).toBeVisible();
+      await expect(log.locator('pre').first()).toBeVisible();
+      await expect(page.locator('.af-v2-approval').first()).toBeVisible();
+      await expect(page.locator('.af-v2-convo-item[data-active="true"]').first()).toBeVisible();
+
+      // Trigger a send failure so the rose left-rule failure notice is audited alongside
+      // the populated transcript, table, code block, approval callout, and active row.
+      await page.getByRole('textbox', { name: 'Message FlowAI', exact: true }).fill('Verify node backlog.');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(page.locator('.af-v2-failure').first()).toBeVisible();
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        return Promise.all(
+          document.getAnimations()
+            .filter(anim => anim instanceof CSSTransition)
+            .map(anim => anim.finished.catch(() => {})),
+        );
+      });
+
+      const audit = async (label: string) => {
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const stateFindings: Array<Finding & { state: string; kind: string }> = [];
+        for (const [kind, list] of Object.entries(result)) {
+          stateFindings.push(...list.map(finding => ({ state: label, kind, ...finding })));
+        }
+        expect(stateFindings, `${theme} FlowAI v2 ${label}`).toEqual([]);
+      };
+
+      await audit('populated-with-failure');
+
+      // B4-6: Toggle Live telemetry off so `.af-v2-dot` renders its hollow `--af-fg-muted` ring
+      // and exercises the narrow off-state-ring exemption in `checkV2BoxLines`.
+      const settleComposerTransitions = () => page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        return Promise.all(
+          document.getAnimations()
+            .filter(anim => anim instanceof CSSTransition)
+            .map(anim => anim.finished.catch(() => {})),
+        );
+      });
+      const telemetrySwitch = page.getByRole('switch', {
+        name: 'Attach live telemetry and service health',
+        exact: true,
+      });
+      await expect(telemetrySwitch).toHaveAttribute('aria-checked', 'true');
+      await telemetrySwitch.click();
+      await expect(telemetrySwitch).toHaveAttribute('aria-checked', 'false');
+      await settleComposerTransitions();
+      await audit('populated-telemetry-off');
+      await telemetrySwitch.click();
+      await expect(telemetrySwitch).toHaveAttribute('aria-checked', 'true');
+      await settleComposerTransitions();
+
+      // Also audit the open model picker popover overlay.
+      await page.locator('#flowai-model-chip').click();
+      await expect(page.locator('#flowai-model-popover')).toBeVisible();
+      await audit('model-picker-open');
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#flowai-model-popover')).toBeHidden();
+
+      // Also audit the configured welcome state with suggestion cards. On a fine pointer the
+      // welcome composer takes focus on entry, so let its border finish the focus transition
+      // first: the settled accent border is exempt while focused, a mid-transition blend is not.
+      await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+      await expect(page.locator('.af-v2-sugg-card')).toHaveCount(4);
+      await expect(page.getByRole('textbox', { name: 'Message FlowAI', exact: true })).toBeFocused();
+      await page.evaluate(() => Promise.all(
+        document.getAnimations()
+          .filter(anim => anim instanceof CSSTransition)
+          .map(anim => anim.finished.catch(() => {})),
+      ));
+      await audit('welcome-configured');
+    });
+
+    test(`FlowAI v2 populated state stays flat and overflow-free in ${theme} narrow Touch Mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await setupSeededFlowAiAudit(page, { theme, touchMode: true });
+      await page.goto('/?tab=ai');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+
+      const log = page.getByRole('log', { name: 'FlowAI conversation', exact: true });
+      await expect(log.locator('table').first()).toBeVisible();
+      await expect(log.locator('pre').first()).toBeVisible();
+      await expect(page.locator('.af-v2-approval').first()).toBeVisible();
+
+      await page.getByRole('textbox', { name: 'Message FlowAI', exact: true }).fill('Verify mobile failure state.');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(page.locator('.af-v2-failure').first()).toBeVisible();
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        return Promise.all(
+          document.getAnimations()
+            .filter(anim => anim instanceof CSSTransition)
+            .map(anim => anim.finished.catch(() => {})),
+        );
+      });
+
+      const overflow = await page.evaluate(() => {
+        const main = document.querySelector('main[data-dashboard-main]');
+        return {
+          docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+          mainOverflow: main ? main.scrollWidth - main.clientWidth : 0,
+        };
+      });
+      expect(overflow.docOverflow, `${theme} 390px doc overflow`).toBeLessThanOrEqual(1);
+      expect(overflow.mainOverflow, `${theme} 390px main overflow`).toBeLessThanOrEqual(1);
+
+      const populatedResult = await page.evaluate(auditPaintedSurfaces, {
+        scope: '#main-content .af-tab-content',
+        allowed: ALLOWED_BOXES,
+      });
+      const populatedFindings = Object.entries(populatedResult).flatMap(([kind, list]) =>
+        list.map(finding => ({ state: `${theme}-touch-populated`, kind, ...finding })),
+      );
+      expect(populatedFindings).toEqual([]);
+
+      // Open the modal conversations drawer so the active row & drawer overlay are audited too.
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click();
+      const drawer = page.locator('#flowai-conversations-drawer');
+      await expect(drawer).toBeVisible();
+      await expect(drawer.locator('.af-v2-convo-item[data-active="true"]').first()).toBeVisible();
+
+      const drawerResult = await page.evaluate(auditPaintedSurfaces, {
+        scope: '#main-content .af-tab-content',
+        allowed: ALLOWED_BOXES,
+      });
+      const drawerFindings = Object.entries(drawerResult).flatMap(([kind, list]) =>
+        list.map(finding => ({ state: `${theme}-touch-drawer`, kind, ...finding })),
+      );
+      expect(drawerFindings).toEqual([]);
     });
   }
 

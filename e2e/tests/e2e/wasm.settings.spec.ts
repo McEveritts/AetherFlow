@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { aiCatalog, installAetherFlowMocks } from './support/mockAetherFlow';
 import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settings';
 
@@ -6,6 +6,20 @@ function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
+}
+
+async function openFlowAiPicker(page: Page) {
+  const popover = page.locator('#flowai-model-popover');
+  if (!(await popover.isVisible())) {
+    await page.locator('#flowai-model-chip').click();
+    await expect(popover).toBeVisible();
+  }
+  const providers = popover.getByRole('radiogroup', { name: 'Provider', exact: true });
+  return {
+    popover,
+    providers,
+    radio: (id: string) => providers.locator(`button[role="radio"][data-provider="${id}"]`),
+  };
 }
 
 test('Discard restores server fields while device changes apply immediately and survive reload', async ({ page }) => {
@@ -191,31 +205,32 @@ test('FlowAI distinguishes configured providers and opens the requested setup fi
     lmStudioEndpoint: '', setupCompleted: true,
   } }));
   await page.goto('/?tab=ai');
-  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
-  await expect(provider).toHaveValue('gemini');
-  await expect(provider.locator('option[value="lm-studio"]')).toHaveCount(0);
+  const picker = await openFlowAiPicker(page);
+  await expect(picker.radio('gemini')).toHaveAttribute('aria-checked', 'true');
+  await expect(picker.radio('lm-studio')).toHaveCount(0);
   for (const id of ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']) {
     await expect(page.locator(`#flowai-models option[value="${id}"]`)).toHaveCount(1);
   }
   await expect(page.locator('#flowai-models option[value="gemini-4-argon"]')).toHaveCount(0);
-  await provider.selectOption('anthropic');
-  await expect(page.getByLabel('Inference model ID')).toHaveValue('claude-sonnet-5-5');
+  await picker.radio('anthropic').click();
+  await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('claude-sonnet-5-5');
   for (const id of ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5']) {
     await expect(page.locator(`#flowai-models option[value="${id}"]`)).toHaveCount(1);
   }
-  await provider.selectOption('openai');
-  await expect(page.getByLabel('Inference model ID')).toHaveValue('gpt-6.2-sol');
+  await picker.radio('openai').click();
+  await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('gpt-6.2-sol');
   for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-luna', 'chat-latest']) {
     await expect(page.locator(`#flowai-models option[value="${id}"]`)).toHaveCount(1);
   }
-  const setup = page.getByRole('button', { name: 'AI settings', exact: true });
+  const setup = picker.popover.getByRole('button', { name: 'Manage providers in Settings', exact: true });
   await setup.focus();
   await page.keyboard.press('Enter');
   const selected = page.getByRole('tab', { name: 'FlowAI', exact: true });
   await expect(selected).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('OpenAI API key', { exact: true })).toBeFocused();
   await page.getByTestId('nav-ai').click();
-  await page.getByRole('button', { name: 'AI settings', exact: true }).click();
+  const reopened = await openFlowAiPicker(page);
+  await reopened.popover.getByRole('button', { name: 'Manage providers in Settings', exact: true }).click();
   await expect(selected).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('Gemini API key', { exact: true })).toBeFocused();
 });
@@ -226,11 +241,23 @@ test('FlowAI shows a single setup action before the first provider is configured
     configuredAiProviders: [], setupCompleted: true,
   } }));
   await page.goto('/?tab=ai');
-  const setup = page.getByRole('button', { name: 'Configure in Settings' });
+  const setupCard = page.locator('.af-v2-setup-card');
+  const setup = page.getByRole('button', { name: 'Set up a provider', exact: true });
+  await expect(setupCard).toBeVisible();
   await expect(setup).toHaveCount(1);
-  await expect(page.getByLabel('Message FlowAI')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
-  await expect(page.getByText('Diagnostic prompts', { exact: true })).toBeHidden();
+  await expect(setup).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Configure in Settings', exact: true })).toHaveCount(0);
+  // B3-3: once the catalog has loaded with no ready provider, no welcome composer renders
+  // and the setup panel sits directly under the welcome lede.
+  await expect(page.locator('.af-v2-welcome-composer')).toHaveCount(0);
+  await expect(page.getByLabel('Message FlowAI')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toHaveCount(0);
+  await expect(page.locator('.af-v2-sugg-card')).toHaveCount(0);
+  const setupDirectlyUnderLede = await page.evaluate(() => {
+    const lede = document.querySelector('.af-v2-welcome-lede');
+    return Boolean(lede?.nextElementSibling?.matches('.af-v2-setup-card'));
+  });
+  expect(setupDirectlyUnderLede, 'setup card sits directly under .af-v2-welcome-lede').toBe(true);
   await setup.click();
   await expect(page.getByRole('tab', { name: 'FlowAI', exact: true })).toHaveAttribute('aria-selected', 'true');
 });
@@ -360,11 +387,14 @@ for (const [id, field] of [
       status: 409, json: { code: 'AI_PROVIDER_DISABLED', message: 'The provider is disabled' },
     }));
     await page.goto('/?tab=ai');
-    await expect(page.getByRole('combobox', { name: 'Provider', exact: true })).toHaveValue(id);
+    const picker = await openFlowAiPicker(page);
+    await expect(picker.radio(id)).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+    await expect(picker.popover).toBeHidden();
     await page.getByLabel('Message FlowAI').fill('Hello');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('is turned off');
-    await page.getByRole('alert').locator('..').getByRole('button', { name: /^Configure / }).click();
+    await page.locator('.af-v2-failure').getByRole('button', { name: /^Configure / }).click();
     await expect(page.getByRole('tab', { name: /FlowAI/ })).toHaveAttribute('aria-selected', 'true');
     await expect(page.locator(field)).toBeFocused();
   });
@@ -383,13 +413,16 @@ test('FlowAI chat takes providers and models from the catalog', async ({ page })
     return route.fulfill({ status: 424, json: { code: 'AI_CLI_NOT_LOGGED_IN', message: 'The CLI is signed out' } });
   });
   await page.goto('/?tab=ai');
-  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
-  await expect(provider).toHaveValue('claude-cli');
-  await expect(provider.locator('option[value="openai"]')).toHaveCount(0);
-  await expect(page.getByLabel('Inference model ID')).toHaveValue('sonnet');
-  await provider.selectOption('ollama');
-  await expect(page.getByLabel('Inference model ID')).toHaveValue('qwen3-coder');
-  await provider.selectOption('claude-cli');
+  const picker = await openFlowAiPicker(page);
+  await expect(picker.radio('claude-cli')).toHaveAttribute('aria-checked', 'true');
+  await expect(picker.radio('openai')).toHaveCount(0);
+  await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('sonnet');
+  await picker.radio('ollama').click();
+  await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('qwen3-coder');
+  await picker.radio('claude-cli').click();
+  await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('sonnet');
+  await page.keyboard.press('Escape');
+  await expect(picker.popover).toBeHidden();
   await page.getByLabel('Message FlowAI').fill('Hello');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText("isn't signed in");
@@ -417,19 +450,55 @@ test('member chat offers only permitted providers and sends chat without telemet
     await route.fulfill({ json: { reply: 'The queue is idle.' } });
   });
   await page.goto('/?tab=ai');
-  await expect(page.getByText(/You can chat with local models/)).toBeVisible();
-  await expect(page.getByRole('button', { name: /Configure |AI settings/i })).toHaveCount(0);
+  const memberHelp = page.locator('.af-v2-member-help');
+  await expect(memberHelp.getByRole('heading', { name: 'Choose a provider to start', exact: true })).toBeVisible();
+  await expect(memberHelp.getByText(/You can chat with local models/)).toBeVisible();
+  await expect(memberHelp.getByRole('button')).toHaveCount(0);
+  // B4-2 / B2-1 (r7): with selectable providers and none chosen, the member's chip stays
+  // the actionable amber "Choose a provider".
+  const chip = page.locator('#flowai-model-chip');
+  await expect(chip).toHaveText('Choose a provider');
+  await expect(chip).toHaveAttribute('data-tone', 'warn');
+  await expect(chip).toBeEnabled();
+  await expect(chip.locator('.af-v2-flowai-chip-caret')).toHaveCount(1);
+  await expect(memberHelp.locator('.af-v2-member-help-sub')).toHaveCount(0);
+  await expect(memberHelp).not.toContainText('Choose a provider to send a message.');
+  await expect(page.getByRole('button', { name: /Configure |AI settings|Manage providers|Set up a provider/i })).toHaveCount(0);
+  await expect(page.getByRole('switch', { name: 'Attach live telemetry and service health' })).toHaveCount(0);
   await expect(page.getByLabel('Attach live telemetry and service health')).toHaveCount(0);
-  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
-  await expect(provider).toBeVisible();
-  await expect(provider.locator('option[value="gemini"]')).toHaveCount(0);
+  // B4-2 / B3-3 (r6): members see member welcome lede and status line without approval wording.
+  await expect(page.locator('.af-v2-welcome-lede')).toHaveText(
+    'Ask FlowAI questions on This server. An administrator manages live telemetry and service changes.',
+  );
+  await expect(page.locator('.af-v2-welcome-lede .af-v2-welcome-host')).toHaveText('This server');
+  await expect(page.locator('.af-v2-ctxline')).toContainText('This server');
+  await expect(page.locator('.af-v2-ctxline')).not.toContainText('Changes need your approval');
+  await expect(page.locator('.af-v2-ctxline > span')).toHaveCount(1);
+  // B3-3: before a permitted provider is chosen, no welcome composer renders and the member
+  // help panel sits directly under the welcome lede.
+  await expect(page.locator('.af-v2-welcome-composer')).toHaveCount(0);
+  await expect(page.getByLabel('Message FlowAI')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toHaveCount(0);
+  const memberHelpDirectlyUnderLede = await page.evaluate(() => {
+    const lede = document.querySelector('.af-v2-welcome-lede');
+    return Boolean(lede?.nextElementSibling?.matches('.af-v2-member-help'));
+  });
+  expect(memberHelpDirectlyUnderLede, 'member help panel sits directly under .af-v2-welcome-lede').toBe(true);
+  const picker = await openFlowAiPicker(page);
+  await expect(picker.popover.locator('.af-v2-picker-help')).toContainText(/You can chat with local models/);
+  await expect(picker.providers).toBeVisible();
+  await expect(picker.radio('gemini')).toHaveCount(0);
+  await picker.radio('ollama').click();
+  await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('llama3.2:latest');
+  await page.keyboard.press('Escape');
+  await expect(picker.popover).toBeHidden();
   await page.getByLabel('Message FlowAI').fill('How is the queue?');
   const send = page.getByRole('button', { name: 'Send', exact: true });
-  await expect(send).toBeDisabled();
-  await provider.selectOption('ollama');
-  await expect(page.getByLabel('Inference model ID')).toHaveValue('llama3.2:latest');
+  await expect(send).toBeEnabled();
   await send.click();
   await expect(page.getByRole('log')).toContainText('The queue is idle.');
+  await expect(page.locator('.af-v2-disclaimer-full')).toHaveText('FlowAI can make mistakes.');
+  await expect(page.locator('.af-v2-disclaimer-short')).toHaveText('FlowAI can make mistakes.');
   expect(requests).toEqual(['/api/v1/auth/ai/chat']);
 });
 
@@ -705,16 +774,16 @@ test('a saved FlowAI thread keeps its Markdown on the phone canvas in both theme
     await expect(page.getByRole('heading', { name: 'Check the worker queue', exact: true })).toBeVisible();
     await expect(log.getByText('You', { exact: true })).toBeVisible();
     await expect(log.getByText('FlowAI', { exact: true })).toBeVisible();
+    await expect(log.getByText('Check the worker queue', { exact: true })).toBeVisible();
     await expect(log.getByText('The queue has finished.', { exact: true })).toBeVisible();
     await expect(log.locator('pre code')).toHaveText(/jobs: 0/);
     await expect(log.getByRole('cell', { name: 'North' })).toBeVisible();
     const surfaces = log.locator('.af-markdown-preview');
-    await expect(surfaces).toHaveCount(2);
+    await expect(surfaces).toHaveCount(1);
     for (const surface of await surfaces.all()) await expect(surface).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-    for (const label of ['Provider and model', 'Conversation history', 'Diagnostic prompts']) {
-      const detail = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: label }) });
-      await expect(detail).toHaveJSProperty('open', false);
-    }
+    await expect(page.locator('#flowai-model-popover')).toBeHidden();
+    await expect(page.locator('#flowai-conversations-drawer')).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Conversations', exact: true })).toBeVisible();
     const firstTurn = await log.locator('article').first().boundingBox();
     expect(firstTurn!.y).toBeGreaterThanOrEqual(0);
     expect(firstTurn!.y + firstTurn!.height).toBeLessThan(844);

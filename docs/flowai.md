@@ -14,13 +14,15 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
    ![Step 1 — Configure an AI provider, API key or local endpoint, and test connectivity in Settings → FlowAI](assets/guides/flowai/01-providers.png)
 
-2. **Ask FlowAI**: Open the **FlowAI** tab (`/?tab=ai`), type a question in the prompt box or expand **Diagnostic prompts** to choose a question, then select **Send**.
+2. **Ask FlowAI**: Open the **FlowAI** tab (`/?tab=ai`). Use the **conversations list** on the left—or click **Conversations** in the chat header on narrower screens to open the conversations drawer—to start a **New conversation**, search past threads, or delete entries. Click the **model chip** in the chat header to open the **Provider and model** picker and switch between configured providers and pick one of the provider's models, or choose **Custom model ID…** to type any other model ID. On the welcome screen, type a question in the **Message FlowAI** composer (administrators can toggle **Live telemetry** and choose a telemetry context mode) or click one of the four **welcome suggestion cards**, then press **Enter** or click **Send**. If a request fails, a **FlowAI couldn't reply** callout explains why, and your message goes back to the composer so you can retry.
 
-   ![Step 2 — Enter a query in the FlowAI prompt box or click a quick action](assets/guides/flowai/02-ask.png)
+   Standard users can chat only through the providers they are permitted to use: until one is chosen the model chip reads **Choose a provider**, and when none is available it reads **No provider** and an administrator has to connect one. On a peer server where you have read-only Settings access, the welcome composer reads **Read-only on {server} — sending is off**, where `{server}` is the peer's name.
 
-3. **Review proposed service actions**: When FlowAI detects a supported `restart` or `stop` proposal for an administrator, a **HUMAN APPROVAL REQUIRED** notice appears below the reply—click **Review in Approval Inbox**.
+   ![Step 2 — Type a question in the FlowAI composer or choose a welcome suggestion card](assets/guides/flowai/02-ask.png)
 
-   ![Step 3 — Inspect the HUMAN APPROVAL REQUIRED notice and click Review in Approval Inbox](assets/guides/flowai/03-proposal.png)
+3. **Review proposed service actions**: When FlowAI detects a supported `restart` or `stop` proposal for an administrator, a **Human approval required** callout appears below the reply showing the action, target, risk level, and pending action ID—expand **Inspect proposal** to view the raw payload or click **Review in Approval Inbox**.
+
+   ![Step 3 — Review the Human approval required callout and click Review in Approval Inbox](assets/guides/flowai/03-proposal.png)
 
 4. **Approve or reject in the Approval Inbox**: Open **Approval Inbox** (`/?tab=inbox`), verify the target service and impact, and click **Approve & execute** (or **Approve & queue restart** for core control-plane units) or **Reject**.
 
@@ -325,7 +327,7 @@ Configure providers in **Settings → FlowAI**:
 
 ### Model Allowlist
 
-Chat and Settings suggest the same text models, defined in the shared `af-models` crate. The API also accepts previously allowlisted IDs for saved configurations. Availability depends on the provider account.
+Chat and Settings list the same text models, defined in the shared `af-models` crate, and both take any other ID through **Custom model ID…**. The API also accepts previously allowlisted IDs for saved configurations. Availability depends on the provider account.
 
 - **Gemini** offers Gemini 4 Neon, Carbon, Hydrogen, Gemini 3.8 Flash, and Gemini 3.5 Flash Lite. [Google model catalog](https://aistudio.google.com/docs/models)
 - **OpenAI** offers GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, GPT-6 Luna and the `chat-latest` alias for ChatGPT Instant. [OpenAI models](https://developers.openai.com/api/docs/models) · [Chat Latest](https://developers.openai.com/api/docs/models/chat-latest)

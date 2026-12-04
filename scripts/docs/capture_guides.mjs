@@ -29,6 +29,8 @@ import {
   buildFixtures,
   installMocks,
   waitForSettle,
+  waitForMarkdownRendered,
+  parkPointer,
   optimizePng,
   commandExists,
 } from './capture_screenshots.mjs';
@@ -144,6 +146,33 @@ async function resolveTargetBox(target) {
   return null;
 }
 
+function sameBox(a, b) {
+  if (!a || !b) return a === b;
+  return ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) <= 0.5);
+}
+
+/**
+ * Resolves every annotation box, then re-measures until two passes agree, so a late layout
+ * shift (worker-rendered Markdown, an auto-scroll) cannot leave a ring framed against the
+ * previous layout while the badge next to it is measured against the new one.
+ */
+async function resolveStableBoxes(page, annotations) {
+  let previous = null;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const boxes = [];
+    for (const ann of annotations) {
+      boxes.push(await resolveTargetBox(ann));
+    }
+    if (previous && boxes.every((box, i) => sameBox(box, previous[i]))) {
+      return boxes;
+    }
+    previous = boxes;
+    await page.waitForTimeout(150);
+  }
+  console.warn('[guides] annotation boxes kept moving; using the last measurement');
+  return previous || [];
+}
+
 function optimizeGuidePng(filePath) {
   let method = optimizePng(filePath);
   const maxBytes = 590 * 1024;
@@ -185,22 +214,32 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     padY = 56,
     dimOpacity = 0.45,
     clipOverride = null,
+    keepPointer = false,
+    // Optional: the crop never starts above this element's top edge (keeps a partial
+    // header line from peeking into the frame).
+    cropTopLocator = null,
   } = spec;
 
+  if (!keepPointer) {
+    await parkPointer(page);
+  }
+
+  const vp = page.viewportSize() || VIEWPORT;
   const badgeRadius = 18; // 36px circle
   const badgeGap = 14;
   const resolved = [];
+  const stableBoxes = await resolveStableBoxes(page, annotations);
 
-  for (const ann of annotations) {
-    const rawBox = await resolveTargetBox(ann);
+  for (const [index, ann] of annotations.entries()) {
+    const rawBox = stableBoxes[index];
     if (!rawBox) {
       throw new Error(`Annotation #${ann.num} could not resolve a visible bounding box for ${outPath}`);
     }
     const pad = ann.pad ?? 6;
-    const rx = clamp(rawBox.x - pad, 4, VIEWPORT.width - 8);
-    const ry = clamp(rawBox.y - pad, 4, VIEWPORT.height - 8);
-    const rw = clamp(rawBox.width + pad * 2, 16, VIEWPORT.width - rx - 4);
-    const rh = clamp(rawBox.height + pad * 2, 16, VIEWPORT.height - ry - 4);
+    const rx = clamp(rawBox.x - pad, 4, vp.width - 8);
+    const ry = clamp(rawBox.y - pad, 4, vp.height - 8);
+    const rw = clamp(rawBox.width + pad * 2, 16, vp.width - rx - 4);
+    const rh = clamp(rawBox.height + pad * 2, 16, vp.height - ry - 4);
     const rect = { x: rx, y: ry, width: rw, height: rh };
 
     const placement = ann.placement || 'top-left';
@@ -269,8 +308,8 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     if (ann.dx) bx += ann.dx;
     if (ann.dy) by += ann.dy;
 
-    bx = clamp(bx, badgeRadius + 8, VIEWPORT.width - badgeRadius - 8);
-    by = clamp(by, badgeRadius + 8, VIEWPORT.height - badgeRadius - 8);
+    bx = clamp(bx, badgeRadius + 8, vp.width - badgeRadius - 8);
+    by = clamp(by, badgeRadius + 8, vp.height - badgeRadius - 8);
 
     resolved.push({
       num: String(ann.num),
@@ -297,12 +336,12 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
           const shift = (minDist - dist) / 2 + 2;
           if (Math.abs(dx) >= Math.abs(dy)) {
             const sign = dx >= 0 ? 1 : -1;
-            a.bx = clamp(a.bx - sign * shift, badgeRadius + 8, VIEWPORT.width - badgeRadius - 8);
-            b.bx = clamp(b.bx + sign * shift, badgeRadius + 8, VIEWPORT.width - badgeRadius - 8);
+            a.bx = clamp(a.bx - sign * shift, badgeRadius + 8, vp.width - badgeRadius - 8);
+            b.bx = clamp(b.bx + sign * shift, badgeRadius + 8, vp.width - badgeRadius - 8);
           } else {
             const sign = dy >= 0 ? 1 : -1;
-            a.by = clamp(a.by - sign * shift, badgeRadius + 8, VIEWPORT.height - badgeRadius - 8);
-            b.by = clamp(b.by + sign * shift, badgeRadius + 8, VIEWPORT.height - badgeRadius - 8);
+            a.by = clamp(a.by - sign * shift, badgeRadius + 8, vp.height - badgeRadius - 8);
+            b.by = clamp(b.by + sign * shift, badgeRadius + 8, vp.height - badgeRadius - 8);
           }
         }
       }
@@ -332,10 +371,10 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
   let clip;
   if (clipOverride) {
     clip = {
-      x: Math.round(clamp(clipOverride.x, 0, VIEWPORT.width - 10)),
-      y: Math.round(clamp(clipOverride.y, 0, VIEWPORT.height - 10)),
-      width: Math.round(clamp(clipOverride.width, 200, VIEWPORT.width - clamp(clipOverride.x, 0, VIEWPORT.width - 10))),
-      height: Math.round(clamp(clipOverride.height, 200, VIEWPORT.height - clamp(clipOverride.y, 0, VIEWPORT.height - 10))),
+      x: Math.round(clamp(clipOverride.x, 0, vp.width - 10)),
+      y: Math.round(clamp(clipOverride.y, 0, vp.height - 10)),
+      width: Math.round(clamp(clipOverride.width, 200, vp.width - clamp(clipOverride.x, 0, vp.width - 10))),
+      height: Math.round(clamp(clipOverride.height, 200, vp.height - clamp(clipOverride.y, 0, vp.height - 10))),
     };
   } else {
     const framed = unionBoxes(boxesToFrame);
@@ -356,20 +395,27 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     }
 
     if (x1 < 0) {
-      x2 = Math.min(VIEWPORT.width, x2 - x1);
+      x2 = Math.min(vp.width, x2 - x1);
       x1 = 0;
     }
-    if (x2 > VIEWPORT.width) {
-      x1 = Math.max(0, x1 - (x2 - VIEWPORT.width));
-      x2 = VIEWPORT.width;
+    if (x2 > vp.width) {
+      x1 = Math.max(0, x1 - (x2 - vp.width));
+      x2 = vp.width;
     }
     if (y1 < 0) {
-      y2 = Math.min(VIEWPORT.height, y2 - y1);
+      y2 = Math.min(vp.height, y2 - y1);
       y1 = 0;
     }
-    if (y2 > VIEWPORT.height) {
-      y1 = Math.max(0, y1 - (y2 - VIEWPORT.height));
-      y2 = VIEWPORT.height;
+    if (y2 > vp.height) {
+      y1 = Math.max(0, y1 - (y2 - vp.height));
+      y2 = vp.height;
+    }
+
+    if (cropTopLocator) {
+      const topBox = await cropTopLocator.boundingBox().catch(() => null);
+      if (topBox && topBox.y > y1) {
+        y1 = Math.min(topBox.y, y2 - 200);
+      }
     }
 
     clip = {
@@ -577,7 +623,7 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     } else if (useTopLayer && typeof root.showModal === 'function') {
       root.showModal();
     }
-  }, { items: resolved, vw: VIEWPORT.width, vh: VIEWPORT.height, radius: badgeRadius, dim: dimOpacity });
+  }, { items: resolved, vw: vp.width, vh: vp.height, radius: badgeRadius, dim: dimOpacity });
 
   await page.waitForTimeout(80);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
@@ -1550,6 +1596,8 @@ const GUIDE_STEPS = [
     run: async ({ browser, baseUrl, fixtures, unmockedLog, consoleErrors, outPath, optimize }) => {
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
+        const stepViewport = { width: 1440, height: VIEWPORT.height };
+        await page.setViewportSize(stepViewport);
         await page.goto(`${baseUrl}/?tab=settings`, { waitUntil: 'domcontentloaded' });
         await page.getByRole('tab', { name: 'FlowAI', exact: true }).click();
         const modelInput = page.locator('#flowai-default-model').first();
@@ -1558,20 +1606,36 @@ const GUIDE_STEPS = [
 
         const card = modelInput.locator(SECTION_ANCESTOR).first();
         const providerSelect = card.locator('select').first();
+        const providerField = providerSelect.locator('xpath=ancestor::label[1]');
+        // The model select has its own <label for>, so its field is the nearest wrapping label or div.
+        const modelField = modelInput.locator('xpath=ancestor::*[self::label or self::div][1]');
         const geminiRow = page.getByTestId('provider-row-gemini');
         await geminiRow.waitFor({ state: 'visible', timeout: 15_000 });
 
+        const mainBox = await page.locator('#main-content').boundingBox();
+        const cardBox = await card.boundingBox();
+        const geminiBox = await geminiRow.boundingBox();
+        const tablistBox = await page.locator('#main-content [role="tablist"]').first().boundingBox().catch(() => null);
+        const contentUnion = unionBoxes([cardBox, geminiBox, tablistBox]);
+        const clipX = mainBox ? Math.round(mainBox.x) : 0;
+        const clipY = contentUnion ? Math.max(0, Math.round(contentUnion.y - 24)) : 0;
+        const clipBottom = contentUnion
+          ? Math.min(stepViewport.height, Math.round(contentUnion.y + contentUnion.height + 72))
+          : 900;
+
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: providerSelect, placement: 'left' },
-            { num: 2, locator: modelInput, placement: 'right' },
-            { num: 3, locator: geminiRow, placement: 'left' },
+            { num: 1, locator: providerField, placement: 'top', pad: 7 },
+            { num: 2, locator: modelField, placement: 'top', pad: 7 },
+            { num: 3, locator: geminiRow, placement: 'top', pad: 5 },
           ],
           contextLocators: [card, geminiRow],
-          minWidth: 1680,
-          minHeight: 740,
-          padX: 64,
-          padY: 60,
+          clipOverride: {
+            x: clipX,
+            y: clipY,
+            width: stepViewport.width - clipX,
+            height: Math.max(740, clipBottom - clipY),
+          },
         }, optimize);
       } finally {
         await context.close();
@@ -1582,49 +1646,27 @@ const GUIDE_STEPS = [
     guide: 'flowai',
     step: '02-ask',
     run: async ({ browser, baseUrl, fixtures, unmockedLog, consoleErrors, outPath, optimize }) => {
-      // Seed a concise starter thread so quick actions + prompt input + Send sit together in view.
-      const conciseFx = {
-        ...fixtures,
-        flowAiThreads: [
-          {
-            id: 'thread-quick-check',
-            title: 'System health check',
-            createdAt: fixtures.isoAgo(5 * 60_000),
-            messages: [
-              {
-                role: 'user',
-                text: 'Check CPU, NVENC headroom, and failing systemd units on atlas.example.com.',
-              },
-              {
-                role: 'assistant',
-                text: 'All **13 systemd units** are active with **34.2% CPU** and **42.5% GPU** utilization. Zero failed units detected.',
-              },
-            ],
-          },
-          ...fixtures.flowAiThreads.slice(1),
-        ],
-      };
-      const { context, page } = await openFreshContext(browser, conciseFx, unmockedLog, consoleErrors);
+      const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=ai`, { waitUntil: 'domcontentloaded' });
-        const prompts = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: 'Diagnostic prompts' }) });
-        await prompts.waitFor();
-        if (!(await prompts.evaluate(element => element.open))) await prompts.locator('summary').click();
-        const quickBtn = page.getByRole('button', { name: /Analyze CPU & memory pressure/i }).first();
-        await quickBtn.waitFor({ state: 'visible', timeout: 20_000 });
-        const promptInput = page.locator('#main-content textarea').first();
+        const newConvoBtn = page.getByRole('button', { name: 'New conversation', exact: true }).first();
+        await newConvoBtn.waitFor({ state: 'visible', timeout: 20_000 });
+        await newConvoBtn.click();
+        const quickBar = page.locator('.af-v2-sugg').first();
+        await quickBar.waitFor({ state: 'visible', timeout: 20_000 });
+        const promptInput = page.getByRole('textbox', { name: 'Message FlowAI', exact: true });
         await promptInput.fill('Should we prune stale HLS transcode segments older than 48h on /mnt/nvme-cache?');
         await waitForSettle(page);
 
-        const quickBar = quickBtn.locator('..');
-        const sendBtn = page.locator('#main-content button[type="submit"]').first();
+        const composerBox = page.locator('.af-v2-composer').first();
+        const sendBtn = page.getByRole('button', { name: 'Send', exact: true });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: quickBar, placement: 'top-left' },
-            { num: 2, locators: [promptInput, sendBtn], placement: 'bottom-left' },
+            { num: 1, locators: [composerBox, sendBtn], placement: 'left', dx: -12, pad: 2 },
+            { num: 2, locator: quickBar, placement: 'left', dx: -12, pad: 2 },
           ],
-          contextLocators: [quickBar, promptInput, sendBtn],
+          contextLocators: [quickBar, composerBox, sendBtn],
           minWidth: 1760,
           minHeight: 720,
           padX: 64,
@@ -1644,18 +1686,53 @@ const GUIDE_STEPS = [
         await page.goto(`${baseUrl}/?tab=ai`, { waitUntil: 'domcontentloaded' });
         const reviewBtn = page.getByRole('button', { name: /Review in Approval Inbox/i }).first();
         await reviewBtn.waitFor({ state: 'visible', timeout: 20_000 });
+        await waitForMarkdownRendered(page);
+        await waitForSettle(page);
+        // The step re-frames the transcript by hand below, which would hide a resting-scroll
+        // regression in the image, so first require that the app left it at its end.
+        const restingGap = await page.evaluate(() => {
+          const scroller = document.querySelector('.af-v2-chat-scroll');
+          return scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight : null;
+        });
+        if (restingGap === null || restingGap > 2) {
+          throw new Error(
+            'FlowAI guide 03-proposal: the transcript is not at rest at its end '
+              + `(scrollHeight - scrollTop - clientHeight = ${restingGap}, expected <= 2). `
+              + 'Fix the resting scroll before re-capturing this step.',
+          );
+        }
         await reviewBtn.scrollIntoViewIfNeeded();
         await waitForSettle(page);
+        // Start the frame on the answer itself: put the assistant article 16px below the
+        // scroller's top so no sliver of the previous bubble shows, as long as the review
+        // button stays clear of the composer.
+        await page.evaluate(() => {
+          const scroller = document.querySelector('.af-v2-chat-scroll');
+          const composer = document.querySelector('.af-v2-composer');
+          const btn = Array.from(document.querySelectorAll('button'))
+            .find((b) => /Review in Approval Inbox/i.test(b.textContent || ''));
+          const article = btn && btn.closest('article');
+          if (!scroller || !article) return;
+          const before = scroller.scrollTop;
+          scroller.scrollTop += article.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 16;
+          const limit = composer ? composer.getBoundingClientRect().top - 12 : scroller.getBoundingClientRect().bottom;
+          if (btn.getBoundingClientRect().bottom > limit) scroller.scrollTop = before;
+        });
+        await waitForSettle(page);
 
-        const proposalCard = reviewBtn.locator(`xpath=ancestor::*[${hasClass('af-notice')}][1]`).first();
+        const proposalCard = reviewBtn.locator(`xpath=ancestor::*[${hasClass('af-v2-approval')}][1]`).first();
         const assistantCard = proposalCard.locator('xpath=ancestor::article[1]').first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: proposalCard, placement: 'top-left' },
-            { num: 2, locator: reviewBtn, placement: 'right' },
+            { num: 1, locator: proposalCard, placement: 'left' },
+            { num: 2, locator: reviewBtn, placement: 'left' },
           ],
           contextLocator: assistantCard,
+          // Keep the whole composer in frame rather than slicing it at the crop edge.
+          contextLocators: [page.locator('.af-v2-composer').first()],
+          // The scroller, not the log inside it: the log's own box starts above the fold once scrolled.
+          cropTopLocator: page.locator('.af-v2-chat-scroll').first(),
           minWidth: 1620,
           minHeight: 620,
           padX: 64,

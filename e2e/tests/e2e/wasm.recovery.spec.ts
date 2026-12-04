@@ -71,15 +71,21 @@ async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
 
   await page.goto('/?tab=ai');
   await expect(connected(page)).toBeVisible();
-  await expect(page.getByLabel('Inference model ID', { exact: true })).toHaveValue('gemini-4-neon');
+  await expect(page.locator('#flowai-model-chip')).toContainText(/Gemini 4 Neon|gemini-4-neon/i);
   const composer = page.getByRole('textbox', { name: 'Message FlowAI', exact: true });
   const send = page.getByRole('button', { name: 'Send', exact: true });
   const newConversation = page.getByRole('button', { name: 'New conversation', exact: true });
   const history = page.getByRole('navigation', { name: 'Conversation history', exact: true });
-  const historyToggle = page.locator('summary').filter({ hasText: /^Conversation history$/ });
+  const openHistory = async () => {
+    if (await history.isVisible()) return;
+    const toggle = page.getByRole('button', { name: 'Conversations', exact: true });
+    await expect(toggle).toBeVisible();
+    await toggle.click();
+    await expect(history).toBeVisible();
+  };
   const transcript = page.getByRole('log', { name: 'FlowAI conversation', exact: true });
   const error = page.getByRole('alert').filter({ hasText: unavailable });
-  return { requests, endpoint, composer, send, newConversation, history, historyToggle, transcript, error };
+  return { requests, endpoint, composer, send, newConversation, history, openHistory, transcript, error };
 }
 
 function expectChatRequest(request: ChatRequest, mode: ChatMode, message: string, history: ChatTurn[]) {
@@ -182,8 +188,9 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
   const otherPrompt = 'Check the other queue';
   const otherReply = 'The other queue was healthy';
   const otherDraft = 'Keep this draft in the other thread';
-  const origin = chat.history.getByRole('button', { name: prompt, exact: true });
-  const other = chat.history.getByRole('button', { name: otherPrompt, exact: true, includeHidden: true });
+  const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const origin = chat.history.getByRole('button', { name: new RegExp(`^${escapeRegex(prompt)}\\b`) });
+  const other = chat.history.getByRole('button', { name: new RegExp(`^${escapeRegex(otherPrompt)}\\b`), includeHidden: true });
 
   try {
     await chat.composer.fill(prompt);
@@ -195,13 +202,13 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
     await chat.send.click();
     await expect(chat.transcript.getByText(otherReply, { exact: true })).toBeVisible();
 
-    await chat.historyToggle.click();
+    await chat.openHistory();
     await origin.click();
     await chat.composer.fill(prompt);
     await chat.send.click();
     await expect(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(2);
     await expect(chat.newConversation).toBeDisabled();
-    await chat.historyToggle.click();
+    await chat.openHistory();
     const remove = chat.history.getByRole('button', { name: 'Delete conversation', exact: true, includeHidden: true });
     await expect(remove).toHaveCount(2);
     for (const button of await remove.all()) await expect(button).toBeDisabled();
@@ -221,7 +228,7 @@ test('FlowAI rolls back the origin thread after selecting another existing conve
   await chat.send.click();
   await expect(chat.transcript.getByText('The other draft was accepted', { exact: true })).toBeVisible();
 
-  await chat.historyToggle.click();
+  await chat.openHistory();
   await origin.click();
   await expect(chat.transcript.getByText(earlierReply, { exact: true })).toBeVisible();
   await expect.soft(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(1, { timeout: 1_000 });
