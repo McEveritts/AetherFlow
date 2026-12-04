@@ -1263,12 +1263,12 @@ test('disposes server-owned tabs, aborts/fences active loaders and drawers on sw
   );
 
   await page.getByRole('button', { name: 'Streaming', exact: true }).first().click();
-  await page.getByRole('tab', { name: 'Canonical playback history', exact: true }).click();
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect(page.getByText('Local Movie Alpha')).toBeVisible();
   await page.getByRole('button', { name: /Export CSV/i }).click();
   await histExportHeld.promise;
   await page.getByTestId('server-switcher').selectOption('peer-beta');
-  await page.getByRole('tab', { name: 'Canonical playback history', exact: true }).click();
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect(page.getByText('Remote Movie Beta')).toBeVisible();
   releaseHistExport.resolve();
   await expect.poll(() => histExportOutcome).not.toBe('pending');
@@ -2370,7 +2370,7 @@ test('gates secondary reads across MediaFlow, Marketplace plugins, Streaming Adm
 
   // 3. Streaming -> History administration: Settings:Read allows policies; Services:None & Users:None block dashboard/imports/user-links.
   await page.getByRole('button', { name: 'Streaming', exact: true }).first().click();
-  await page.getByRole('tab', { name: /History administration/i }).click();
+  await page.getByRole('tab', { name: /^Administration$/i }).click();
   await expect.poll(() => partialPaths.includes('/api/v1/peers/peer-partial/admin/streaming/policies')).toBe(true);
 
   // 4. Settings -> Updates (Updates:None & Network:None skip update/check, update/status, network/status) & Metadata (Files:None disables Browse directories and skips /auth/fs).
@@ -3057,7 +3057,7 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   await syncPeers();
   await expect(connBtn).toBeEnabled();
 
-  await page.getByRole('tab', { name: /History administration/i }).click();
+  await page.getByRole('tab', { name: /^Administration$/i }).click();
   await page.getByText('Portable archive export / restore', { exact: true }).click();
   const exportBtn = page.getByRole('button', { name: 'Export native JSON archive', exact: true });
   await expect(exportBtn).toBeEnabled();

@@ -5,6 +5,7 @@ use crate::state::app;
 use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
 use af_web_core::api::ApiClient;
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -456,18 +457,18 @@ pub(super) fn HistoryEventImport(
         });
     });
     view! {
-        <div class="space-y-4 pt-3">
-            <p class="text-xs text-slate-400">
+        <div class="af-st-form">
+            <p class="af-v2-hint">
                 {move || tt(
                     context,
                     "Import is limited to providers advertised by the server. Source IDs and upstream timestamps are preserved; records are never matched by display name. Tautulli requires a verified Plex source.",
                 )}
             </p>
-            <div class="grid sm:grid-cols-2 gap-3">
-                <label class="text-xs text-slate-400">
-                    {move || tt(context, "Source format")}
+            <div class="af-st-form-pair">
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "Source format")}</span>
                     <select
-                        class="af-input w-full"
+                        class="af-v2-input af-v2-select"
                         disabled=move || busy.get()
                         prop:value=move || format.get()
                         on:change=move |e| {
@@ -486,10 +487,10 @@ pub(super) fn HistoryEventImport(
                         </option>
                     </select>
                 </label>
-                <label class="text-xs text-slate-400">
-                    {move || tt(context, "Bind to verified server")}
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "Bind to verified server")}</span>
                     <select
-                        class="af-input w-full"
+                        class="af-v2-input af-v2-select"
                         disabled=move || busy.get()
                         prop:value=move || binding.get()
                         on:change=move |e| {
@@ -523,10 +524,10 @@ pub(super) fn HistoryEventImport(
                         }}
                     </select>
                 </label>
-                <label class="text-xs text-slate-400">
-                    {move || tt(context, "Source / checkpoint namespace")}
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "Source / checkpoint namespace")}</span>
                     <input
-                        class="af-input w-full"
+                        class="af-v2-input"
                         disabled=move || busy.get()
                         prop:value=move || source.get()
                         on:input=move |e| {
@@ -535,10 +536,10 @@ pub(super) fn HistoryEventImport(
                         }
                     />
                 </label>
-                <label class="text-xs text-slate-400">
-                    {move || tt(context, "New opaque checkpoint")}
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "New opaque checkpoint")}</span>
                     <input
-                        class="af-input w-full"
+                        class="af-v2-input"
                         disabled=move || busy.get()
                         prop:value=move || checkpoint.get()
                         on:input=move |e| {
@@ -548,10 +549,11 @@ pub(super) fn HistoryEventImport(
                     />
                 </label>
             </div>
-            <label class="block text-sm">
-                {move || tt(context, "Import JSON file (maximum 1 MiB)")}
+            <label class="af-v2-field">
+                <span>{move || tt(context, "Import JSON file (maximum 1 MiB)")}</span>
                 <input
                     type="file"
+                    class="af-v2-input af-st-file-input"
                     accept=".json,application/json"
                     disabled=move || busy.get()
                     on:change=move |e| {
@@ -577,11 +579,11 @@ pub(super) fn HistoryEventImport(
                     }
                 />
             </label>
-            <label class="block text-xs text-slate-400">
-                {move || tt(context, "Source event JSON")}
+            <label class="af-v2-field">
+                <span>{move || tt(context, "Source event JSON")}</span>
                 <textarea
-                    rows="7"
-                    class="af-input w-full text-xs font-mono"
+                    rows="8"
+                    class="af-v2-input af-v2-input--mono af-st-json-textarea"
                     disabled=move || busy.get()
                     prop:value=move || raw.get()
                     on:input=move |e| {
@@ -590,10 +592,10 @@ pub(super) fn HistoryEventImport(
                     }
                 ></textarea>
             </label>
-            <div class="af-actions">
+            <div class="af-st-form-actions">
                 <button
-                    class="af-btn"
-                    data-tone="accent"
+                    type="button"
+                    class="af-v2-btn"
                     disabled=move || busy.get()
                     on:click=move |_| validate.run(())
                 >
@@ -601,65 +603,80 @@ pub(super) fn HistoryEventImport(
                 </button>
             </div>
             <Show when=move || prepared.with(Option::is_some)>
-                <div class="af-subsection space-y-3">
-                    <p class="text-sm text-amber-300">
-                        {move || {
-                            prepared
-                                .with(|p| {
-                                    tt_with(context, "Validation preview · {count} events · no database writes", &[("count", &(p.as_ref().map(|batch| batch.events.len()).unwrap_or_default()).to_string())])
-                                })
-                        }}
-                    </p>
-                    <p class="text-xs text-slate-400">
-                        {move || tt(
-                            context,
-                            "Duplicate and overlap dispositions are computed transactionally on import. This validation preview does not claim a server-side diff.",
-                        )}
-                    </p>
-                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                <div class="af-st-preview-block">
+                    <div class="af-v2-callout" data-tone="warn">
+                        <div class="af-v2-callout-title">
+                            <Icon name=IconName::Info />
+                            <span>
+                                {move || {
+                                    prepared.with(|p| {
+                                        tt_with(
+                                            context,
+                                            "Validation preview · {count} events · no database writes",
+                                            &[(
+                                                "count",
+                                                &(p.as_ref()
+                                                    .map(|batch| batch.events.len())
+                                                    .unwrap_or_default())
+                                                .to_string(),
+                                            )],
+                                        )
+                                    })
+                                }}
+                            </span>
+                        </div>
+                        <p>
+                            {move || tt(
+                                context,
+                                "Duplicate and overlap dispositions are computed transactionally on import. This validation preview does not claim a server-side diff.",
+                            )}
+                        </p>
+                    </div>
+                    <pre class="af-v2-code af-code af-st-code-preview">
                         {move || serde_json::to_string_pretty(&prepared.get()).unwrap_or_default()}
                     </pre>
-                    <button
-                        class="af-btn-primary"
-                        disabled=move || {
-                            busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Services, true)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| confirm.set(true)
-                    >
-                        {move || tt(context, "Import reviewed events")}
-                    </button>
+                    <div class="af-st-form-foot">
+                        <button
+                            type="button"
+                            class="af-v2-btn-primary"
+                            disabled=move || {
+                                busy.get()
+                                    || !context.can_write_area(crate::state::PeerArea::Services)
+                            }
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| confirm.set(true)
+                        >
+                            {move || tt(context, "Import reviewed events")}
+                        </button>
+                    </div>
                 </div>
             </Show>
             {move || {
-                result
-                    .get()
-                    .map(|result| {
-                        view! {
-                            <pre
-                                role="status"
-                                class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
-                            >
-                                {move || tt(context, &result)}
-                            </pre>
-                        }
-                    })
+                result.get().map(|result| {
+                    view! {
+                        <pre role="status" class="af-v2-code af-code af-st-code-preview">
+                            {move || tt(context, &result)}
+                        </pre>
+                    }
+                })
             }}
-            <details>
-                <summary class="af-disclosure">
-                    {move || tt(context, "Current import capabilities and checkpoints")}
+            <details class="af-v2-disclosure af-st-sub-disclosure">
+                <summary class="af-disclosure af-st-sub-summary">
+                    <Icon name=IconName::ChevronDown class="af-st-chev" />
+                    <span>{move || tt(context, "Current import capabilities and checkpoints")}</span>
                 </summary>
-                <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                <pre class="af-v2-code af-code af-st-code-preview">
                     {move || serde_json::to_string_pretty(&status.get()).unwrap_or_default()}
                 </pre>
             </details>
-            <div class="af-actions">
+            <div class="af-st-form-actions">
                 <button
-                    class="af-btn"
+                    type="button"
+                    class="af-v2-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
                     }
@@ -670,6 +687,7 @@ pub(super) fn HistoryEventImport(
                     }
                     on:click=move |_| sync.run(())
                 >
+                    <Icon name=IconName::RefreshCw />
                     {move || tt(context, "Sync Jellyfin item summaries & metadata")}
                 </button>
             </div>

@@ -6,6 +6,7 @@ use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{fmt_label, tt, Modal};
 use af_web_core::api::ApiClient;
 use af_web_core::draft::FormDraft;
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
@@ -43,7 +44,7 @@ pub(super) fn StreamingServerSettings(
     let draft = RwSignal::new(FormDraft::new(json!({})));
     let busy = RwSignal::new(false);
     let generation = RwSignal::new(0u64);
-    let result = RwSignal::new(None::<String>);
+    let result = RwSignal::new(None::<(String, bool)>);
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -75,13 +76,13 @@ pub(super) fn StreamingServerSettings(
             return;
         };
         if body["url"].as_str().is_none_or(|s| s.trim().is_empty()) {
-            result.set(Some("A server URL is required.".into()));
+            result.set(Some(("A server URL is required.".into(), true)));
             return;
         }
         let (path, canonical_provider) = match streaming_server_save_path(&provider, test) {
             Ok(target) => target,
             Err(message) => {
-                result.set(Some(message));
+                result.set(Some((message, true)));
                 return;
             }
         };
@@ -134,108 +135,109 @@ pub(super) fn StreamingServerSettings(
                         on_changed.run(());
                     }
                     if server.with_untracked(|s| s.provider.clone()) == provider {
-                        result.set(Some(message.clone()));
+                        result.set(Some((message.clone(), failed)));
                         if !test && !failed {
                             open.set(false);
                         }
                     }
                     context.toast(tt(context, &message), failed);
                 }
-                Err(e) => result.set(Some(e.message)),
+                Err(e) => result.set(Some((e.message, true))),
             }
         });
     });
     view! {
         <Modal open title="Streaming server connection & identity">
-            <div class="space-y-4">
+            <div class="af-st-form">
                 {move || {
                     // Provider, identity and state: only what the server reported.
-                    let line = server
-                        .with(|s| {
-                            let status = if s.status.trim().is_empty() {
-                                String::new()
-                            } else {
-                                tt(context, s.status_key())
-                            };
-                            join_known(
-                                &tt(context, "Provider {provider} · server identity {id} · {status}"),
-                                &[
-                                    ("provider", &fmt_label(&s.provider)),
-                                    ("id", &s.server_id),
-                                    ("status", &status),
-                                ],
-                            )
-                        });
+                    let line = server.with(|s| {
+                        let status = if s.status.trim().is_empty() {
+                            String::new()
+                        } else {
+                            tt(context, provider_status_key(&s.status))
+                        };
+                        join_known(
+                            &tt(context, "Provider {provider} · server identity {id} · {status}"),
+                            &[
+                                ("provider", &fmt_label(&s.provider)),
+                                ("id", &s.server_id),
+                                ("status", &status),
+                            ],
+                        )
+                    });
                     (!line.is_empty())
-                        .then(|| view! { <p class="text-sm text-slate-400 break-words">{line}</p> })
+                        .then(|| view! { <p class="af-v2-meta af-st-conn-meta break-words">{line}</p> })
                 }}
                 {["name", "url", "apiKey"]
                     .into_iter()
                     .map(|field| {
                         view! {
-                            <label class="block text-xs text-slate-400">
-                                <span class="block mb-1.5">
-                                    {move || connection_field_label(context, field)}
-                                </span>
+                            <label class="af-v2-field">
+                                <span>{move || connection_field_label(context, field)}</span>
                                 <input
-                                    class="af-input w-full"
+                                    class="af-v2-input"
                                     disabled=move || busy.get()
                                     type=if field == "apiKey" { "password" } else { "text" }
                                     autocomplete="off"
                                     prop:value=move || {
-                                        draft
-                                            .with(|d| {
-                                                d.value().map(|v| text(&v, field)).unwrap_or_default()
-                                            })
+                                        draft.with(|d| {
+                                            d.value().map(|v| text(&v, field)).unwrap_or_default()
+                                        })
                                     }
                                     on:input=move |e| {
-                                        draft
-                                            .update(|d| {
-                                                let _ = d.edit(field, json!(event_target_value(&e)));
-                                            })
+                                        draft.update(|d| {
+                                            let _ = d.edit(field, json!(event_target_value(&e)));
+                                        })
                                     }
                                 />
                             </label>
                         }
                     })
                     .collect_view()}
-                <p class="text-xs text-slate-400">
+                <p class="af-v2-hint">
                     {move || tt(
                         context,
                         "Leave the API key blank to preserve the stored credential. Identity is obtained from the upstream server, never guessed from its name.",
                     )}
                 </p>
-                <label class="text-sm flex items-center gap-2">
+                <label class="af-st-switch-row">
+                    <span class="af-st-switch-title">
+                        {move || tt(context, "Enable live tracking")}
+                    </span>
                     <input
                         type="checkbox"
+                        role="switch"
+                        class="af-v2-switch"
                         disabled=move || busy.get()
                         prop:checked=move || {
                             draft.with(|d| d.value().is_ok_and(|v| v["enabled"] == true))
                         }
                         on:change=move |e| {
-                            draft
-                                .update(|d| {
-                                    let _ = d.edit("enabled", json!(event_target_checked(&e)));
-                                })
+                            draft.update(|d| {
+                                let _ = d.edit("enabled", json!(event_target_checked(&e)));
+                            })
                         }
                     />
-                    {move || tt(context, "Enable live tracking")}
                 </label>
                 {move || {
-                    result
-                        .get()
-                        .map(|message| {
-                            view! {
-                                <p role="status" class="af-notice">
-                                    {move || tt(context, &message)}
-                                </p>
-                            }
-                        })
+                    result.get().map(|(message, failed)| {
+                        let (tone, icon) = connection_result_presentation(failed);
+                        view! {
+                            <div role="status" class="af-v2-callout" data-tone=tone>
+                                <div class="af-v2-callout-title">
+                                    <Icon name=icon />
+                                    <span>{move || tt(context, &message)}</span>
+                                </div>
+                            </div>
+                        }
+                    })
                 }}
-                <div class="af-actions af-actions-end">
+                <div class="af-st-form-foot">
                     <button
                         type="button"
-                        class="af-btn whitespace-nowrap"
+                        class="af-v2-btn"
+                        data-variant="ghost"
                         disabled=move || busy.get()
                         on:click=move |_| open.set(false)
                     >
@@ -243,8 +245,7 @@ pub(super) fn StreamingServerSettings(
                     </button>
                     <button
                         type="button"
-                        class="af-btn whitespace-nowrap"
-                        data-tone="accent"
+                        class="af-v2-btn"
                         disabled=move || {
                             busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                         }
@@ -255,11 +256,12 @@ pub(super) fn StreamingServerSettings(
                         }
                         on:click=move |_| save.run(true)
                     >
+                        <Icon name=IconName::ShieldCheck />
                         {move || tt(context, "Test and verify identity")}
                     </button>
                     <button
                         type="button"
-                        class="af-btn-primary whitespace-nowrap"
+                        class="af-v2-btn-primary"
                         disabled=move || {
                             busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                         }
@@ -275,6 +277,14 @@ pub(super) fn StreamingServerSettings(
                 </div>
             </div>
         </Modal>
+    }
+}
+
+fn connection_result_presentation(failed: bool) -> (&'static str, IconName) {
+    if failed {
+        ("bad", IconName::CircleAlert)
+    } else {
+        ("ok", IconName::ShieldCheck)
     }
 }
 
@@ -325,5 +335,17 @@ mod tests {
             assert!(streaming_server_save_path(invalid, false).is_err());
             assert!(streaming_server_save_path(invalid, true).is_err());
         }
+    }
+
+    #[test]
+    fn connection_result_callout_maps_status_to_v2_tone_and_icon() {
+        assert_eq!(
+            connection_result_presentation(false),
+            ("ok", IconName::ShieldCheck)
+        );
+        assert_eq!(
+            connection_result_presentation(true),
+            ("bad", IconName::CircleAlert)
+        );
     }
 }

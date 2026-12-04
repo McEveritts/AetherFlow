@@ -144,7 +144,7 @@ for (const transition of ['subtab', 'tab', 'account', 'none'] as const) {
         };
       });
       await page.goto(`${fixture.origin}/?tab=streaming`);
-      await page.getByRole('tab', { name: 'Canonical playback history', exact: true }).click();
+      await page.getByRole('tab', { name: 'History', exact: true }).click();
       const exportButton = page.getByRole('button', { name: 'Export CSV · all matches', exact: true });
       await expect(exportButton).toBeEnabled();
       await exportButton.click();
@@ -155,7 +155,7 @@ for (const transition of ['subtab', 'tab', 'account', 'none'] as const) {
       expect(fixture.closedBeforeTail()).toBe(false);
 
       if (transition === 'subtab') {
-        await page.getByRole('tab', { name: 'Active playback sessions', exact: true }).click();
+        await page.getByRole('tab', { name: 'Live', exact: true }).click();
         await expect(exportButton).toHaveCount(0);
       } else if (transition === 'tab') {
         await page.locator('#desktop-sidebar-navigation').getByRole('button', { name: 'Overview', exact: true }).click();

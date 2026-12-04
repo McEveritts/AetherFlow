@@ -234,6 +234,57 @@ pub fn cell_text(row: &Value, key: &str) -> String {
         Some(value) => value.to_string(),
     }
 }
+
+/// Returns `true` when a non-interactive cell should wrap its display text in
+/// an unstyled `<span class="af-grid-label">` hook (invisible on v1 pages,
+/// allowing v2 themes to style content-hugging chips inside `<td>`).
+pub fn cell_uses_label_span(column: &GridColumn, empty: bool) -> bool {
+    column.format == GridFormat::Label && !empty
+}
+
+/// A [`GridFormat::Text`] cell that holds a timestamp, split into date and
+/// time so v2 themes can stack them on narrow screens. The three spans are
+/// unstyled inline text, so v1 pages and the cell's text are unchanged.
+///
+/// `shown` is the cell's [`cell_display`] text, which the row renderer has
+/// already formatted; it is split rather than formatted again, and the parts
+/// always join to exactly `shown`.
+pub fn cell_timestamp_parts(
+    row: &Value,
+    column: &GridColumn,
+    shown: &str,
+    locale: &str,
+) -> Option<af_web_core::format::TimestampParts> {
+    if column.format != GridFormat::Text {
+        return None;
+    }
+    match row.get(&column.key) {
+        Some(Value::String(text)) => {
+            af_web_core::format::split_formatted_timestamp(text, shown, locale)
+        }
+        _ => None,
+    }
+}
+
+/// The date, separator and time spans of a split timestamp cell, with no
+/// whitespace between them, so the cell's text is exactly the joined string.
+fn timestamp_spans(parts: af_web_core::format::TimestampParts) -> impl IntoView {
+    view! { <span class="af-grid-stamp-date">{parts.date}</span><span class="af-grid-stamp-sep">{parts.separator}</span><span class="af-grid-stamp-time">{parts.time}</span> }
+}
+
+/// Raw stored value exposed as `data-grid-raw` on [`GridFormat::Label`] cells so
+/// theme/page CSS can tone semantic values (e.g. play methods) without changing
+/// cell text or v1 styling. Every `<col>`, `<th>`, and `<td>` in [`DataGrid`]
+/// also emits `data-grid-col="{key}"`.
+///
+/// `raw` is the cell's stored text ([`cell_text`]), which the row renderer has
+/// already computed for the `title` attribute.
+pub fn cell_raw_attr(raw: &str, column: &GridColumn) -> Option<String> {
+    if column.format != GridFormat::Label || raw.is_empty() {
+        return None;
+    }
+    Some(raw.to_owned())
+}
 fn grid_search_text(row: &Value, columns: &[GridColumn], locale: &str) -> String {
     let mut terms = Vec::with_capacity(columns.len() * 2);
     for column in columns {
@@ -382,6 +433,143 @@ mod tests {
             column_width_percentages(&[GridColumn::new("a", "A"), GridColumn::new("b", "B")]);
         assert_eq!(even, vec![50.0, 50.0]);
     }
+    #[test]
+    fn timestamp_text_cells_split_into_date_and_time_spans() {
+        let row = serde_json::json!({
+            "startedAt": "2026-11-28T18:26:21Z",
+            "itemName": "The Silent Meridian",
+            "event": "2026-11-28T18:26:21Z",
+            "watchedSecs": 4320,
+            "missing": null,
+        });
+        let started = GridColumn::new("startedAt", "Started");
+        let shown = cell_display(&row, &started, "en");
+        let parts = cell_timestamp_parts(&row, &started, &shown, "en").expect("timestamp parts");
+        assert_eq!(
+            format!("{}{}{}", parts.date, parts.separator, parts.time),
+            shown
+        );
+        assert_eq!(
+            parts,
+            af_web_core::format::TimestampParts {
+                date: "2026-11-28".into(),
+                separator: " ".into(),
+                time: "18:26 UTC".into(),
+            }
+        );
+        // Text that is not the stamp's own formatted form never splits, so a
+        // cell can only ever show `shown` itself.
+        assert_eq!(
+            cell_timestamp_parts(&row, &started, "Nov 28 18:26 UTC", "en"),
+            None
+        );
+        assert_eq!(
+            cell_timestamp_parts(
+                &row,
+                &GridColumn::new("itemName", "Media title"),
+                &shown,
+                "en"
+            ),
+            None
+        );
+        assert_eq!(
+            cell_timestamp_parts(&row, &GridColumn::label("event", "Event"), &shown, "en"),
+            None
+        );
+        assert_eq!(
+            cell_timestamp_parts(
+                &row,
+                &GridColumn::duration("watchedSecs", "Watched"),
+                &shown,
+                "en"
+            ),
+            None
+        );
+        assert_eq!(
+            cell_timestamp_parts(&row, &GridColumn::new("missing", "Missing"), &shown, "en"),
+            None
+        );
+    }
+
+    #[test]
+    fn timestamp_spans_add_no_whitespace_between_the_parts() {
+        let view = timestamp_spans(af_web_core::format::TimestampParts {
+            date: "Dec 4".into(),
+            separator: ", ".into(),
+            time: "9:44 AM".into(),
+        });
+        // HTML rendering needs Leptos's `ssr` feature, so read the view's
+        // shape instead: any whitespace text node the macro emitted would be
+        // an extra member of the top-level tuple.
+        let shape = std::any::type_name_of_val(&view);
+        let members = shape
+            .strip_prefix("leptos::into_view::View<(")
+            .and_then(|rest| rest.strip_suffix(")>"))
+            .unwrap_or_else(|| panic!("unexpected view shape: {shape}"));
+        let mut depth = 0usize;
+        let mut start = 0;
+        let mut nodes = Vec::new();
+        for (index, c) in members.char_indices() {
+            match c {
+                '<' | '(' => depth += 1,
+                '>' | ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    nodes.push(members[start..index].trim());
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        nodes.push(members[start..].trim());
+        assert_eq!(nodes.len(), 3, "{shape}");
+        for node in nodes {
+            assert!(
+                node.contains("HtmlElement<tachys::html::element::elements::Span,")
+                    && node.ends_with("(alloc::string::String,)>"),
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
+    fn label_columns_expose_raw_values_for_styling_hooks() {
+        let row = serde_json::json!({
+            "playMethod": "transcode",
+            "policyStatus": "tracked",
+            "emptyLabel": null,
+            "itemName": "The Silent Meridian",
+            "watchedSecs": 4320,
+            "size": 1024,
+        });
+        let raw_attr = |column: GridColumn| cell_raw_attr(&cell_text(&row, &column.key), &column);
+        assert_eq!(
+            raw_attr(GridColumn::label("playMethod", "Play method")),
+            Some("transcode".to_string())
+        );
+        assert_eq!(
+            raw_attr(GridColumn::label("policyStatus", "Policy")),
+            Some("tracked".to_string())
+        );
+        assert_eq!(raw_attr(GridColumn::label("emptyLabel", "Empty")), None);
+        assert_eq!(raw_attr(GridColumn::new("itemName", "Media title")), None);
+        assert_eq!(
+            raw_attr(GridColumn::duration("watchedSecs", "Watched")),
+            None
+        );
+        assert_eq!(raw_attr(GridColumn::bytes("size", "Size")), None);
+        assert!(cell_uses_label_span(
+            &GridColumn::label("playMethod", "Play method"),
+            false
+        ));
+        assert!(!cell_uses_label_span(
+            &GridColumn::label("playMethod", "Play method"),
+            true
+        ));
+        assert!(!cell_uses_label_span(
+            &GridColumn::new("itemName", "Media title"),
+            false
+        ));
+    }
 }
 #[component]
 pub fn DataGrid(
@@ -518,20 +706,30 @@ pub fn DataGrid(
                     <colgroup>{move || columns.with(|columns| {
                         column_width_percentages(columns)
                             .into_iter()
+                            .zip(columns.iter())
                             // Set as one property on the style object: the dashboard's
                             // `style-src 'self'` policy drops a `style="..."` attribute.
-                            .map(|width| view! { <col style:width=format!("{width:.3}%")/> })
+                            .map(|(width, column)| {
+                                view! {
+                                    <col
+                                        data-grid-col=column.key.clone()
+                                        style:width=format!("{width:.3}%")
+                                    />
+                                }
+                            })
                             .collect_view()
                     })}</colgroup>
                     <thead class="sticky top-0 z-10">
                         <tr role="row">{move || columns.get().into_iter().map(|column| {
                             let key = column.key.clone();
+                            let col_attr = column.key.clone();
                             let sort_key = column.key.clone();
                             let indicator_key = column.key.clone();
                             view! {
                                 <th
                                     role="columnheader"
                                     scope="col"
+                                    data-grid-col=col_attr
                                     class="text-left px-3 py-2.5 whitespace-nowrap overflow-hidden text-ellipsis"
                                     aria-sort=move || {
                                         let (current, descending) = sort.get();
@@ -580,29 +778,39 @@ pub fn DataGrid(
                                         }
                                     >
                                         {columns.get().into_iter().enumerate().map(|(col_index, column)| {
-                                            let shown = cell_display(&row, &column, &locale.get());
+                                            let raw = cell_text(&row, &column.key);
+                                            let raw_attr = cell_raw_attr(&raw, &column);
+                                            let locale_now = locale.get();
+                                            let shown = cell_display(&row, &column, &locale_now);
                                             let empty = shown.is_empty();
                                             let value = if empty { af_web_core::format::EMPTY_VALUE.to_owned() } else { shown };
                                             let body = if col_index == 0 && on_select.is_some() {
                                                 let name = format!("{} · {}", ui_t("Details"), value);
+                                                let label = match cell_timestamp_parts(&row, &column, &value, &locale_now) { Some(parts) => timestamp_spans(parts).into_any(), None => value.into_any() };
                                                 view! { <button type="button" class="af-grid-detail" aria-label=name>
-                                                    <span class="truncate">{value}</span><span aria-hidden="true">"›"</span>
+                                                    <span class="truncate">{label}</span><span aria-hidden="true">"›"</span>
                                                 </button> }.into_any()
                                             } else if on_select.is_none() && !empty && column.width == GridWidth::Wide {
                                                 let detail = (column.label.clone(), value.clone());
                                                 view! { <button type="button" class="af-grid-value truncate" aria-haspopup="dialog"
                                                     on:click=move |_| { cell_detail.set(detail.clone()); cell_open.set(true); }
                                                 >{value}</button> }.into_any()
+                                            } else if cell_uses_label_span(&column, empty) {
+                                                view! { <span class="af-grid-label">{value}</span> }.into_any()
+                                            } else if let Some(parts) = cell_timestamp_parts(&row, &column, &value, &locale_now) {
+                                                timestamp_spans(parts).into_any()
                                             } else {
                                                 value.into_any()
                                             };
                                             view! {
                                                 <td
                                                     role="gridcell"
+                                                    data-grid-col=column.key.clone()
+                                                    data-grid-raw=raw_attr
                                                     class="px-3 py-2 truncate"
                                                     class:af-grid-empty-cell=empty
                                                     class:tabular-nums=column.numeric
-                                                    title=cell_text(&row, &column.key)
+                                                    title=raw
                                                 >
                                                     {body}
                                                 </td>

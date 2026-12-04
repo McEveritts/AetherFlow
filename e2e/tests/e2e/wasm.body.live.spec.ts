@@ -128,7 +128,7 @@ for (const transition of ['subtab', 'tab', 'account', 'none'] as const) {
         };
       });
       await page.goto(`${fixture.origin}/?tab=streaming`);
-      const administration = page.getByRole('tab', { name: 'History administration', exact: true });
+      const administration = page.getByRole('tab', { name: 'Administration', exact: true });
       await administration.click();
       await page.locator('summary').filter({ hasText: /^Portable archive export \/ restore$/ }).click();
       const exportButton = page.getByRole('button', { name: 'Export native JSON archive', exact: true });
@@ -139,7 +139,7 @@ for (const transition of ['subtab', 'tab', 'account', 'none'] as const) {
       expect(fixture.closedBeforeTail()).toBe(false);
 
       if (transition === 'subtab') {
-        await page.getByRole('tab', { name: 'Active playback sessions', exact: true }).click();
+        await page.getByRole('tab', { name: 'Live', exact: true }).click();
         await expect(exportButton).toHaveCount(0);
       } else if (transition === 'tab') {
         await page.getByRole('button', { name: 'Overview', exact: true }).first().click();

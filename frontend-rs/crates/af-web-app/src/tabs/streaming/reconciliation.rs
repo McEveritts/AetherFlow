@@ -5,6 +5,7 @@ use crate::state::app;
 use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
 use af_web_core::api::ApiClient;
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
@@ -182,44 +183,52 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         });
     });
     view! {
-        <div class="space-y-4 pt-3">
-            <p class="af-notice af-notice-warn text-xs">
-                {move || tt(
-                    context,
-                    "A suspected legacy classification is a proposal, not proof of fabricated evidence. Review upstream records and each before/after change. Apply is bound to the exact preview hash, actor, revision and expiring token.",
-                )}
-            </p>
-            <label class="block text-xs text-slate-400">
-                {move || tt(context, "Candidate IDs (empty selects the bounded legacy cohort)")}
-                <input
-                    class="af-input w-full"
-                    disabled=move || busy.get()
-                    prop:value=move || ids.get()
-                    on:input=move |e| {
-                        ids.set(event_target_value(&e));
-                        invalidate.run(());
-                    }
-                />
-            </label>
-            <label class="block text-xs text-slate-400">
-                {move || tt(context, "Maximum candidates")}
-                <input
-                    type="number"
-                    min="1"
-                    max="1000"
-                    class="af-input"
-                    disabled=move || busy.get()
-                    prop:value=move || limit.get()
-                    on:input=move |e| {
-                        limit.set(event_target_value(&e));
-                        invalidate.run(());
-                    }
-                />
-            </label>
-            <div class="af-actions">
+        <div class="af-st-form">
+            <div class="af-v2-callout" data-tone="warn">
+                <div class="af-v2-callout-title">
+                    <Icon name=IconName::ShieldAlert />
+                    <span>{move || tt(context, "Review before applying")}</span>
+                </div>
+                <p class="af-st-callout-copy">
+                    {move || tt(
+                        context,
+                        "A suspected legacy classification is a proposal, not proof of fabricated evidence. Review upstream records and each before/after change. Apply is bound to the exact preview hash, actor, revision and expiring token.",
+                    )}
+                </p>
+            </div>
+            <div class="af-st-form-pair">
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "Candidate IDs (empty selects the bounded legacy cohort)")}</span>
+                    <input
+                        class="af-v2-input"
+                        disabled=move || busy.get()
+                        prop:value=move || ids.get()
+                        on:input=move |e| {
+                            ids.set(event_target_value(&e));
+                            invalidate.run(());
+                        }
+                    />
+                </label>
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "Maximum candidates")}</span>
+                    <input
+                        type="number"
+                        min="1"
+                        max="1000"
+                        class="af-v2-input tabular-nums"
+                        disabled=move || busy.get()
+                        prop:value=move || limit.get()
+                        on:input=move |e| {
+                            limit.set(event_target_value(&e));
+                            invalidate.run(());
+                        }
+                    />
+                </label>
+            </div>
+            <div class="af-st-form-actions">
                 <button
-                    class="af-btn"
-                    data-tone="accent"
+                    type="button"
+                    class="af-v2-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
                     }
@@ -234,75 +243,92 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                 </button>
             </div>
             <Show when=move || preview.with(|v| v["previewHash"].is_string())>
-                <div class="af-subsection space-y-3">
-                    <p class="text-xs break-all">
+                <div class="af-st-preview-block">
+                    <p class="af-v2-meta break-all">
                         {move || {
-                            preview
-                                .with(|p| {
-                                    tt_with(context, "Preview {preview} · {affected} affected rows · expires {expires}", &[("preview", &(text(p, "previewHash")).to_string()), ("affected", &(recorded(&crate::tabs::l10n::locale(context), p, "totalAffectedRows")).to_string()), ("expires", &(text(p, "expiresAt")).to_string())])
-                                })
+                            preview.with(|p| {
+                                tt_with(
+                                    context,
+                                    "Preview {preview} · {affected} affected rows · expires {expires}",
+                                    &[
+                                        ("preview", &(text(p, "previewHash")).to_string()),
+                                        (
+                                            "affected",
+                                            &(recorded(
+                                                &crate::tabs::l10n::locale(context),
+                                                p,
+                                                "totalAffectedRows",
+                                            ))
+                                            .to_string(),
+                                        ),
+                                        ("expires", &(text(p, "expiresAt")).to_string()),
+                                    ],
+                                )
+                            })
                         }}
                     </p>
-                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-96 overflow-auto">
+                    <pre class="af-v2-code af-code af-st-code-preview">
                         {move || {
-                            preview
-                                .with(|p| {
-                                    serde_json::to_string_pretty(
-                                            &json!(
-                                                {"before":p["countsBefore"],"after":p["countsAfter"],"changes":p["affectedRows"]}
-                                            ),
-                                        )
-                                        .unwrap_or_default()
-                                })
+                            preview.with(|p| {
+                                serde_json::to_string_pretty(&json!({
+                                    "before": p["countsBefore"],
+                                    "after": p["countsAfter"],
+                                    "changes": p["affectedRows"]
+                                }))
+                                .unwrap_or_default()
+                            })
                         }}
                     </pre>
-                    <label class="text-sm flex items-start gap-2">
+                    <label class="af-st-check-row">
                         <input
                             type="checkbox"
+                            class="af-v2-check"
                             disabled=move || busy.get()
                             prop:checked=move || approved.get()
                             on:change=move |e| approved.set(event_target_checked(&e))
                         />
-                        {move || tt(
-                            context,
-                            "I verified upstream evidence and approve this exact reconciliation preview.",
-                        )}
+                        <span>
+                            {move || tt(
+                                context,
+                                "I verified upstream evidence and approve this exact reconciliation preview.",
+                            )}
+                        </span>
                     </label>
-                    <button
-                        class="af-btn-primary"
-                        disabled=move || {
-                            busy.get()
-                                || !approved.get()
-                                || !context.can_write_area(crate::state::PeerArea::Services)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Services, true)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if context.can_write_area_untracked(crate::state::PeerArea::Services) {
-                                confirm.set(true);
+                    <div class="af-st-form-foot">
+                        <button
+                            type="button"
+                            class="af-v2-btn-primary"
+                            disabled=move || {
+                                busy.get()
+                                    || !approved.get()
+                                    || !context.can_write_area(crate::state::PeerArea::Services)
                             }
-                        }
-                    >
-                        {move || tt(context, "Apply reviewed reconciliation")}
-                    </button>
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                if context
+                                    .can_write_area_untracked(crate::state::PeerArea::Services)
+                                {
+                                    confirm.set(true);
+                                }
+                            }
+                        >
+                            {move || tt(context, "Apply reviewed reconciliation")}
+                        </button>
+                    </div>
                 </div>
             </Show>
             {move || {
-                result
-                    .get()
-                    .map(|result| {
-                        view! {
-                            <pre
-                                role="status"
-                                class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
-                            >
-                                {move || tt(context, &result)}
-                            </pre>
-                        }
-                    })
+                result.get().map(|result| {
+                    view! {
+                        <pre role="status" class="af-v2-code af-code af-st-code-preview">
+                            {move || tt(context, &result)}
+                        </pre>
+                    }
+                })
             }}
             <ConfirmDialog
                 open=confirm

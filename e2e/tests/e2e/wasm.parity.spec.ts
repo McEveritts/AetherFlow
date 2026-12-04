@@ -291,7 +291,7 @@ test.describe('Rust WASM appliance parity', () => {
 
   for (const { tab, restricted, fallback } of [
     { tab: 'fileshare', restricted: 'Audit log', fallback: 'Local storage' },
-    { tab: 'streaming', restricted: 'History administration', fallback: 'Active playback sessions' },
+    { tab: 'streaming', restricted: 'Administration', fallback: 'Live' },
   ]) {
     test(`keeps ${tab} keyboard navigation valid after administrator demotion`, async ({ page }) => {
       await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });

@@ -816,6 +816,10 @@ const RETIRED_BOX_AND_PILL_CLASSES: &[(&str, &str)] = &[
 struct CssRule {
     selector: String,
     selector_line: usize,
+    /// The 1-based line of each selector in `selector`'s top-level comma list.
+    selector_lines: Vec<usize>,
+    /// True for a rule nested inside another style rule (CSS nesting, `&:hover`).
+    nested: bool,
     at_rules: Vec<String>,
     declarations: Vec<(usize, String, String)>,
 }
@@ -827,8 +831,27 @@ enum CssFrame {
     StyleRule {
         selector: String,
         selector_line: usize,
+        selector_lines: Vec<usize>,
+        nested: bool,
         declarations: Vec<(usize, String, String)>,
     },
+}
+
+/// The 1-based line of each non-empty selector in a raw (unnormalized) selector
+/// list whose first non-blank character sits on `first_line`.
+fn raw_selector_lines(raw: &str, first_line: usize) -> Vec<usize> {
+    let lead = raw.len() - raw.trim_start().len();
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for part in split_top_level_commas(raw) {
+        let part_lead = part.len() - part.trim_start().len();
+        if !part.trim().is_empty() {
+            let start = (offset + part_lead).max(lead);
+            lines.push(first_line + raw[lead..start].matches('\n').count());
+        }
+        offset += part.len() + 1;
+    }
+    lines
 }
 
 fn push_css_declaration(target: &mut Vec<(usize, String, String)>, raw: &str, line_no: usize) {
@@ -927,9 +950,14 @@ fn parse_css_rules(css: &str) -> Vec<CssRule> {
                 if normalized.starts_with('@') {
                     stack.push(CssFrame::AtRule { header: normalized });
                 } else {
+                    let nested = stack
+                        .iter()
+                        .any(|frame| matches!(frame, CssFrame::StyleRule { .. }));
                     stack.push(CssFrame::StyleRule {
                         selector: normalized,
                         selector_line: buf_start_line,
+                        selector_lines: raw_selector_lines(&buf, buf_start_line),
+                        nested,
                         declarations: Vec::new(),
                     });
                 }
@@ -950,6 +978,8 @@ fn parse_css_rules(css: &str) -> Vec<CssRule> {
                 if let Some(CssFrame::StyleRule {
                     selector,
                     selector_line,
+                    selector_lines,
+                    nested,
                     declarations,
                 }) = stack.pop()
                 {
@@ -963,6 +993,8 @@ fn parse_css_rules(css: &str) -> Vec<CssRule> {
                     rules.push(CssRule {
                         selector: scope_keyframe_step(selector, &at_rules),
                         selector_line,
+                        selector_lines,
+                        nested,
                         at_rules,
                         declarations,
                     });
@@ -2199,6 +2231,694 @@ fn css_box_line_violations(css: &str) -> Vec<String> {
     violations
 }
 
+const STREAMING_SHARED_BLOCK: (&str, &str) = (
+    "/* === UI v2 shared additions (Streaming B1) === */",
+    "/* === end UI v2 shared additions (Streaming B1) === */",
+);
+
+const STREAMING_PAGE_SECTIONS: [(&str, &str); 4] = [
+    (
+        "/* === Streaming v2: frame (B1) === */",
+        "/* === end Streaming v2: frame (B1) === */",
+    ),
+    (
+        "/* === Streaming v2: history & administration (B4) === */",
+        "/* === end Streaming v2: history & administration (B4) === */",
+    ),
+    (
+        "/* === Streaming v2: sessions & drawer (B2) === */",
+        "/* === end Streaming v2: sessions & drawer (B2) === */",
+    ),
+    (
+        "/* === Streaming v2: library, tasks, connections, trends (B3) === */",
+        "/* === end Streaming v2: library, tasks, connections, trends (B3) === */",
+    ),
+];
+
+/// Streaming page-section selectors that may name no Streaming class. Each entry
+/// needs a reason next to it; there are none today.
+const STREAMING_PAGE_SCOPE_EXCEPTIONS: [&str; 0] = [];
+
+const STREAMING_SCOPE: &str = r#"[data-ui="v2"]:where(.af-streaming)"#;
+
+/// Keeps another page's rule off Streaming without changing its specificity.
+const STREAMING_EXCLUSION: &str = r#"[data-ui="v2"]:where(:not(.af-streaming))"#;
+
+/// The approved Streaming shipped with the v1 stylesheet and the UI v2 foundation,
+/// so other pages' CSS is checked from the end of the foundation to the end of the
+/// file.
+const UI_V2_FOUNDATION_END: &str = "/* === end UI v2 foundation (B1) === */";
+
+/// The start of every page's shared-additions marker. Every selector in another
+/// page's block must carry `STREAMING_EXCLUSION`.
+const UI_V2_SHARED_ADDITIONS_PREFIX: &str = "/* === UI v2 shared additions (";
+
+/// Shared-additions blocks that must exist, so renaming a marker cannot switch the
+/// exclusion check off.
+const OTHER_SHARED_BLOCKS: [&str; 2] = [
+    "/* === UI v2 shared additions (Dashboard B1) === */",
+    "/* === UI v2 shared additions (Svc/Mkt B1) === */",
+];
+
+/// Other pages' selectors that carry no exclusion and name no class of their own
+/// page, with the reason each cannot reach Streaming.
+const OTHER_PAGE_STREAMING_EXCEPTIONS: [(&str, &str); 3] = [
+    (
+        r#"[data-dashboard-main="true"]:has(> #dashboard-content > .af-flowai[data-ui="v2"])"#,
+        "FlowAI's frame: matches only while a FlowAI root is mounted, and FlowAI and Streaming never share the page",
+    ),
+    (
+        r#"[data-dashboard-main="true"]:has(> #dashboard-content > .af-flowai[data-ui="v2"]) > :not(#dashboard-content)"#,
+        "FlowAI's frame: as above",
+    ),
+    (
+        r#"#dashboard-content:has(> .af-flowai[data-ui="v2"])"#,
+        "FlowAI's frame: as above",
+    ),
+];
+
+/// Sources whose `af-*` class names can render on the Streaming page: the app
+/// shell, the tab frame, Streaming's own modules and the shared UI components it
+/// mounts. A class none of them contains cannot match there.
+const STREAMING_RENDER_SOURCES: [&str; 11] = [
+    "crates/af-web-app/src/lib.rs",
+    "crates/af-web-app/src/shell.rs",
+    "crates/af-web-app/src/tabs/mod.rs",
+    "crates/af-web-app/src/tabs/busy.rs",
+    "crates/af-web-app/src/tabs/l10n.rs",
+    "crates/af-web-app/src/tabs/streaming",
+    "crates/af-web-ui/src/lib.rs",
+    "crates/af-web-ui/src/primitives.rs",
+    "crates/af-web-ui/src/grid.rs",
+    "crates/af-web-ui/src/charts.rs",
+    "crates/af-web-ui/src/icons.rs",
+];
+
+/// Shared components left out of `STREAMING_RENDER_SOURCES` because Streaming
+/// does not mount them. Mounting one means adding its file there.
+const STREAMING_UNMOUNTED_COMPONENTS: [&str; 4] = [
+    "AppTopologyMap",
+    "TopologyModeSwitcher",
+    "QrCodeSvg",
+    "McBrowserCodeEditor",
+];
+
+/// The `af-*` class names that can render on the Streaming page: literal tokens,
+/// and prefixes completed at runtime (`format!("af-grid-{…}")`).
+struct StreamingRenderClasses {
+    tokens: BTreeSet<String>,
+    prefixes: BTreeSet<String>,
+}
+
+impl StreamingRenderClasses {
+    fn from_sources<'a>(sources: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut tokens = BTreeSet::new();
+        let mut prefixes = BTreeSet::new();
+        for src in sources {
+            let bytes = src.as_bytes();
+            let mut start = 0;
+            while let Some(offset) = src[start..].find("af-") {
+                let at = start + offset;
+                start = at + 3;
+                if at > 0 && is_css_ident_char(bytes[at - 1]) {
+                    continue;
+                }
+                let mut end = at + 3;
+                while end < bytes.len() && is_css_ident_char(bytes[end]) {
+                    end += 1;
+                }
+                let run = &src[at..end];
+                if run.ends_with('-') && bytes.get(end) == Some(&b'{') {
+                    prefixes.insert(run.to_string());
+                }
+                let token = run.trim_end_matches(['-', '_']);
+                if token.len() > 3 {
+                    tokens.insert(token.to_string());
+                }
+                start = end.max(start);
+            }
+        }
+        Self { tokens, prefixes }
+    }
+
+    fn can_render(&self, class: &str) -> bool {
+        is_streaming_class(class)
+            || self.tokens.contains(class)
+            || self
+                .prefixes
+                .iter()
+                .any(|prefix| class.starts_with(prefix.as_str()))
+    }
+}
+
+fn streaming_render_classes() -> StreamingRenderClasses {
+    let root = frontend_rs_root();
+    let mut files = Vec::new();
+    for source in STREAMING_RENDER_SOURCES {
+        let path = root.join(source);
+        if path.is_dir() {
+            collect_rs_files(&path, &mut files);
+        } else {
+            assert!(path.is_file(), "missing Streaming render source {source}");
+            files.push(path);
+        }
+    }
+    let texts: Vec<String> = files
+        .iter()
+        .map(|path| {
+            fs::read_to_string(path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+        })
+        .collect();
+    for (path, text) in files.iter().zip(&texts) {
+        for component in STREAMING_UNMOUNTED_COMPONENTS {
+            assert!(
+                !text.contains(component),
+                "{} mounts `{component}`: add its af-web-ui source to STREAMING_RENDER_SOURCES",
+                path.display()
+            );
+        }
+    }
+    // The exclusion sits on the `[data-ui="v2"]` compound, so it holds only while
+    // the Streaming root is the one `data-ui` element on the page.
+    let data_ui_attrs: Vec<String> = files
+        .iter()
+        .zip(&texts)
+        .flat_map(|(path, text)| {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//") && line.contains("data-ui="))
+                .map(move |line| format!("{}: {}", path.display(), line.trim()))
+        })
+        .collect();
+    assert!(
+        data_ui_attrs.len() == 1 && data_ui_attrs[0].contains("af-streaming"),
+        "the Streaming root must be the only `data-ui` element its sources render: {data_ui_attrs:#?}"
+    );
+    StreamingRenderClasses::from_sources(texts.iter().map(String::as_str))
+}
+
+/// `.af-streaming` and the `.af-st-*` / `.af-streaming-*` classes.
+fn is_streaming_class(class: &str) -> bool {
+    class == "af-streaming" || class.starts_with("af-st-") || class.starts_with("af-streaming-")
+}
+
+/// The index of the `)` or `]` closing the group opened at `open`, skipping
+/// strings, escapes and nested groups.
+fn css_group_close(bytes: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut idx = open;
+    let mut in_string: Option<u8> = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if let Some(quote) = in_string {
+            if b == b'\\' {
+                idx += 1;
+            } else if b == quote {
+                in_string = None;
+            }
+        } else {
+            match b {
+                b'\\' => idx += 1,
+                b'"' | b'\'' => in_string = Some(b),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return idx;
+                    }
+                }
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    bytes.len().saturating_sub(1)
+}
+
+fn css_ident_end_bytes(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'\\' => idx += 2,
+            b if is_css_ident_char(b) || b >= 0x80 => idx += 1,
+            _ => break,
+        }
+    }
+    idx.min(bytes.len())
+}
+
+/// A selector's compounds, each with the combinator to its right (`' '`, `'>'`,
+/// `'+'` or `'~'`; `None` for the subject).
+fn selector_compound_chain(sel: &str) -> Vec<(&str, Option<char>)> {
+    let sel = sel.trim();
+    let bytes = sel.as_bytes();
+    let mut chain: Vec<(&str, Option<char>)> = Vec::new();
+    let mut start = 0;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'(' | b'[' => idx = css_group_close(bytes, idx) + 1,
+            b'"' | b'\'' => {
+                let quote = bytes[idx];
+                idx += 1;
+                while idx < bytes.len() && bytes[idx] != quote {
+                    idx += if bytes[idx] == b'\\' { 2 } else { 1 };
+                }
+                idx += 1;
+            }
+            b'\\' => idx += 2,
+            b' ' | b'\t' | b'\n' | b'>' | b'+' | b'~' => {
+                let compound = &sel[start..idx];
+                let mut combinator = ' ';
+                while idx < bytes.len()
+                    && matches!(bytes[idx], b' ' | b'\t' | b'\n' | b'>' | b'+' | b'~')
+                {
+                    if bytes[idx] != b' ' && bytes[idx] != b'\t' && bytes[idx] != b'\n' {
+                        combinator = bytes[idx] as char;
+                    }
+                    idx += 1;
+                }
+                if !compound.is_empty() {
+                    chain.push((compound, Some(combinator)));
+                }
+                start = idx;
+            }
+            _ => idx += 1,
+        }
+    }
+    let idx = idx.min(bytes.len());
+    if start < idx {
+        chain.push((&sel[start..idx], None));
+    }
+    chain
+}
+
+/// The plain class names of a compound (outside every functional pseudo-class) and
+/// its top-level functional pseudo-classes as (name, arguments).
+fn compound_classes_and_functions(compound: &str) -> (Vec<&str>, Vec<(&str, &str)>) {
+    let bytes = compound.as_bytes();
+    let mut classes = Vec::new();
+    let mut functions = Vec::new();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'.' => {
+                let end = css_ident_end_bytes(bytes, idx + 1);
+                if end > idx + 1 {
+                    classes.push(&compound[idx + 1..end]);
+                }
+                idx = end.max(idx + 1);
+            }
+            b'[' | b'(' => idx = css_group_close(bytes, idx) + 1,
+            b':' => {
+                let name_start = if bytes.get(idx + 1) == Some(&b':') {
+                    idx + 2
+                } else {
+                    idx + 1
+                };
+                let name_end = css_ident_end_bytes(bytes, name_start);
+                if bytes.get(name_end) == Some(&b'(') {
+                    let close = css_group_close(bytes, name_end);
+                    functions.push((
+                        &compound[name_start..name_end],
+                        &compound[name_end + 1..close.max(name_end + 1)],
+                    ));
+                    idx = close + 1;
+                } else {
+                    idx = name_end.max(idx + 1);
+                }
+            }
+            b'\\' => idx += 2,
+            _ => idx += 1,
+        }
+    }
+    (classes, functions)
+}
+
+fn compound_requires_class(compound: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
+    let (classes, functions) = compound_classes_and_functions(compound);
+    classes.iter().any(|class| is_class(class))
+        || functions.iter().any(|(name, args)| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "is" | "where" | "matches" | "-webkit-any" | "-moz-any"
+            ) && {
+                let arms: Vec<&str> = split_top_level_commas(args)
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|arm| !arm.is_empty())
+                    .collect();
+                !arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|arm| selector_requires_class(arm, is_class))
+            }
+        })
+}
+
+/// True when `sel` can only match on an element that, or an ancestor of which,
+/// carries a class accepted by `is_class`: the class is a plain simple selector of
+/// the subject or of an ancestor compound, not inside `:not()` or `:has()`, and
+/// inside `:is()`/`:where()` only when every arm requires it. Compounds before a
+/// `+` or `~` combinator are siblings, not ancestors.
+fn selector_requires_class(sel: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
+    selector_compound_chain(sel)
+        .iter()
+        .any(|(compound, right)| {
+            !matches!(right, Some('+') | Some('~')) && compound_requires_class(compound, is_class)
+        })
+}
+
+/// True when `[data-ui` appears inside a functional pseudo-class or a group, where
+/// it would escape the compound checks below.
+fn selector_nests_v2_attr(sel: &str) -> bool {
+    let bytes = sel.as_bytes();
+    let mut depth = 0usize;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'[' if depth > 0 && sel[idx..].starts_with("[data-ui") => return true,
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn selector_v2_compounds(sel: &str) -> Vec<&str> {
+    selector_compound_chain(sel)
+        .into_iter()
+        .map(|(compound, _)| compound)
+        .filter(|compound| compound.contains(r#"[data-ui="v2"]"#))
+        .collect()
+}
+
+/// True when every compound carrying `[data-ui="v2"]` is written
+/// `[data-ui="v2"]:where(.af-streaming)`, so the rule only reaches the Streaming
+/// page and keeps its specificity.
+fn selector_is_streaming_scoped(sel: &str) -> bool {
+    let v2_compounds = selector_v2_compounds(sel);
+    !v2_compounds.is_empty()
+        && !selector_nests_v2_attr(sel)
+        && v2_compounds
+            .iter()
+            .all(|compound| compound.contains(STREAMING_SCOPE))
+}
+
+/// True when every compound carrying `[data-ui="v2"]` is written
+/// `[data-ui="v2"]:where(:not(.af-streaming))`, so the rule never reaches the
+/// Streaming page and keeps its specificity.
+fn selector_excludes_streaming(sel: &str) -> bool {
+    let v2_compounds = selector_v2_compounds(sel);
+    !v2_compounds.is_empty()
+        && !selector_nests_v2_attr(sel)
+        && v2_compounds
+            .iter()
+            .all(|compound| compound.contains(STREAMING_EXCLUSION))
+}
+
+/// True when the selector can only match inside Streaming: `.af-streaming` or an
+/// `.af-st-*` / `.af-streaming-*` class (or the scope) sits on the subject or an
+/// ancestor; see `selector_requires_class`.
+fn selector_names_streaming(sel: &str) -> bool {
+    selector_requires_class(sel, &is_streaming_class)
+}
+
+/// Line ranges (1-based, inclusive) of every `start .. end` marker pair; panics
+/// when a pair is missing, so renaming a marker cannot switch a guard off.
+fn css_marker_range(raw_css: &str, start: &str, end: &str) -> (usize, usize) {
+    let (block, first) = css_marker_block(raw_css, start, end);
+    (first, first + block.matches('\n').count())
+}
+
+/// The raw CSS from `start` up to (not including) `end`, and the 1-based line of
+/// `start`. Panics when a marker is missing.
+fn css_marker_block<'a>(raw_css: &'a str, start: &str, end: &str) -> (&'a str, usize) {
+    let from = raw_css
+        .find(start)
+        .unwrap_or_else(|| panic!("frontend-rs/styles/input.css is missing the marker `{start}`"));
+    let to = raw_css[from..]
+        .find(end)
+        .map(|offset| from + offset)
+        .unwrap_or_else(|| panic!("frontend-rs/styles/input.css is missing the marker `{end}`"));
+    (
+        &raw_css[from..to],
+        raw_css[..from].matches('\n').count() + 1,
+    )
+}
+
+/// Streaming's CSS must not reach other pages, and other pages' CSS must not reach
+/// Streaming. Its unscoped shared-additions block once restyled FlowAI's approval
+/// facts, row menu and picker; the Dashboard's shared block in turn changed
+/// Streaming's callouts, empty states and KPI digits. The approved Streaming had
+/// only the v1 stylesheet, the UI v2 foundation and its own sections.
+#[test]
+fn streaming_v2_css_is_scoped_to_streaming() {
+    let raw_css = read_input_css();
+    let violations = streaming_scope_violations(&raw_css, &streaming_render_classes());
+    assert!(
+        violations.is_empty(),
+        "Streaming CSS scope violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let selectors: BTreeSet<String> = parse_css_rules(&strip_css_comments(&raw_css))
+        .iter()
+        .flat_map(|rule| {
+            split_top_level_commas(&rule.selector)
+                .into_iter()
+                .map(|sel| sel.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (sel, _) in OTHER_PAGE_STREAMING_EXCEPTIONS {
+        assert!(
+            selectors.contains(sel),
+            "stale OTHER_PAGE_STREAMING_EXCEPTIONS entry `{sel}`: remove it"
+        );
+    }
+}
+
+fn streaming_scope_violations(raw_css: &str, render: &StreamingRenderClasses) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    let streaming_shared =
+        css_marker_range(raw_css, STREAMING_SHARED_BLOCK.0, STREAMING_SHARED_BLOCK.1);
+    let streaming_pages: Vec<(usize, usize)> = STREAMING_PAGE_SECTIONS
+        .iter()
+        .map(|(start, end)| css_marker_range(raw_css, start, end))
+        .collect();
+    let foundation_end = css_marker_line(raw_css, UI_V2_FOUNDATION_END).unwrap_or_else(|| {
+        panic!("frontend-rs/styles/input.css is missing the marker `{UI_V2_FOUNDATION_END}`")
+    });
+    for start in OTHER_SHARED_BLOCKS {
+        assert!(
+            raw_css.contains(start),
+            "frontend-rs/styles/input.css is missing the marker `{start}`"
+        );
+    }
+    let other_shared: Vec<(String, (usize, usize))> = raw_css
+        .lines()
+        .filter_map(|line| {
+            let name = line.trim().strip_prefix(UI_V2_SHARED_ADDITIONS_PREFIX)?;
+            let name = name.strip_suffix(") === */")?;
+            (line.trim() != STREAMING_SHARED_BLOCK.0).then(|| {
+                let start = line.trim().to_string();
+                let end = format!("/* === end UI v2 shared additions ({name}) === */");
+                let range = css_marker_range(raw_css, &start, &end);
+                (name.to_string(), range)
+            })
+        })
+        .collect();
+
+    let in_range = |line: usize, (start, end): (usize, usize)| line >= start && line <= end;
+    let stripped = strip_css_comments(raw_css);
+    let mut checked = [0usize; 3];
+    for rule in parse_css_rules(&stripped) {
+        if rule.nested || rule.at_rules.iter().any(|at| keyframes_name(at).is_some()) {
+            continue;
+        }
+        let selectors = split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|sel| !sel.is_empty());
+        for (sel, &line) in selectors.zip(&rule.selector_lines) {
+            if in_range(line, streaming_shared) {
+                checked[0] += 1;
+                if sel.contains(":not(.af-streaming") {
+                    violations.push(format!(
+                        "[streaming-shared-scope] frontend-rs/styles/input.css:{line} `{sel}` carries the Streaming exclusion in Streaming's own shared-additions block; write `{STREAMING_SCOPE}` (see {DESIGN_DOC_REF})"
+                    ));
+                } else if !selector_is_streaming_scoped(sel) || !selector_names_streaming(sel) {
+                    violations.push(format!(
+                        "[streaming-shared-scope] frontend-rs/styles/input.css:{line} `{sel}` in the Streaming shared-additions block needs `{STREAMING_SCOPE}` on every `[data-ui=\"v2\"]` compound, outside any `:is()`/`:where()` list that also admits another page (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            } else if streaming_pages.iter().any(|&range| in_range(line, range)) {
+                checked[1] += 1;
+                if sel.contains(":not(.af-streaming") {
+                    violations.push(format!(
+                        "[streaming-page-scope] frontend-rs/styles/input.css:{line} `{sel}` carries the Streaming exclusion in a Streaming page section (see {DESIGN_DOC_REF})"
+                    ));
+                } else if !selector_names_streaming(sel)
+                    && !STREAMING_PAGE_SCOPE_EXCEPTIONS.contains(&sel)
+                {
+                    violations.push(format!(
+                        "[streaming-page-scope] frontend-rs/styles/input.css:{line} `{sel}` in a Streaming page section must carry `{STREAMING_SCOPE}` or name `.af-streaming` or an `.af-st-*` / `.af-streaming-*` class on its subject or an ancestor compound (not inside `:not()`, and inside `:is()`/`:where()` in every arm) (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            } else if line > foundation_end {
+                checked[2] += 1;
+                if let Some((name, _)) = other_shared
+                    .iter()
+                    .find(|(_, range)| in_range(line, *range))
+                {
+                    if !selector_excludes_streaming(sel) {
+                        violations.push(format!(
+                            "[streaming-exclusion] frontend-rs/styles/input.css:{line} `{sel}` in `UI v2 shared additions ({name})` needs `{STREAMING_EXCLUSION}` on every `[data-ui=\"v2\"]` compound: Streaming was approved without other pages' shared rules (see {DESIGN_DOC_REF})"
+                        ));
+                    }
+                } else if !selector_excludes_streaming(sel)
+                    && !selector_requires_class(sel, &|class: &str| !render.can_render(class))
+                    && !OTHER_PAGE_STREAMING_EXCEPTIONS
+                        .iter()
+                        .any(|(exception, _)| *exception == sel)
+                {
+                    violations.push(format!(
+                        "[streaming-exclusion] frontend-rs/styles/input.css:{line} `{sel}` names no class of its own page that Streaming cannot render: add `{STREAMING_EXCLUSION}` on its `[data-ui=\"v2\"]` compound (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            }
+        }
+    }
+    for (count, what) in checked.iter().zip([
+        "the Streaming shared-additions block",
+        "the Streaming page sections",
+        "other pages' CSS after the UI v2 foundation",
+    ]) {
+        if *count == 0 {
+            violations.push(format!(
+                "[streaming-scope-empty] no selectors found in {what}"
+            ));
+        }
+    }
+
+    violations
+}
+
+/// The Dashboard block, Streaming's shared block, a Streaming page section, a
+/// FlowAI page section and the CSS after the last Streaming section, in that order.
+type ScopeFixtureParts = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// The guard itself, on fixtures: each unscoped or unexcluded form below is
+/// reported once, at its own line, and the scoped forms pass.
+#[test]
+fn streaming_scope_guard_reports_unscoped_rules() {
+    let render = StreamingRenderClasses::from_sources([
+        r#"class="af-btn af-v2-callout af-v2-facts af-details-link af-v2-btn""#,
+        r#"format!("af-grid-{kind}")"#,
+    ]);
+    let fixture = |dashboard: &str,
+                   streaming_shared: &str,
+                   streaming_page: &str,
+                   flowai: &str,
+                   after: &str| {
+        let mut css = format!(
+            "/* === UI v2 foundation (B1) === */\n[data-ui=\"v2\"] .af-btn {{ color: red; }}\n{UI_V2_FOUNDATION_END}\n\
+             /* === FlowAI v2: frame (B2) === */\n{flowai}\n/* === end FlowAI v2: frame (B2) === */\n\
+             {}\n@layer components {{\n{dashboard}\n}}\n/* === end UI v2 shared additions (Dashboard B1) === */\n\
+             {}\n[data-ui=\"v2\"]:where(:not(.af-streaming)) .af-v2-btn {{ color: red; }}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n\
+             {}\n@layer components {{\n{streaming_shared}\n}}\n{}\n",
+            OTHER_SHARED_BLOCKS[0], OTHER_SHARED_BLOCKS[1], STREAMING_SHARED_BLOCK.0, STREAMING_SHARED_BLOCK.1
+        );
+        for (index, (start, end)) in STREAMING_PAGE_SECTIONS.iter().enumerate() {
+            let body = if index == 0 {
+                streaming_page
+            } else {
+                r#"[data-ui="v2"] .af-st-ok { color: red; }"#
+            };
+            css.push_str(&format!("{start}\n{body}\n{end}\n"));
+        }
+        css.push_str(after);
+        css.push('\n');
+        streaming_scope_violations(&css, &render)
+    };
+    let good = (
+        r#"  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout { color: red; }"#,
+        "  [data-ui=\"v2\"]:where(.af-streaming) .af-btn,\n  html[data-theme=\"light\"] [data-ui=\"v2\"]:where(.af-streaming) .af-btn { color: red; }\n  @keyframes af-v2-pulse { from { opacity: 0; } 50% { opacity: 1; } }",
+        "html[data-touch-mode=\"true\"] [data-ui=\"v2\"]:where(.af-streaming) :is(.af-details-link, .af-st-issue-btn) { min-height: 44px; }\n[data-ui=\"v2\"] .af-st-card { &:hover { color: red; } }\n[data-ui=\"v2\"] :is(.af-st-a, .af-streaming-b) > p { color: red; }",
+        "[data-ui=\"v2\"] .af-v2-convo-item { color: red; }\n[data-ui=\"v2\"]:where(:not(.af-streaming)) .af-v2-facts { color: red; }\n#dashboard-content:has(> .af-flowai[data-ui=\"v2\"]) { color: red; }\n[data-ui=\"v2\"] .af-grid-x .af-ov-kpi { color: red; }",
+        r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn, [data-ui="v2"] .af-net-row { color: red; }"#,
+    );
+    let ok = fixture(good.0, good.1, good.2, good.3, good.4);
+    assert!(ok.is_empty(), "scoped fixture must pass: {ok:#?}");
+
+    let cases: [(&str, ScopeFixtureParts, &str); 9] = [
+        (
+            "an :is() arm without a Streaming class",
+            (good.0, good.1, "html[data-touch-mode=\"true\"] [data-ui=\"v2\"] :is(\n  .af-details-link,\n  .af-st-issue-btn\n) { min-height: 44px; }", good.3, good.4),
+            "[streaming-page-scope] frontend-rs/styles/input.css:26 ",
+        ),
+        (
+            "a Streaming class only inside :not()",
+            (good.0, good.1, r#"[data-ui="v2"] .af-v2-btn:not(.af-st-drawer-send) { color: red; }"#, good.3, good.4),
+            "[streaming-page-scope] frontend-rs/styles/input.css:26 ",
+        ),
+        (
+            "a Streaming class only on a sibling",
+            (good.0, good.1, r#"[data-ui="v2"] .af-st-a + .af-v2-btn { color: red; }"#, good.3, good.4),
+            "[streaming-page-scope] frontend-rs/styles/input.css:26 ",
+        ),
+        (
+            "the exclusion in Streaming's shared block",
+            (good.0, r#"  [data-ui="v2"]:where(:not(.af-streaming)) .af-btn { color: red; }"#, good.2, good.3, good.4),
+            "[streaming-shared-scope] frontend-rs/styles/input.css:20 ",
+        ),
+        (
+            "a mixed list in Streaming's shared block",
+            (good.0, r#"  :is([data-ui="v2"]:where(.af-streaming), .af-flowai) .af-btn { color: red; }"#, good.2, good.3, good.4),
+            "[streaming-shared-scope] frontend-rs/styles/input.css:20 ",
+        ),
+        (
+            "the second selector of a multi-line list",
+            (good.0, "  [data-ui=\"v2\"]:where(.af-streaming) .af-btn,\n  [data-ui=\"v2\"] .af-btn-primary { color: red; }", good.2, good.3, good.4),
+            "[streaming-shared-scope] frontend-rs/styles/input.css:21 ",
+        ),
+        (
+            "an unscoped rule after the last Streaming marker",
+            (good.0, good.1, good.2, good.3, r#"[data-ui="v2"] .af-btn { color: red; }"#),
+            "[streaming-exclusion] frontend-rs/styles/input.css:39 ",
+        ),
+        (
+            "a removed exclusion in the Dashboard block",
+            (r#"  [data-ui="v2"] .af-v2-callout { color: red; }"#, good.1, good.2, good.3, good.4),
+            "[streaming-exclusion] frontend-rs/styles/input.css:12 ",
+        ),
+        (
+            "a FlowAI page selector that names no FlowAI class",
+            (good.0, good.1, good.2, r#"[data-ui="v2"] .af-v2-facts { color: red; }"#, good.4),
+            "[streaming-exclusion] frontend-rs/styles/input.css:5 ",
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(what, parts, expected)| {
+            let caught = fixture(parts.0, parts.1, parts.2, parts.3, parts.4);
+            (caught.len() != 1 || !caught[0].starts_with(expected))
+                .then(|| format!("{what}: expected one `{expected}…`, got {caught:#?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn v2_contract_helpers_enforce_boundaries() {
     // v2 scope helpers
@@ -2223,6 +2943,70 @@ fn v2_contract_helpers_enforce_boundaries() {
         r#"html[data-touch-mode="true"] [data-ui="v2"].af-overview .af-ov-kpi"#
     ));
     assert!(!selector_leaks_v2_scope(".af-section"));
+
+    // Streaming scope: the shared block needs `:where(.af-streaming)` on the v2
+    // compound; page sections must name a Streaming class.
+    assert!(selector_is_streaming_scoped(
+        r#"[data-ui="v2"]:where(.af-streaming) .af-btn"#
+    ));
+    assert!(selector_is_streaming_scoped(
+        r#"html[data-theme="light"] [data-ui="v2"]:where(.af-streaming) .af-v2-stack-seg"#
+    ));
+    assert!(selector_is_streaming_scoped(
+        r#"[data-ui="v2"]:where(.af-streaming):where(html[data-theme="light"] *) .af-v2-dot[data-tone="ok"]"#
+    ));
+    assert!(!selector_is_streaming_scoped(r#"[data-ui="v2"] .af-btn"#));
+    assert!(!selector_is_streaming_scoped(
+        r#"[data-ui="v2"]:where(.af-overview) .af-v2-facts"#
+    ));
+    assert!(!selector_is_streaming_scoped(
+        r#"[data-ui="v2"]:where(.af-streaming-x) .af-btn"#
+    ));
+    assert!(!selector_is_streaming_scoped(
+        r#".af-streaming [data-ui="v2"] .af-btn"#
+    ));
+    assert!(!selector_is_streaming_scoped(".af-streaming .af-btn"));
+    assert!(selector_names_streaming(
+        r#"[data-ui="v2"].af-streaming .af-v2-panel"#
+    ));
+    assert!(selector_names_streaming(r#"[data-ui="v2"] .af-st-kpi"#));
+    assert!(selector_names_streaming(
+        r#"[data-ui="v2"] .af-streaming-drawer"#
+    ));
+    assert!(selector_names_streaming(
+        r#"[data-ui="v2"]:where(.af-streaming) .af-drawer-body"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"[data-ui="v2"] .af-drawer-body"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"[data-ui="v2"] .af-section.af-v2-panel--pad"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"[data-ui="v2"] .af-streamingx"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"html[data-touch-mode="true"] [data-ui="v2"] :is(.af-details-link, .af-st-issue-btn)"#
+    ));
+    assert!(selector_names_streaming(
+        r#"html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) :is(.af-details-link, .af-st-issue-btn)"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"[data-ui="v2"] .af-v2-btn:not(.af-st-drawer-send)"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"[data-ui="v2"] .af-st-a ~ .af-v2-btn"#
+    ));
+    assert!(!selector_names_streaming(
+        r#"[data-ui="v2"] .af-st-a + .af-v2-row > .af-v2-btn"#
+    ));
+    assert!(selector_excludes_streaming(
+        r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-btn:where(:not(.af-flowai *, .af-overview *))"#
+    ));
+    assert!(!selector_excludes_streaming(r#"[data-ui="v2"] .af-btn"#));
+    assert!(!selector_excludes_streaming(
+        r#":is([data-ui="v2"]:where(:not(.af-streaming))) .af-btn"#
+    ));
 
     // Radius scale checks (Softened A: 0, 4px, 50%, sm 6 / md 8 / lg 12; xl & pill retired)
     assert!(is_allowed_v2_radius_value("4px"));
@@ -3673,10 +4457,16 @@ const SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST: &[(&str, &str, &str, &str)] = 
         "hover fill (background-color, not a border) one step above --af-svc-outline-ctrl-bg on the dark v1 Network host; v2 dialog and light hosts reset it to surface-3",
     ),
     (
-        r#"[data-ui="v2"]"#,
+        r#"[data-ui="v2"]:where(:not(.af-streaming))"#,
         "--af-chart-hover-stroke",
         "var(--af-v2-border-strong)",
         "Dashboard chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
+    ),
+    (
+        r#"[data-ui="v2"]:where(.af-streaming) .af-chart"#,
+        "--af-chart-hover-stroke",
+        "var(--af-v2-border-strong)",
+        "Streaming's TelemetryChart token bridge: the same dashed SVG hover crosshair (an SVG `stroke`, not a box border)",
     ),
 ];
 
@@ -3754,7 +4544,8 @@ fn svcmkt_v2_heavy_custom_properties_are_allow_listed() {
   --af-svc-outline-divider: var(--af-v2-border-default);
 }
 [data-ui="v2"] .af-mkt-card { --af-mkt-edge: var(--af-v2-border-strong); }
-[data-ui="v2"] { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+[data-ui="v2"]:where(:not(.af-streaming)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+[data-ui="v2"]:where(.af-streaming) .af-chart { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 :root { --af-v2-border-default: #1f2937; }
 "#;
     let caught = check_v2_heavy_custom_properties(fixture);

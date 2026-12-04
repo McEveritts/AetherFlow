@@ -133,18 +133,6 @@ pub(super) fn join_known(template: &str, params: &[(&str, &str)]) -> String {
         .join(" · ")
 }
 
-/// A bit rate for people: `48.2 Mbps`, or `320 kbps` below one megabit.
-pub(super) fn bitrate(bits_per_second: f64) -> String {
-    if !bits_per_second.is_finite() || bits_per_second < 0.0 {
-        return String::new();
-    }
-    if bits_per_second >= 1_000_000.0 {
-        format!("{:.1} Mbps", bits_per_second / 1_000_000.0)
-    } else {
-        format!("{:.0} kbps", bits_per_second / 1_000.0)
-    }
-}
-
 /// Normalizes video and audio codec tokens consistently across live cards,
 /// top titles, and analytics breakdowns.
 pub(super) fn codec_label(raw: &str) -> String {
@@ -481,15 +469,6 @@ mod tests {
             "{b} / 2"
         );
         assert_eq!(join_known("{a} · {other}", &[("a", "1")]), "1 · {other}");
-    }
-
-    #[test]
-    fn bit_rates_read_in_megabits_with_one_decimal() {
-        assert_eq!(bitrate(48_200_000.0), "48.2 Mbps");
-        assert_eq!(bitrate(2_400_000.0), "2.4 Mbps");
-        assert_eq!(bitrate(320_000.0), "320 kbps");
-        assert_eq!(bitrate(f64::NAN), "");
-        assert_eq!(bitrate(-1.0), "");
     }
 
     #[test]

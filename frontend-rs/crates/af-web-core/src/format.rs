@@ -73,19 +73,7 @@ pub fn format_timestamp_ms(timestamp_ms: f64, locale: &str) -> String {
     #[cfg(target_arch = "wasm32")]
     {
         let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
-        let options = js_sys::Object::new();
-        let set = |key: &str, value: &str| {
-            let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
-        };
-        set("month", "short");
-        set("day", "numeric");
-        set("hour", "numeric");
-        set("minute", "2-digit");
-        if date.get_full_year() != js_sys::Date::new_0().get_full_year() {
-            set("year", "numeric");
-        }
-        let text = String::from(date.to_locale_string(crate::i18n::bcp47_tag(locale), &options));
-        if !text.trim().is_empty() {
+        if let Some(text) = localized_stamp(&date, locale, StampPart::Whole) {
             return text;
         }
     }
@@ -96,6 +84,156 @@ pub fn format_timestamp_ms(timestamp_ms: f64, locale: &str) -> String {
         }
         None => EMPTY_VALUE.into(),
     }
+}
+
+/// Which fields a localised stamp shows: the date and the time, or one of them.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StampPart {
+    Whole,
+    Date,
+    Time,
+}
+
+#[cfg(target_arch = "wasm32")]
+type StampFormatterKey = (&'static str, StampPart, bool);
+
+#[cfg(target_arch = "wasm32")]
+struct StampFormatters {
+    /// `Date.getTimezoneOffset()` when `formatters` were built. A formatter
+    /// keeps the time zone it was built in, so when the offset changes (the
+    /// device moved to another zone, or daylight saving began or ended) they
+    /// are all dropped and rebuilt in the current zone. A move between zones
+    /// that share today's offset but not their daylight-saving rules (Berlin
+    /// to Lagos in December) keeps the old formatters until reload.
+    offset: f64,
+    formatters: Vec<(StampFormatterKey, js_sys::Function)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The bound `format` of one `Intl.DateTimeFormat` per (language, part,
+    /// with year), for the current time-zone offset. `toLocaleString(locale,
+    /// options)` builds a new formatter on every call, which is most of a
+    /// timestamp cell's cost; these are built once and give the same text (the
+    /// same locale and options). At most 6 languages × 5 shapes. Unlike
+    /// `toLocaleString`, which gives "Invalid Date", a date the engine cannot
+    /// format makes `format` throw, so the caller falls back to the UTC text.
+    static STAMP_FORMATTERS: std::cell::RefCell<StampFormatters> = const {
+        std::cell::RefCell::new(StampFormatters {
+            offset: f64::NAN,
+            formatters: Vec::new(),
+        })
+    };
+}
+
+/// `date` in the viewer's language and time zone, with the year only outside
+/// the current year. `None` when the engine gives no text.
+#[cfg(target_arch = "wasm32")]
+fn localized_stamp(date: &js_sys::Date, locale: &str, part: StampPart) -> Option<String> {
+    let tag = crate::i18n::bcp47_tag(locale);
+    let now = js_sys::Date::new_0();
+    let with_year = part != StampPart::Time && date.get_full_year() != now.get_full_year();
+    let offset = now.get_timezone_offset();
+    let key = (tag, part, with_year);
+    let format = STAMP_FORMATTERS.with(|cache| {
+        {
+            let mut cache = cache.borrow_mut();
+            if cache.offset != offset {
+                cache.offset = offset;
+                cache.formatters.clear();
+            }
+            if let Some((_, format)) = cache.formatters.iter().find(|(cached, _)| *cached == key) {
+                return format.clone();
+            }
+        }
+        let options = js_sys::Object::new();
+        let set = |key: &str, value: &str| {
+            let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
+        };
+        if part != StampPart::Time {
+            set("month", "short");
+            set("day", "numeric");
+            if with_year {
+                set("year", "numeric");
+            }
+        }
+        if part != StampPart::Date {
+            set("hour", "numeric");
+            set("minute", "2-digit");
+        }
+        let locales = js_sys::Array::of1(&tag.into());
+        let format = js_sys::Intl::DateTimeFormat::new(&locales, &options).format();
+        cache.borrow_mut().formatters.push((key, format.clone()));
+        format
+    });
+    let text = format
+        .call1(&wasm_bindgen::JsValue::UNDEFINED, date)
+        .ok()?
+        .as_string()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// [`format_timestamp`] split where the date ends and the time starts, so a
+/// narrow layout can stack them. `date + separator + time` is always exactly
+/// `format_timestamp(raw, locale)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimestampParts {
+    pub date: String,
+    pub separator: String,
+    pub time: String,
+}
+
+/// `shown`, the [`format_timestamp`] text of `raw`, split into
+/// [`TimestampParts`]. The caller passes the text it already has, so the whole
+/// stamp is not formatted twice. The parts always join to exactly `shown`;
+/// `None` when `raw` is not a timestamp, or when `shown` does not start with
+/// the locale's own date and end with its own time (the caller then shows the
+/// whole string).
+pub fn split_formatted_timestamp(raw: &str, shown: &str, locale: &str) -> Option<TimestampParts> {
+    if !looks_like_timestamp(raw) {
+        return None;
+    }
+    let ms = parse_utc_timestamp_str_ms(raw)?;
+    let (date, time) = timestamp_date_and_time_ms(ms, locale)?;
+    split_timestamp(shown, &date, &time)
+}
+
+fn split_timestamp(full: &str, date: &str, time: &str) -> Option<TimestampParts> {
+    if date.is_empty() || time.is_empty() {
+        return None;
+    }
+    let separator = full.strip_prefix(date)?.strip_suffix(time)?;
+    Some(TimestampParts {
+        date: date.to_owned(),
+        separator: separator.to_owned(),
+        time: time.to_owned(),
+    })
+}
+
+/// The date half and the time half of [`format_timestamp_ms`], each formatted
+/// alone with the same options (and the same current-year rule).
+fn timestamp_date_and_time_ms(timestamp_ms: f64, locale: &str) -> Option<(String, String)> {
+    if !timestamp_ms.is_finite() {
+        return None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
+        if let (Some(day), Some(time)) = (
+            localized_stamp(&date, locale, StampPart::Date),
+            localized_stamp(&date, locale, StampPart::Time),
+        ) {
+            return Some((day, time));
+        }
+    }
+    let _ = locale;
+    utc_components_from_ms(timestamp_ms).map(|(year, month, day, hour, minute, _)| {
+        (
+            format!("{year:04}-{month:02}-{day:02}"),
+            format!("{hour:02}:{minute:02} UTC"),
+        )
+    })
 }
 
 /// Display text for a value that may be a timestamp: timestamps are localised,
@@ -242,6 +380,61 @@ mod tests {
     }
 
     #[test]
+    fn timestamps_split_into_date_separator_and_time() {
+        let parts = |full: &str, date: &str, time: &str| {
+            split_timestamp(full, date, time).map(|parts| parts.separator)
+        };
+        assert_eq!(
+            parts("Dec 4, 9:44 AM", "Dec 4", "9:44 AM").as_deref(),
+            Some(", ")
+        );
+        assert_eq!(
+            parts("12月4日 09:44", "12月4日", "09:44").as_deref(),
+            Some(" ")
+        );
+        assert_eq!(
+            parts("4 déc. à 09:44", "4 déc.", "09:44").as_deref(),
+            Some(" à ")
+        );
+        assert_eq!(parts("9:44 AM Dec 4", "Dec 4", "9:44 AM"), None);
+        assert_eq!(parts("Dec 4, 9:44 AM", "", "9:44 AM"), None);
+        assert_eq!(parts("Dec 4, 9:44 AM", "Dec 4", ""), None);
+
+        for raw in ["2026-11-28T18:26:21Z", "2025-07-31 18:38:21"] {
+            for locale in ["en", "de", "zh"] {
+                let whole = format_timestamp(raw, locale).expect("timestamp");
+                let split = split_formatted_timestamp(raw, &whole, locale).expect("parts");
+                assert_eq!(
+                    format!("{}{}{}", split.date, split.separator, split.time),
+                    whole,
+                    "{raw} {locale}"
+                );
+            }
+        }
+        assert_eq!(
+            split_formatted_timestamp("2026-11-28T18:26:21Z", "2026-11-28 18:26 UTC", "en"),
+            Some(TimestampParts {
+                date: "2026-11-28".into(),
+                separator: " ".into(),
+                time: "18:26 UTC".into(),
+            })
+        );
+        assert_eq!(
+            split_formatted_timestamp("not a time", "not a time", "en"),
+            None
+        );
+        assert_eq!(
+            split_formatted_timestamp("2026-11-28", "2026-11-28", "en"),
+            None
+        );
+        // Text that is not the stamp's own formatted form never splits.
+        assert_eq!(
+            split_formatted_timestamp("2026-11-28T18:26:21Z", "Nov 28 18:26 UTC", "en"),
+            None
+        );
+    }
+
+    #[test]
     fn durations_use_the_largest_sensible_units() {
         for (seconds, expected) in [
             (0.0, "0s"),
@@ -252,7 +445,7 @@ mod tests {
         ] {
             assert_eq!(format_duration_secs(seconds, "en"), expected);
         }
-        assert_eq!(format_duration_secs(4320.0, "fr"), "1h 12min");
+        assert_eq!(format_duration_secs(4320.0, "fr"), "1\u{a0}h 12\u{a0}min");
         assert_eq!(format_duration_secs(-1.0, "en"), EMPTY_VALUE);
     }
 

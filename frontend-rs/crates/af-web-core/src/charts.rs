@@ -449,6 +449,12 @@ pub fn format_chart_axis_tick(
     }
 }
 
+/// A compact duration such as `2h 20m` or `57m 12s`, in the locale's units.
+///
+/// en and zh keep each unit against its number (`2h 20m`, `2小时 20分钟`). de, dk,
+/// es and fr use word abbreviations (`Std.`, `min`), so a no-break space (U+00A0)
+/// separates each number from its unit (`2 Std. 20 Min.`) and keeps the pair on
+/// one line.
 pub fn format_duration_span(seconds: u64, locale: &str) -> String {
     let (d_u, h_u, m_u, s_u) = match locale {
         "de" => ("T.", "Std.", "Min.", "Sek."),
@@ -458,33 +464,37 @@ pub fn format_duration_span(seconds: u64, locale: &str) -> String {
         "zh" => ("天", "小时", "分钟", "秒"),
         _ => ("d", "h", "m", "s"),
     };
+    let gap = match locale {
+        "de" | "dk" | "es" | "fr" => "\u{a0}",
+        _ => "",
+    };
     if seconds < 60 {
-        return format!("{seconds}{s_u}");
+        return format!("{seconds}{gap}{s_u}");
     }
     if seconds < 3600 {
         let mins = seconds / 60;
         let rem = seconds % 60;
         return if rem == 0 {
-            format!("{mins}{m_u}")
+            format!("{mins}{gap}{m_u}")
         } else {
-            format!("{mins}{m_u} {rem}{s_u}")
+            format!("{mins}{gap}{m_u} {rem}{gap}{s_u}")
         };
     }
     if seconds < 86_400 {
         let hrs = seconds / 3600;
         let mins = (seconds % 3600) / 60;
         return if mins == 0 {
-            format!("{hrs}{h_u}")
+            format!("{hrs}{gap}{h_u}")
         } else {
-            format!("{hrs}{h_u} {mins}{m_u}")
+            format!("{hrs}{gap}{h_u} {mins}{gap}{m_u}")
         };
     }
     let days = seconds / 86_400;
     let hrs = (seconds % 86_400) / 3600;
     if hrs == 0 {
-        format!("{days}{d_u}")
+        format!("{days}{gap}{d_u}")
     } else {
-        format!("{days}{d_u} {hrs}{h_u}")
+        format!("{days}{gap}{d_u} {hrs}{gap}{h_u}")
     }
 }
 
@@ -863,6 +873,51 @@ pub fn build_sparkline_path(values: &[f64], width: f64, height: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duration_spans_space_word_units_and_keep_en_zh_compact() {
+        // en and zh: units sit against the number.
+        for (seconds, expected) in [
+            (0, "0s"),
+            (42, "42s"),
+            (720, "12m"),
+            (3432, "57m 12s"),
+            (3600, "1h"),
+            (8400, "2h 20m"),
+            (86_400, "1d"),
+            (93_600, "1d 2h"),
+        ] {
+            assert_eq!(format_duration_span(seconds, "en"), expected);
+        }
+        assert_eq!(format_duration_span(8400, "zh"), "2小时 20分钟");
+        assert_eq!(format_duration_span(3432, "zh"), "57分钟 12秒");
+        assert_eq!(format_duration_span(93_600, "zh"), "1天 2小时");
+        // de, dk, es, fr: a no-break space joins each number to its unit, and an
+        // ordinary space separates the two parts.
+        for (locale, seconds, expected) in [
+            ("de", 8400, "2\u{a0}Std. 20\u{a0}Min."),
+            ("de", 3432, "57\u{a0}Min. 12\u{a0}Sek."),
+            ("de", 42, "42\u{a0}Sek."),
+            ("de", 93_600, "1\u{a0}T. 2\u{a0}Std."),
+            ("dk", 8400, "2\u{a0}t. 20\u{a0}min."),
+            ("dk", 3432, "57\u{a0}min. 12\u{a0}sek."),
+            ("dk", 86_400, "1\u{a0}d."),
+            ("es", 8400, "2\u{a0}h 20\u{a0}min"),
+            ("es", 3432, "57\u{a0}min 12\u{a0}s"),
+            ("es", 93_600, "1\u{a0}d 2\u{a0}h"),
+            ("fr", 8400, "2\u{a0}h 20\u{a0}min"),
+            ("fr", 3600, "1\u{a0}h"),
+            ("fr", 93_600, "1\u{a0}j 2\u{a0}h"),
+        ] {
+            assert_eq!(
+                format_duration_span(seconds, locale),
+                expected,
+                "{locale} {seconds}s"
+            );
+        }
+        // Unknown locales fall back to en.
+        assert_eq!(format_duration_span(8400, "xx"), "2h 20m");
+    }
+
     #[test]
     fn ring_eviction_and_zero_capacity() {
         let mut ring = RingBuffer::new(2);

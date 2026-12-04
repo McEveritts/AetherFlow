@@ -1,12 +1,13 @@
 //! Worker rollups and charts for observed and imported history.
 use super::common::*;
 use super::history::HistoryQuery;
+use super::live::avatar_initial;
 use super::types::*;
 use crate::state::{app, use_api_when, worker_pool, PeerArea};
-use crate::tabs::l10n::{tt, tt_with, Section};
+use crate::tabs::l10n::{fmt_label, tt, tt_with};
 use af_web_core::charts::{ChartTimeFormat, ChartValueFormat, Point};
 use af_web_core::worker::{StreamingSample, WorkerRequest, WorkerResponse};
-use af_web_ui::{AreaChart, LineChart};
+use af_web_ui::{AreaChart, Icon, IconName};
 use leptos::prelude::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -132,6 +133,135 @@ mod cohort_tests {
     }
 }
 
+/// Two-letter monogram for a top title's tiny poster tile. Takes the raw title (empty when
+/// the record has none) so an untitled row shows the "·" fallback rather than the first
+/// letter of the translated "Unknown". Each initial is a whole grapheme cluster
+/// (`avatar_initial`, built on the shared `first_grapheme`), so combining marks survive.
+pub(super) fn title_monogram(title: &str) -> String {
+    let letters: String = title
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .take(2)
+        .map(avatar_initial)
+        .collect();
+    if letters.is_empty() {
+        "·".to_string()
+    } else {
+        letters
+    }
+}
+
+/// Splits a translated " · "-separated meta line into its tokens, so each token can stay
+/// unbroken and the line wraps only at the separators (C1).
+pub(super) fn meta_separator_tokens(meta: &str) -> Vec<String> {
+    meta.split(" · ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Granularity-specific "Daily" (R3.8): the shared "Daily" key is schedule wording
+/// (fr "Tous les jours"); as a data granularity it reads fr "Quotidien".
+pub(super) const GRANULARITY_DAILY_KEY: &str = "Streaming.granularityDaily";
+
+/// Catalog key for the backend's time-series granularity token ("day", "month", …) shown
+/// in the "Plays over time" panel meta. Unknown tokens return `None` and fall back to
+/// `fmt_label`.
+pub(super) fn granularity_label_key(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "hour" | "hourly" => Some("Hourly"),
+        "day" | "daily" => Some(GRANULARITY_DAILY_KEY),
+        "week" | "weekly" => Some("Weekly"),
+        "month" | "monthly" => Some("Monthly"),
+        _ => None,
+    }
+}
+
+pub(super) fn format_locale_count_str(raw: &str, locale: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u64>() {
+        Ok(value) => format_library_count(value, locale),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+pub(super) fn imported_provenance_label(context: crate::state::AppContext, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return tt(context, "Unrecorded");
+    }
+    let canonical = match trimmed.to_ascii_lowercase().as_str() {
+        "tautulli" => Some("Tautulli"),
+        "jellystat" => Some("Jellystat"),
+        "jellyfin" => Some("Jellyfin"),
+        "plex" => Some("Plex"),
+        "emby" => Some("Emby"),
+        "json" | "json_import" => Some("JSON"),
+        _ => None,
+    };
+    if let Some(name) = canonical {
+        return tt(context, name);
+    }
+    let translated = tt(context, trimmed);
+    if translated != trimmed {
+        translated
+    } else {
+        fmt_label(trimmed)
+    }
+}
+
+pub(super) fn history_analytics_totals(
+    plays: &[Point],
+    hours: &[Point],
+    peaks: &[Point],
+) -> Option<(i64, f64, Option<i64>)> {
+    if plays.is_empty() && hours.is_empty() && peaks.is_empty() {
+        return None;
+    }
+    let total_plays: i64 = plays
+        .iter()
+        .filter(|p| p.y.is_finite())
+        .map(|p| p.y.max(0.0).round() as i64)
+        .sum();
+    let total_hours: f64 = hours
+        .iter()
+        .filter(|p| p.y.is_finite())
+        .map(|p| p.y.max(0.0))
+        .sum();
+    let max_peak = peaks
+        .iter()
+        .filter(|p| p.y.is_finite())
+        .map(|p| p.y.max(0.0).round() as i64)
+        .max();
+    Some((total_plays, total_hours, max_peak))
+}
+
+/// Caveat shown once under the "Cohort drilldowns" head (R3.3; it describes the Libraries
+/// and Genres panels).
+const COHORT_OVERLAP_HINT: &str =
+    "Library and genre labels may overlap; their play counts can exceed the cohort total.";
+
+/// The faint " · " identity line under a cohort row's name. The provider shows as its
+/// display label ("Jellyfin"), as the grid and drawer do (R3.5).
+pub(super) fn cohort_identity(provider: &str, server_id: &str, id: &str) -> String {
+    let provider = provider.trim();
+    let provider = if provider.is_empty() {
+        String::new()
+    } else {
+        fmt_label(provider)
+    };
+    [
+        provider,
+        server_id.trim().to_string(),
+        id.trim().to_string(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 #[component]
 fn CohortGroup(
     kind: &'static str,
@@ -141,9 +271,14 @@ fn CohortGroup(
 ) -> impl IntoView {
     let context = app();
     view! {
-        <section class="space-y-2 min-w-0" aria-label=move || tt(context, title)>
-            <h5 class="af-caps">{move || tt(context, title)}</h5>
-            <div class="max-h-80 overflow-auto">
+        <section
+            class="af-v2-panel af-v2-panel--pad af-st-cohort-panel min-w-0"
+            aria-label=move || tt(context, title)
+        >
+            <div class="af-v2-panel-head">
+                <h4>{move || tt(context, title)}</h4>
+            </div>
+            <div class="af-v2-scroll af-st-cohort-scroll">
                 {move || {
                     let rows = report.data.with(|data| data[kind].as_array().cloned().unwrap_or_default());
                     let mut client_counts = BTreeMap::new();
@@ -161,7 +296,7 @@ fn CohortGroup(
                         },
                     };
                     let id = match kind { "users" => text(&row, "userId"), "items" => text(&row, "itemId"), "libraries" => text(&row, "libraryId"), _ => String::new() };
-                    let identity = [text(&row, "provider"), text(&row, "serverId"), id].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let identity = cohort_identity(&text(&row, "provider"), &text(&row, "serverId"), &id);
                     let count = text(&row, "playCount");
                     let seconds = row["watchTimeSecs"].as_f64();
                     // Client filters are case-insensitive even when source
@@ -172,17 +307,46 @@ fn CohortGroup(
                     } else { cohort_patch(kind, &row) };
                     let disabled = patch.is_none();
                     view! {
-                        <button type="button" class="af-option w-full text-left px-3 py-2 break-words disabled:cursor-not-allowed" disabled=disabled
+                        <button
+                            type="button"
+                            class="af-option af-st-cohort-btn"
+                            disabled=disabled
                             on:click=move |_| if let Some(patch) = patch.clone() {
                                 query.update(|query| {
                                     for (key, value) in patch { query.fields.insert(key, value); }
                                     query.reset();
                                 });
-                            }>
-                            <span class="block font-semibold">{if label.trim().is_empty() { tt(context, "Unrecorded") } else { label }}</span>
-                            {(!identity.is_empty()).then(|| view! { <span class="block text-xs text-slate-400">{identity}</span> })}
-                            <span class="block text-xs text-slate-400">{move || tt_with(context, "{count} plays · {duration}", &[("count", &count), ("duration", &duration(&crate::tabs::l10n::locale(context), seconds))])}</span>
-                            {disabled.then(|| view! { <span class="block text-xs text-amber-300">{move || tt(context, "Identity unavailable for filtering")}</span> })}
+                            }
+                        >
+                            <span class="af-st-cohort-name">
+                                {if label.trim().is_empty() { tt(context, "Unrecorded") } else { label }}
+                            </span>
+                            {(!identity.is_empty()).then(|| view! {
+                                <span class="af-st-cohort-meta">{identity}</span>
+                            })}
+                            <span class="af-st-cohort-meta tabular-nums">
+                                {move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    let count_fmt = format_locale_count_str(&count, &locale);
+                                    tt_with(
+                                        context,
+                                        "{count} plays · {duration}",
+                                        &[
+                                            ("count", &count_fmt),
+                                            ("duration", &duration(&locale, seconds)),
+                                        ],
+                                    )
+                                }}
+                            </span>
+                            {disabled.then(|| view! {
+                                <span class="af-st-cohort-warn">
+                                    {move || tt(context, "Identity unavailable for filtering")}
+                                </span>
+                            })}
+                            // R3.3: faint trailing drill-in cue; rows that can't filter get none.
+                            {(!disabled).then(|| view! {
+                                <Icon name=IconName::ChevronRight class="af-st-cohort-chev" />
+                            })}
                         </button>
                     }
                     }).collect_view()
@@ -337,30 +501,35 @@ pub(super) fn HistoryAnalytics(
         });
     });
     view! {
-        <div class="space-y-3 border-t border-[var(--af-border-hairline)] pt-4">
-            <div class="flex flex-wrap justify-between gap-3">
-                <h3 class="font-semibold">
-                    {move || tt(
-                        context,
-                        "Worker-accelerated analytics · complete filtered snapshot",
-                    )}
-                </h3>
-                <label class="text-xs text-slate-400">
-                    {move || tt(context, "Rollup ")}
-                    <select
-                        class="af-input"
-                        prop:value=move || bucket_ms.get().to_string()
-                        on:change=move |e| {
-                            if let Ok(value) = event_target_value(&e).parse() {
-                                bucket_ms.set(value);
+        <section class="af-section af-st-history-analytics">
+            <div class="af-v2-section-head">
+                <div class="af-st-section-title-wrap">
+                    <h2>{move || tt(context, "History analytics")}</h2>
+                    <span class="af-v2-meta">
+                        {move || tt(
+                            context,
+                            "Worker-accelerated analytics · complete filtered snapshot",
+                        )}
+                    </span>
+                </div>
+                <div class="af-v2-tools">
+                    <label class="af-v2-select--inline">
+                        <span class="af-v2-select-label">{move || tt(context, "Rollup ")}</span>
+                        <select
+                            class="af-v2-select"
+                            prop:value=move || bucket_ms.get().to_string()
+                            on:change=move |e| {
+                                if let Ok(value) = event_target_value(&e).parse() {
+                                    bucket_ms.set(value);
+                                }
                             }
-                        }
-                    >
-                        <option value="3600000">{move || tt(context, "Hourly")}</option>
-                        <option value="86400000">{move || tt(context, "Daily")}</option>
-                        <option value="604800000">{move || tt(context, "Weekly")}</option>
-                    </select>
-                </label>
+                        >
+                            <option value="3600000">{move || tt(context, "Hourly")}</option>
+                            <option value="86400000">{move || tt(context, GRANULARITY_DAILY_KEY)}</option>
+                            <option value="604800000">{move || tt(context, "Weekly")}</option>
+                        </select>
+                    </label>
+                </div>
             </div>
             {move || {
                 patterns
@@ -368,9 +537,16 @@ pub(super) fn HistoryAnalytics(
                     .get()
                     .map(|e| {
                         view! {
-                            <p role="alert" class="text-rose-300">
-                                {move || tt(context, &e.message)}
-                            </p>
+                            <div
+                                role="alert"
+                                class="af-v2-callout af-st-callout-inline"
+                                data-tone="bad"
+                            >
+                                <Icon name=IconName::CircleAlert class="af-st-callout-icon" />
+                                <span class="af-st-callout-body">
+                                    {move || tt(context, &e.message)}
+                                </span>
+                            </div>
                         }
                     })
             }}
@@ -379,59 +555,171 @@ pub(super) fn HistoryAnalytics(
                     .get()
                     .map(|e| {
                         view! {
-                            <p role="alert" class="text-rose-300">
-                                {move || tt(context, &e)}
-                            </p>
+                            <div
+                                role="alert"
+                                class="af-v2-callout af-st-callout-inline"
+                                data-tone="bad"
+                            >
+                                <Icon name=IconName::CircleAlert class="af-st-callout-icon" />
+                                <span class="af-st-callout-body">{move || tt(context, &e)}</span>
+                            </div>
                         }
                     })
             }}
             <Show when=move || patterns.loading.get() || busy.get()>
-                <p role="status" class="text-sm text-slate-400">
+                <p role="status" class="af-st-status-note">
                     {move || tt(context, "Aggregating canonical evidence…")}
                 </p>
             </Show>
-            <div class="grid lg:grid-cols-3 gap-x-8 gap-y-6">
-                <div>
-                    <h4 class="af-caps mb-2">{move || tt(context, "Confirmed plays")}</h4>
-                    <AreaChart points=plays label="Confirmed plays per time bucket" />
-                </div>
-                <div>
-                    <h4 class="af-caps mb-2">{move || tt(context, "Watch duration (hours)")}</h4>
-                    <AreaChart points=hours label="Confirmed watch hours per time bucket" />
-                </div>
-                <div>
-                    <h4 class="af-caps mb-2">{move || tt(context, "Peak concurrent streams")}</h4>
-                    <LineChart points=peaks label="Sampled peak concurrency per time bucket" />
-                </div>
+            {move || {
+                let totals = plays.with(|p| {
+                    hours.with(|h| peaks.with(|pk| history_analytics_totals(p, h, pk)))
+                });
+                let locale = crate::tabs::l10n::locale(context);
+                totals.map(|(total_plays, total_hours, max_peak)| {
+                    let plays_fmt = format_library_count(total_plays.max(0) as u64, &locale);
+                    let hours_fmt = format_locale_decimal(total_hours, 1, &locale);
+                    let peak_fmt = max_peak
+                        .map(|v| format_library_count(v.max(0) as u64, &locale))
+                        .unwrap_or_else(|| "—".to_string());
+                    view! {
+                        <div class="af-v2-stats af-st-hist-kpis">
+                            <div class="af-v2-panel af-v2-stat">
+                                <span class="af-v2-stat-label">
+                                    {move || tt(context, "Total confirmed plays")}
+                                </span>
+                                <span class="af-v2-stat-value tabular-nums">{plays_fmt}</span>
+                            </div>
+                            <div class="af-v2-panel af-v2-stat">
+                                <span class="af-v2-stat-label">
+                                    {move || tt(context, "Total watch time")}
+                                </span>
+                                <span class="af-v2-stat-value tabular-nums">
+                                    {hours_fmt}
+                                    <span class="af-st-unit-gap">" "</span>
+                                    <span class="af-v2-stat-unit">{move || tt(context, "h")}</span>
+                                </span>
+                            </div>
+                            <div class="af-v2-panel af-v2-stat">
+                                <span class="af-v2-stat-label">
+                                    {move || tt(context, "Max concurrency")}
+                                </span>
+                                <span class="af-v2-stat-value tabular-nums">{peak_fmt}</span>
+                            </div>
+                        </div>
+                    }
+                })
+            }}
+            <div class="af-st-grid-3">
+                <section class="af-v2-panel af-v2-panel--pad af-st-chart-panel">
+                    <div class="af-v2-panel-head">
+                        <h3>{move || tt(context, "Confirmed plays")}</h3>
+                    </div>
+                    <AreaChart points=plays label="Confirmed plays per time bucket" height=200.0 />
+                </section>
+                <section class="af-v2-panel af-v2-panel--pad af-st-chart-panel">
+                    <div class="af-v2-panel-head">
+                        <h3>{move || tt(context, "Watch duration (hours)")}</h3>
+                    </div>
+                    <AreaChart
+                        points=hours
+                        label="Confirmed watch hours per time bucket"
+                        height=200.0
+                    />
+                </section>
+                <section class="af-v2-panel af-v2-panel--pad af-st-chart-panel">
+                    <div class="af-v2-panel-head">
+                        <h3>{move || tt(context, "Peak concurrent streams")}</h3>
+                    </div>
+                    // B3.2: same flat area fill as "Confirmed plays" and "Watch duration".
+                    <AreaChart
+                        points=peaks
+                        label="Sampled peak concurrency per time bucket"
+                        height=200.0
+                    />
+                </section>
             </div>
-            <p class="text-xs text-slate-400">
-                {move || tt(
-                    context,
-                    "UTC rollups use sums for plays and watch hours, and maximum observed concurrency. Unrecorded sampling intervals are omitted, not treated as zero. Hourly rollups cannot subdivide coarser source buckets.",
-                )}
-            </p>
-            <details>
-                <summary class="af-disclosure">
-                    {move || tt(context, "Concurrency coverage and retention limits")}
-                </summary>
-                <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto">
-                    {move || {
-                        patterns
-                            .data
-                            .with(|d| {
-                                serde_json::to_string_pretty(&d["concurrency"]).unwrap_or_default()
-                            })
-                    }}
-                </pre>
-            </details>
-            <section class="border-t border-[var(--af-border-hairline)] pt-4 space-y-4" aria-label=move || tt(context, "Cohort drilldowns")>
-                <h4 class="font-semibold">{move || tt(context, "Cohort drilldowns")}</h4>
-                {move || drilldown.error.get().map(|error| view! { <p role="alert" class="text-rose-300">{move || tt(context, &error.message)}</p> })}
-                <Show when=move || drilldown.loading.get()><p role="status">{move || tt(context, "Loading cohort report…")}</p></Show>
+            // B3.3: the rollup note lives inside the panel it describes (rollup method,
+            // coverage and retention), above the coverage disclosure, not on the canvas.
+            <section class="af-v2-panel af-v2-panel--pad af-st-rollup-panel">
+                <p class="af-v2-hint af-st-panel-hint">
+                    {move || tt(
+                        context,
+                        "UTC rollups use sums for plays and watch hours, and maximum observed concurrency. Unrecorded sampling intervals are omitted, not treated as zero. Hourly rollups cannot subdivide coarser source buckets.",
+                    )}
+                </p>
+                <details class="af-v2-disclosure af-st-disc-panel af-st-rollup-disc">
+                    <summary class="af-disclosure af-st-disc-summary">
+                        <Icon name=IconName::ChevronDown class="af-v2-disclosure-chev" />
+                        <span>{move || tt(context, "Concurrency coverage and retention limits")}</span>
+                    </summary>
+                    <pre class="af-v2-code af-code af-st-json-pre">
+                        {move || {
+                            patterns
+                                .data
+                                .with(|d| {
+                                    serde_json::to_string_pretty(&d["concurrency"]).unwrap_or_default()
+                                })
+                        }}
+                    </pre>
+                </details>
+            </section>
+            <section
+                class="af-st-cohorts"
+                aria-label=move || tt(context, "Cohort drilldowns")
+            >
+                <div class="af-v2-section-head">
+                    <h3>{move || tt(context, "Cohort drilldowns")}</h3>
+                    <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
+                        <span class="af-v2-meta tabular-nums">
+                            {move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                drilldown.data.with(|d| {
+                                    let plays = format_locale_count_str(
+                                        &text(d, "cohortDistinctPlays"),
+                                        &locale,
+                                    );
+                                    let users = format_locale_count_str(
+                                        &text(d, "cohortDistinctUsers"),
+                                        &locale,
+                                    );
+                                    let items = format_locale_count_str(
+                                        &text(d, "cohortDistinctItems"),
+                                        &locale,
+                                    );
+                                    tt_with(
+                                        context,
+                                        "{plays} distinct plays · {users} users · {items} items",
+                                        &[("plays", &plays), ("users", &users), ("items", &items)],
+                                    )
+                                })
+                            }}
+                        </span>
+                    </Show>
+                </div>
+                {move || drilldown.error.get().map(|error| view! {
+                    <div
+                        role="alert"
+                        class="af-v2-callout af-st-callout-inline"
+                        data-tone="bad"
+                    >
+                        <Icon name=IconName::CircleAlert class="af-st-callout-icon" />
+                        <span class="af-st-callout-body">{move || tt(context, &error.message)}</span>
+                    </div>
+                })}
+                // R3.3: the overlap caveat appears once, under the section head.
                 <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
-                    <p class="text-sm text-slate-400">{move || drilldown.data.with(|d| tt_with(context, "{plays} distinct plays · {users} users · {items} items", &[("plays", &text(d, "cohortDistinctPlays")), ("users", &text(d, "cohortDistinctUsers")), ("items", &text(d, "cohortDistinctItems"))]))}</p>
-                    <p class="text-xs text-slate-400">{move || tt(context, "Library and genre labels may overlap; their play counts can exceed the cohort total.")}</p>
-                    <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-x-8 gap-y-6">
+                    <p class="af-v2-hint af-st-cohorts-hint">
+                        {move || tt(context, COHORT_OVERLAP_HINT)}
+                    </p>
+                </Show>
+                <Show when=move || drilldown.loading.get()>
+                    <p role="status" class="af-st-status-note">
+                        {move || tt(context, "Loading cohort report…")}
+                    </p>
+                </Show>
+                <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
+                    <div class="af-st-grid-3 af-st-cohorts-grid">
                         <CohortGroup kind="users" title="Viewers" report=drilldown query />
                         <CohortGroup kind="clients" title="Clients and devices" report=drilldown query />
                         <CohortGroup kind="items" title="Media items" report=drilldown query />
@@ -440,34 +728,32 @@ pub(super) fn HistoryAnalytics(
                     </div>
                 </Show>
             </section>
-        </div>
-    }
-}
-
-pub(super) fn stream_type_fill_class(bg_class: &str) -> &'static str {
-    match bg_class {
-        "bg-emerald-400" => "fill-emerald-400",
-        "bg-cyan-400" => "fill-cyan-400",
-        "bg-amber-400" => "fill-amber-400",
-        _ => "fill-slate-400",
+        </section>
     }
 }
 
 pub(super) fn stream_type_bar_segments(
-    rows: &[(&'static str, i64, f64, &'static str)],
-) -> Vec<(&'static str, f64, f64, &'static str)> {
-    let mut cursor = 0.0_f64;
+    rows: &[(&'static str, i64, f64)],
+) -> Vec<(&'static str, f64, &'static str)> {
+    let mut total = 0.0_f64;
     let mut segments = Vec::new();
-    for &(label, _count, pct, bg_class) in rows {
-        if cursor >= 100.0 {
+    for &(label, _count, pct) in rows {
+        if total >= 100.0 {
             break;
         }
         let clamped = if pct.is_finite() { pct.max(0.0) } else { 0.0 };
-        let width = clamped.min(100.0 - cursor);
+        let width = clamped.min(100.0 - total);
         if width > 0.0 {
-            segments.push((label, cursor, width, stream_type_fill_class(bg_class)));
-            cursor += width;
+            let tone = super::live::play_method_tone(super::live::play_method_token(label))
+                .unwrap_or("muted");
+            segments.push((label, width, tone));
+            total += width;
         }
+    }
+    // Keep the stacked bar proportional when reported shares sum to less than 100%,
+    // ignoring sub-0.15% rounding drift across three 1-decimal percentages.
+    if total > 0.0 && (100.0 - total) > 0.15 {
+        segments.push(("Other", 100.0 - total, "muted"));
     }
     segments
 }
@@ -608,9 +894,9 @@ pub(super) fn transcode_acceleration_total(
 
 pub(super) fn breakdown_progress_class(label: &str) -> &'static str {
     if label.trim() == "Unknown" {
-        "w-full [--af-progress-fill:var(--af-fg-muted)]"
+        "af-st-dist-progress af-st-dist-progress--muted"
     } else {
-        "w-full"
+        "af-st-dist-progress"
     }
 }
 
@@ -626,68 +912,82 @@ fn BreakdownList(
     let total_rows = rows.len();
     view! {
         <section
-            class="space-y-3 min-w-0"
+            class="af-v2-panel af-v2-panel--pad af-st-dist-panel min-w-0"
             aria-label=move || tt(context, title)
         >
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-                <h3 class="af-caps">{move || tt(context, title)}</h3>
+            <div class="af-v2-panel-head">
+                <h3>{move || tt(context, title)}</h3>
                 {subtitle.filter(|s| !s.is_empty()).map(|sub| view! {
-                    <span class="text-xs text-slate-400 tabular-nums">{sub}</span>
+                    <span class="af-v2-meta tabular-nums">{sub}</span>
                 })}
             </div>
             {if total_rows == 0 {
                 view! {
-                    <p class="text-xs text-slate-400">
+                    <p class="af-st-empty-note">
                         {move || tt(context, "No matching telemetry in this window.")}
                     </p>
                 }
                 .into_any()
             } else {
                 view! {
-                    <ul class="space-y-2.5 text-xs">
-                        {rows
-                            .into_iter()
-                            .take(6)
-                            .map(|row| {
-                                let label = if row.label.trim().is_empty() {
-                                    "Unknown".to_string()
-                                } else {
-                                    row.label.clone()
-                                };
-                                let label_class = if label == "Unknown" {
-                                    "font-medium text-slate-400 truncate"
-                                } else {
-                                    "font-medium text-slate-200 truncate"
-                                };
-                                let progress_class = breakdown_progress_class(&label);
-                                let clamped_pct = if row.pct.is_finite() {
-                                    row.pct.clamp(0.0, 100.0)
-                                } else {
-                                    0.0
-                                };
-                                let pct_text = format!("{clamped_pct:.1}%");
-                                let count_text = row.count.to_string();
-                                let aria_label_text = label.clone();
-                                view! {
-                                    <li class="space-y-1">
-                                        <div class="flex items-center justify-between gap-2">
-                                            <span class=label_class>
-                                                {tt(context, &label)}
-                                            </span>
-                                            <span class="text-slate-400 font-mono shrink-0">
-                                                {format!("{count_text} ({pct_text})")}
-                                            </span>
-                                        </div>
-                                        <progress
-                                            class=progress_class
-                                            max="100"
-                                            value=format!("{clamped_pct:.1}")
-                                            aria-label=move || tt(context, &aria_label_text)
-                                        ></progress>
-                                    </li>
-                                }
-                            })
-                            .collect_view()}
+                    <ul class="af-st-dist-list">
+                        {
+                            let locale = crate::tabs::l10n::locale(context);
+                            rows
+                                .into_iter()
+                                .take(6)
+                                .map(|row| {
+                                    let label = if row.label.trim().is_empty() {
+                                        "Unknown".to_string()
+                                    } else {
+                                        row.label.clone()
+                                    };
+                                    let is_unknown = label == "Unknown";
+                                    let label_class = if is_unknown {
+                                        "af-st-dist-label af-st-dist-label--muted"
+                                    } else {
+                                        "af-st-dist-label"
+                                    };
+                                    let progress_class = breakdown_progress_class(&label);
+                                    let tone = is_unknown.then_some("muted");
+                                    let clamped_pct = if row.pct.is_finite() {
+                                        row.pct.clamp(0.0, 100.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let pct_text = format!(
+                                        "{}%",
+                                        format_locale_decimal(clamped_pct, 1, &locale)
+                                    );
+                                    let count_text =
+                                        format_library_count(row.count.max(0) as u64, &locale);
+                                    let aria_label_text = label.clone();
+                                    view! {
+                                        <li class="af-st-dist-row">
+                                            <div class="af-st-dist-row-head">
+                                                <span class=label_class>
+                                                    {tt(context, &label)}
+                                                </span>
+                                                <span class="af-st-dist-val tabular-nums">
+                                                    <b>{count_text}</b>
+                                                    <span class="af-v2-sep" aria-hidden="true">
+                                                        "·"
+                                                    </span>
+                                                    <span>{pct_text}</span>
+                                                </span>
+                                            </div>
+                                            <progress
+                                                class=progress_class
+                                                data-tone=tone
+                                                max="100"
+                                                value=format!("{clamped_pct:.1}")
+                                                aria-label=move || tt(context, &aria_label_text)
+                                            ></progress>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()
+                        }
                     </ul>
                 }
                 .into_any()
@@ -746,23 +1046,19 @@ pub(super) fn playback_method_meta_tokens(
     unique_titles: i64,
     avg_completion_pct: f64,
 ) -> Vec<String> {
+    let locale = crate::tabs::l10n::locale(context);
+    let users_fmt = format_library_count(unique_users.max(0) as u64, &locale);
+    let titles_fmt = format_library_count(unique_titles.max(0) as u64, &locale);
     let mut tokens = vec![
-        tt_with(
-            context,
-            "{count} viewers",
-            &[("count", &unique_users.to_string())],
-        ),
-        tt_with(
-            context,
-            "{count} titles",
-            &[("count", &unique_titles.to_string())],
-        ),
+        tt_with(context, "{count} viewers", &[("count", &users_fmt)]),
+        tt_with(context, "{count} titles", &[("count", &titles_fmt)]),
     ];
     if avg_completion_pct.is_finite() && avg_completion_pct > 0.0 {
+        let pct_fmt = format_locale_decimal(avg_completion_pct, 1, &locale);
         tokens.push(tt_with(
             context,
             "{pct}% avg completion",
-            &[("pct", &format!("{avg_completion_pct:.1}"))],
+            &[("pct", &pct_fmt)],
         ));
     }
     tokens
@@ -848,176 +1144,292 @@ pub(super) fn DashboardDistributions(
         has_charts,
     } = distribution_memos(decoded);
     view! {
-        <Section title="Distribution & Trends">
-            {children()}
-            <div class="space-y-8">
+        <section class="af-section af-st-trends">
+            <div class="af-v2-section-head">
+                <h2>{move || tt(context, "Distribution & Trends")}</h2>
+                <div class="af-v2-tools">
+                    {children()}
+                </div>
+            </div>
+            <div class="af-st-trends-body">
                 {move || {
-                    let analytics = analytics.get();
                     let locale = crate::tabs::l10n::locale(context);
-                    let watch_text = duration(&locale, Some(analytics.total_watch_time_secs.max(0) as f64));
-                    let data_text = crate::tabs::settings::bytes(analytics.total_data_used_bytes.max(0) as f64);
-                    let bw_text = format!("{:.1} Mbps", analytics.peak_bandwidth_mbps.max(0.0));
-                    let stream_rows = analytics.stream_types.rows(analytics.total_plays);
+                    let (
+                        total_plays,
+                        total_watch_time_secs,
+                        total_data_used_bytes,
+                        peak_bandwidth_mbps,
+                        unique_users,
+                        unique_titles,
+                        avg_comp,
+                        stream_rows,
+                    ) = analytics.with(|a| {
+                        (
+                            a.total_plays,
+                            a.total_watch_time_secs,
+                            a.total_data_used_bytes,
+                            a.peak_bandwidth_mbps,
+                            a.unique_users,
+                            a.unique_titles,
+                            a.avg_completion_pct,
+                            a.stream_types.rows(a.total_plays),
+                        )
+                    });
+                    let plays_text = format_library_count(total_plays.max(0) as u64, &locale);
+                    let watch_text = duration(&locale, Some(total_watch_time_secs.max(0) as f64));
+                    let data_text =
+                        crate::tabs::settings::bytes(total_data_used_bytes.max(0) as f64);
+                    let bw_num = format_locale_decimal(peak_bandwidth_mbps, 1, &locale);
                     let stream_segments = stream_type_bar_segments(&stream_rows);
-                    let media_rows = analytics.media_type_breakdown.clone();
-                    let res_rows = analytics.resolution_breakdown.clone();
-                    let codec_rows = analytics.codec_breakdown.clone();
-                    let video_codec_subtitle =
-                        video_codec_breakdown_subtitle_total(&codec_rows).map(|count| {
-                            tt_with(
-                                context,
-                                "of {count} video plays",
-                                &[("count", &count.to_string())],
-                            )
-                        });
-                    let audio_rows = analytics.audio_codec_breakdown.clone();
-                    let client_rows = analytics.client_breakdown.clone();
-                    let hw_rows = analytics.hw_accel_breakdown.clone();
-                    let has_extra_breakdowns =
-                        !audio_rows.is_empty() || !client_rows.is_empty() || !hw_rows.is_empty();
-                    let avg_comp = analytics.avg_completion_pct;
+                    let method_meta = playback_method_meta_tokens(
+                        context,
+                        unique_users,
+                        unique_titles,
+                        avg_comp,
+                    );
+                    let viewers_titles: Vec<String> = method_meta.iter().take(2).cloned().collect();
+                    let completion_token: Option<String> = method_meta.get(2).cloned();
+                    let total_plays_label = tt_with(
+                        context,
+                        "{count} plays",
+                        &[("count", &plays_text)],
+                    );
                     view! {
-                        <div class="space-y-8">
-                            <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-4 text-sm">
-                                <div class="min-w-0">
-                                    <p class="af-caps">{move || tt(context, "Total plays")}</p>
-                                    <p class="text-2xl font-semibold tabular-nums mt-1">{analytics.total_plays}</p>
+                        <div class="af-st-trends-top">
+                            <div class="af-v2-stats af-st-trends-kpis">
+                                <div class="af-v2-panel af-v2-stat">
+                                    <span class="af-v2-stat-label">
+                                        {move || tt(context, "Total plays")}
+                                    </span>
+                                    <span class="af-v2-stat-value tabular-nums">{plays_text}</span>
+                                    <span class="af-v2-stat-sub tabular-nums">
+                                        {viewers_titles
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(idx, token)| view! {
+                                                {(idx > 0).then(|| view! {
+                                                    <span class="af-v2-sep" aria-hidden="true">
+                                                        "·"
+                                                    </span>
+                                                })}
+                                                <span>{token}</span>
+                                            })
+                                            .collect_view()}
+                                    </span>
                                 </div>
-                                <div class="min-w-0">
-                                    <p class="af-caps">{move || tt(context, "Watch time")}</p>
-                                    <p class="text-2xl font-semibold tabular-nums mt-1">{watch_text}</p>
+                                <div class="af-v2-panel af-v2-stat">
+                                    <span class="af-v2-stat-label">
+                                        {move || tt(context, "Watch time")}
+                                    </span>
+                                    <span class="af-v2-stat-value tabular-nums">
+                                        {super::live::render_stat_segments(&watch_text)}
+                                    </span>
+                                    {completion_token.map(|token| view! {
+                                        <span class="af-v2-stat-sub tabular-nums">{token}</span>
+                                    })}
                                 </div>
-                                <div class="min-w-0">
-                                    <p class="af-caps">{move || tt(context, "Data transferred")}</p>
-                                    <p class="text-2xl font-semibold tabular-nums mt-1">{data_text}</p>
+                                <div class="af-v2-panel af-v2-stat">
+                                    <span class="af-v2-stat-label">
+                                        {move || tt(context, "Data transferred")}
+                                    </span>
+                                    <span class="af-v2-stat-value tabular-nums">
+                                        {super::live::render_stat_segments(&data_text)}
+                                    </span>
                                 </div>
-                                <div class="min-w-0">
-                                    <p class="af-caps">{move || tt(context, "Peak bandwidth")}</p>
-                                    <p class="text-2xl font-semibold tabular-nums mt-1">{bw_text}</p>
+                                <div class="af-v2-panel af-v2-stat">
+                                    <span class="af-v2-stat-label">
+                                        {move || tt(context, "Peak bandwidth")}
+                                    </span>
+                                    <span class="af-v2-stat-value tabular-nums">
+                                        {bw_num}
+                                        <span class="af-st-unit-gap">" "</span>
+                                        <span class="af-v2-stat-unit">
+                                            {move || tt(context, "Mbps")}
+                                        </span>
+                                    </span>
                                 </div>
                             </div>
 
                             <section
-                                class="space-y-3 min-w-0"
+                                class="af-v2-panel af-v2-panel--pad af-st-method-panel min-w-0"
                                 aria-label=move || tt(context, "Playback method breakdown")
                             >
-                                <div class="flex flex-wrap items-center justify-between gap-2">
-                                    <h3 class="af-caps">{move || tt(context, "Playback method breakdown")}</h3>
-                                    <div class="af-fact-dd max-w-full text-xs text-slate-400 tabular-nums">
-                                        <div class="af-fact-line">
-                                            {playback_method_meta_tokens(
-                                                context,
-                                                analytics.unique_users,
-                                                analytics.unique_titles,
-                                                avg_comp,
-                                            )
-                                            .into_iter()
-                                            .map(|token| {
-                                                let tip = token.clone();
-                                                view! {
-                                                    <span class="af-fact-token">
-                                                        <span class="af-fact-token-text" title=tip>{token}</span>
-                                                    </span>
-                                                }
-                                            })
-                                            .collect_view()}
-                                        </div>
-                                    </div>
+                                <div class="af-v2-panel-head">
+                                    <h3>{move || tt(context, "Playback method breakdown")}</h3>
+                                    <span class="af-v2-meta tabular-nums">
+                                        {total_plays_label}
+                                    </span>
                                 </div>
-                                <svg
-                                    viewBox="0 0 100 6"
-                                    preserveAspectRatio="none"
-                                    class="af-meter h-1.5"
+                                <div
+                                    class="af-v2-stack af-v2-stack--lg af-st-trend-stack"
                                     role="img"
                                     aria-label=move || tt(context, "Playback method breakdown")
                                 >
                                     {stream_segments
                                         .into_iter()
-                                        .map(|(_, x, width, fill_cls)| {
+                                        .map(|(_, width, tone)| {
                                             view! {
-                                                <rect
-                                                    x=format!("{x:.2}")
-                                                    y="0"
-                                                    width=format!("{width:.2}")
-                                                    height="6"
-                                                    class=fill_cls
-                                                />
+                                                <span
+                                                    class="af-v2-stack-seg"
+                                                    data-tone=tone
+                                                    style:flex-grow=format!("{width:.2}")
+                                                ></span>
                                             }
                                         })
                                         .collect_view()}
-                                </svg>
-                                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                                </div>
+                                <div class="af-v2-legend af-st-method-legend">
                                     {stream_rows
                                         .into_iter()
-                                        .map(|(label, count, pct, color)| {
-                                            let dot = format!("inline-block w-2.5 h-2.5 rounded-full {color}");
+                                        .map(|(label, count, pct)| {
+                                            let tone = super::live::play_method_tone(
+                                                super::live::play_method_token(label),
+                                            )
+                                            .unwrap_or("muted");
+                                            let count_fmt =
+                                                format_library_count(count.max(0) as u64, &locale);
+                                            let pct_fmt =
+                                                format_locale_decimal(pct, 1, &locale);
                                             view! {
-                                                <div class="flex items-center gap-2">
-                                                    <span class=dot aria-hidden="true"></span>
+                                                <span class="af-st-method-legend-item">
+                                                    <span
+                                                        class="af-v2-dot"
+                                                        data-tone=tone
+                                                        aria-hidden="true"
+                                                    ></span>
                                                     <span>
-                                                        {format!("{}: {} ({:.1}%)", tt(context, label), count, pct)}
+                                                        {format!("{}: ", tt(context, label))}
+                                                        <b class="tabular-nums">{count_fmt}</b>
+                                                        {format!(" ({pct_fmt}%)")}
                                                     </span>
-                                                </div>
+                                                </span>
                                             }
                                         })
                                         .collect_view()}
                                 </div>
                             </section>
-
-                            <div class="grid md:grid-cols-3 gap-x-10 gap-y-8">
-                                <BreakdownList title="Media format distribution" rows=media_rows />
-                                <BreakdownList title="Resolution distribution" rows=res_rows normalizer=BreakdownNormalizer::Resolution />
-                                <BreakdownList title="Source video codec" rows=codec_rows normalizer=BreakdownNormalizer::VideoCodec subtitle=video_codec_subtitle.unwrap_or_default() />
-                            </div>
-
-                            {has_extra_breakdowns.then(|| {
-                                let hw_total = transcode_acceleration_total(
-                                    analytics.stream_types.transcode_count,
-                                    &hw_rows,
-                                );
-                                let hw_subtitle = (!hw_rows.is_empty() && hw_total > 0).then(|| {
-                                    tt_with(
-                                        context,
-                                        "of {count} transcodes",
-                                        &[("count", &hw_total.to_string())],
-                                    )
-                                });
-                                view! {
-                                    <div class="grid md:grid-cols-3 gap-x-10 gap-y-8">
-                                        <BreakdownList title="Audio codec distribution" rows=audio_rows normalizer=BreakdownNormalizer::Codec />
-                                        <BreakdownList title="Client distribution" rows=client_rows />
-                                        <BreakdownList title="Transcode acceleration" rows=hw_rows normalizer=BreakdownNormalizer::HwAccel subtitle=hw_subtitle.unwrap_or_default() />
-                                    </div>
-                                }
-                            })}
                         </div>
                     }
                 }}
 
                 <Show when=move || has_charts.get()>
-                    <div class="grid lg:grid-cols-2 gap-x-10 gap-y-8">
-                        <div>
-                            <h4 class="af-caps mb-2">{move || tt(context, "Plays over time")}</h4>
+                    <div class="af-st-grid-2e">
+                        <section class="af-v2-panel af-v2-panel--pad af-st-chart-panel">
+                            <div class="af-v2-panel-head">
+                                <h3>{move || tt(context, "Plays over time")}</h3>
+                                {move || {
+                                    let granularity = analytics.with(|a| {
+                                        let raw = a.time_series_granularity.trim();
+                                        if raw.is_empty() {
+                                            String::new()
+                                        } else if let Some(key) = granularity_label_key(raw) {
+                                            tt(context, key)
+                                        } else {
+                                            fmt_label(raw)
+                                        }
+                                    });
+                                    (!granularity.is_empty()).then(|| view! {
+                                        <span class="af-v2-meta">{granularity}</span>
+                                    })
+                                }}
+                            </div>
                             <AreaChart
                                 points=play_points
                                 label="Plays over time"
                                 primary_label="Plays"
                                 value_format=ChartValueFormat::Count
                                 time_format=ChartTimeFormat::Date
+                                height=200.0
                             />
-                        </div>
-                        <div>
-                            <h4 class="af-caps mb-2">{move || tt(context, "Peak bandwidth (Mbps)")}</h4>
+                        </section>
+                        <section class="af-v2-panel af-v2-panel--pad af-st-chart-panel">
+                            <div class="af-v2-panel-head">
+                                <h3>{move || tt(context, "Peak bandwidth (Mbps)")}</h3>
+                            </div>
                             <AreaChart
                                 points=bw_points
                                 label="Peak bandwidth (Mbps)"
                                 primary_label="Peak bandwidth"
                                 value_format=ChartValueFormat::Mbps
                                 time_format=ChartTimeFormat::Date
+                                height=200.0
                             />
-                        </div>
+                        </section>
                     </div>
                 </Show>
+
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    let (
+                        media_rows,
+                        res_rows,
+                        codec_rows,
+                        audio_rows,
+                        client_rows,
+                        hw_rows,
+                        transcode_count,
+                    ) = analytics.with(|a| {
+                        (
+                            a.media_type_breakdown.clone(),
+                            a.resolution_breakdown.clone(),
+                            a.codec_breakdown.clone(),
+                            a.audio_codec_breakdown.clone(),
+                            a.client_breakdown.clone(),
+                            a.hw_accel_breakdown.clone(),
+                            a.stream_types.transcode_count,
+                        )
+                    });
+                    let video_codec_subtitle =
+                        video_codec_breakdown_subtitle_total(&codec_rows).map(|count| {
+                            let count_fmt = format_library_count(count.max(0) as u64, &locale);
+                            tt_with(
+                                context,
+                                "of {count} video plays",
+                                &[("count", &count_fmt)],
+                            )
+                        });
+                    let has_extra_breakdowns =
+                        !audio_rows.is_empty() || !client_rows.is_empty() || !hw_rows.is_empty();
+                    let hw_total = transcode_acceleration_total(transcode_count, &hw_rows);
+                    let hw_subtitle = (!hw_rows.is_empty() && hw_total > 0).then(|| {
+                        let count_fmt = format_library_count(hw_total.max(0) as u64, &locale);
+                        tt_with(
+                            context,
+                            "of {count} transcodes",
+                            &[("count", &count_fmt)],
+                        )
+                    });
+                    view! {
+                        <div class="af-st-grid-3">
+                            <BreakdownList title="Media format distribution" rows=media_rows />
+                            <BreakdownList
+                                title="Resolution distribution"
+                                rows=res_rows
+                                normalizer=BreakdownNormalizer::Resolution
+                            />
+                            <BreakdownList
+                                title="Source video codec"
+                                rows=codec_rows
+                                normalizer=BreakdownNormalizer::VideoCodec
+                                subtitle=video_codec_subtitle.unwrap_or_default()
+                            />
+                            {has_extra_breakdowns.then(|| view! {
+                                <BreakdownList
+                                    title="Audio codec distribution"
+                                    rows=audio_rows
+                                    normalizer=BreakdownNormalizer::Codec
+                                />
+                                <BreakdownList title="Client distribution" rows=client_rows />
+                                <BreakdownList
+                                    title="Transcode acceleration"
+                                    rows=hw_rows
+                                    normalizer=BreakdownNormalizer::HwAccel
+                                    subtitle=hw_subtitle.unwrap_or_default()
+                                />
+                            })}
+                        </div>
+                    }
+                }}
 
                 {move || {
                     let (top_users, top_titles) =
@@ -1025,121 +1437,181 @@ pub(super) fn DashboardDistributions(
                     let locale = crate::tabs::l10n::locale(context);
                     (!top_users.is_empty() || !top_titles.is_empty()).then(|| {
                         view! {
-                            <div class="grid lg:grid-cols-2 gap-x-10 gap-y-8 text-xs">
+                            <div class="af-st-grid-2e">
                                 <section
-                                    class="space-y-2 min-w-0"
+                                    class="af-v2-panel af-v2-panel--pad af-st-rank-panel min-w-0"
                                     aria-label=move || tt(context, "Top watchers")
                                 >
-                                    <h3 class="af-caps">{move || tt(context, "Top watchers")}</h3>
+                                    <div class="af-v2-panel-head">
+                                        <h3>{move || tt(context, "Top watchers")}</h3>
+                                        <span class="af-v2-meta">{move || tt(context, "By plays")}</span>
+                                    </div>
                                     {if top_users.is_empty() {
-                                        view! { <p class="text-slate-400">{move || tt(context, "No matching telemetry in this window.")}</p> }.into_any()
+                                        view! {
+                                            <p class="af-st-empty-note">
+                                                {move || tt(context, "No matching telemetry in this window.")}
+                                            </p>
+                                        }
+                                        .into_any()
                                     } else {
                                         view! {
-                                            <ul class="divide-y divide-[var(--af-rule-soft)]">
+                                            <ol class="af-st-rank-list">
                                                 {top_users
                                                     .iter()
                                                     .take(5)
-                                                    .map(|u| {
-                                                        let name = if u.user_name.is_empty() { tt(context, "Unknown") } else { u.user_name.clone() };
+                                                    .enumerate()
+                                                    .map(|(idx, u)| {
+                                                        let trimmed_name = u.user_name.trim();
+                                                        let (name, initial) =
+                                                            if trimmed_name.is_empty() {
+                                                                (
+                                                                    tt(context, "Unknown"),
+                                                                    super::live::avatar_initial(""),
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    trimmed_name.to_string(),
+                                                                    super::live::avatar_initial(
+                                                                        trimmed_name,
+                                                                    ),
+                                                                )
+                                                            };
+                                                        let plays_count = format_library_count(
+                                                            u.total_plays.max(0) as u64,
+                                                            &locale,
+                                                        );
+                                                        let plays_tok = tt_with(
+                                                            context,
+                                                            "{count} plays",
+                                                            &[("count", &plays_count)],
+                                                        );
                                                         let watch = duration(&locale, Some(u.total_watch_secs.max(0) as f64));
                                                         let data = crate::tabs::settings::bytes(u.total_data_bytes.max(0) as f64);
-                                                        let meta_tokens = [
-                                                            tt_with(context, "{count} plays", &[("count", &u.total_plays.to_string())]),
-                                                            watch,
-                                                            data,
-                                                        ];
                                                         view! {
-                                                            <li class="py-2 flex items-center justify-between gap-2">
-                                                                <span class="font-medium truncate">{name}</span>
-                                                                <div class="af-fact-dd text-slate-400 font-mono tabular-nums shrink-0 max-w-full">
-                                                                    <div class="af-fact-line">
-                                                                        {meta_tokens
-                                                                            .into_iter()
-                                                                            .map(|token| {
-                                                                                let tip = token.clone();
-                                                                                view! {
-                                                                                    <span class="af-fact-token">
-                                                                                        <span class="af-fact-token-text" title=tip>{token}</span>
-                                                                                    </span>
-                                                                                }
-                                                                            })
-                                                                            .collect_view()}
-                                                                    </div>
-                                                                </div>
+                                                            <li class="af-st-rank-row">
+                                                                <span class="af-st-rank-num tabular-nums">
+                                                                    {idx + 1}
+                                                                </span>
+                                                                <span class="af-st-rank-who min-w-0">
+                                                                    <span
+                                                                        class="af-v2-avatar af-v2-avatar--md"
+                                                                        aria-hidden="true"
+                                                                    >
+                                                                        {initial}
+                                                                    </span>
+                                                                    <span class="af-st-rank-name">{name}</span>
+                                                                </span>
+                                                                <span class="af-st-rank-val tabular-nums">
+                                                                    <span class="af-st-rank-plays">
+                                                                        {plays_tok}
+                                                                    </span>
+                                                                    <span class="af-v2-sep" aria-hidden="true">
+                                                                        "·"
+                                                                    </span>
+                                                                    <span>{watch}</span>
+                                                                    <span class="af-v2-sep" aria-hidden="true">
+                                                                        "·"
+                                                                    </span>
+                                                                    <span>{data}</span>
+                                                                </span>
                                                             </li>
                                                         }
                                                     })
                                                     .collect_view()}
-                                            </ul>
-                                        }.into_any()
+                                            </ol>
+                                        }
+                                        .into_any()
                                     }}
                                 </section>
                                 <section
-                                    class="space-y-2 min-w-0"
+                                    class="af-v2-panel af-v2-panel--pad af-st-rank-panel min-w-0"
                                     aria-label=move || tt(context, "Top titles")
                                 >
-                                    <h3 class="af-caps">{move || tt(context, "Top titles")}</h3>
+                                    <div class="af-v2-panel-head">
+                                        <h3>{move || tt(context, "Top titles")}</h3>
+                                        <span class="af-v2-meta">{move || tt(context, "By plays")}</span>
+                                    </div>
                                     {if top_titles.is_empty() {
-                                        view! { <p class="text-slate-400">{move || tt(context, "No matching telemetry in this window.")}</p> }.into_any()
+                                        view! {
+                                            <p class="af-st-empty-note">
+                                                {move || tt(context, "No matching telemetry in this window.")}
+                                            </p>
+                                        }
+                                        .into_any()
                                     } else {
                                         view! {
-                                            <ul class="divide-y divide-[var(--af-rule-soft)]">
+                                            <ol class="af-st-rank-list">
                                                 {top_titles
                                                     .iter()
                                                     .take(5)
-                                                    .map(|t| {
+                                                    .enumerate()
+                                                    .map(|(idx, t)| {
                                                         let unknown = tt(context, "Unknown");
                                                         let (title_text, format_tokens) = format_top_title_tokens(t, &unknown);
+                                                        let mono = title_monogram(&format_top_title_label(
+                                                            &t.series_name,
+                                                            &t.item_name,
+                                                        ));
+                                                        let plays_count = format_library_count(
+                                                            t.total_plays.max(0) as u64,
+                                                            &locale,
+                                                        );
+                                                        let plays_tok = tt_with(
+                                                            context,
+                                                            "{count} plays",
+                                                            &[("count", &plays_count)],
+                                                        );
                                                         let data = crate::tabs::settings::bytes(t.total_data_bytes.max(0) as f64);
-                                                        let meta_tokens = [
-                                                            tt_with(context, "{count} plays", &[("count", &t.total_plays.to_string())]),
-                                                            data,
-                                                        ];
                                                         view! {
-                                                            <li class="py-2 flex items-start justify-between gap-3">
-                                                                <div class="min-w-0 flex-1">
-                                                                    <span class="block font-medium break-words leading-snug">
-                                                                        {title_text}
+                                                            <li class="af-st-rank-row">
+                                                                <span class="af-st-rank-num tabular-nums">
+                                                                    {idx + 1}
+                                                                </span>
+                                                                <span class="af-st-rank-who min-w-0">
+                                                                    <span
+                                                                        class="af-st-rank-mini"
+                                                                        aria-hidden="true"
+                                                                    >
+                                                                        {mono}
                                                                     </span>
-                                                                    {(!format_tokens.is_empty()).then(|| view! {
-                                                                        <div class="af-fact-dd text-[11px] text-slate-400 mt-0.5 leading-snug">
-                                                                            <div class="af-fact-line">
+                                                                    <span class="af-st-rank-title-wrap min-w-0">
+                                                                        <span class="af-st-rank-name">
+                                                                            {title_text}
+                                                                        </span>
+                                                                        {(!format_tokens.is_empty()).then(|| view! {
+                                                                            <span class="af-st-rank-sub">
                                                                                 {format_tokens
                                                                                     .into_iter()
-                                                                                    .map(|token| {
-                                                                                        let tip = token.clone();
-                                                                                        view! {
-                                                                                            <span class="af-fact-token">
-                                                                                                <span class="af-fact-token-text" title=tip>{token}</span>
+                                                                                    .enumerate()
+                                                                                    .map(|(tok_idx, token)| view! {
+                                                                                        {(tok_idx > 0).then(|| view! {
+                                                                                            <span class="af-v2-sep" aria-hidden="true">
+                                                                                                "·"
                                                                                             </span>
-                                                                                        }
+                                                                                        })}
+                                                                                        <span>{token}</span>
                                                                                     })
                                                                                     .collect_view()}
-                                                                            </div>
-                                                                        </div>
-                                                                    })}
-                                                                </div>
-                                                                <div class="af-fact-dd text-slate-400 font-mono shrink-0 tabular-nums leading-snug max-w-full">
-                                                                    <div class="af-fact-line">
-                                                                        {meta_tokens
-                                                                            .into_iter()
-                                                                            .map(|token| {
-                                                                                let tip = token.clone();
-                                                                                view! {
-                                                                                    <span class="af-fact-token">
-                                                                                        <span class="af-fact-token-text" title=tip>{token}</span>
-                                                                                    </span>
-                                                                                }
-                                                                            })
-                                                                            .collect_view()}
-                                                                    </div>
-                                                                </div>
+                                                                            </span>
+                                                                        })}
+                                                                    </span>
+                                                                </span>
+                                                                <span class="af-st-rank-val tabular-nums">
+                                                                    <span class="af-st-rank-plays">
+                                                                        {plays_tok}
+                                                                    </span>
+                                                                    <span class="af-v2-sep" aria-hidden="true">
+                                                                        "·"
+                                                                    </span>
+                                                                    <span>{data}</span>
+                                                                </span>
                                                             </li>
                                                         }
                                                     })
                                                     .collect_view()}
-                                            </ul>
-                                        }.into_any()
+                                            </ol>
+                                        }
+                                        .into_any()
                                     }}
                                 </section>
                             </div>
@@ -1147,7 +1619,7 @@ pub(super) fn DashboardDistributions(
                     })
                 }}
             </div>
-        </Section>
+        </section>
     }
 }
 
@@ -1159,12 +1631,16 @@ pub(super) fn ImportedEstimates(
     let context = app();
     let estimates = imported_estimates_memo(decoded);
     view! {
-            <Section title="Imported history estimates">
-                <div class="space-y-3">
-                    <label class="text-xs text-slate-400">
-                        {move || tt(context, "Estimate window ")}
+        <section class="af-section af-st-imported">
+            <div class="af-v2-section-head">
+                <h2>{move || tt(context, "Imported history estimates")}</h2>
+                <div class="af-v2-tools">
+                    <label class="af-v2-select--inline">
+                        <span class="af-v2-select-label">
+                            {move || tt(context, "Estimate window ")}
+                        </span>
                         <select
-                            class="af-input"
+                            class="af-v2-select"
                             prop:value=move || window.get()
                             on:change=move |e| window.set(event_target_value(&e))
                         >
@@ -1174,12 +1650,19 @@ pub(super) fn ImportedEstimates(
                             <option value="all">{move || tt(context, "All time")}</option>
                         </select>
                     </label>
-                    <p class="text-xs text-amber-300">
+                </div>
+            </div>
+            <div class="af-v2-panel af-v2-panel--pad af-st-imported-panel">
+                <div class="af-v2-callout af-st-callout-inline" data-tone="warn">
+                    <Icon name=IconName::CircleAlert class="af-st-callout-icon" />
+                    <p class="af-st-callout-body">
                         {move || tt(
                             context,
                             "Item runtimes and legacy estimates are shown separately. They are not confirmed elapsed watch time and must not be added together.",
                         )}
                     </p>
+                </div>
+                <div class="af-st-estimates-list empty:hidden">
                     {move || {
                         estimates
                             .get()
@@ -1190,41 +1673,86 @@ pub(super) fn ImportedEstimates(
                                     y: row.watch_time_secs? / 3600.0,
                                 })).collect::<Vec<_>>();
                                 view! {
-                                    <div class="border-t border-[var(--af-border-hairline)] pt-3">
-                                        <h3 class="font-semibold">
-                                            {move || display(context, &estimate.provenance)}
-                                        </h3>
-                                        <p class="text-sm text-slate-400">
-                                            {move || tt_with(context, "{records} records · {estimated} estimated · {undated} undated", &[("records", &(display(context, &estimate.records)).to_string()), ("estimated", &(duration(&crate::tabs::l10n::locale(context), estimate.reported_watch_time_secs)).to_string()), ("undated", &(display(context, &estimate.undated_records)).to_string())])}
-                                        </p>
-                                        <LineChart
+                                    <section class="af-st-imported-chart af-st-chart-panel">
+                                        <div class="af-v2-panel-head">
+                                            <h3>{move || imported_provenance_label(context, &estimate.provenance)}</h3>
+                                            // C1: on phones B1.1 drops this meta under the title; each
+                                            // token stays whole so it wraps only at the " · " separators.
+                                            // R3.4: each "·" stays inside the nowrap span of the token
+                                            // before it, so a wrapped line never starts with "·" and the
+                                            // text content still reads "a · b · c".
+                                            <span class="af-v2-meta tabular-nums">
+                                                {move || {
+                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    let records = format_locale_count_str(
+                                                        &display(context, &estimate.records),
+                                                        &locale,
+                                                    );
+                                                    let undated = format_locale_count_str(
+                                                        &display(context, &estimate.undated_records),
+                                                        &locale,
+                                                    );
+                                                    let meta = tt_with(
+                                                        context,
+                                                        "{records} records · {estimated} estimated · {undated} undated",
+                                                        &[
+                                                            ("records", &records),
+                                                            ("estimated", &duration(&locale, estimate.reported_watch_time_secs)),
+                                                            ("undated", &undated),
+                                                        ],
+                                                    );
+                                                    let tokens = meta_separator_tokens(&meta);
+                                                    let last = tokens.len().saturating_sub(1);
+                                                    tokens
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(idx, token)| {
+                                                            let more = idx < last;
+                                                            view! {
+                                                                <span class="af-st-meta-token">
+                                                                    {token}
+                                                                    {more.then_some(" ·")}
+                                                                </span>
+                                                                {more.then_some(" ")}
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                }}
+                                            </span>
+                                        </div>
+                                        <AreaChart
                                             points=Signal::stored(points)
                                             label="Imported estimated watch hours by stored UTC date"
+                                            height=200.0
                                         />
-                                    </div>
+                                    </section>
                                 }
                             })
                             .collect_view()
                     }}
                 </div>
-            </Section>
+            </div>
+        </section>
     }
 }
 
 #[cfg(test)]
 mod distribution_bar_tests {
     use super::{
-        breakdown_progress_class, distribution_memos, format_top_title_label,
-        format_top_title_tokens, hw_accel_breakdown_label, imported_estimates_memo,
-        playback_method_meta_tokens, prepare_breakdown_rows, stream_type_bar_segments,
+        breakdown_progress_class, cohort_identity, distribution_memos, format_locale_count_str,
+        format_top_title_label, format_top_title_tokens, granularity_label_key,
+        history_analytics_totals, hw_accel_breakdown_label, imported_estimates_memo,
+        imported_provenance_label, meta_separator_tokens, playback_method_meta_tokens,
+        prepare_breakdown_rows, stream_type_bar_segments, title_monogram,
         transcode_acceleration_total, video_codec_breakdown_subtitle_total, BreakdownNormalizer,
-        DistributionMemos,
+        DistributionMemos, GRANULARITY_DAILY_KEY,
     };
     use crate::tabs::contracts;
     use crate::tabs::streaming::types::{
-        AnalyticsTimeSeriesPoint, BreakdownEntry, Dashboard, DashboardAnalytics, HistoryEstimate,
-        PlaybackSession, StreamingTitleStat,
+        format_locale_decimal, AnalyticsTimeSeriesPoint, BreakdownEntry, Dashboard,
+        DashboardAnalytics, HistoryEstimate, PlaybackSession, StreamingTitleStat,
     };
+    use af_web_core::charts::Point;
     use leptos::prelude::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1240,18 +1768,141 @@ mod distribution_bar_tests {
     }
 
     #[test]
-    fn stream_type_bar_segments_accumulate_offsets_and_clamp_overflow() {
+    fn stream_type_bar_segments_clamp_overflow_and_add_muted_remainder() {
         let rows = [
-            ("Direct Play", 6, 60.0, "bg-emerald-400"),
-            ("Direct Stream", 2, 20.0, "bg-cyan-400"),
-            ("Transcode", 3, 35.0, "bg-amber-400"),
-            ("Unknown", 0, 0.0, "bg-slate-400"),
+            ("Direct Play", 6, 60.0),
+            ("Direct Stream", 2, 20.0),
+            ("Transcode", 3, 35.0),
+            ("Unknown", 0, 0.0),
         ];
         let segments = stream_type_bar_segments(&rows);
         assert_eq!(segments.len(), 3);
-        assert_eq!(segments[0], ("Direct Play", 0.0, 60.0, "fill-emerald-400"));
-        assert_eq!(segments[1], ("Direct Stream", 60.0, 20.0, "fill-cyan-400"));
-        assert_eq!(segments[2], ("Transcode", 80.0, 20.0, "fill-amber-400"));
+        assert_eq!(segments[0], ("Direct Play", 60.0, "ok"));
+        assert_eq!(segments[1], ("Direct Stream", 20.0, "accent"));
+        assert_eq!(segments[2], ("Transcode", 20.0, "warn"));
+
+        // Under-100% shares get a proportional muted remainder segment (A3.8).
+        let partial = [
+            ("Direct Play", 6, 60.0),
+            ("Direct Stream", 2, 20.0),
+            ("Transcode", 0, 0.0),
+        ];
+        let partial_segments = stream_type_bar_segments(&partial);
+        assert_eq!(
+            partial_segments,
+            vec![
+                ("Direct Play", 60.0, "ok"),
+                ("Direct Stream", 20.0, "accent"),
+                ("Other", 20.0, "muted"),
+            ]
+        );
+
+        // Precision drift across three 1-decimal shares (99.9%) does not emit a hairline sliver.
+        let three_way_drift = [
+            ("Direct Play", 1, 33.3),
+            ("Direct Stream", 1, 33.3),
+            ("Transcode", 1, 33.3),
+        ];
+        assert_eq!(stream_type_bar_segments(&three_way_drift).len(), 3);
+
+        // All-zero input yields an empty segment list so the empty track renders cleanly.
+        let empty = [
+            ("Direct Play", 0, 0.0),
+            ("Direct Stream", 0, 0.0),
+            ("Transcode", 0, 0.0),
+        ];
+        assert!(stream_type_bar_segments(&empty).is_empty());
+    }
+
+    #[test]
+    fn rank_identity_locale_formatting_and_history_totals_helpers_handle_edge_cases() {
+        assert_eq!(title_monogram("Interstellar Horizon"), "IH");
+        assert_eq!(title_monogram("Arrival"), "A");
+        assert_eq!(title_monogram("ßeta Film"), "ßF");
+        assert_eq!(title_monogram("  "), "·");
+        // A3.5: an untitled record passes the raw (empty) title, not the translated
+        // "Unknown", so the tile keeps its "·" fallback.
+        assert_eq!(title_monogram(""), "·");
+        assert_eq!(title_monogram(&format_top_title_label("", "")), "·");
+        assert_eq!(title_monogram("— ·"), "·");
+        // Initials are whole grapheme clusters: a decomposed "É" keeps its combining acute.
+        assert_eq!(title_monogram("E\u{301}clair Noir"), "E\u{301}N");
+        assert_eq!(title_monogram("\"Quoted\" (2024)"), "Q2");
+
+        // A3.3: known granularity tokens map to catalog keys; unknown ones fall back.
+        assert_eq!(granularity_label_key("day"), Some(GRANULARITY_DAILY_KEY));
+        assert_eq!(granularity_label_key("Daily"), Some(GRANULARITY_DAILY_KEY));
+        assert_eq!(granularity_label_key("hour"), Some("Hourly"));
+        assert_eq!(granularity_label_key("hourly"), Some("Hourly"));
+        assert_eq!(granularity_label_key(" WEEK "), Some("Weekly"));
+        assert_eq!(granularity_label_key("weekly"), Some("Weekly"));
+        assert_eq!(granularity_label_key("month"), Some("Monthly"));
+        assert_eq!(granularity_label_key("monthly"), Some("Monthly"));
+        assert_eq!(granularity_label_key("quarter"), None);
+        assert_eq!(granularity_label_key(""), None);
+
+        // C1: the imported-estimate meta splits only at " · " separators.
+        assert_eq!(
+            meta_separator_tokens("2,031 records · 540h 0m estimated · 18 undated"),
+            vec!["2,031 records", "540h 0m estimated", "18 undated"]
+        );
+        assert_eq!(meta_separator_tokens("Daily"), vec!["Daily"]);
+        assert!(meta_separator_tokens("").is_empty());
+
+        // R3.5: cohort identity lines use the provider display label.
+        assert_eq!(
+            cohort_identity("jellyfin", "jf-atlas-01", "u-42"),
+            "Jellyfin · jf-atlas-01 · u-42"
+        );
+        assert_eq!(cohort_identity(" emby ", "em-01", ""), "Emby · em-01");
+        assert_eq!(cohort_identity("plex", "", ""), "Plex");
+        assert_eq!(cohort_identity("", " srv ", ""), "srv");
+        assert_eq!(cohort_identity("", "", ""), "");
+
+        // R3.8: the granularity "Daily" has its own key; the shared schedule "Daily" stays.
+        assert_eq!(
+            af_web_core::i18n::translate("en", GRANULARITY_DAILY_KEY),
+            "Daily"
+        );
+        assert_eq!(
+            af_web_core::i18n::translate("fr", GRANULARITY_DAILY_KEY),
+            "Quotidien"
+        );
+        assert_eq!(
+            af_web_core::i18n::translate("fr", "Daily"),
+            "Tous les jours"
+        );
+
+        assert_eq!(format_locale_decimal(1257.6, 1, "en"), "1,257.6");
+        assert_eq!(format_locale_decimal(1257.6, 1, "de"), "1.257,6");
+        assert_eq!(format_locale_decimal(1257.6, 1, "fr"), "1\u{202f}257,6");
+        assert_eq!(format_locale_decimal(999.96, 1, "en"), "1,000.0");
+        assert_eq!(format_locale_decimal(f64::NAN, 1, "en"), "0.0");
+        assert_eq!(format_locale_count_str("2031", "en"), "2,031");
+        assert_eq!(format_locale_count_str("2", "en"), "2");
+        assert_eq!(format_locale_count_str("n/a", "en"), "n/a");
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let context = crate::state::AppContext::new();
+            context.locale.set("en".into());
+            assert_eq!(imported_provenance_label(context, "tautulli"), "Tautulli");
+            assert_eq!(imported_provenance_label(context, "jellystat"), "Jellystat");
+            assert_eq!(
+                imported_provenance_label(context, "legacy_import"),
+                "Legacy import"
+            );
+            assert_eq!(imported_provenance_label(context, "  "), "Unrecorded");
+        });
+
+        assert_eq!(history_analytics_totals(&[], &[], &[]), None);
+        let plays = vec![Point { x: 1.0, y: 10.0 }, Point { x: 2.0, y: 5.0 }];
+        let hours = vec![Point { x: 1.0, y: 2.5 }, Point { x: 2.0, y: 1.25 }];
+        let peaks = vec![Point { x: 1.0, y: 3.0 }, Point { x: 2.0, y: 7.0 }];
+        let (p, h, pk) = history_analytics_totals(&plays, &hours, &peaks).unwrap();
+        assert_eq!(p, 15);
+        assert!((h - 3.75).abs() < 1e-6);
+        assert_eq!(pk, Some(7));
     }
 
     #[test]
@@ -1373,11 +2024,11 @@ mod distribution_bar_tests {
     fn unknown_breakdown_bar_uses_muted_progress_fill_token() {
         assert_eq!(
             breakdown_progress_class("Unknown"),
-            "w-full [--af-progress-fill:var(--af-fg-muted)]"
+            "af-st-dist-progress af-st-dist-progress--muted"
         );
         assert_eq!(
             breakdown_progress_class("  Unknown  "),
-            "w-full [--af-progress-fill:var(--af-fg-muted)]"
+            "af-st-dist-progress af-st-dist-progress--muted"
         );
         for named in [
             "NVENC",
@@ -1387,7 +2038,11 @@ mod distribution_bar_tests {
             "1080p FHD",
             "HEVC",
         ] {
-            assert_eq!(breakdown_progress_class(named), "w-full", "label={named:?}");
+            assert_eq!(
+                breakdown_progress_class(named),
+                "af-st-dist-progress",
+                "label={named:?}"
+            );
         }
     }
 
@@ -1418,13 +2073,38 @@ mod distribution_bar_tests {
 
             for locale in ["en", "de", "dk", "es", "fr", "zh"] {
                 context.locale.set(locale.into());
-                let tokens = playback_method_meta_tokens(context, 3, 12, 86.0);
+                let tokens = playback_method_meta_tokens(context, 1280, 2048, 86.4);
                 assert_eq!(tokens.len(), 3, "locale={locale}");
                 for token in &tokens {
                     assert!(
                         !token.contains('·'),
                         "locale={locale} token={token:?} must not contain literal middot"
                     );
+                }
+                match locale {
+                    "de" | "dk" | "es" => {
+                        assert!(tokens[0].contains("1.280"), "locale={locale}: {:?}", tokens);
+                        assert!(tokens[1].contains("2.048"), "locale={locale}: {:?}", tokens);
+                        assert!(tokens[2].contains("86,4"), "locale={locale}: {:?}", tokens);
+                    }
+                    "fr" => {
+                        assert!(
+                            tokens[0].contains("1\u{202f}280"),
+                            "locale={locale}: {:?}",
+                            tokens
+                        );
+                        assert!(
+                            tokens[1].contains("2\u{202f}048"),
+                            "locale={locale}: {:?}",
+                            tokens
+                        );
+                        assert!(tokens[2].contains("86,4"), "locale={locale}: {:?}", tokens);
+                    }
+                    _ => {
+                        assert!(tokens[0].contains("1,280"), "locale={locale}: {:?}", tokens);
+                        assert!(tokens[1].contains("2,048"), "locale={locale}: {:?}", tokens);
+                        assert!(tokens[2].contains("86.4"), "locale={locale}: {:?}", tokens);
+                    }
                 }
             }
         });

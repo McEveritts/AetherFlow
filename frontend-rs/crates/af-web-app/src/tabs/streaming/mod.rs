@@ -3,8 +3,8 @@ use self::common::*;
 use self::types::*;
 use crate::state::{app, use_api_when, PeerArea};
 use crate::tabs::contracts;
-use crate::tabs::l10n::{tt, tt_with, TabPanel, TabsBar};
-use af_web_ui::SkeletonBox;
+use crate::tabs::l10n::{fmt_time, tt, tt_with, TabPanel, TabsBar};
+use af_web_ui::{Icon, IconName, SkeletonBox};
 use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::Value;
@@ -25,8 +25,8 @@ use analytics::{DashboardDistributions, ImportedEstimates};
 use connections::StreamingServerSettings;
 use history::CanonicalHistory;
 use live::{
-    ActiveSessions, DemoTelemetryBanner, LibraryOverview, ProviderCards, ScheduledTasksSection,
-    StreamingDetails,
+    ActiveSessions, DemoTelemetryBanner, LibraryOverview, ProviderConnections,
+    ScheduledTasksSection, StreamingDetails,
 };
 
 /// Returns `true` when a horizontal scroll strip overflows its visible width and
@@ -37,25 +37,44 @@ fn has_trailing_overflow(scroll_width: i32, client_width: i32, scroll_left: i32)
         && scroll_left.saturating_add(client_width) < scroll_width - 1
 }
 
+/// Resolves the live dashboard's last-updated timestamp, preferring `liveSummary.updatedAt`
+/// and falling back to the top-level `updatedAt`.
+fn resolved_updated_at(dashboard: &Dashboard) -> Option<&str> {
+    let summary = dashboard.live_summary.updated_at.trim();
+    if !summary.is_empty() {
+        return Some(summary);
+    }
+    let top = dashboard.updated_at.trim();
+    if !top.is_empty() {
+        return Some(top);
+    }
+    None
+}
+
+/// Projects backend [`ProviderStatus`] entries to UI-rendered fields only,
+/// dropping volatile flattened `extra` keys (such as `lastConnectedAt`).
+fn project_servers(servers: &[ProviderStatus]) -> Vec<ProviderStatusView> {
+    servers.iter().map(ProviderStatus::ui_projection).collect()
+}
+
 #[component]
 pub fn StreamingTab() -> impl IntoView {
     let context = app();
-    let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
+    let can_read_services_memo = Memo::new(move |_| context.can_read_area(PeerArea::Services));
+    let can_read_services: Signal<bool> = can_read_services_memo.into();
     let active = RwSignal::new("live".to_owned());
     let window = RwSignal::new("30".to_string());
     let play_method = RwSignal::new("all".to_string());
     let media_type = RwSignal::new("all".to_string());
-    let dashboard = use_api_when(
-        can_read_services,
-        Signal::derive(move || {
-            format!(
-                "/api/v1/auth/streaming/dashboard?window={}&playMethod={}&mediaType={}",
-                window.get(),
-                play_method.get(),
-                media_type.get()
-            )
-        }),
-    );
+    let dashboard_url = Memo::new(move |_| {
+        format!(
+            "/api/v1/auth/streaming/dashboard?window={}&playMethod={}&mediaType={}",
+            window.get(),
+            play_method.get(),
+            media_type.get()
+        )
+    });
+    let dashboard = use_api_when(can_read_services, dashboard_url);
     let poll = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         5000,
         move || {
@@ -111,7 +130,30 @@ pub fn StreamingTab() -> impl IntoView {
         }
         context.history_revision.update(|n| *n += 1);
     });
-    let servers = Signal::derive(move || decoded_dashboard.with(|d| d.servers.clone()));
+    let configure_server = Callback::new(move |server: ProviderStatus| {
+        config.set(server);
+        config_open.set(true);
+    });
+    let servers_view_memo =
+        Memo::new(move |_| decoded_dashboard.with(|d| project_servers(&d.servers)));
+    let servers_memo = Memo::new(move |_| {
+        servers_view_memo.with(|list| {
+            list.iter()
+                .map(ProviderStatusView::to_provider_status)
+                .collect::<Vec<_>>()
+        })
+    });
+    let servers: Signal<Vec<ProviderStatus>> = servers_memo.into();
+    let streaming_tabs = Memo::new(move |_| {
+        let mut tabs = vec![
+            ("live".into(), tt(context, "Live")),
+            ("history".into(), tt(context, "History")),
+        ];
+        if context.is_admin() {
+            tabs.push(("administration".into(), tt(context, "Administration")));
+        }
+        tabs
+    });
     let tabs_wrap = NodeRef::<leptos::html::Div>::new();
     let tabs_overflow = RwSignal::new(false);
     let tab_listeners = StoredValue::new_local(Vec::<EventListener>::new());
@@ -179,19 +221,40 @@ pub fn StreamingTab() -> impl IntoView {
         });
     });
     view! {
-        <section class="af-page af-streaming">
-            <header class="af-page-intro af-page-intro-plain">
+        <section class="af-page af-streaming" data-ui="v2">
+            <header class="af-page-intro af-page-intro-plain af-st-intro">
                 <div class="min-w-0">
                     <h2 class="af-page-title">
                         {move || tt(context, "Tabs.streamingHeading")}
                     </h2>
                     <p class="af-page-lede">
-                        {move || tt(context, "Live playback and canonical playback history.")}
+                        {move || tt(context, "Live playback, history and trends across your media servers.")}
                     </p>
                 </div>
-                <div class="af-actions">
+                <div class="af-st-intro-actions">
+                    {move || {
+                        if active.get() != "live" || dashboard.data.with(Value::is_null) {
+                            return None;
+                        }
+                        let raw =
+                            decoded_dashboard.with(|d| resolved_updated_at(d).map(str::to_owned))?;
+                        let updated = fmt_time(context, &raw);
+                        Some(view! {
+                            <span class="af-st-live-note">
+                                <span class="af-v2-dot" aria-hidden="true"></span>
+                                <span>
+                                    {tt_with(
+                                        context,
+                                        "Live · updated {updated}",
+                                        &[("updated", &updated)],
+                                    )}
+                                </span>
+                            </span>
+                        })
+                    }}
                     <button
-                        class="af-btn"
+                        type="button"
+                        class="af-v2-btn"
                         disabled=move || dashboard.loading.get() || !can_read_services.get()
                         title=move || {
                             context
@@ -205,7 +268,8 @@ pub fn StreamingTab() -> impl IntoView {
                         }
                         aria-label=move || tt(context, "Refresh live sessions")
                     >
-                        {move || tt(context, "Common.refresh")}
+                        <Icon name=IconName::RefreshCw />
+                        <span>{move || tt(context, "Common.refresh")}</span>
                     </button>
                 </div>
             </header>
@@ -214,29 +278,21 @@ pub fn StreamingTab() -> impl IntoView {
                 node_ref=tabs_wrap
                 data-overflow=move || if tabs_overflow.get() { "true" } else { "false" }
             >
-                <TabsBar
-                    id_prefix="streaming"
-                    active
-                    tabs=Signal::derive(move || {
-                        let mut tabs = vec![
-                            ("live".into(), tt(context, "Active playback sessions")),
-                            ("history".into(), tt(context, "Canonical playback history")),
-                        ];
-                        if context.is_admin() {
-                            tabs.push(("administration".into(), tt(context, "History administration")));
-                        }
-                        tabs
-                    })
-                />
+                <TabsBar id_prefix="streaming" active tabs=streaming_tabs />
             </div>
             <Show when=move || !can_read_services.get()>
-                <p role="status" class="af-notice af-notice-warn">
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Services, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
+                <div role="status" class="af-v2-callout" data-tone="warn">
+                    <div class="af-v2-callout-title">
+                        <Icon name=IconName::CircleAlert />
+                        <span>
+                            {move || {
+                                context
+                                    .area_block_reason(PeerArea::Services, false)
+                                    .unwrap_or_default()
+                            }}
+                        </span>
+                    </div>
+                </div>
             </Show>
             {move || {
                 dashboard
@@ -244,9 +300,14 @@ pub fn StreamingTab() -> impl IntoView {
                     .get()
                     .map(|e| {
                         view! {
-                            <p role="alert" class="af-notice af-notice-danger">
-                                {move || tt_with(context, "Live telemetry: {error}", &[("error", &(e.message).to_string())])}
-                            </p>
+                            <div role="alert" class="af-v2-callout" data-tone="bad">
+                                <div class="af-v2-callout-title">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>
+                                        {move || tt_with(context, "Live telemetry: {error}", &[("error", &(e.message).to_string())])}
+                                    </span>
+                                </div>
+                            </div>
                         }
                     })
             }}
@@ -256,45 +317,49 @@ pub fn StreamingTab() -> impl IntoView {
                     && dashboard.data.with(Value::is_null)
                     && dashboard.error.with(Option::is_none)
             }>
-                <SkeletonBox class="h-32" />
+                <div class="af-st-skeleton-stack" aria-hidden="true">
+                    <div class="af-st-skeleton-kpis">
+                        <SkeletonBox class="af-st-skeleton-kpi" />
+                        <SkeletonBox class="af-st-skeleton-kpi" />
+                        <SkeletonBox class="af-st-skeleton-kpi" />
+                        <SkeletonBox class="af-st-skeleton-kpi" />
+                    </div>
+                    <SkeletonBox class="af-st-skeleton-card" />
+                </div>
             </Show>
-            <TabPanel id_prefix="streaming" id=Signal::derive(move || active.get())>
+            <TabPanel id_prefix="streaming" id=active>
                 <Show when=move || active.get() == "live">
-                    <div class="space-y-6">
-                    <ActiveSessions dashboard decoded=decoded_dashboard servers on_inspect=inspect />
-                    <LibraryOverview servers />
-                    <ScheduledTasksSection decoded=decoded_dashboard on_changed=changed />
-                    <Show when=move || !servers.with(Vec::is_empty)>
-                        <details>
-                            <summary class="af-disclosure">
-                                <span class="af-fact-dd af-fact-dd-inline">
-                                    <span class="af-fact-line">
-                                        <span class="af-fact-token">
-                                            <span class="af-fact-token-text">
-                                                {move || tt(context, "Provider connections")}
-                                            </span>
-                                        </span>
-                                        <span class="af-fact-token">
-                                            <span class="af-fact-token-text">
-                                                {move || servers.with(|servers| tt_with(context, "{connected}/{total} connected", &[
-                                                    ("connected", &servers.iter().filter(|s| s.status == "connected").count().to_string()),
-                                                    ("total", &servers.len().to_string()),
-                                                ]))}
-                                            </span>
-                                        </span>
-                                    </span>
-                                </span>
-                            </summary>
-                            <ProviderCards servers config config_open />
-                        </details>
-                    </Show>
+                    <div class="af-st-pane">
+                    <ActiveSessions
+                        dashboard
+                        decoded=decoded_dashboard
+                        servers
+                        on_inspect=inspect
+                        on_configure=configure_server
+                    />
+                    <div class="af-st-live-pair">
+                        <LibraryOverview servers />
+                        <ScheduledTasksSection decoded=decoded_dashboard on_changed=changed />
+                    </div>
+                    <ProviderConnections servers config config_open />
                     <DemoTelemetryBanner dashboard decoded=decoded_dashboard servers on_changed=changed />
                     <DashboardDistributions decoded=decoded_dashboard>
-                        <div class="grid sm:grid-cols-3 gap-x-6 gap-y-4 mb-4" role="group" aria-label=move || tt(context, "Telemetry filters")>
-                            <label class="block min-w-0 text-xs text-slate-400">
-                                <span class="block mb-1.5">{move || tt(context, "Estimate window ")}</span>
+                        <div
+                            class="af-st-filters"
+                            role="group"
+                            aria-label=move || tt(context, "Telemetry filters")
+                        >
+                            <label class="af-v2-select--inline">
+                                <span
+                                    id="streaming-trends-window-label"
+                                    class="af-v2-select-label"
+                                >
+                                    {move || tt(context, "Window")}
+                                </span>
                                 <select
-                                    class="af-input w-full"
+                                    class="af-v2-select"
+                                    aria-labelledby="streaming-trends-window-label"
+                                    aria-describedby="streaming-trends-window-desc"
                                     prop:value=move || window.get()
                                     on:change=move |e| window.set(event_target_value(&e))
                                 >
@@ -304,39 +369,62 @@ pub fn StreamingTab() -> impl IntoView {
                                     <option value="all">{move || tt(context, "All time")}</option>
                                 </select>
                             </label>
-                            <label class="block min-w-0 text-xs text-slate-400">
-                                <span class="block mb-1.5">{move || tt(context, "Play method")}</span>
+                            <span id="streaming-trends-window-desc" class="sr-only">
+                                {move || tt(context, "Estimate window ").trim().to_string()}
+                            </span>
+                            <label class="af-v2-select--inline">
+                                <span
+                                    id="streaming-trends-method-label"
+                                    class="af-v2-select-label"
+                                >
+                                    {move || tt(context, "Method")}
+                                </span>
                                 <select
-                                    class="af-input w-full"
+                                    class="af-v2-select"
+                                    aria-labelledby="streaming-trends-method-label"
+                                    aria-describedby="streaming-trends-method-desc"
                                     prop:value=move || play_method.get()
                                     on:change=move |e| play_method.set(event_target_value(&e))
                                 >
-                                    <option value="all">{move || tt(context, "All Methods")}</option>
+                                    <option value="all">{move || tt(context, "All (method and media filters)")}</option>
                                     <option value="DirectPlay">{move || tt(context, "Direct Play")}</option>
                                     <option value="DirectStream">{move || tt(context, "Direct Stream")}</option>
                                     <option value="Transcode">{move || tt(context, "Transcode")}</option>
                                     <option value="Unknown">{move || tt(context, "Unknown")}</option>
                                 </select>
                             </label>
-                            <label class="block min-w-0 text-xs text-slate-400">
-                                <span class="block mb-1.5">{move || tt(context, "Media type")}</span>
+                            <span id="streaming-trends-method-desc" class="sr-only">
+                                {move || tt(context, "Play method")}
+                            </span>
+                            <label class="af-v2-select--inline">
+                                <span
+                                    id="streaming-trends-media-label"
+                                    class="af-v2-select-label"
+                                >
+                                    {move || tt(context, "Media")}
+                                </span>
                                 <select
-                                    class="af-input w-full"
+                                    class="af-v2-select"
+                                    aria-labelledby="streaming-trends-media-label"
+                                    aria-describedby="streaming-trends-media-desc"
                                     prop:value=move || media_type.get()
                                     on:change=move |e| media_type.set(event_target_value(&e))
                                 >
-                                    <option value="all">{move || tt(context, "All Media")}</option>
+                                    <option value="all">{move || tt(context, "All (method and media filters)")}</option>
                                     <option value="Movie">{move || tt(context, "Movies")}</option>
                                     <option value="Episode">{move || tt(context, "Episodes")}</option>
                                     <option value="Audio">{move || tt(context, "Audio")}</option>
                                 </select>
                             </label>
+                            <span id="streaming-trends-media-desc" class="sr-only">
+                                {move || tt(context, "Media type")}
+                            </span>
                         </div>
                     </DashboardDistributions>
                     </div>
                 </Show>
                 <Show when=move || active.get() == "history">
-                    <div class="space-y-6">
+                    <div class="af-st-pane">
                     <CanonicalHistory on_inspect=inspect />
                     <ImportedEstimates decoded=decoded_dashboard window />
                     </div>
@@ -362,7 +450,30 @@ pub fn StreamingTab() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::has_trailing_overflow;
+    use super::{has_trailing_overflow, project_servers, resolved_updated_at};
+    use crate::tabs::streaming::types::{Dashboard, ProviderStatus};
+    use serde_json::json;
+
+    #[test]
+    fn project_servers_stays_equal_across_last_connected_at_poll_ticks() {
+        let tick1: ProviderStatus = serde_json::from_value(json!({
+            "provider": "jellyfin",
+            "name": "Atlas Jellyfin",
+            "status": "connected",
+            "serverId": "jf-1",
+            "lastConnectedAt": "2026-12-03T18:00:00Z"
+        }))
+        .unwrap();
+        let tick2: ProviderStatus = serde_json::from_value(json!({
+            "provider": "jellyfin",
+            "name": "Atlas Jellyfin",
+            "status": "connected",
+            "serverId": "jf-1",
+            "lastConnectedAt": "2026-12-03T18:00:15Z"
+        }))
+        .unwrap();
+        assert_eq!(project_servers(&[tick1]), project_servers(&[tick2]));
+    }
 
     #[test]
     fn tab_strip_trailing_overflow_tracks_scroll_position() {
@@ -373,5 +484,29 @@ mod tests {
         assert!(has_trailing_overflow(520, 400, 60));
         assert!(!has_trailing_overflow(520, 400, 119));
         assert!(!has_trailing_overflow(520, 400, 120));
+    }
+
+    #[test]
+    fn resolved_updated_at_prefers_live_summary_and_falls_back_to_dashboard() {
+        let mut dashboard = Dashboard::default();
+        assert_eq!(resolved_updated_at(&dashboard), None);
+
+        dashboard.updated_at = "2026-12-03T02:39:00Z".into();
+        assert_eq!(
+            resolved_updated_at(&dashboard),
+            Some("2026-12-03T02:39:00Z")
+        );
+
+        dashboard.live_summary.updated_at = "  ".into();
+        assert_eq!(
+            resolved_updated_at(&dashboard),
+            Some("2026-12-03T02:39:00Z")
+        );
+
+        dashboard.live_summary.updated_at = "2026-12-03T02:40:00Z".into();
+        assert_eq!(
+            resolved_updated_at(&dashboard),
+            Some("2026-12-03T02:40:00Z")
+        );
     }
 }

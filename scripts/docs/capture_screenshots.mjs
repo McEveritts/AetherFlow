@@ -1802,6 +1802,13 @@ function buildFixtures(options = {}) {
         version: '12.4.0',
         url: 'https://jellyfin.atlas.example.com',
         enabled: true,
+        libraryCounts: {
+          movies: 1284,
+          series: 212,
+          episodes: 9860,
+          collections: 38,
+          audio: 4512,
+        },
       },
       {
         provider: 'plex',
@@ -1811,6 +1818,13 @@ function buildFixtures(options = {}) {
         version: '1.41.5',
         url: 'https://plex.atlas.example.com',
         enabled: true,
+        libraryCounts: {
+          movies: 1190,
+          series: 198,
+          episodes: 9402,
+          collections: 0,
+          audio: 3977,
+        },
       },
       {
         provider: 'emby',
@@ -1823,6 +1837,79 @@ function buildFixtures(options = {}) {
       },
     ],
     activeSessions: activeStreamingSessions,
+    scheduledTasks: [
+      {
+        id: 'task-trickplay',
+        key: 'RefreshTrickplayImages',
+        provider: 'jellyfin',
+        serverName: 'Atlas Jellyfin',
+        name: 'Generate trickplay images',
+        category: 'Library',
+        description: 'Generates trickplay preview images for videos across indexed libraries.',
+        state: 'Running',
+        currentProgressPct: 46,
+        lastExecutionStatus: 'Completed',
+        lastExecutionStart: isoAgo(13 * 3600_000),
+        lastExecutionEnd: isoAgo(12 * 3600_000),
+        lastErrorMessage: '',
+      },
+      {
+        id: 'task-scan',
+        key: 'RefreshLibrary',
+        provider: 'jellyfin',
+        serverName: 'Atlas Jellyfin',
+        name: 'Scan media library',
+        category: 'Library',
+        description: 'Scans media libraries for new, updated, and removed items.',
+        state: 'Idle',
+        lastExecutionStatus: 'Completed',
+        lastExecutionStart: isoAgo(2 * 3600_000 + 252_000),
+        lastExecutionEnd: isoAgo(2 * 3600_000),
+        lastErrorMessage: '',
+      },
+      {
+        id: 'task-cache',
+        key: 'CleanCache',
+        provider: 'jellyfin',
+        serverName: 'Atlas Jellyfin',
+        name: 'Clean transcode directory',
+        category: 'Maintenance',
+        description: 'Removes expired HLS segments and temporary transcode cache files.',
+        state: 'Idle',
+        lastExecutionStatus: 'Failed',
+        lastExecutionStart: isoAgo(6 * 3600_000 + 45_000),
+        lastExecutionEnd: isoAgo(6 * 3600_000),
+        lastErrorMessage: 'Permission denied on /cache/transcodes',
+      },
+      {
+        id: 'task-chapters',
+        key: 'RefreshChapterImages',
+        provider: 'jellyfin',
+        serverName: 'Atlas Jellyfin',
+        name: 'Extract chapter images',
+        category: 'Library',
+        description: 'Extracts chapter thumbnails for newly added movies and episodes.',
+        state: 'Idle',
+        lastExecutionStatus: 'Completed',
+        lastExecutionStart: isoAgo(26 * 3600_000),
+        lastExecutionEnd: isoAgo(25 * 3600_000 + 42 * 60_000),
+        lastErrorMessage: '',
+      },
+      {
+        id: 'task-optimize-db',
+        key: 'OptimizeDatabase',
+        provider: 'jellyfin',
+        serverName: 'Atlas Jellyfin',
+        name: 'Optimize media database',
+        category: 'Maintenance',
+        description: 'Runs vacuum and index statistics refresh on the library catalog.',
+        state: 'Idle',
+        lastExecutionStatus: 'Completed',
+        lastExecutionStart: isoAgo(48 * 3600_000),
+        lastExecutionEnd: isoAgo(47 * 3600_000 + 54 * 60_000),
+        lastErrorMessage: '',
+      },
+    ],
     liveSummary: summarizeStreamingSessions(activeStreamingSessions, streamingUpdatedAt),
     updatedAt: streamingUpdatedAt,
     analytics: {
@@ -4137,12 +4224,12 @@ const STREAMING_VARIANT_SHOTS = [
       await waitForSettle(page);
       await parkPointerOffCards(page);
       const refreshBtn = page.getByRole('button', { name: 'Refresh live sessions', exact: true });
-      const liveTab = page.getByRole('tab', { name: 'Active playback sessions', exact: true });
+      const liveTab = page.getByRole('tab', { name: 'Live', exact: true });
       await refreshBtn.focus();
       await page.keyboard.press('Tab');
       const ok = await liveTab.evaluate((el) => document.activeElement === el && el.matches(':focus-visible'));
       if (!ok) {
-        throw new Error('streaming-focus-tabs: Active playback sessions tab did not acquire :focus-visible');
+        throw new Error('streaming-focus-tabs: Live tab did not acquire :focus-visible');
       }
     },
   },

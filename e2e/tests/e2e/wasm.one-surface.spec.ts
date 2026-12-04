@@ -1210,6 +1210,425 @@ async function setupSeededFlowAiAudit(
   }, { theme: options.theme, touchMode: Boolean(options.touchMode), seededThreads: threads });
 }
 
+// R4 A5.3: one History fixture row from the previous calendar year (relative to the browser
+// clock), which makes `format_timestamp` add the year to the Started cell.
+const PRIOR_YEAR_HISTORY_YEAR = new Date().getFullYear() - 1;
+// The DataGrid's row-detail button is named `${tt("Details")} · ${value}` (grid.rs).
+const GRID_DETAILS_LABEL: Record<'en' | 'de' | 'dk' | 'es' | 'fr' | 'zh', string> = {
+  en: 'Details', de: 'Details', dk: 'Detaljer', es: 'Detalles', fr: 'Détails', zh: '详情',
+};
+// R8 R4.2 [FC7-2]: the History grid's Play method column header (`Streaming.playMethodColumn`).
+const PLAY_METHOD_HEADER: Record<'en' | 'de' | 'dk' | 'es' | 'fr' | 'zh', string> = {
+  en: 'Play method', de: 'Wiedergabeart', dk: 'Afspilning', es: 'Reproducción', fr: 'Lecture', zh: '播放方式',
+};
+const PRIOR_YEAR_HISTORY_STARTED_AT = `${PRIOR_YEAR_HISTORY_YEAR}-05-28T00:48:00Z`;
+const PRIOR_YEAR_HISTORY_ENDED_AT = `${PRIOR_YEAR_HISTORY_YEAR}-05-28T02:32:00Z`;
+
+async function setupSeededStreamingAudit(
+  page: Page,
+  options: {
+    theme: 'dark' | 'light';
+    touchMode?: boolean;
+    locale?: 'en' | 'de' | 'dk' | 'es' | 'fr' | 'zh';
+    getTaskProgress?: () => number;
+    getUpdatedAt?: () => string;
+  },
+) {
+  await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await installOutlineMocks(page, { variant: 'running' });
+
+  const posterSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 180"><rect width="120" height="180" fill="#1e293b"/></svg>';
+  await page.route('**/api/v1/auth/streaming/artwork/**', route =>
+    route.fulfill({ status: 200, contentType: 'image/svg+xml', body: posterSvg }),
+  );
+  await page.route('**/api/v1/auth/streaming/dashboard?*', route => {
+    const taskProgress = options.getTaskProgress ? options.getTaskProgress() : 46;
+    const updatedAt = options.getUpdatedAt ? options.getUpdatedAt() : '2026-12-03T12:10:00Z';
+    return route.fulfill({
+      json: {
+      servers: [
+        {
+          provider: 'jellyfin',
+          name: 'Atlas Jellyfin',
+          status: 'connected',
+          serverId: 'jf-atlas-01',
+          version: '12.4.0',
+          url: 'https://jellyfin.atlas.example.com',
+          enabled: true,
+          libraryCounts: { movies: 1284, series: 212, episodes: 9860, collections: 38, audio: 4512 },
+        },
+        {
+          provider: 'plex',
+          name: 'Atlas Plex',
+          status: 'connected',
+          serverId: 'px-atlas-01',
+          version: '1.41.5',
+          url: 'https://plex.atlas.example.com',
+          enabled: true,
+          libraryCounts: { movies: 1190, series: 198, episodes: 9402, collections: 0, audio: 3977 },
+        },
+        {
+          provider: 'emby',
+          name: 'Nova Emby',
+          status: 'disconnected',
+          serverId: 'em-nova-01',
+          version: '4.8.11',
+          url: 'https://emby.nova.example.com',
+          enabled: true,
+          errorMessage: 'Connection timed out',
+        },
+        {
+          provider: 'plex',
+          name: 'Archive Plex',
+          status: 'disabled',
+          serverId: 'px-archive-01',
+          version: '1.41.5',
+          url: 'https://archive.plex.example.com',
+          enabled: false,
+        },
+      ],
+      activeSessions: [
+        {
+          provider: 'jellyfin',
+          sessionId: 'sess-direct-1',
+          serverId: 'jf-atlas-01',
+          serverName: 'Atlas Jellyfin',
+          userId: 'u-maya',
+          userName: 'maya',
+          clientName: 'Swiftfin',
+          deviceName: 'Apple TV 4K',
+          deviceId: 'atv-maya-1',
+          appVersion: '1.3.2',
+          ipAddress: '192.0.2.11',
+          isLan: true,
+          itemName: 'Interstellar Horizon',
+          itemType: 'Movie',
+          productionYear: '2025',
+          hasArtwork: true,
+          artworkItemId: 'art-horizon',
+          playMethod: 'DirectPlay',
+          state: 'playing',
+          progressPct: 62.0,
+          positionSecs: 5240,
+          durationSecs: 8400,
+          container: 'MKV',
+          videoResolution: '4K',
+          videoCodec: 'HEVC',
+          videoRange: 'HDR10',
+          videoFramerate: 23.98,
+          isVideoDirect: true,
+          audioCodec: 'TRUEHD',
+          audioChannels: '8',
+          audioLayout: '7.1 Atmos',
+          audioLanguage: 'ENG',
+          isAudioDirect: true,
+          subtitleCodec: 'SRT',
+          subtitleLanguage: 'ENG',
+          bandwidthMbps: '48.2',
+          bitrateBps: '48200000',
+          sessionDataBytes: 18_468_359_372,
+          startedAt: '2026-12-03T10:43:00Z',
+          startedAtObserved: true,
+          supportsMediaControl: true,
+          canSendMessage: true,
+        },
+        {
+          provider: 'plex',
+          sessionId: 'sess-hw-2',
+          serverId: 'px-atlas-01',
+          serverName: 'Atlas Plex',
+          userId: 'u-sam',
+          userName: 'sam',
+          clientName: 'Plex Web',
+          deviceName: 'Workstation',
+          deviceId: 'ws-sam-2',
+          appVersion: '4.142.1',
+          ipAddress: '192.0.2.24',
+          isLan: true,
+          itemName: 'The Silent Meridian',
+          itemType: 'Episode',
+          seriesName: 'Orbital Drift',
+          seasonNumber: '2',
+          episodeNumber: '7',
+          hasArtwork: true,
+          artworkItemId: 'art-meridian',
+          playMethod: 'Transcode',
+          state: 'playing',
+          progressPct: 38.0,
+          positionSecs: 1340,
+          durationSecs: 3480,
+          container: 'MKV',
+          targetContainer: 'MP4',
+          videoResolution: '1080p',
+          videoCodec: 'HEVC',
+          targetVideoCodec: 'H264',
+          videoRange: 'HDR10',
+          videoFramerate: 23.98,
+          isVideoDirect: false,
+          audioCodec: 'EAC3',
+          targetAudioCodec: 'AAC',
+          audioChannels: '6',
+          audioLayout: '5.1',
+          audioLanguage: 'ENG',
+          isAudioDirect: false,
+          hwAccel: 'NVENC',
+          transcodeReasons: ['VideoCodecNotSupported', 'ContainerBitrateExceedsLimit'],
+          transcodeSpeed: 4.2,
+          transcodeThrottled: true,
+          bufferedSecs: 540,
+          bandwidthMbps: '14.8',
+          bitrateBps: '14800000',
+          sessionDataBytes: 2_469_606_195,
+          startedAt: '2026-12-03T11:48:00Z',
+          startedAtObserved: true,
+          supportsMediaControl: false,
+          canSendMessage: false,
+        },
+        {
+          provider: 'jellyfin',
+          sessionId: 'sess-sw-3',
+          serverId: 'jf-atlas-01',
+          serverName: 'Atlas Jellyfin',
+          userId: 'u-jordan',
+          userName: 'jordan',
+          clientName: 'Jellyfin Android',
+          deviceName: 'Pixel 9 Pro',
+          deviceId: 'px9-jordan',
+          appVersion: '2.6.3',
+          ipAddress: '198.51.100.89',
+          isLan: false,
+          itemName: 'Signal Lost',
+          itemType: 'Episode',
+          seriesName: 'Deep Relay',
+          seasonNumber: '1',
+          episodeNumber: '4',
+          hasArtwork: true,
+          artworkItemId: 'art-relay',
+          playMethod: 'Transcode',
+          state: 'paused',
+          progressPct: 48.0,
+          positionSecs: 1440,
+          durationSecs: 3000,
+          container: 'MKV',
+          targetContainer: 'TS',
+          videoResolution: '1080p',
+          videoCodec: 'AV1',
+          targetVideoCodec: 'H264',
+          videoRange: 'SDR',
+          videoFramerate: 24.0,
+          isVideoDirect: false,
+          audioCodec: 'DTS',
+          targetAudioCodec: 'AAC',
+          audioChannels: '2',
+          audioLayout: 'Stereo',
+          audioLanguage: 'JPN',
+          isAudioDirect: false,
+          subtitleCodec: 'ASS',
+          subtitleDelivery: 'Encode',
+          subtitleLanguage: 'ENG',
+          hwAccel: 'Software',
+          transcodeReasons: ['SubtitleCodecNotSupported'],
+          transcodeSpeed: 1.1,
+          bufferedSecs: 134,
+          bandwidthMbps: '6.4',
+          bitrateBps: '6400000',
+          sessionDataBytes: 1_181_116_006,
+          startedAt: '2026-12-03T11:38:00Z',
+          startedAtObserved: true,
+          supportsMediaControl: true,
+          canSendMessage: true,
+        },
+      ],
+      scheduledTasks: [
+        {
+          id: 'task-trickplay',
+          key: 'RefreshTrickplayImages',
+          provider: 'jellyfin',
+          serverName: 'Atlas Jellyfin',
+          name: 'Generate trickplay images',
+          category: 'Library',
+          description: 'Generates trickplay preview images.',
+          state: 'Running',
+          currentProgressPct: taskProgress,
+          lastExecutionStatus: 'Completed',
+          lastExecutionEnd: '2026-12-03T00:10:00Z',
+        },
+        {
+          id: 'task-scan',
+          key: 'RefreshLibrary',
+          provider: 'jellyfin',
+          serverName: 'Atlas Jellyfin',
+          name: 'Scan media library',
+          category: 'Library',
+          description: 'Scans libraries for new files.',
+          state: 'Idle',
+          lastExecutionStatus: 'Completed',
+          lastExecutionEnd: '2026-12-03T10:00:00Z',
+        },
+        {
+          id: 'task-cache',
+          key: 'CleanCache',
+          provider: 'jellyfin',
+          serverName: 'Atlas Jellyfin',
+          name: 'Clean transcode directory',
+          category: 'Maintenance',
+          description: 'Removes expired cache segments.',
+          state: 'Idle',
+          lastExecutionStatus: 'Failed',
+          lastExecutionEnd: '2026-12-03T06:00:00Z',
+          lastErrorMessage: 'Permission denied on /cache/transcodes',
+        },
+      ],
+      liveSummary: {
+        activeStreams: 3,
+        directPlayCount: 1,
+        directStreamCount: 0,
+        transcodeCount: 2,
+        totalBandwidthMbps: 69.4,
+        activeSessionBytes: 22_119_081_573,
+        lanStreams: 2,
+        wanStreams: 1,
+        hwTranscodeCount: 1,
+        swTranscodeCount: 1,
+        isDemoMode: false,
+        updatedAt,
+      },
+      updatedAt,
+      analytics: {
+        windowDays: 30,
+        totalPlays: 418,
+        totalWatchTimeSecs: 1_124_800,
+        totalDataUsedBytes: 2_726_788_836_884,
+        uniqueUsers: 6,
+        uniqueTitles: 142,
+        avgCompletionPct: 86.4,
+        peakBandwidthMbps: 92.4,
+        streamTypes: {
+          directPlayCount: 284,
+          directPlayPct: 67.9,
+          directStreamCount: 76,
+          directStreamPct: 18.2,
+          transcodeCount: 58,
+          transcodePct: 13.9,
+        },
+        mediaTypeBreakdown: [
+          { label: 'Episode', count: 248, pct: 59.3, watchTimeSecs: 612000, dataUsedBytes: 1_231_453_023_109 },
+          { label: 'Movie', count: 118, pct: 28.2, watchTimeSecs: 468000, dataUsedBytes: 1_418_370_000_000 },
+        ],
+        resolutionBreakdown: [
+          { label: '1080p', count: 202, pct: 48.3, watchTimeSecs: 568000, dataUsedBytes: 912_000_000_000 },
+          { label: '4K HDR', count: 164, pct: 39.2, watchTimeSecs: 512000, dataUsedBytes: 1_737_000_000_000 },
+        ],
+        codecBreakdown: [
+          { label: 'HEVC', count: 228, pct: 54.5, watchTimeSecs: 642000, dataUsedBytes: 1_693_000_000_000 },
+          { label: 'AV1', count: 84, pct: 20.1, watchTimeSecs: 248000, dataUsedBytes: 538_000_000_000 },
+        ],
+        audioCodecBreakdown: [
+          { label: 'EAC3', count: 168, pct: 40.2, watchTimeSecs: 462000, dataUsedBytes: 1_011_000_000_000 },
+        ],
+        clientBreakdown: [
+          { label: 'Swiftfin', count: 164, pct: 39.2, watchTimeSecs: 486000, dataUsedBytes: 1_297_000_000_000 },
+        ],
+        hwAccelBreakdown: [
+          { label: 'NVENC', count: 36, pct: 62.1, watchTimeSecs: 96600, dataUsedBytes: 263_000_000_000 },
+          { label: 'Unknown', count: 6, pct: 10.3, watchTimeSecs: 16600, dataUsedBytes: 44_000_000_000 },
+        ],
+        timeSeriesGranularity: 'day',
+        timeSeries: [
+          { date: '2026-11-30', plays: 18, watchTimeSecs: 54000, dataUsedBytes: 120_000_000_000, peakBandwidthMbps: 68.4, directPlayCount: 12, directStreamCount: 4, transcodeCount: 2 },
+          { date: '2026-12-01', plays: 22, watchTimeSecs: 66000, dataUsedBytes: 148_000_000_000, peakBandwidthMbps: 84.1, directPlayCount: 15, directStreamCount: 4, transcodeCount: 3 },
+          { date: '2026-12-02', plays: 25, watchTimeSecs: 74000, dataUsedBytes: 164_000_000_000, peakBandwidthMbps: 92.4, directPlayCount: 17, directStreamCount: 5, transcodeCount: 3 },
+        ],
+        topUsers: [
+          { userId: 'u-maya', userName: 'maya', provider: 'jellyfin', totalPlays: 142, totalWatchSecs: 412800, totalDataBytes: 1_033_000_000_000, uniqueItems: 54, directPlayCount: 112, transcodeCount: 14, avgCompletionPct: 91.2, lastDevice: 'Apple TV 4K', lastSeenAt: '2026-12-03T12:08:00Z' },
+        ],
+        topTitles: [
+          { itemId: 'art-horizon', itemName: 'Interstellar Horizon', itemType: 'Movie', seriesName: '', productionYear: 2025, provider: 'jellyfin', videoResolution: '4K HDR', videoCodec: 'HEVC', totalPlays: 14, uniqueViewers: 5, totalWatchSecs: 114200, totalDataBytes: 461_000_000_000, avgCompletionPct: 96.4, lastWatchedAt: '2026-12-03T12:08:00Z' },
+        ],
+        recentHistory: [],
+        historicalEstimates: [
+          {
+            provenance: 'tautulli',
+            records: '2031',
+            undatedRecords: '18',
+            reportedWatchTimeSecs: 1_944_000,
+            timeSeries: [
+              { date: '2026-12-01', watchTimeSecs: 64800 },
+              { date: '2026-12-02', watchTimeSecs: 86400 },
+            ],
+          },
+        ],
+      },
+    },
+    });
+  });
+  await page.route('**/api/v1/auth/streaming/history?*', route => route.fulfill({
+    json: {
+      scope: { snapshotToken: 'snap-v2-audit', asOf: '2026-12-03T12:00:00Z', expiresAt: '2026-12-03T13:00:00Z', permissionScope: 'admin_all', dateSemantics: 'utc' },
+      counts: { matchingRecords: 3, availableRecords: 3, confirmedPlays: 3, watchTimeSecs: 18120, undatedRecords: 0 },
+      items: [
+        { id: 101, provider: 'jellyfin', serverId: 'jf-atlas-01', userId: 'u-maya', userName: 'maya', itemId: 'art-horizon', itemName: 'Interstellar Horizon', seriesName: '', itemType: 'Movie', playMethod: 'DirectPlay', startedAt: '2026-12-03T08:00:00Z', endedAt: '2026-12-03T10:20:00Z', lastSeenAt: '2026-12-03T10:20:00Z', provenance: 'observed_session', policyStatus: 'included', watchedSecs: 8400, included: true },
+        { id: 102, provider: 'plex', serverId: 'px-atlas-01', userId: 'u-sam', userName: 'sam', itemId: 'art-meridian', itemName: 'The Silent Meridian', seriesName: 'Orbital Drift', itemType: 'Episode', playMethod: 'Transcode', startedAt: '2026-12-03T05:00:00Z', endedAt: '2026-12-03T05:58:00Z', lastSeenAt: '2026-12-03T05:58:00Z', provenance: 'imported_event', policyStatus: 'included', watchedSecs: 3480, included: true },
+        // R4 A5.3: a PRIOR-calendar-year row, so "Started" renders its longest, year-inclusive
+        // form under the default "All time" window: en "May 28, 2025, 12:48 AM" (00:48Z in UTC; B4
+        // measured it as the widest en Started value, 170px) and de "28. Mai 2025, 00:48".
+        { id: 103, provider: 'emby', serverId: 'em-nova-01', userId: 'u-elena', userName: 'elena', itemId: 'art-glass', itemName: 'Glass Archive', seriesName: '', itemType: 'Movie', playMethod: 'DirectStream', startedAt: PRIOR_YEAR_HISTORY_STARTED_AT, endedAt: PRIOR_YEAR_HISTORY_ENDED_AT, lastSeenAt: PRIOR_YEAR_HISTORY_ENDED_AT, provenance: 'observed_session', policyStatus: 'included', watchedSecs: 6240, included: true },
+      ],
+      nextCursor: 'cursor-2',
+    },
+  }));
+  await page.route('**/api/v1/auth/streaming/patterns?*', route => route.fulfill({
+    json: {
+      activity: {
+        timeseries: [
+          { bucketStart: '2026-12-01T00:00:00Z', playCount: 18, watchTimeSecs: 64800 },
+          { bucketStart: '2026-12-02T00:00:00Z', playCount: 24, watchTimeSecs: 86400 },
+        ],
+      },
+      concurrency: {
+        buckets: [
+          { bucketStart: '2026-12-01T00:00:00Z', status: 'available', peakConcurrency: 4 },
+          { bucketStart: '2026-12-02T00:00:00Z', status: 'available', peakConcurrency: 6 },
+        ],
+      },
+    },
+  }));
+  await page.route('**/api/v1/auth/streaming/drilldown?*', route => route.fulfill({
+    json: {
+      cohortDistinctPlays: 2,
+      cohortDistinctUsers: 2,
+      cohortDistinctItems: 2,
+      users: [{ provider: 'jellyfin', serverId: 'jf-atlas-01', userId: 'u-maya', userName: 'maya', playCount: 1, watchTimeSecs: 8400 }],
+      clients: [{ clientName: 'Swiftfin', deviceName: 'Apple TV 4K', playCount: 1, watchTimeSecs: 8400 }],
+      items: [{ provider: 'jellyfin', serverId: 'jf-atlas-01', itemId: 'art-horizon', itemName: 'Interstellar Horizon', playCount: 1, watchTimeSecs: 8400 }],
+      libraries: [{ provider: 'jellyfin', serverId: 'jf-atlas-01', libraryId: 'lib-movies', libraryName: 'Movies', playCount: 1, watchTimeSecs: 8400 }],
+      genres: [{ genre: 'Science Fiction', playCount: 2, watchTimeSecs: 11880 }],
+    },
+  }));
+  await page.route('**/api/v1/admin/streaming/imports/status', route => route.fulfill({
+    json: { maxBatchEvents: 500, capabilities: [], checkpoints: [] },
+  }));
+  await page.route('**/api/v1/admin/streaming/policies', route => route.fulfill({
+    json: { minimumWatchSecs: 120, reconnectWindowSecs: 300, excludedUsers: [], excludedLibraries: [] },
+  }));
+  await page.route('**/api/v1/admin/streaming/user-links', route => route.fulfill({
+    json: { links: [{ afUserId: 2, afUsername: 'maya', provider: 'jellyfin', serverId: 'jf-atlas-01', providerUserId: 'jf-maya' }] },
+  }));
+
+  await page.addInitScript(({ theme, touchMode, locale }) => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.localStorage.setItem('aetherflow-theme', theme);
+    if (touchMode) {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    }
+    if (locale) {
+      window.localStorage.setItem('aetherflow-language', locale);
+    }
+  }, { theme: options.theme, touchMode: Boolean(options.touchMode), locale: options.locale ?? null });
+}
+
 test.describe('one-surface layout', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'The computed-style audit runs once, in Chromium.');
 
@@ -1708,6 +2127,120 @@ test.describe('one-surface layout', () => {
         await page.keyboard.press('Escape');
         await expect(page.locator('.af-menu:popover-open')).toHaveCount(0);
       }
+    });
+
+    test(`Streaming v2 populated state passes flat surface audit in ${theme} mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setupSeededStreamingAudit(page, { theme });
+      await page.goto('/?tab=streaming');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+      await expect(page.getByTestId('live-session-card')).toHaveCount(3);
+      await expect(page.getByText('Distribution & trends')).toBeVisible();
+
+      const audit = async (label: string) => {
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const stateFindings: Array<Finding & { state: string; kind: string }> = [];
+        for (const [kind, list] of Object.entries(result)) {
+          stateFindings.push(...list.map(finding => ({ state: label, kind, ...finding })));
+        }
+        expect(stateFindings, `${theme} Streaming v2 ${label}`).toEqual([]);
+      };
+
+      // 1. Live with sessions, library counts, scheduled tasks, and distributions.
+      await audit('live-populated');
+
+      // Expand Provider connections and audit its rows as well.
+      const providersSummary = page.locator('summary').filter({ hasText: 'Provider connections' }).first();
+      await providersSummary.click();
+      const providersDetails = providersSummary.locator('..');
+      await expect(providersDetails.getByRole('button', { name: 'Connection & identity', exact: true }).first()).toBeVisible();
+      await audit('live-provider-connections');
+
+      // 2. Session details drawer open.
+      const signalCard = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' }).first();
+      await signalCard.getByRole('button', { name: /Playback details/i }).click();
+      const drawer = page.getByRole('dialog', { name: 'Playback session details' });
+      await expect(drawer).toBeVisible();
+      await audit('drawer-open');
+      await drawer.getByRole('button', { name: 'Close dialog' }).click();
+      await expect(drawer).toBeHidden();
+
+      // 3. History subtab with populated table, charts, and cohort drilldowns.
+      await page.getByRole('tab', { name: 'History', exact: true }).click();
+      await expect(page.getByRole('grid', { name: 'Canonical playback history; worker-backed page search', exact: true })).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Cohort drilldowns' })).toBeVisible();
+      await audit('history-populated');
+
+      // 4. Administration subtab with sections opened.
+      await page.getByRole('tab', { name: 'Administration', exact: true }).click();
+      await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+      await page.evaluate(() => {
+        const panel = document.querySelector('#streaming-tabpanel-administration');
+        if (!panel) return;
+        for (const details of panel.querySelectorAll('details')) {
+          details.open = true;
+        }
+      });
+      await expect(page.getByRole('button', { name: 'Save tracking policy', exact: true })).toBeVisible();
+      await audit('administration-populated');
+    });
+
+    test(`Streaming v2 populated state stays flat and overflow-free in ${theme} narrow Touch Mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await setupSeededStreamingAudit(page, { theme, touchMode: true });
+      await page.goto('/?tab=streaming');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+      await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+      await expect(page.getByTestId('live-session-card')).toHaveCount(3);
+
+      const checkOverflow = async (label: string) => {
+        const overflow = await page.evaluate(() => {
+          const main = document.querySelector('main[data-dashboard-main]');
+          return {
+            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            mainOverflow: main ? main.scrollWidth - main.clientWidth : 0,
+          };
+        });
+        expect(overflow.docOverflow, `${theme} 390px ${label} doc overflow`).toBeLessThanOrEqual(1);
+        expect(overflow.mainOverflow, `${theme} 390px ${label} main overflow`).toBeLessThanOrEqual(1);
+      };
+
+      const audit = async (label: string) => {
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const stateFindings = Object.entries(result).flatMap(([kind, list]) =>
+          list.map(finding => ({ state: `${theme}-touch-${label}`, kind, ...finding })),
+        );
+        expect(stateFindings).toEqual([]);
+      };
+
+      await checkOverflow('live');
+      await audit('live');
+
+      const signalCard = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' }).first();
+      await signalCard.getByRole('button', { name: /Playback details/i }).click();
+      const drawer = page.getByRole('dialog', { name: 'Playback session details' });
+      await expect(drawer).toBeVisible();
+      await audit('drawer');
+      await drawer.getByRole('button', { name: 'Close dialog' }).click();
+      await expect(drawer).toBeHidden();
+
+      await page.getByRole('tab', { name: 'History', exact: true }).click();
+      await expect(page.getByRole('grid', { name: 'Canonical playback history; worker-backed page search', exact: true })).toBeVisible();
+      await checkOverflow('history');
+      await audit('history');
+
+      await page.getByRole('tab', { name: 'Administration', exact: true }).click();
+      await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+      await checkOverflow('administration');
+      await audit('administration');
     });
   }
 
@@ -2940,4 +3473,3415 @@ test('Touch Mode keeps short time filters reachable and a locked checkmark reada
   await expect(checked).toHaveCSS('background-color', 'rgb(71, 85, 105)');
   await expect(checked).toHaveCSS('background-image', /stroke.*white/i);
   await expect(page.getByRole('checkbox', { name: 'Disk threshold' })).not.toBeChecked();
+});
+
+test('Streaming keeps "More scheduled tasks" open across poll ticks while a task is running', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.clock.install();
+  let taskProgress = 46;
+  let updatedAt = '2026-12-03T12:10:00Z';
+  await setupSeededStreamingAudit(page, {
+    theme: 'dark',
+    getTaskProgress: () => taskProgress,
+    getUpdatedAt: () => updatedAt,
+  });
+
+  await page.goto('/?tab=streaming');
+  const tasksSection = page.locator('section.af-section').filter({
+    has: page.getByRole('heading', { name: 'Scheduled tasks', exact: true }),
+  });
+  await expect(tasksSection).toBeVisible();
+
+  const trickplayRow = tasksSection.locator('[data-task-key="RefreshTrickplayImages"]');
+  await expect(trickplayRow.getByTestId('scheduled-task-progress')).toHaveText('46%');
+
+  const moreSummary = tasksSection.locator('summary.af-disclosure', { hasText: /More scheduled tasks/ });
+  const moreDetails = moreSummary.locator('..');
+  await expect(moreDetails).toHaveJSProperty('open', false);
+
+  // R5 R3.2: a failed task hidden inside the disclosure ("Clean cache") flags the summary with a
+  // rose chip, open or closed. Exact-text matches on the summary must use its first span now.
+  const failedChip = moreSummary.locator('.af-v2-chip.af-st-tasks-failed');
+  await expect(failedChip).toBeVisible();
+  await expect(failedChip).toHaveText('1 failed');
+  await expect(failedChip).toHaveAttribute('data-tone', 'bad');
+  await expect(moreSummary.locator('span').first()).toHaveText(/^More scheduled tasks \(\d+\)$/);
+
+  // R6 R3.3 [F4]: above 640px the running row's Stop button is centred on the meter / percent line.
+  const stopButton = trickplayRow.getByRole('button', { name: /Stop/ });
+  await expect(stopButton).toBeVisible();
+  const runningRowCentres = await trickplayRow.evaluate(row => {
+    const centre = (el: Element | null) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return r.top + r.height / 2;
+    };
+    const stop = [...row.querySelectorAll('button')].find(b => /Stop/.test(b.textContent || ''));
+    return {
+      stop: centre(stop ?? null),
+      meter: centre(row.querySelector('progress.af-st-task-meter')),
+      pct: centre(row.querySelector('.af-st-task-progress .af-st-task-pct')),
+    };
+  });
+  expect(runningRowCentres.meter, 'running row shows the inline meter').not.toBeNull();
+  expect(runningRowCentres.stop, 'running row shows Stop').not.toBeNull();
+  expect(Math.abs(runningRowCentres.stop! - runningRowCentres.meter!), 'Stop centre = meter centre').toBeLessThanOrEqual(1);
+  if (runningRowCentres.pct !== null) {
+    expect(Math.abs(runningRowCentres.pct - runningRowCentres.meter!), 'percent centre = meter centre').toBeLessThanOrEqual(1);
+  }
+
+  // R6 D8 (owner, Dec 4): at rest the library/tasks pair stretches to equal bottoms above 1200px;
+  // while "More scheduled tasks" is open it is `align-items: start` and the Media library keeps its
+  // natural height (no empty fill), then stretches again once closed.
+  const pairBottoms = () => page.evaluate(() => {
+    const pair = document.querySelector('.af-st-live-pair');
+    if (!pair) return null;
+    const children = [...pair.children].filter(el => (el as HTMLElement).checkVisibility());
+    return children.map(el => el.getBoundingClientRect().bottom);
+  });
+  const expectEqualBottoms = async (state: string) => {
+    const bottoms = await pairBottoms();
+    expect(bottoms, `${state}: library/tasks pair`).not.toBeNull();
+    expect(bottoms!.length, `${state}: pair has two panels`).toBe(2);
+    expect(Math.abs(bottoms![0] - bottoms![1]), `${state}: pair bottoms match`).toBeLessThanOrEqual(1);
+  };
+  const pairOpenLayout = () => page.evaluate(() => {
+    const pair = document.querySelector<HTMLElement>('.af-st-live-pair');
+    if (!pair) return null;
+    const panels = [...pair.children].filter(el => (el as HTMLElement).checkVisibility()) as HTMLElement[];
+    if (panels.length !== 2) return null;
+    const [library, tasks] = panels;
+    const natural = (panel: HTMLElement) => {
+      const cs = getComputedStyle(panel);
+      const flow = [...panel.children].filter(el => {
+        const pos = getComputedStyle(el).position;
+        return (el as HTMLElement).checkVisibility() && pos !== 'absolute' && pos !== 'fixed';
+      });
+      const lastBottom = Math.max(...flow.map(el => el.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(el).marginBottom) || 0)));
+      return lastBottom + parseFloat(cs.paddingBottom) + parseFloat(cs.borderBottomWidth);
+    };
+    const lib = library.getBoundingClientRect();
+    const tsk = tasks.getBoundingClientRect();
+    return {
+      alignItems: getComputedStyle(pair).alignItems,
+      alignSelf: panels.map(panel => getComputedStyle(panel).alignSelf),
+      libraryHasTasks: !!library.querySelector('.af-st-tasks-more'),
+      topGap: Math.abs(lib.top - tsk.top),
+      libraryBottom: lib.bottom,
+      libraryNaturalBottom: natural(library),
+      tasksBottom: tsk.bottom,
+      tasksNaturalBottom: natural(tasks),
+    };
+  });
+
+  await expectEqualBottoms('tasks closed');
+
+  await moreSummary.click();
+  await expect(moreDetails).toHaveJSProperty('open', true);
+  await expect(tasksSection.locator('[data-task-key="CleanCache"]')).toBeVisible();
+  await expect(failedChip).toBeVisible();
+  const open = await pairOpenLayout();
+  expect(open, 'tasks open: library/tasks pair with two panels').not.toBeNull();
+  {
+    expect(open!.alignItems, 'tasks open: pair is top-aligned').toMatch(/^(start|flex-start)$/);
+    for (const [i, alignSelf] of open!.alignSelf.entries()) {
+      expect(alignSelf, `tasks open: panel ${i + 1} is not stretched`).toMatch(/^(start|flex-start)$/);
+    }
+    expect(open!.libraryHasTasks, 'the first panel is the Media library').toBe(false);
+    expect(open!.topGap, 'tasks open: panels share a top edge').toBeLessThanOrEqual(1);
+    expect(
+      Math.abs(open!.libraryBottom - open!.libraryNaturalBottom),
+      'tasks open: Media library keeps its natural height (no empty fill)',
+    ).toBeLessThanOrEqual(1);
+    // INT-r6: which panel is taller while open depends on the fixture and width (seeded at 1440 the
+    // library is), so check that neither panel is stretched to the other instead of their order.
+    expect(
+      Math.abs(open!.tasksBottom - open!.tasksNaturalBottom),
+      'tasks open: Scheduled tasks keeps its natural height (neither panel drags the other down)',
+    ).toBeLessThanOrEqual(1);
+  }
+
+  // First 5s poll tick advances running progress without collapsing the disclosure.
+  taskProgress = 62;
+  updatedAt = '2026-12-03T12:10:05Z';
+  await page.clock.fastForward('00:06');
+  await expect(trickplayRow.getByTestId('scheduled-task-progress')).toHaveText('62%');
+  await expect(moreDetails).toHaveJSProperty('open', true);
+  await expect(tasksSection.locator('[data-task-key="CleanCache"]')).toBeVisible();
+
+  // Second 5s poll tick confirms stability across repeated progress updates.
+  taskProgress = 78;
+  updatedAt = '2026-12-03T12:10:10Z';
+  await page.clock.fastForward('00:06');
+  await expect(trickplayRow.getByTestId('scheduled-task-progress')).toHaveText('78%');
+  await expect(moreDetails).toHaveJSProperty('open', true);
+  await expect(tasksSection.locator('[data-task-key="CleanCache"]')).toBeVisible();
+
+  // R6 D8: closing the disclosure restores the equal-height pair.
+  await moreSummary.click();
+  await expect(moreDetails).toHaveJSProperty('open', false);
+  await expectEqualBottoms('tasks closed again');
+});
+
+test('Streaming Administration sticky sub-nav stays below the app header after scrolling', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+
+  await page.locator('#streaming-tab-administration').click();
+  await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+
+  await page.evaluate(() => {
+    const panel = document.querySelector('#streaming-tabpanel-administration');
+    if (!panel) return;
+    for (const details of panel.querySelectorAll('details')) {
+      details.open = true;
+    }
+  });
+  await expect(page.getByRole('button', { name: 'Save tracking policy', exact: true })).toBeVisible();
+  // Programmatic bulk open at scrollTop=0 keeps the topmost open section selected (r2 A4.2 / r3 B4.4).
+  const activeNav = page.locator('.af-st-admin-nav-item[aria-current="location"]');
+  await expect(activeNav).toHaveCount(1);
+  await expect(activeNav).toHaveText('Tracking policy');
+
+  for (const viewport of [
+    { width: 1920, height: 1080 },
+    { width: 1280, height: 800 },
+  ]) {
+    await page.setViewportSize(viewport);
+    const geometry = await page.evaluate(() => {
+      const nav = document.querySelector('.af-st-admin-nav');
+      const header = document.querySelector('header.af-header') || document.querySelector('header');
+      const scroller =
+        document.querySelector('main[data-scroller="main"]')
+        || document.querySelector('#main-content')
+        || document.scrollingElement;
+      const policySection = document.querySelector('details[data-admin-section="policy"]');
+      if (!nav || !header || !scroller) {
+        return { found: false as const };
+      }
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const fallbackScroll = Math.min(Math.max(500, Math.floor(maxScroll * 0.45)), maxScroll);
+      let targetScroll = fallbackScroll;
+      if (policySection) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const policyRelBottom = policySection.getBoundingClientRect().bottom - scrollerRect.top + scroller.scrollTop;
+        // INT-r6: put the policy bottom 24px above the landing band (r5: band 104, offset 80). R6 R4.11
+        // moved the band to 72px, so the band is read from computed style, as adminSectionSelectedByScroll does.
+        const firstSection = document.querySelector('details[data-admin-section]');
+        const bandOffset = Math.round(
+          (parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0)
+          + (firstSection ? parseFloat(getComputedStyle(firstSection).scrollMarginTop) || 0 : 0),
+        );
+        targetScroll = Math.min(maxScroll, Math.max(200, Math.ceil(policyRelBottom - (bandOffset - 24))));
+      }
+      scroller.scrollTop = targetScroll;
+      const headerRect = header.getBoundingClientRect();
+      const navRect = nav.getBoundingClientRect();
+      const firstItem = nav.querySelector('.af-st-admin-nav-item');
+      const firstRect = firstItem ? firstItem.getBoundingClientRect() : navRect;
+      const hitEl = document.elementFromPoint(
+        firstRect.left + firstRect.width / 2,
+        firstRect.top + firstRect.height / 2,
+      );
+      return {
+        found: true as const,
+        scrollTop: scroller.scrollTop,
+        headerBottom: headerRect.bottom,
+        navTop: navRect.top,
+        firstTop: firstRect.top,
+        firstBottom: firstRect.bottom,
+        viewportHeight: window.innerHeight,
+        firstItemClickable: Boolean(hitEl && nav.contains(hitEl)),
+        position: getComputedStyle(nav).position,
+        hasPolicySectionAttr: Boolean(policySection),
+        atEnd: scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2,
+      };
+    });
+
+    expect(geometry.found, `admin nav & header found at ${viewport.width}x${viewport.height}`).toBe(true);
+    if (!geometry.found) continue;
+    expect(geometry.scrollTop, `scrolled at ${viewport.width}x${viewport.height}`).toBeGreaterThanOrEqual(200);
+    expect(geometry.position, `nav sticky at ${viewport.width}x${viewport.height}`).toBe('sticky');
+    expect(
+      geometry.navTop,
+      `sub-nav top (${geometry.navTop}) >= header bottom (${geometry.headerBottom}) at ${viewport.width}x${viewport.height}`,
+    ).toBeGreaterThanOrEqual(geometry.headerBottom - 0.5);
+    expect(
+      geometry.firstTop,
+      `first nav item top >= header bottom at ${viewport.width}x${viewport.height}`,
+    ).toBeGreaterThanOrEqual(geometry.headerBottom - 0.5);
+    expect(geometry.firstBottom).toBeLessThanOrEqual(geometry.viewportHeight);
+    // R6 R4.11 [S5]: the stuck sub-nav hangs about 16px under the app bar (r5: about 48px).
+    expect(
+      Math.abs(geometry.navTop - geometry.headerBottom - 16),
+      `stuck sub-nav sits ${geometry.navTop - geometry.headerBottom}px under the bar at ${viewport.width}x${viewport.height}`,
+    ).toBeLessThanOrEqual(2);
+    expect(
+      geometry.firstItemClickable,
+      `first nav item not occluded by header at ${viewport.width}x${viewport.height}`,
+    ).toBe(true);
+    if (geometry.hasPolicySectionAttr) {
+      // B4.4: scrolling Tracking policy above the sticky header advances aria-current="location" to User bindings.
+      // R4 FC2: unless that scroll clamped at the scroller's end, where the lowest open section in view wins.
+      await expect(activeNav).toHaveCount(1);
+      if (geometry.atEnd) {
+        await expect(activeNav).toHaveText(await page.evaluate(adminSectionSelectedByScroll));
+      } else {
+        await expect(activeNav).toHaveText('User bindings');
+      }
+    }
+  }
+});
+
+// R4 A4.1 / FC2 (B4's rule, `resolve_active_section_from_visibility`): the sub-nav section the
+// scroll position selects when no click pin holds. R5 R4.1 [INT1]: the band starts where a clicked
+// section really lands, i.e. the main scroller's top plus its computed `scroll-padding-top` plus the
+// section's computed `scroll-margin-top` (A4.2), and runs to the scroller's bottom. Normally the
+// topmost open intersecting section wins; at the scroller's end the LOWEST one does. Runs in the page.
+function adminSectionSelectedByScroll(): string {
+  const scroller = document.querySelector('main[data-scroller="main"]') || document.scrollingElement;
+  if (!scroller) return 'no scroller';
+  const sections = [...document.querySelectorAll<HTMLDetailsElement>('details[data-admin-section]')];
+  const labels = [...document.querySelectorAll('.af-st-admin-nav-item')].map(el => (el.textContent || '').trim());
+  const scrollerRect = scroller === document.scrollingElement
+    ? { top: 0, bottom: window.innerHeight }
+    : scroller.getBoundingClientRect();
+  const atEnd = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+  const paddingTop = parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0;
+  // As in B4's R4.1 code: `section_landing_offset` reads the scroller's `scroll-padding-top` and the
+  // FIRST section's `scroll-margin-top`, and `section_observer_root_margin` rounds the sum to whole px.
+  const marginTop = sections.length ? parseFloat(getComputedStyle(sections[0]).scrollMarginTop) || 0 : 0;
+  const bandTop = scrollerRect.top + Math.round(paddingTop + marginTop);
+  const inBand = sections
+    .map((section, index) => ({ section, label: labels[index] }))
+    .filter(({ section }) => {
+      if (!section.open) return false;
+      const rect = section.getBoundingClientRect();
+      // Half a pixel of slack: the previous section's bottom edge may round onto the landing line.
+      return rect.bottom > bandTop + 0.5 && rect.top < scrollerRect.bottom;
+    });
+  if (!inBand.length) return 'no open section in the band';
+  return (atEnd ? inBand[inBand.length - 1] : inBand[0]).label;
+}
+
+// R4 A5.2 / A4.1 [O1, N6, FC2]: a sub-nav click PINS the clicked section. The section observer must
+// not hand `aria-current="location"` back to an earlier, taller section after the programmatic scroll,
+// even for the last sections, which cannot scroll to the top of the band. The pin ends with the next
+// user scroll; at the scroller's end the LAST open intersecting section is current.
+// R6 R2.3 [S7]: under 640px every live session card stacks "Started …" on its own left-aligned line
+// under the position / buffer line, instead of right on some cards and wrapped left on others.
+test('Streaming phone session cards stack the Started line consistently', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  const cards = page.getByTestId('live-session-card');
+  await expect(cards.first()).toBeVisible();
+  const metas = await page.locator('.af-st-prog-meta').evaluateAll(list => list
+    .filter(el => (el as HTMLElement).checkVisibility())
+    .map(el => {
+      const started = el.querySelector<HTMLElement>('.af-st-prog-started');
+      const first = el.firstElementChild?.getBoundingClientRect();
+      const meta = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const s = started?.getBoundingClientRect();
+      return {
+        direction: cs.flexDirection,
+        hasStarted: !!started,
+        startedLeftGap: s ? s.left - (meta.left + parseFloat(cs.paddingLeft)) : null,
+        startedBelow: s && first && started !== el.firstElementChild ? s.top >= first.bottom - 0.5 : null,
+      };
+    }));
+  const withStarted = metas.filter(m => m.hasStarted);
+  expect(withStarted.length, 'cards with a Started line').toBeGreaterThan(0);
+  for (const meta of withStarted) {
+    expect(meta.direction, 'the progress meta stacks').toBe('column');
+    expect(Math.abs(meta.startedLeftGap!), '"Started …" starts at the left edge').toBeLessThanOrEqual(0.5);
+    if (meta.startedBelow !== null) expect(meta.startedBelow, '"Started …" sits under the position line').toBe(true);
+  }
+});
+
+test('Streaming Administration phone sub-nav sits in the page gutter at 390px', async ({ page }) => {
+  // R8 R4.6 [S7-5, P7-6]: r6 ran the scrolling strip to the screen edges as a scroll cue, which cut
+  // "Import e" at the edge. The phone sub-nav now wraps inside the page's 16px gutters like the
+  // rest of the page, and never scrolls.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-administration').click();
+  const nav = page.locator('#streaming-tabpanel-administration nav.af-st-admin-nav');
+  await expect(nav).toBeVisible();
+  const strip = await nav.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const first = el.querySelector('.af-st-admin-nav-item')?.getBoundingClientRect();
+    return { left: r.left, right: r.right, firstLeft: first?.left ?? null, scrolls: el.scrollWidth > el.clientWidth + 0.5, vw: document.documentElement.clientWidth };
+  });
+  expect(Math.abs(strip.left - 16), 'the sub-nav starts on the 16px gutter').toBeLessThanOrEqual(1);
+  expect(Math.abs(strip.vw - 16 - strip.right), 'the sub-nav ends on the 16px gutter').toBeLessThanOrEqual(1);
+  expect(strip.firstLeft, 'first sub-nav item').not.toBeNull();
+  expect(Math.abs(strip.firstLeft! - 16), 'the first item starts on the gutter').toBeLessThanOrEqual(1);
+  expect(strip.scrolls, 'the sub-nav does not scroll').toBe(false);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'no page overflow').toBe(true);
+});
+
+test('Streaming Administration sub-nav click pins the clicked section, including the last one', async ({ page }) => {
+  // B4's suggested spec (b) shape: all five sections open at 1920x1080.
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+
+  await page.locator('#streaming-tab-administration').click();
+  await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+  await page.evaluate(() => {
+    const panel = document.querySelector('#streaming-tabpanel-administration');
+    if (!panel) return;
+    for (const details of panel.querySelectorAll('details')) {
+      details.open = true;
+    }
+  });
+  await expect(page.getByRole('button', { name: 'Save tracking policy', exact: true })).toBeVisible();
+
+  // R4 B4.8: in the bindings table only the opaque Provider user ID is set in mono; the AF user and
+  // Server ID read as 13px sans.
+  const bindingFonts = await page.evaluate(() => {
+    const row = [...document.querySelectorAll('[data-admin-section="bindings"] table tbody tr')]
+      .find(tr => (tr.textContent || '').includes('jf-maya'));
+    if (!row) return null;
+    return [...row.querySelectorAll('td')].slice(0, 4).map(td => {
+      const style = getComputedStyle(td);
+      return { text: (td.textContent || '').trim(), mono: /mono/i.test(style.fontFamily), size: style.fontSize };
+    });
+  });
+  expect(bindingFonts, 'User bindings row for jf-maya').not.toBeNull();
+  expect(bindingFonts!.map(cell => cell.mono), 'mono only on Provider user ID').toEqual([false, false, false, true]);
+  expect(bindingFonts![0].size).toBe('13px');
+  expect(bindingFonts![2].size).toBe('13px');
+
+  const nav = page.locator('nav.af-st-admin-nav');
+  const activeNav = nav.locator('.af-st-admin-nav-item[aria-current="location"]');
+  await expect(activeNav).toHaveText('Tracking policy');
+
+  const scrollTop = () => page.evaluate(() => {
+    const scroller = document.querySelector('main[data-scroller="main"]') || document.scrollingElement;
+    return scroller ? scroller.scrollTop : 0;
+  });
+  const waitForScrollToSettle = async () => {
+    let previous = -1;
+    await expect.poll(async () => {
+      const current = await scrollTop();
+      const settled = current === previous;
+      previous = current;
+      return settled;
+    }, { intervals: [250], timeout: 10_000 }).toBe(true);
+  };
+
+  // The last two sections sit near the page bottom, where the topmost visible open section used to win.
+  for (const label of ['Reconciliation', 'Archive and restore', 'Import events', 'User bindings']) {
+    await nav.getByRole('button', { name: label, exact: true }).click();
+    await waitForScrollToSettle();
+    await expect(activeNav).toHaveCount(1);
+    await expect(activeNav, `${label} is current right after the click`).toHaveText(label);
+    // Late observer callbacks after the smooth scroll must not override the pin.
+    await page.waitForTimeout(600);
+    await expect(activeNav, `${label} stays pinned after the scroll settles`).toHaveText(label);
+  }
+
+  // Pin "Reconciliation" again, then end the pin with a real user scroll to the scroller's end:
+  // the last open intersecting section is current there (FC2).
+  await nav.getByRole('button', { name: 'Reconciliation', exact: true }).click();
+  await waitForScrollToSettle();
+  await expect(activeNav).toHaveText('Reconciliation');
+  const content = page.locator('#streaming-tabpanel-administration .af-st-admin-content');
+  const box = await content.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width / 2, 600);
+  await page.mouse.wheel(0, 99999);
+  await waitForScrollToSettle();
+  const atEnd = await page.evaluate(() => {
+    const scroller = document.querySelector('main[data-scroller="main"]') || document.scrollingElement;
+    return scroller ? scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1 : false;
+  });
+  expect(atEnd, 'the user scroll reached the end of the scroller').toBe(true);
+  // At the end, the lowest open intersecting section is current: Reconciliation, the last section.
+  expect(await page.evaluate(adminSectionSelectedByScroll)).toBe('Reconciliation');
+  await expect(activeNav).toHaveText('Reconciliation');
+
+  // A user scroll up releases the pin: the tracker follows the content again, i.e. the current item is
+  // the topmost open section that intersects the band below the sticky header (whose top is the
+  // sections' computed `scroll-margin-top`, A4.2).
+  const pinnedLabel = 'Archive and restore';
+  await nav.getByRole('button', { name: pinnedLabel, exact: true }).click();
+  await waitForScrollToSettle();
+  await expect(activeNav).toHaveText(pinnedLabel);
+  await page.mouse.move(box!.x + box!.width / 2, 600);
+  await page.mouse.wheel(0, -400);
+  await waitForScrollToSettle();
+  const expected = await page.evaluate(adminSectionSelectedByScroll);
+  // Scrolling up 400px from the pinned section brings an earlier section into the band.
+  expect(expected, 'the user scroll moved the band to an earlier section').not.toBe(pinnedLabel);
+  expect(
+    ['Tracking policy', 'User bindings', 'Import events', 'Archive and restore', 'Reconciliation'],
+    'an open section is in the band after the user scroll',
+  ).toContain(expected);
+  await expect(activeNav, 'after a user scroll the highlight follows the content again').toHaveText(expected);
+
+  // R5.4 [INT1] / R4.1: the pin is released by the first `scroll` event that is not the click's own
+  // programmatic scroll, however it was caused. Dragging the scrollbar or clicking its track sends no
+  // wheel, touch or key event, so this case scrolls the scroller from script, back to the top.
+  await nav.getByRole('button', { name: pinnedLabel, exact: true }).click();
+  await waitForScrollToSettle();
+  // Past the settling window (`scrollend`, or the ~150ms scroll-idle fallback).
+  await page.waitForTimeout(600);
+  await expect(activeNav).toHaveText(pinnedLabel);
+  const pinnedScrollTop = await scrollTop();
+  expect(pinnedScrollTop, 'the click scrolled away from the top').toBeGreaterThan(0);
+  await page.evaluate(() => {
+    const scroller = document.querySelector('main[data-scroller="main"]') || document.scrollingElement;
+    if (scroller) scroller.scrollTop = 0;
+  });
+  await waitForScrollToSettle();
+  expect(await scrollTop(), 'the programmatic scroll reached the top').toBe(0);
+  const releasedPick = await page.evaluate(adminSectionSelectedByScroll);
+  expect(releasedPick, 'at the top the band holds the first section').toBe('Tracking policy');
+  await expect(activeNav, 'a non-wheel scroll released the pin').toHaveText(releasedPick);
+  await page.waitForTimeout(600);
+  await expect(activeNav, 'the pin stays released after late observer callbacks').toHaveText(releasedPick);
+});
+
+for (const locale of ['en', 'de'] as const) {
+  test(`Streaming comboboxes and buttons obey WCAG 2.5.3 label-in-name in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+    await page.goto('/?tab=streaming');
+
+    await expect(page.locator('#streaming-tab-administration')).toHaveText(
+      locale === 'de' ? 'Verwaltung' : 'Administration',
+    );
+    await expect(page.getByTestId('live-session-card')).toHaveCount(3);
+
+    const auditLabelInName = async (surface: string) => {
+      const result = await page.evaluate(() => {
+        const norm = (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase();
+        const hasWordChar = (value: string) => /[\p{L}\p{N}]/u.test(value);
+        const isVisuallyHidden = (el: Element) => {
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+            return true;
+          }
+          if (el.classList.contains('sr-only')) return true;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 1 && rect.height <= 1 && style.overflow === 'hidden') return true;
+          if (style.clipPath && /inset\(\s*50%/i.test(style.clipPath)) return true;
+          return false;
+        };
+        const collectText = (
+          node: Node,
+          opts: { skipEl?: Element; includeAriaHiddenWords: boolean; includeSrOnly: boolean },
+        ): string => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            return node.textContent || '';
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return '';
+          const el = node as Element;
+          if (opts.skipEl && (el === opts.skipEl || el.contains(opts.skipEl))) {
+            if (el === opts.skipEl) return '';
+          }
+          if (el.tagName.toLowerCase() === 'svg') return '';
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return '';
+          const srOnly = isVisuallyHidden(el);
+          if (srOnly && !opts.includeSrOnly) return '';
+          const ariaHidden = el.getAttribute('aria-hidden') === 'true';
+          if (ariaHidden) {
+            if (!opts.includeAriaHiddenWords) return '';
+            const raw = (el.textContent || '').trim();
+            if (!hasWordChar(raw)) return '';
+          }
+          let out = '';
+          for (const child of el.childNodes) {
+            out += collectText(child, opts);
+          }
+          return out;
+        };
+        const visibleElement = (el: Element) => {
+          if (!el.checkVisibility({ checkOpacity: true, visibilityProperty: true })) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const computeAccessibleName = (el: Element): string => {
+          const labelledBy = el.getAttribute('aria-labelledby');
+          if (labelledBy) {
+            const parts = labelledBy
+              .trim()
+              .split(/\s+/)
+              .map(id => document.getElementById(id))
+              .filter((ref): ref is HTMLElement => Boolean(ref))
+              .map(ref => collectText(ref, { skipEl: el, includeAriaHiddenWords: false, includeSrOnly: true }).trim())
+              .filter(Boolean);
+            if (parts.length > 0) return parts.join(' ');
+          }
+          const ariaLabel = el.getAttribute('aria-label');
+          if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
+          if (el instanceof HTMLSelectElement) {
+            const labels = el.labels ? Array.from(el.labels) : [];
+            const enclosing = el.closest('label');
+            if (enclosing && !labels.includes(enclosing)) labels.push(enclosing);
+            return labels
+              .map(label => collectText(label, { skipEl: el, includeAriaHiddenWords: false, includeSrOnly: true }).trim())
+              .filter(Boolean)
+              .join(' ');
+          }
+          return collectText(el, { includeAriaHiddenWords: false, includeSrOnly: true }).trim();
+        };
+
+        const roots: Element[] = [];
+        const streamingRoot = document.querySelector('section.af-streaming');
+        if (streamingRoot) roots.push(streamingRoot);
+        for (const dialog of document.querySelectorAll('dialog[open]')) {
+          if (!roots.some(root => root.contains(dialog))) roots.push(dialog);
+        }
+
+        const violations: Array<{ tag: string; cls: string; visible: string; ariaLabel: string; name: string; why: string }> = [];
+        const seen = new Set<Element>();
+        let checked = 0;
+
+        for (const root of roots) {
+          for (const el of root.querySelectorAll('select, [role="combobox"], button, [role="button"]')) {
+            if (seen.has(el)) continue;
+            seen.add(el);
+            if (!visibleElement(el)) continue;
+            checked += 1;
+
+            const isCombobox = el.tagName.toLowerCase() === 'select' || el.getAttribute('role') === 'combobox';
+            let visibleLabel = '';
+            if (isCombobox) {
+              const labels: Element[] = [];
+              if (el instanceof HTMLSelectElement && el.labels) {
+                labels.push(...Array.from(el.labels));
+              }
+              const enclosing = el.closest('label');
+              if (enclosing && !labels.includes(enclosing)) labels.push(enclosing);
+              visibleLabel = labels
+                .map(label => collectText(label, { skipEl: el, includeAriaHiddenWords: true, includeSrOnly: false }).trim())
+                .filter(Boolean)
+                .join(' ');
+            } else {
+              visibleLabel = collectText(el, { includeAriaHiddenWords: true, includeSrOnly: false }).trim();
+            }
+
+            const normVisible = norm(visibleLabel);
+            if (!normVisible || !hasWordChar(normVisible)) continue;
+
+            const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+            const accessibleName = computeAccessibleName(el);
+            const normAria = norm(ariaLabel);
+            const normName = norm(accessibleName);
+
+            if (isCombobox && ariaLabel && normAria !== normVisible) {
+              violations.push({
+                tag: el.tagName.toLowerCase(),
+                cls: (el.getAttribute('class') || '').slice(0, 80),
+                visible: visibleLabel,
+                ariaLabel,
+                name: accessibleName,
+                why: 'combobox aria-label differs from visible label',
+              });
+              continue;
+            }
+            if (ariaLabel && !normAria.includes(normVisible)) {
+              violations.push({
+                tag: el.tagName.toLowerCase(),
+                cls: (el.getAttribute('class') || '').slice(0, 80),
+                visible: visibleLabel,
+                ariaLabel,
+                name: accessibleName,
+                why: 'aria-label does not contain visible text (WCAG 2.5.3)',
+              });
+              continue;
+            }
+            if (!normName.includes(normVisible)) {
+              violations.push({
+                tag: el.tagName.toLowerCase(),
+                cls: (el.getAttribute('class') || '').slice(0, 80),
+                visible: visibleLabel,
+                ariaLabel,
+                name: accessibleName,
+                why: 'accessible name does not contain visible text (WCAG 2.5.3)',
+              });
+            }
+          }
+        }
+        return { checked, violations };
+      });
+
+      expect(result.checked, `${locale} ${surface} checked controls`).toBeGreaterThan(0);
+      expect(result.violations, `${locale} ${surface} label-in-name violations`).toEqual([]);
+    };
+
+    // 1. Populated Live tab (with Provider connections and More scheduled tasks expanded).
+    await page.evaluate(() => {
+      const panel = document.querySelector('#streaming-tabpanel-live');
+      if (!panel) return;
+      for (const details of panel.querySelectorAll('details')) {
+        details.open = true;
+      }
+    });
+    await auditLabelInName('live');
+
+    // 2. Playback session details drawer (includes Pause/Resume/Stop and Send).
+    const signalCard = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' }).first();
+    await signalCard.locator('button').first().click();
+    const drawer = page.locator('dialog[open]').first();
+    await expect(drawer).toBeVisible();
+    await auditLabelInName('drawer');
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+
+    // 3. Populated History tab (with Advanced archive filters expanded).
+    await page.locator('#streaming-tab-history').click();
+    await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+    await page.evaluate(() => {
+      const panel = document.querySelector('#streaming-tabpanel-history');
+      if (!panel) return;
+      for (const details of panel.querySelectorAll('details')) {
+        details.open = true;
+      }
+    });
+    await auditLabelInName('history');
+
+    // A5.4: verify browser-computed exact accessible names on implicit-label selects
+    // (catches any Chromium selected-option text leak into the combobox name).
+    const historyPanel = page.locator('#streaming-tabpanel-history');
+    const toolbarNames = locale === 'de'
+      ? ['Datumsfenster', 'Serveranbieter', 'Medientyp']
+      : ['Date window', 'Server provider', 'Media type'];
+    const toolbarSelects = historyPanel.locator('.af-st-history-toolbar select');
+    await expect(toolbarSelects).toHaveCount(toolbarNames.length);
+    for (let i = 0; i < toolbarNames.length; i += 1) {
+      await expect(toolbarSelects.nth(i)).toHaveAccessibleName(toolbarNames[i]);
+    }
+
+    const advancedNames = locale === 'de'
+      ? ['Wiedergabeart', 'Beweis-Provenienz', 'Datumsreihenfolge', 'Seitengröße']
+      : ['Play method', 'Evidence provenance', 'Date ordering', 'Page size'];
+    const advancedSelects = historyPanel.locator('.af-st-advanced-grid select');
+    await expect(advancedSelects).toHaveCount(advancedNames.length);
+    for (let i = 0; i < advancedNames.length; i += 1) {
+      await expect(advancedSelects.nth(i)).toHaveAccessibleName(advancedNames[i]);
+    }
+
+    const rollupSelect = historyPanel.locator('.af-st-history-analytics select').first();
+    await expect(rollupSelect).toBeVisible();
+    await expect(rollupSelect).toHaveAccessibleName('Rollup');
+
+    const estimateWindowSelect = historyPanel.locator('.af-st-imported select').first();
+    await expect(estimateWindowSelect).toBeVisible();
+    await expect(estimateWindowSelect).toHaveAccessibleName(
+      locale === 'de' ? 'Schätzungsfenster' : 'Estimate window',
+    );
+
+    // 4. Populated Administration tab (with all 5 sections expanded).
+    await page.locator('#streaming-tab-administration').click();
+    await expect(page.locator('#streaming-tabpanel-administration .af-st-admin-nav')).toBeVisible();
+    await page.evaluate(() => {
+      const panel = document.querySelector('#streaming-tabpanel-administration');
+      if (!panel) return;
+      for (const details of panel.querySelectorAll('details')) {
+        details.open = true;
+      }
+    });
+    await auditLabelInName('administration');
+  });
+}
+
+test('Streaming light-theme Provider connections dots render bad and muted tones instead of green', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'light' });
+  await page.goto('/?tab=streaming');
+
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+
+  const providersSummary = page.locator('summary').filter({ hasText: 'Provider connections' }).first();
+  await expect(providersSummary).toBeVisible();
+  await providersSummary.click();
+  const providersDetails = providersSummary.locator('..');
+
+  const okDot = providersDetails.locator('.af-v2-dot[data-tone="ok"]').first();
+  const badDot = providersDetails.locator('.af-v2-dot[data-tone="bad"]').first();
+  const mutedDot = providersDetails.locator('.af-v2-dot[data-tone="muted"]').first();
+  await expect(okDot).toBeVisible();
+  await expect(badDot).toBeVisible();
+  await expect(mutedDot).toBeVisible();
+
+  const colors = await page.evaluate(() => {
+    const root = document.querySelector('section.af-streaming[data-ui="v2"]');
+    const details = Array.from(document.querySelectorAll('summary'))
+      .find(el => (el.textContent || '').includes('Provider connections'))
+      ?.closest('details');
+    if (!root || !details) return null;
+
+    const hexToRgb = (raw: string): string => {
+      const trimmed = raw.trim();
+      const m = trimmed.match(/^#([0-9a-f]{6})$/i);
+      if (!m) return trimmed;
+      const n = Number.parseInt(m[1], 16);
+      return `rgb(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255})`;
+    };
+    const rootStyle = getComputedStyle(root);
+    const readVar = (name: string) => hexToRgb(rootStyle.getPropertyValue(name));
+    const readDot = (tone: string) => {
+      const el = details.querySelector(`.af-v2-dot[data-tone="${tone}"]`);
+      return el ? getComputedStyle(el).backgroundColor : '';
+    };
+
+    return {
+      ok: readDot('ok'),
+      bad: readDot('bad'),
+      muted: readDot('muted'),
+      tokens: {
+        statusOk: readVar('--af-status-ok'),
+        fillOk: readVar('--af-v2-fill-ok'),
+        statusBad: readVar('--af-status-bad'),
+        fillBad: readVar('--af-v2-fill-bad'),
+        fgMuted: readVar('--af-fg-muted'),
+        fillMuted: readVar('--af-v2-fill-muted'),
+      },
+    };
+  });
+
+  expect(colors).not.toBeNull();
+  if (!colors) return;
+
+  const okTargets = [colors.tokens.statusOk, colors.tokens.fillOk].filter(Boolean);
+  const badTargets = [colors.tokens.statusBad, colors.tokens.fillBad].filter(Boolean);
+  const mutedTargets = [colors.tokens.fgMuted, colors.tokens.fillMuted].filter(Boolean);
+
+  expect(okTargets, `light ok dot (${colors.ok}) should match ok token`).toContain(colors.ok);
+  expect(badTargets, `light bad dot (${colors.bad}) should match bad token, not green (${colors.ok})`).toContain(colors.bad);
+  expect(mutedTargets, `light muted dot (${colors.muted}) should match muted token, not green (${colors.ok})`).toContain(colors.muted);
+  expect(colors.bad).not.toBe(colors.ok);
+  expect(colors.muted).not.toBe(colors.ok);
+  expect(colors.muted).not.toBe(colors.bad);
+});
+
+// R6 R5.2 [P6 / R3.5]: a connected provider row keeps its green dot and shows "Connected" as faint
+// text, not a second green chip; every other state keeps its tone chip, as the error callout does.
+test('Streaming provider rows show a quiet Connected label and tone chips only for other states', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  const providersSummary = page.locator('summary').filter({ hasText: 'Provider connections' }).first();
+  await expect(providersSummary).toBeVisible();
+  await providersSummary.click();
+  const rowsBox = providersSummary.locator('..').locator('.af-st-provider-rows');
+  const rows = rowsBox.locator('section.af-st-provider-row');
+  await expect(rows.first()).toBeVisible();
+  const statuses = await rows.evaluateAll(list => list.map(row => {
+    const status = row.querySelector<HTMLElement>('.af-st-provider-head .af-st-provider-status');
+    return {
+      name: (row.querySelector('h3')?.textContent || '').trim(),
+      dot: row.querySelector('.af-v2-dot')?.getAttribute('data-tone') ?? null,
+      text: (status?.textContent || '').trim(),
+      quiet: status?.classList.contains('af-st-provider-status--quiet') ?? false,
+      chip: status?.classList.contains('af-v2-chip') ?? false,
+      tone: status?.getAttribute('data-tone') ?? null,
+    };
+  }));
+  const connected = statuses.filter(s => s.dot === 'ok');
+  const others = statuses.filter(s => s.dot !== 'ok');
+  expect(connected.length, 'the fixture has a connected provider').toBeGreaterThan(0);
+  expect(others.some(s => s.dot === 'bad'), 'the fixture has a failing provider').toBe(true);
+  for (const s of connected) {
+    expect(s, `${s.name}: quiet "Connected" text with no chip or tone`).toMatchObject({ text: 'Connected', quiet: true, chip: false, tone: null });
+  }
+  for (const s of others) {
+    expect(s.quiet, `${s.name}: a non-OK status is not quiet`).toBe(false);
+    expect(s.chip, `${s.name}: a non-OK status keeps its chip`).toBe(true);
+    if (s.dot === 'bad') expect(s.tone, `${s.name}: a failing provider keeps its bad chip`).toBe('bad');
+  }
+  await expect(rowsBox.locator('.af-v2-chip[data-tone="ok"]'), 'no green status chip beside the green dot').toHaveCount(0);
+});
+
+// R4 A5.3 [N1, N2, FC1]: a prior-year "Started" timestamp ("May 28, 2025, 12:48 AM", the widest
+// en value B4 measured) and the localized play-method chip ("Transmisión directa", "Direkter Stream") must stay inside their
+// own History columns. Round 3 let the Started text paint over Media title under
+// `table-layout: fixed`. UTC pins the two-digit "12:48 AM" form, the widest en time of day.
+test.describe('Streaming History cells stay inside their columns', () => {
+  test.use({ timezoneId: 'UTC' });
+
+  // R5.2 [O1]: zh joins en, de and es, and the phone width 390 joins 1024 and 1440. Every visible
+  // `td.truncate` (and every `.truncate` inside one) must show its whole value: the DataGrid's
+  // `truncate` is a safety net, and the column widths keep it from ever cutting text. de
+  // "1Std. 44Min." and zh durations in Watched were cut at every width in r4. r7 R1.1: de/dk/es/fr
+  // durations put a no-break space between number and unit ("1 Std. 44 Min."), and Watched is 128px.
+  // R8 R5.2 [FC7-2, R4.2]: fr and dk join at 1024 and 1440 (their phone Started width is not pinned),
+  // and no visible `th` label is cut at any width: r7's correct "Play method" translations
+  // (es 139px, fr 110px, dk 106px) overran the 104px header until R4.2 gave the column its own
+  // short key, `Streaming.playMethodColumn` (the filter label and the Live KPI keep "Play method").
+  for (const locale of ['en', 'de', 'zh', 'es', 'fr', 'dk'] as const) {
+    for (const width of [390, 1024, 1440] as const) {
+      if (width === 390 && (locale === 'fr' || locale === 'dk')) continue;
+      test(`Started and play-method cells do not overflow or truncate in ${locale} at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 900 });
+        await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+        await page.goto('/?tab=streaming');
+        await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+        await page.locator('#streaming-tab-history').click();
+        const grid = page.locator('#streaming-tabpanel-history [role="grid"]');
+        await expect(grid).toBeVisible();
+        const started = grid.locator('td[data-grid-col="startedAt"]');
+        await expect(started).toHaveCount(3);
+        // The prior-year row really renders the year-inclusive format.
+        await expect(started.filter({ hasText: String(PRIOR_YEAR_HISTORY_YEAR) })).toHaveCount(1);
+        await expect(grid.locator('td[data-grid-col="playMethod"] .af-grid-label')).toHaveCount(3);
+
+        const result = await page.evaluate(() => {
+          const problems: string[] = [];
+          const grid = document.querySelector('#streaming-tabpanel-history [role="grid"]');
+          if (!grid) return { problems: ['History grid missing'], truncated: [], checkedStarted: 0, checkedChips: 0, truncateKeys: [], startedWidth: 0 };
+          const shown = (el: Element) => {
+            const rect = el.getBoundingClientRect();
+            return el.checkVisibility() && rect.width > 0 && rect.height > 0;
+          };
+          const text = (el: Element) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+          let checkedStarted = 0;
+          let checkedChips = 0;
+          const truncated: string[] = [];
+          const truncateKeys = new Set<string>();
+          // Media title and Series may ellipsize by design (R4.4: a long title such as "Midnight
+          // Nocturne (Live at Kestrel Hall)" does at 1024); every other visible column must fit.
+          const mayEllipsize = new Set(['itemName', 'seriesName']);
+          let startedWidth = 0;
+          for (const td of grid.querySelectorAll<HTMLElement>('td[data-grid-col]')) {
+            // Collapsed tier columns keep their DOM but report a meaningless scrollWidth.
+            if (!shown(td) || getComputedStyle(td).visibility === 'collapse') continue;
+            const key = td.dataset.gridCol;
+            const cell = td.getBoundingClientRect();
+            if (key === 'startedAt') startedWidth = Math.max(startedWidth, cell.width);
+            // R5.2: no visible truncating cell, or truncating element inside it, may cut its text.
+            if (td.classList.contains('truncate') && !mayEllipsize.has(key || '')) {
+              truncateKeys.add(key || '');
+              if (td.scrollWidth > td.clientWidth) {
+                truncated.push(`${key} "${text(td)}": td scrollWidth ${td.scrollWidth} > clientWidth ${td.clientWidth}`);
+              }
+            }
+            for (const inner of td.querySelectorAll<HTMLElement>('.truncate')) {
+              if (!shown(inner) || mayEllipsize.has(key || '')) continue;
+              if (inner.scrollWidth > inner.clientWidth) {
+                truncated.push(`${key} "${text(td)}": ${inner.tagName.toLowerCase()}.truncate scrollWidth ${inner.scrollWidth} > clientWidth ${inner.clientWidth}`);
+              }
+            }
+            // Nothing a cell holds may paint beyond its own box into a neighbour.
+            for (const child of td.querySelectorAll('*')) {
+              if (child instanceof SVGElement || !shown(child)) continue;
+              const rect = child.getBoundingClientRect();
+              if (rect.left < cell.left - 0.5 || rect.right > cell.right + 0.5) {
+                problems.push(`${key} "${text(td)}": ${child.tagName.toLowerCase()} spans ${rect.left.toFixed(1)}–${rect.right.toFixed(1)}, cell ${cell.left.toFixed(1)}–${cell.right.toFixed(1)}`);
+                break;
+              }
+            }
+            if (key === 'startedAt') {
+              checkedStarted += 1;
+              if (td.scrollWidth > td.clientWidth) {
+                problems.push(`startedAt "${text(td)}": scrollWidth ${td.scrollWidth} > clientWidth ${td.clientWidth}`);
+              }
+              // The width must make truncation not happen in practice (A4.0).
+              for (const span of td.querySelectorAll<HTMLElement>('.truncate')) {
+                if (span.scrollWidth > span.clientWidth) {
+                  problems.push(`startedAt "${text(td)}": text truncated (${span.scrollWidth} > ${span.clientWidth})`);
+                }
+              }
+            }
+            if (key === 'playMethod') {
+              const chip = td.querySelector<HTMLElement>('.af-grid-label');
+              if (!chip) continue;
+              checkedChips += 1;
+              const style = getComputedStyle(td);
+              const contentRight = cell.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+              const rect = chip.getBoundingClientRect();
+              if (rect.right > contentRight + 0.5) {
+                problems.push(`playMethod chip "${text(chip)}" ends at ${rect.right.toFixed(1)}, past the cell content edge ${contentRight.toFixed(1)}`);
+              }
+              if (chip.scrollWidth > chip.clientWidth) {
+                problems.push(`playMethod chip "${text(chip)}" is cut short (${chip.scrollWidth} > ${chip.clientWidth})`);
+              }
+            }
+          }
+          return { problems, truncated, checkedStarted, checkedChips, truncateKeys: [...truncateKeys].sort(), startedWidth };
+        });
+        // R8 R5.2 [R4.2]: every visible header label shows whole, and its sort arrow stays inside the
+        // header cell. The th is `overflow: hidden; text-overflow: ellipsis` and its label is a
+        // `span.truncate` inside the sort button, so either can cut it. The arrow is absolutely
+        // placed at the end of the th's padding by design (`.af-grid-sort`), so it is checked
+        // against the th's border box, not its content box. The phone tier (390) passes the same
+        // check: its headers may wrap to two lines, but none is cut.
+        {
+          const headers = await page.evaluate(() => {
+            const panel = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-table-panel');
+            if (!panel) return null;
+            return [...panel.querySelectorAll<HTMLElement>('thead th[data-grid-col]')]
+              .filter(th => th.checkVisibility({ visibilityProperty: true })
+                && getComputedStyle(th).visibility !== 'collapse'
+                && th.getBoundingClientRect().width > 0)
+              .map(th => {
+                const label = th.querySelector<HTMLElement>('button > .truncate');
+                const arrow = th.querySelector<HTMLElement>('.af-grid-sort');
+                const cell = th.getBoundingClientRect();
+                const arrowBox = arrow?.getBoundingClientRect();
+                return {
+                  key: th.dataset.gridCol || '',
+                  text: (label?.textContent || th.textContent || '').trim(),
+                  hasLabel: !!label,
+                  thCut: th.scrollWidth > th.clientWidth + 0.5,
+                  labelCut: !!label && label.scrollWidth > label.clientWidth + 0.5,
+                  arrowOut: !!arrowBox && (arrowBox.right > cell.right + 0.5 || arrowBox.left < cell.left - 0.5),
+                  width: Math.round(cell.width * 10) / 10,
+                };
+              });
+          });
+          expect(headers, `${locale} ${width}px History headers`).not.toBeNull();
+          expect(headers!.map(h => h.key), `${locale} ${width}px Play method header is visible`).toContain('playMethod');
+          // The short header key is in every catalog (a missing key renders the raw key).
+          expect(headers!.find(h => h.key === 'playMethod')!.text, `${locale} Play method header text`).toBe(PLAY_METHOD_HEADER[locale]);
+          const cutHeaders = headers!
+            .filter(h => !h.hasLabel || h.thCut || h.labelCut || h.arrowOut)
+            .map(h => `${h.key} "${h.text}" (${h.width}px):${h.hasLabel ? '' : ' no label span'}${h.thCut ? ' th cut' : ''}${h.labelCut ? ' label cut' : ''}${h.arrowOut ? ' sort arrow outside the cell' : ''}`);
+          expect(cutHeaders, `${locale} ${width}px History header labels cut short`).toEqual([]);
+        }
+        expect(result.checkedStarted, `${locale} ${width}px Started cells checked`).toBe(3);
+        expect(result.checkedChips, `${locale} ${width}px play-method chips checked`).toBe(3);
+        expect(result.problems, `${locale} ${width}px History cell overflow`).toEqual([]);
+        expect(result.truncated, `${locale} ${width}px History cells cut short by truncate`).toEqual([]);
+        // R4.0 / R4.4: Started is 196px wide. R7 R4.1: in the phone tier (panel <=640px) it is 117px
+        // (de 121, zh 134): the date over the time, sized to the widest year-row date line.
+        const startedTarget = width === 390 ? ({ de: 121, zh: 134 } as Record<string, number>)[locale] ?? 117 : 196;
+        expect(Math.abs(result.startedWidth - startedTarget), `${locale} ${width}px Started width ${result.startedWidth}`).toBeLessThanOrEqual(1);
+
+        // R4 B4.1 / R5 R4.0: low-priority columns drop out as the table PANEL narrows (a container
+        // query, so the sidebar state does not matter). Dropped columns stay in the DOM with
+        // `visibility: collapse` and zero width; Started, Media title, Viewer, Play method and
+        // Watched always show. Tiers re-derived at 13px (r7 R1.1: Watched 128, Started 196, Play method 128),
+        // panel content width: >=1378 all ten; <1378 no Evidence or Policy; <1102 no Series;
+        // <952 no Provider; <856 no Media type. R6 R4.1: <744 no Viewer; <476 no Watched, so a
+        // 390px phone (358px panel) shows Started, Media title and Play method without scrolling.
+        const layout = await page.evaluate(() => {
+          const panel = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-table-panel');
+          const gridEl = panel?.querySelector<HTMLElement>('.af-grid');
+          if (!panel || !gridEl) return null;
+          // The first text under the grid: the DataGrid's own row-count line or the table foot.
+          const countLine = panel.querySelector<HTMLElement>(':scope > div > p');
+          const foot = panel.querySelector<HTMLElement>(':scope > .af-st-table-foot');
+          const below = [countLine, foot]
+            .filter((el): el is HTMLElement => !!el && el.checkVisibility() && el.getBoundingClientRect().height > 0)
+            .map(el => el.getBoundingClientRect().top + parseFloat(getComputedStyle(el).paddingTop));
+          if (!below.length || !foot) return null;
+          const countRect = countLine?.checkVisibility() ? countLine.getBoundingClientRect() : null;
+          const footRect = foot.getBoundingClientRect();
+          // "Page n" starts the foot's "Page n · As of …" meta.
+          const indicator = foot.querySelector<HTMLElement>('.af-st-page-indicator') ?? foot;
+          const shownKeys = [...panel.querySelectorAll<HTMLElement>('th[data-grid-col]')]
+            .filter(th => th.checkVisibility({ visibilityProperty: true }) && th.getBoundingClientRect().width > 0)
+            .map(th => th.dataset.gridCol || '');
+          // R6 R4.1 [P4, S6]: the Started chevron leads the cell in a fixed slot, so it has one x on
+          // every row, before the date.
+          const chevrons = [...panel.querySelectorAll<HTMLElement>('td[data-grid-col="startedAt"] button.af-grid-detail')]
+            .map(btn => {
+              const chev = btn.querySelector<HTMLElement>(':scope > span[aria-hidden="true"]');
+              const date = btn.querySelector<HTMLElement>(':scope > .truncate');
+              return chev && date ? { chevLeft: chev.getBoundingClientRect().left, chevRight: chev.getBoundingClientRect().right, dateLeft: date.getBoundingClientRect().left } : null;
+            });
+          return {
+            panelWidth: panel.clientWidth,
+            shownKeys,
+            chevrons,
+            gridOverflow: gridEl.scrollWidth - gridEl.clientWidth,
+            maxHeight: getComputedStyle(gridEl).maxHeight,
+            footGap: Math.min(...below) - gridEl.getBoundingClientRect().bottom,
+            countTop: countRect ? countRect.top : null,
+            countRight: countRect ? countRect.right : null,
+            footTop: footRect.top,
+            // The panel grid centres the 28px count line against the 40px foot, so their box tops
+            // differ by design; "one row" means the count text and "Page n · As of …" share a line.
+            countMid: countLine && countRect ? (() => {
+              const cs = getComputedStyle(countLine);
+              const top = countRect.top + parseFloat(cs.paddingTop);
+              return (top + countRect.bottom - parseFloat(cs.paddingBottom)) / 2;
+            })() : null,
+            // R6 R4.0: "Page n" is the anchor; the scope text after it may wrap, so compare the count
+            // line with the indicator's own line, not the whole meta box.
+            metaMid: (() => {
+              const meta = foot.querySelector<HTMLElement>('.af-st-page-indicator')
+                ?? foot.querySelector<HTMLElement>('.af-st-table-foot-meta') ?? foot;
+              const r = meta.getBoundingClientRect();
+              return (r.top + r.bottom) / 2;
+            })(),
+            indicatorLeft: indicator.getBoundingClientRect().left,
+          };
+        });
+        expect(layout, `${locale} ${width}px History table panel`).not.toBeNull();
+        const allKeys = ['startedAt', 'itemName', 'seriesName', 'userName', 'provider', 'itemType', 'playMethod', 'watchedSecs', 'provenance', 'policyStatus'];
+        const dropped = new Set<string>();
+        if (layout!.panelWidth < 1378) ['provenance', 'policyStatus'].forEach(key => dropped.add(key));
+        if (layout!.panelWidth < 1102) dropped.add('seriesName');
+        if (layout!.panelWidth < 952) dropped.add('provider');
+        if (layout!.panelWidth < 856) dropped.add('itemType');
+        if (layout!.panelWidth < 744) dropped.add('userName');
+        if (layout!.panelWidth < 476) dropped.add('watchedSecs');
+        expect(
+          layout!.shownKeys,
+          `${locale} ${width}px History columns for a ${layout!.panelWidth}px panel`,
+        ).toEqual(allKeys.filter(key => !dropped.has(key)));
+        for (const key of ['startedAt', 'itemName', 'playMethod']) {
+          expect(layout!.shownKeys, `${key} always shows`).toContain(key);
+        }
+        // R5.2: Watched and Viewer were checked for truncation wherever they show.
+        for (const key of ['watchedSecs', 'userName'].filter(key => layout!.shownKeys.includes(key))) {
+          expect(result.truncateKeys, `${locale} ${width}px ${key} cells are visible td.truncate`).toContain(key);
+        }
+        if (layout!.panelWidth < 744) {
+          expect(layout!.gridOverflow, `${locale} ${width}px a ${layout!.panelWidth}px panel does not scroll sideways`).toBeLessThanOrEqual(1);
+        }
+        expect(layout!.chevrons, `${locale} ${width}px every Started cell has a leading chevron`).toHaveLength(3);
+        for (const chev of layout!.chevrons) {
+          expect(chev, 'Started chevron and date').not.toBeNull();
+          expect(Math.abs(chev!.chevLeft - layout!.chevrons[0]!.chevLeft), `${locale} ${width}px the chevron has one x on every row`).toBeLessThanOrEqual(0.5);
+          expect(chev!.chevRight, `${locale} ${width}px the chevron leads the date`).toBeLessThanOrEqual(chev!.dateLeft + 0.5);
+        }
+        if (layout!.shownKeys.includes('itemType')) {
+          expect(result.truncateKeys, `${locale} ${width}px Media type cells checked for truncation`).toContain('itemType');
+        }
+        // R5 D12 / R4.5: the viewport is exactly ten whole rows, and the footer text starts about
+        // 12px below the grid's single bottom divider. R6 R4.7: 40 header + 10 × 44 = 480px; the
+        // viewport's own 1px bottom border covers the tenth row's rule, so one line closes the table.
+        expect(layout!.maxHeight).toBe('480px');
+        expect(layout!.footGap, 'gap between the grid divider and the table footer').toBeGreaterThanOrEqual(-0.5);
+        expect(layout!.footGap, 'gap between the grid divider and the table footer').toBeLessThanOrEqual(14);
+        // R4.5: above a 640px panel the count line and "Page n · As of …" share one row (the
+        // DataGrid wrapper is `display: contents`); at <=640px they stack.
+        expect(layout!.countTop, `${locale} ${width}px count line shows outside touch mode`).not.toBeNull();
+        if (layout!.panelWidth > 640) {
+          expect(Math.abs(layout!.countMid! - layout!.metaMid), `${locale} ${width}px count line and foot share a row`).toBeLessThanOrEqual(1);
+          expect(layout!.countRight!, `${locale} ${width}px count line ends before the page indicator`).toBeLessThanOrEqual(layout!.indicatorLeft + 0.5);
+        } else {
+          expect(layout!.footTop, `${locale} ${width}px foot stacks under the count line`).toBeGreaterThan(layout!.countTop! + 1);
+        }
+      });
+    }
+  }
+
+  // R6 R5.2 [O1, FC1]: with a FINE pointer (no touch emulation, no touch mode) and a <=640px panel,
+  // every History row is still exactly 44px, so DataGrid's fixed 44px scroll math and the 480px
+  // ten-row viewport hold. r5 rows grew to ~50–53px from the wrapped Started cell's block padding.
+  // R6 R4.2: touch-mode rows are 44px too (485px viewport: 45px header + 10 × 44).
+  // R6 R4.1 [P1, F2, S6]: the phone tier shows Started, Media title and Play method, with no
+  // sideways scroll and no cell but Media title cut.
+  // R7 R4.1 [P1, S2, F2: MAJOR]: at 390 AND 360 (no slack below 390), Started has one shape on every
+  // row: the DataGrid's D17 `.af-grid-stamp-date` over `.af-grid-stamp-time` (the separator is
+  // hidden), neither cut, at the same offset in every row, the prior-year row included. Media title
+  // is the flexible track with a two-line clamp: in en, "Interstellar Horizon" and "The Silent
+  // Meridian" read in full, and at 390 it is the widest column. The header row is 40px (45 touch)
+  // in every locale (zh was 57px in r6).
+  for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as const) for (const locale of ['en', 'de', 'zh'] as const) {
+    test(`History rows stay 44px at ${width}px ${mode === 'fine' ? 'with a fine pointer' : 'in touch mode'} in ${locale}`, async ({ page, browser, browserName }) => {
+      // R8 R4.1: the centred one-line title needs `align-content` on block containers.
+      const engineFloor = ({ chromium: 123, firefox: 125 } as Record<string, number>)[browserName];
+      if (engineFloor) {
+        expect(parseInt(browser.version(), 10), `${browserName} ${browser.version()} supports align-content on blocks`).toBeGreaterThanOrEqual(engineFloor);
+      }
+      await page.setViewportSize({ width, height: 844 });
+      await setupSeededStreamingAudit(page, { theme: 'dark', locale, touchMode: mode === 'touch' });
+      await page.goto('/?tab=streaming');
+      await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+      if (mode === 'fine') {
+        await expect(page.locator('html')).not.toHaveAttribute('data-touch-mode', 'true');
+      } else {
+        await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+      }
+      await page.locator('#streaming-tab-history').click();
+      const grid = page.locator('#streaming-tabpanel-history [role="grid"]');
+      await expect(grid).toBeVisible();
+      await expect(grid.locator('td[data-grid-col="startedAt"]')).toHaveCount(3);
+      const rows = await page.evaluate(() => {
+        const panel = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-table-panel');
+        const gridEl = panel?.querySelector<HTMLElement>('.af-grid');
+        if (!panel || !gridEl) return null;
+        return {
+          coarse: matchMedia('(pointer: coarse)').matches,
+          panelWidth: panel.clientWidth,
+          maxHeight: getComputedStyle(gridEl).maxHeight,
+          gridOverflow: gridEl.scrollWidth - gridEl.clientWidth,
+          shownKeys: [...panel.querySelectorAll<HTMLElement>('th[data-grid-col]')]
+            .filter(th => th.checkVisibility({ visibilityProperty: true }) && th.getBoundingClientRect().width > 0)
+            .map(th => th.dataset.gridCol || ''),
+          cutCells: [...gridEl.querySelectorAll<HTMLElement>('td[data-grid-col]')]
+            .filter(td => td.checkVisibility() && getComputedStyle(td).visibility !== 'collapse' && td.getBoundingClientRect().width > 0)
+            .filter(td => td.dataset.gridCol !== 'itemName')
+            .filter(td => td.scrollWidth > td.clientWidth + 0.5
+              || [...td.querySelectorAll<HTMLElement>('.truncate')].some(el => el.scrollWidth > el.clientWidth + 0.5))
+            .map(td => `${td.dataset.gridCol} "${(td.textContent || '').replace(/\s+/g, ' ').trim()}"`),
+          heights: [...gridEl.querySelectorAll<HTMLElement>('tbody tr:not([data-grid-spacer])')]
+            .filter(tr => tr.checkVisibility())
+            .map(tr => {
+              const started = tr.querySelector<HTMLElement>('td[data-grid-col="startedAt"]');
+              return {
+                text: (started?.textContent || '').replace(/\s+/g, ' ').trim(),
+                height: Math.round(tr.getBoundingClientRect().height * 10) / 10,
+              };
+            }),
+          headerHeight: Math.round((gridEl.querySelector('thead tr')?.getBoundingClientRect().height ?? 0) * 10) / 10,
+          // R7 R4.1: the Started cell's date and time lines (D17 spans).
+          stamps: [...gridEl.querySelectorAll<HTMLElement>('tbody td[data-grid-col="startedAt"]')]
+            .filter(td => td.checkVisibility())
+            .map(td => {
+              const date = td.querySelector<HTMLElement>('.af-grid-stamp-date');
+              const sep = td.querySelector<HTMLElement>('.af-grid-stamp-sep');
+              const time = td.querySelector<HTMLElement>('.af-grid-stamp-time');
+              const cell = td.getBoundingClientRect();
+              const d = date?.getBoundingClientRect();
+              const t = time?.getBoundingClientRect();
+              // R8 R5.2 [FC7-5]: D17's "no whitespace text nodes" guardrail, checked in the DOM.
+              const detail = td.querySelector<HTMLElement>('button.af-grid-detail');
+              const label = detail?.querySelector<HTMLElement>(':scope > .truncate');
+              return {
+                text: (td.textContent || '').replace(/\s+/g, ' ').trim(),
+                truncateNodes: label ? [...label.childNodes].map(node => node.nodeType === Node.ELEMENT_NODE
+                  ? `${(node as Element).tagName.toLowerCase()}.${(node as Element).className}`
+                  : `#${node.nodeName.replace('#', '')} ${JSON.stringify(node.textContent)}`) : null,
+                truncateText: label?.textContent ?? null,
+                ariaLabel: detail?.getAttribute('aria-label') ?? null,
+                hasParts: !!date && !!time,
+                sepShown: !!sep && sep.checkVisibility() && sep.getBoundingClientRect().width > 0,
+                dateOffset: d ? Math.round((d.top - cell.top) * 10) / 10 : null,
+                lineStep: d && t ? Math.round((t.top - d.top) * 10) / 10 : null,
+                sameLeft: d && t ? Math.abs(t.left - d.left) <= 0.5 : false,
+                cut: [date, time].filter((el): el is HTMLElement => !!el)
+                  .filter(el => el.scrollWidth > el.clientWidth + 0.5 || el.getBoundingClientRect().right > cell.right + 0.5)
+                  .map(el => (el.textContent || '').trim()),
+              };
+            }),
+          widths: Object.fromEntries(['startedAt', 'itemName', 'playMethod'].map(key => {
+            const th = panel.querySelector<HTMLElement>(`th[data-grid-col="${key}"]`);
+            return [key, th ? Math.round(th.getBoundingClientRect().width * 10) / 10 : 0];
+          })),
+          titles: [...gridEl.querySelectorAll<HTMLElement>('tbody td[data-grid-col="itemName"]')]
+            .filter(td => td.checkVisibility())
+            .map(td => ({
+              text: (td.textContent || '').replace(/\s+/g, ' ').trim(),
+              clamped: td.scrollHeight > td.clientHeight + 1,
+              cut: td.scrollWidth > td.clientWidth + 1,
+            })),
+          // R8 R5.2 [R4.1]: every visible cell's content is centred on the row's centre line,
+          // (rowHeight - 1) / 2 (the 1px is the bottom rule). Media title is measured by its text
+          // lines (a Range), keeping only lines whose top is above the td's bottom - 5px, so lines
+          // hidden by the two-line clamp don't count.
+          centring: [...gridEl.querySelectorAll<HTMLElement>('tbody tr:not([data-grid-spacer])')]
+            .filter(tr => tr.checkVisibility())
+            .map(tr => {
+              const row = tr.getBoundingClientRect();
+              const centre = row.top + (row.height - 1) / 2;
+              const boxes: Array<[string, { top: number; bottom: number } | null]> = [];
+              const box = (el: Element | null | undefined) => {
+                if (!el || !el.checkVisibility()) return null;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 ? { top: r.top, bottom: r.bottom } : null;
+              };
+              boxes.push(['Started', box(tr.querySelector('td[data-grid-col="startedAt"] .af-grid-detail > .truncate'))]);
+              boxes.push(['chevron', box(tr.querySelector('td[data-grid-col="startedAt"] .af-grid-detail > [aria-hidden="true"]'))]);
+              boxes.push(['Play method', box(tr.querySelector('td[data-grid-col="playMethod"] .af-grid-label'))]);
+              const title = tr.querySelector<HTMLElement>('td[data-grid-col="itemName"]');
+              let titleLines = 0;
+              let titleLeft: number | null = null;
+              if (title && title.checkVisibility()) {
+                const range = document.createRange();
+                range.selectNodeContents(title);
+                const tdBottom = title.getBoundingClientRect().bottom;
+                const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0 && r.top < tdBottom - 5);
+                titleLines = new Set(rects.map(r => Math.round(r.top))).size;
+                if (rects.length) {
+                  titleLeft = Math.min(...rects.map(r => r.left));
+                  boxes.push(['Media title', { top: Math.min(...rects.map(r => r.top)), bottom: Math.max(...rects.map(r => r.bottom)) }]);
+                } else {
+                  boxes.push(['Media title', null]);
+                }
+              }
+              return {
+                text: (title?.textContent || '').replace(/\s+/g, ' ').trim(),
+                titleLines,
+                titleLeft,
+                offsets: boxes.map(([name, b]) => ({
+                  name,
+                  offset: b ? Math.round(((b.top + b.bottom) / 2 - centre) * 10) / 10 : null,
+                })),
+              };
+            }),
+          // R8 R5.2 [R4.1]: the Media title header label starts on its cells' text edge.
+          headerLabelLeft: (() => {
+            const label = panel.querySelector<HTMLElement>('th[data-grid-col="itemName"] .truncate');
+            if (!label) return null;
+            const range = document.createRange();
+            range.selectNodeContents(label);
+            const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+            return rects.length ? Math.min(...rects.map(r => r.left)) : null;
+          })(),
+        };
+      });
+      expect(rows).not.toBeNull();
+      if (mode === 'fine') expect(rows!.coarse, 'the test runs with a fine pointer').toBe(false);
+      expect(rows!.panelWidth, 'a phone-width History panel').toBeLessThanOrEqual(640);
+      expect(rows!.heights).toHaveLength(3);
+      for (const row of rows!.heights) {
+        expect(Math.abs(row.height - 44), `${locale} ${mode} row "${row.text}" is ${row.height}px`).toBeLessThanOrEqual(0.5);
+      }
+      expect(rows!.maxHeight, 'ten whole 44px rows plus the header').toBe(mode === 'fine' ? '480px' : '485px');
+      expect(rows!.shownKeys, `${locale} ${mode} phone History columns`).toEqual(['startedAt', 'itemName', 'playMethod']);
+      expect(rows!.gridOverflow, `${locale} ${mode} the phone grid does not scroll sideways`).toBeLessThanOrEqual(1);
+      expect(rows!.cutCells, `${locale} ${mode} only Media title may be cut`).toEqual([]);
+      expect(Math.abs(rows!.headerHeight - (mode === 'fine' ? 40 : 45)), `${locale} ${mode} ${width}px header row is ${rows!.headerHeight}px`).toBeLessThanOrEqual(0.5);
+
+      // R7 R4.1: Started is the date over the time on every row, the prior-year row included.
+      expect(rows!.stamps).toHaveLength(3);
+      expect(rows!.stamps.filter(stamp => stamp.text.includes(String(PRIOR_YEAR_HISTORY_YEAR))), 'the year row is checked').toHaveLength(1);
+      for (const stamp of rows!.stamps) {
+        const label = `${locale} ${mode} ${width}px Started "${stamp.text}"`;
+        expect(stamp.hasParts, `${label} renders date and time spans`).toBe(true);
+        // R8 R5.2 [FC7-5]: the Started `.truncate` holds exactly the three D17 spans (no whitespace
+        // or comment nodes), and its text equals the button's aria-label without "Details · ".
+        expect(stamp.truncateNodes, `${label} .truncate child nodes`).toEqual([
+          'span.af-grid-stamp-date', 'span.af-grid-stamp-sep', 'span.af-grid-stamp-time',
+        ]);
+        const detailsPrefix = `${GRID_DETAILS_LABEL[locale]} · `;
+        expect(stamp.ariaLabel, `${label} aria-label starts with "${detailsPrefix}"`).not.toBeNull();
+        expect(stamp.ariaLabel!.startsWith(detailsPrefix), `${label} aria-label "${stamp.ariaLabel}" starts with "${detailsPrefix}"`).toBe(true);
+        expect(stamp.truncateText, `${label} .truncate text is the aria-label value`).toBe(stamp.ariaLabel!.slice(detailsPrefix.length));
+        expect(stamp.sepShown, `${label} hides the separator`).toBe(false);
+        expect(stamp.lineStep, `${label} time sits one 18px line under the date`).toBeGreaterThanOrEqual(17);
+        expect(stamp.lineStep, `${label} time sits one 18px line under the date`).toBeLessThanOrEqual(19);
+        expect(stamp.sameLeft, `${label} date and time share a left edge`).toBe(true);
+        expect(stamp.cut, `${label} date and time are whole`).toEqual([]);
+        expect(Math.abs(stamp.dateOffset! - rows!.stamps[0]!.dateOffset!), `${label} has the same shape as row 1`).toBeLessThanOrEqual(1);
+      }
+
+      // R7 R4.1: Media title is the flexible track and wraps to at most two lines.
+      expect(rows!.titles).toHaveLength(3);
+      if (locale === 'en') {
+        for (const name of ['Interstellar Horizon', 'The Silent Meridian']) {
+          const title = rows!.titles.find(t => t.text === name);
+          expect(title, `${name} row`).toBeDefined();
+          expect(title!.clamped, `${mode} ${width}px "${name}" is not clamped`).toBe(false);
+          expect(title!.cut, `${mode} ${width}px "${name}" is not cut sideways`).toBe(false);
+        }
+        if (width === 390) {
+          const w = rows!.widths;
+          expect(w.itemName, `${mode} 390px Media title (${w.itemName}px) is wider than Started (${w.startedAt}px)`).toBeGreaterThanOrEqual(w.startedAt);
+          expect(w.itemName, `${mode} 390px Media title (${w.itemName}px) is wider than Play method (${w.playMethod}px)`).toBeGreaterThanOrEqual(w.playMethod);
+        }
+      }
+
+      // R8 R5.2 [R4.1, P1/S2]: every visible cell sits on the row's centre line within 1px, a
+      // one-line title included (r7's `-webkit-box` clamp aligned it to the baseline, 8.5px high).
+      // The fix is `align-content: center` on the clamped block, which needs Chromium 123+ or
+      // Firefox 125+; older engines fall back to top alignment, so check the engine first.
+      expect(rows!.centring).toHaveLength(3);
+      for (const row of rows!.centring) {
+        expect(row.titleLines, `${locale} ${mode} ${width}px "${row.text}" shows one or two lines`).toBeGreaterThanOrEqual(1);
+        expect(row.titleLines, `${locale} ${mode} ${width}px "${row.text}" shows one or two lines`).toBeLessThanOrEqual(2);
+        expect(row.offsets.map(o => o.name).sort(), `${locale} ${mode} ${width}px "${row.text}" cells measured`).toEqual(['Media title', 'Play method', 'Started', 'chevron']);
+        const off = row.offsets.filter(o => o.offset === null || Math.abs(o.offset) > 1).map(o => `${o.name} ${o.offset}px`);
+        expect(off, `${locale} ${mode} ${width}px row "${row.text}" (${row.titleLines}-line title) cells off the centre line`).toEqual([]);
+      }
+      if (locale === 'en' && width === 390) {
+        const oneLine = rows!.centring.find(row => row.text === 'Glass Archive');
+        expect(oneLine, 'the Glass Archive row').toBeDefined();
+        expect(oneLine!.titleLines, `${mode} 390px "Glass Archive" is a one-line title`).toBe(1);
+      }
+      // The Media title header label starts on the title cells' text edge (r7: 146 against 140).
+      expect(rows!.headerLabelLeft, `${locale} ${mode} ${width}px Media title header label`).not.toBeNull();
+      for (const row of rows!.centring) {
+        expect(row.titleLeft, `${locale} ${mode} ${width}px "${row.text}" text`).not.toBeNull();
+        expect(Math.abs(rows!.headerLabelLeft! - row.titleLeft!), `${locale} ${mode} ${width}px header label at ${rows!.headerLabelLeft}, "${row.text}" text at ${row.titleLeft}`).toBeLessThanOrEqual(1);
+      }
+    });
+  }
+
+  // R6 R5.2 [INT1 / R4.0]: in every locale at 1024 and above, the History footer keeps the row
+  // count and "Page n" on one centre line (r5 de/es at 1024 put the count 20px below "Seite 1" and
+  // dropped the pager to a second row on the left). The pager may wrap only onto its own row
+  // below, never between them, and nothing in the footer overlaps or leaves the panel.
+  for (const locale of ['en', 'de', 'dk', 'es', 'fr', 'zh'] as const) {
+    for (const width of [1024, 1280] as const) {
+      test(`History footer holds its layout in ${locale} at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 900 });
+        await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+        await page.goto('/?tab=streaming');
+        await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+        await page.locator('#streaming-tab-history').click();
+        const tablePanel = page.locator('#streaming-tabpanel-history .af-st-history-table-panel');
+        await expect(tablePanel.locator('[role="grid"]')).toBeVisible();
+        await expect(tablePanel.locator('.af-st-table-foot .af-st-page-indicator')).toBeVisible();
+        const foot = await tablePanel.evaluate(panel => {
+          const box = (el: Element | null) => {
+            if (!el || !(el as HTMLElement).checkVisibility()) return null;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) return null;
+            return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, mid: (r.top + r.bottom) / 2 };
+          };
+          const countLine = panel.querySelector<HTMLElement>(':scope > div > p');
+          let count = box(countLine);
+          if (countLine && count) {
+            const cs = getComputedStyle(countLine);
+            const top = count.top + parseFloat(cs.paddingTop);
+            const bottom = count.bottom - parseFloat(cs.paddingBottom);
+            count = { ...count, top, bottom, mid: (top + bottom) / 2 };
+          }
+          const indicator = box(panel.querySelector('.af-st-table-foot .af-st-page-indicator'));
+          const pager = box(panel.querySelector('.af-st-table-foot .af-st-pager'));
+          const buttons = [...panel.querySelectorAll('.af-st-table-foot .af-st-pager button')].map(box);
+          const panelBox = panel.getBoundingClientRect();
+          const cs = getComputedStyle(panel);
+          return {
+            panelWidth: panel.clientWidth,
+            contentLeft: panelBox.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft) - 0.5,
+            contentRight: panelBox.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight) + 0.5,
+            count, indicator, pager, buttons,
+          };
+        });
+        // R6 R4.5: the footer's own row count is for touch mode only.
+        await expect(tablePanel.locator('.af-st-table-foot .af-st-table-count')).toBeHidden();
+        expect(foot.indicator, `${locale} ${width}px "Page n"`).not.toBeNull();
+        expect(foot.pager, `${locale} ${width}px pager`).not.toBeNull();
+        expect(foot.count, `${locale} ${width}px row count shows outside touch mode`).not.toBeNull();
+        expect(foot.panelWidth, 'a desktop-width table panel').toBeGreaterThan(640);
+        const c = foot.count!;
+        const i = foot.indicator!;
+        const pg = foot.pager!;
+        expect(Math.abs(c.mid - i.mid), `${locale} ${width}px count and "Page n" share a centre line`).toBeLessThanOrEqual(1);
+        expect(c.right, `${locale} ${width}px count ends before "Page n"`).toBeLessThanOrEqual(i.left + 0.5);
+        const pagerOnRow = Math.abs(pg.mid - i.mid) <= 2;
+        if (pagerOnRow) {
+          expect(pg.left, `${locale} ${width}px pager follows the footer text`).toBeGreaterThanOrEqual(i.right - 0.5);
+        } else {
+          expect(pg.top, `${locale} ${width}px a wrapped pager sits on its own row below`).toBeGreaterThanOrEqual(Math.max(c.bottom, i.bottom) - 0.5);
+        }
+        for (const [name, b] of Object.entries({ count: c, indicator: i, pager: pg })) {
+          expect(b.left, `${locale} ${width}px ${name} inside the panel`).toBeGreaterThanOrEqual(foot.contentLeft);
+          expect(b.right, `${locale} ${width}px ${name} inside the panel`).toBeLessThanOrEqual(foot.contentRight);
+        }
+        for (const b of foot.buttons) {
+          expect(b, 'pager buttons are visible').not.toBeNull();
+          const overlaps = (o: { top: number; bottom: number; left: number; right: number }) =>
+            b!.left < o.right - 0.5 && b!.right > o.left + 0.5 && b!.top < o.bottom - 0.5 && b!.bottom > o.top + 0.5;
+          expect(overlaps(c) || overlaps(i), `${locale} ${width}px a pager button overlaps the footer text`).toBe(false);
+        }
+      });
+    }
+  }
+
+  // R5.3 [FC2]: in a focused DataGrid the selected (keyboard cursor) row is accent-soft. Its
+  // `tbody` selector (0,4,4) beats both the fine-pointer row hover fill (0,4,3) and the v1
+  // `td:first-child` inset accent bar (0,4,3), so hovering the selected row changes nothing.
+  for (const theme of ['dark', 'light'] as const) {
+    test(`History selected row keeps the accent-soft fill under hover in ${theme} mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setupSeededStreamingAudit(page, { theme });
+      await page.goto('/?tab=streaming');
+      await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+      await page.locator('#streaming-tab-history').click();
+      const table = page.locator('#streaming-tabpanel-history table[role="grid"]');
+      await expect(table).toBeVisible();
+      await expect(table.locator('tbody tr[aria-rowindex]')).toHaveCount(3);
+
+      // Keyboard focus: focus the grid, then move the cursor to the second row with ArrowDown,
+      // which also makes the focus keyboard-modal (`:focus-visible`).
+      // Firefox does not promote a script focus() to :focus-visible on a later ArrowDown (Chromium
+      // does), so the grid is re-entered with Shift+Tab / Tab, which is keyboard-modal in both.
+      await table.focus();
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      expect(await table.evaluate(el => document.activeElement === el), 'Tab returns focus to the grid').toBe(true);
+      await page.keyboard.press('ArrowDown');
+      const selected = table.locator('tbody tr[aria-selected="true"]');
+      await expect(selected).toHaveCount(1);
+      await expect(selected).toHaveAttribute('aria-rowindex', '3');
+      expect(
+        await table.evaluate(el => document.activeElement === el && el.matches(':focus-visible')),
+        'the grid holds :focus-visible',
+      ).toBe(true);
+
+      // Hover a middle cell of the selected row with a real pointer move (no click, so focus stays).
+      const hoverCell = selected.locator('td[data-grid-col="userName"]');
+      const box = await hoverCell.boundingBox();
+      expect(box).not.toBeNull();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+
+      const paint = await page.evaluate(() => {
+        const tableEl = document.querySelector<HTMLTableElement>('#streaming-tabpanel-history table[role="grid"]');
+        const row = tableEl?.querySelector<HTMLTableRowElement>('tbody tr[aria-selected="true"]');
+        const root = document.querySelector('section.af-streaming[data-ui="v2"]');
+        if (!tableEl || !row || !root) return null;
+        // Resolve the tokens to computed colours with a probe inside the v2 root.
+        const resolve = (token: string) => {
+          const probe = document.createElement('div');
+          probe.style.backgroundColor = `var(${token})`;
+          root.appendChild(probe);
+          const value = getComputedStyle(probe).backgroundColor;
+          probe.remove();
+          return value;
+        };
+        const cells = [...row.querySelectorAll<HTMLElement>('td[data-grid-col]')].filter(td => {
+          const rect = td.getBoundingClientRect();
+          return td.checkVisibility({ visibilityProperty: true }) && rect.width > 0 && rect.height > 0;
+        });
+        const first = cells[0];
+        return {
+          rowHovered: row.matches(':hover'),
+          stillFocused: document.activeElement === tableEl && tableEl.matches(':focus-visible'),
+          accentSoft: resolve('--af-v2-accent-soft'),
+          hoverFill: resolve('--af-v2-surface-2'),
+          cells: cells.map(td => ({ key: td.dataset.gridCol || '', bg: getComputedStyle(td).backgroundColor })),
+          firstKey: first ? first.dataset.gridCol || '' : '',
+          firstShadow: first ? getComputedStyle(first).boxShadow : 'missing',
+        };
+      });
+      expect(paint, 'selected History row').not.toBeNull();
+      expect(paint!.rowHovered, 'the pointer is over the selected row').toBe(true);
+      expect(paint!.stillFocused, 'hovering kept the grid focused').toBe(true);
+      expect(paint!.accentSoft, 'accent-soft differs from the hover fill').not.toBe(paint!.hoverFill);
+      expect(paint!.cells.length, 'visible cells in the selected row').toBeGreaterThanOrEqual(5);
+      for (const cell of paint!.cells) {
+        expect(cell.bg, `${theme}: hovered selected ${cell.key} cell keeps accent-soft`).toBe(paint!.accentSoft);
+      }
+      expect(paint!.firstKey).toBe('startedAt');
+      expect(paint!.firstShadow, `${theme}: no v1 inset bar on the first cell`).toBe('none');
+    });
+  }
+
+  // R5 R4.3 / R4.5 / R4.7 / R4.10: `.af-st-history-filters` is one wrapping flow (with
+  // `::details-content` support the toolbar and the advanced `details` are `display: contents`):
+  // Search, Date window, Server provider, Media type, then the "Advanced archive filters" summary,
+  // with no right-push. The custom range (From/Until), the filter note and the open advanced panel
+  // each take a full row below, in that order. The note is no longer in the table panel.
+  const historyFilterGeometry = (page: Page) =>
+    page.evaluate(() => {
+      const filters = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-filters');
+      if (!filters) return null;
+      const box = (el: Element | null | undefined) => {
+        if (!el || !(el as HTMLElement).checkVisibility()) return null;
+        const r = el.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+      };
+      const selectLabel = (name: string) =>
+        [...filters.querySelectorAll('.af-st-history-toolbar label.af-st-filter-select')].find(
+          label => (label.querySelector('.af-v2-select-label')?.textContent || '').trim() === name,
+        );
+      return {
+        supported: CSS.supports('selector(::details-content)'),
+        filters: box(filters),
+        filtersPaddingLeft: parseFloat(getComputedStyle(filters).paddingLeft) || 0,
+        search: box(filters.querySelector('.af-st-history-search')),
+        window: box(selectLabel('Date window')),
+        provider: box(selectLabel('Server provider')),
+        media: box(selectLabel('Media type')),
+        summary: box(filters.querySelector('.af-st-history-advanced > summary')),
+        customRange: box(filters.querySelector('.af-st-custom-range')),
+        note: box(filters.querySelector(':scope > p.af-v2-hint.af-st-history-note')),
+        panel: box(filters.querySelector('.af-st-history-advanced .af-st-advanced-panel')),
+      };
+    });
+
+  test('History filters flow, moved note and full column set at 1920px', async ({ page }) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    const historyPanel = page.locator('#streaming-tabpanel-history');
+    await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
+
+    const filters = historyPanel.locator('.af-st-history-filters');
+    await expect(filters).toHaveCount(1);
+    await expect(filters.locator(':scope > .af-st-history-toolbar')).toHaveCount(1);
+    await expect(filters.locator('.af-st-history-toolbar select')).toHaveCount(3);
+    const advanced = filters.locator(':scope > details.af-st-history-advanced');
+    await expect(advanced).toHaveCount(1);
+    await expect(advanced.locator(':scope > summary')).toContainText('Advanced archive filters');
+
+    // R4.5: the note sits with the filters it describes. R6 R4.3 [O2]: the DOM follows the visual
+    // order, toolbar → `details` (its summary is on the control row) → custom range → note.
+    const note = filters.locator(':scope > p.af-v2-hint.af-st-history-note');
+    await expect(note).toHaveCount(1);
+    await expect(note).toContainText('Archive filters apply after leaving the field.');
+    await expect(historyPanel.locator('.af-st-history-table-panel .af-st-history-note')).toHaveCount(0);
+    expect(
+      await filters.evaluate(el => [...el.children].map(child =>
+        child.matches('.af-st-history-toolbar') ? 'toolbar'
+          : child.matches('details.af-st-history-advanced') ? 'details'
+            : child.matches('p.af-st-history-note') ? 'note' : child.className)),
+      'filters DOM order without a custom range',
+    ).toEqual(['toolbar', 'details', 'note']);
+    // The footer closes the table; R6 R4.6: only the hidden-columns hint may follow it.
+    expect(
+      await historyPanel.locator('.af-st-history-table-panel').evaluate(el => {
+        const kids = [...el.children].filter(child => !child.classList.contains('af-st-table-hint'));
+        return kids[kids.length - 1]?.classList.contains('af-st-table-foot') ?? false;
+      }),
+      'the table panel\'s last child (other than the hint) is the footer',
+    ).toBe(true);
+
+    // R4.3: at 1920 everything is one row; the summary follows Media type with the 8px gap.
+    const geometry = await historyFilterGeometry(page);
+    expect(geometry).not.toBeNull();
+    if (geometry!.supported) {
+      const { search, window: dateWindow, provider, media, summary, note: noteBox } = geometry!;
+      for (const [name, el] of Object.entries({ search, dateWindow, provider, media, summary })) {
+        expect(el, `${name} is visible`).not.toBeNull();
+      }
+      expect(dateWindow!.left, 'Date window follows Search').toBeGreaterThan(search!.right);
+      expect(provider!.left, 'Server provider follows Date window').toBeGreaterThan(dateWindow!.right);
+      expect(media!.left, 'Media type follows Server provider').toBeGreaterThan(provider!.right);
+      expect(Math.abs(summary!.left - (media!.right + 8)), 'summary sits 8px after Media type').toBeLessThanOrEqual(1);
+      const mid = (el: { top: number; height: number }) => el.top + el.height / 2;
+      for (const el of [dateWindow!, provider!, media!, summary!]) {
+        expect(Math.abs(mid(el) - mid(search!)), 'one control row at 1920').toBeLessThanOrEqual(2);
+      }
+      expect(noteBox!.top, 'the note is a row under the controls').toBeGreaterThanOrEqual(Math.max(search!.bottom, summary!.bottom) - 0.5);
+    }
+
+    const shownKeys = await page.evaluate(() => {
+      const panel = document.querySelector('#streaming-tabpanel-history .af-st-history-table-panel');
+      if (!panel) return { width: 0, keys: [] as string[] };
+      return {
+        width: panel.clientWidth,
+        keys: [...panel.querySelectorAll<HTMLElement>('th[data-grid-col]')]
+          .filter(th => th.checkVisibility({ visibilityProperty: true }) && th.getBoundingClientRect().width > 0)
+          .map(th => th.dataset.gridCol || ''),
+      };
+    });
+    if (shownKeys.width >= 1378) {
+      expect(shownKeys.keys).toHaveLength(10);
+    } else {
+      expect(shownKeys.keys, `a ${shownKeys.width}px panel drops Evidence and Policy`).not.toContain('provenance');
+    }
+  });
+
+  // R4.3 at 1024: Media type is never orphaned. Assert reading order, not a fixed row for it (in
+  // r5 Media type fits on row 1 and the summary wraps alone to the filters' left edge).
+  test('History filters keep reading order at 1024px', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+    const geometry = await historyFilterGeometry(page);
+    expect(geometry).not.toBeNull();
+    test.skip(!geometry!.supported, 'without ::details-content the parts stack in DOM order by design');
+    const { search, window: dateWindow, provider, media, summary } = geometry!;
+    const after = (a: { top: number; left: number }, b: { top: number; right: number; bottom: number }) =>
+      a.top >= b.bottom - 0.5 || (Math.abs(a.top - b.top) <= 2 && a.left > b.right);
+    expect(after(dateWindow!, search!), 'Date window after Search').toBe(true);
+    expect(after(provider!, dateWindow!), 'Server provider after Date window').toBe(true);
+    expect(after(media!, provider!), 'Media type after Server provider').toBe(true);
+    expect(summary!.top > media!.top + 1 || summary!.left > media!.right, 'summary after Media type').toBe(true);
+    // Media type never sits alone on a row: it shares its row with another control.
+    const sameRow = (a: { top: number }, b: { top: number }) => Math.abs(a.top - b.top) <= 2;
+    expect(
+      [search!, dateWindow!, provider!, summary!].some(other => sameRow(other, media!)),
+      'Media type shares its row',
+    ).toBe(true);
+  });
+
+  // R4.7 at 390: the search takes a full row. R6 R4.13 [F5]: Media type and the "Advanced archive
+  // filters" summary then each take a full row, and the summary label is one line, never cut.
+  // R8 R4.3: Date window and Server provider are content-sized (`field-sizing: content`) and grow to
+  // fill. Where the engine supports `field-sizing` they share one row at 390 en, Date window first.
+  // Without it (Firefox 148) a select is as wide as its widest option, so each takes a full row: the
+  // coordinator accepted that over cutting a label to keep the pair.
+  test('History filters pair up on a 390px phone', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+    const geometry = await historyFilterGeometry(page);
+    expect(geometry).not.toBeNull();
+    test.skip(!geometry!.supported, 'without ::details-content the parts stack in DOM order by design');
+    const { search, window: dateWindow, provider, media, summary } = geometry!;
+    const fieldSizing = await page.evaluate(() => CSS.supports('field-sizing', 'content'));
+    expect(dateWindow!.top, 'search has its own row').toBeGreaterThanOrEqual(search!.bottom - 0.5);
+    const shared = Math.abs(dateWindow!.top - provider!.top) <= 1;
+    if (fieldSizing) expect(shared, 'Date window | Server provider share a row').toBe(true);
+    if (shared) {
+      // Content-sized, so not equal halves: the pair fills the row, in order.
+      expect(provider!.left, 'Server provider follows Date window').toBeGreaterThan(dateWindow!.right - 0.5);
+      expect(Math.abs(dateWindow!.left - search!.left), 'Date window starts the row').toBeLessThanOrEqual(1);
+      expect(Math.abs(provider!.right - search!.right), 'Server provider ends the row').toBeLessThanOrEqual(1);
+    } else {
+      expect(provider!.top, 'Server provider on its own row under Date window').toBeGreaterThanOrEqual(dateWindow!.bottom - 0.5);
+      for (const [name, el] of Object.entries({ dateWindow, provider })) {
+        expect(Math.abs(el!.left - search!.left), `${name} starts the row`).toBeLessThanOrEqual(1);
+        expect(Math.abs(el!.width - search!.width), `${name} takes the full row`).toBeLessThanOrEqual(1);
+      }
+    }
+    expect(media!.top, 'Media type row under the provider row').toBeGreaterThanOrEqual(provider!.bottom - 0.5);
+    expect(summary!.top, 'Advanced has its own row under Media type').toBeGreaterThanOrEqual(media!.bottom - 0.5);
+    for (const [name, el] of Object.entries({ media, summary })) {
+      expect(Math.abs(el!.left - search!.left), `${name} starts the row`).toBeLessThanOrEqual(1);
+      expect(Math.abs(el!.width - search!.width), `${name} takes the full row`).toBeLessThanOrEqual(1);
+    }
+    const label = await page.evaluate(() => {
+      const span = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-advanced > summary > span');
+      if (!span) return null;
+      const range = document.createRange();
+      range.selectNodeContents(span);
+      const tops = new Set([...range.getClientRects()].filter(r => r.width > 0).map(r => Math.round(r.top)));
+      return { cut: span.scrollWidth > span.clientWidth + 0.5, lines: tops.size };
+    });
+    expect(label, 'Advanced summary label').not.toBeNull();
+    expect(label!.cut, 'Advanced summary label is never cut').toBe(false);
+    expect(label!.lines, 'Advanced summary label is one line').toBe(1);
+  });
+
+  // R4.10: choosing "Custom range" shows From/Until as a full row above the note. R6 R4.3 [O2]:
+  // the page draws the DOM order with no `order`, so the open advanced panel is the row right
+  // under the controls, then From/Until, then the note (Tab order = visual order).
+  test('History custom range sits between the open advanced panel and the note', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    const historyPanel = page.locator('#streaming-tabpanel-history');
+    await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
+    await historyPanel.locator('.af-st-history-advanced > summary').click();
+    await expect(historyPanel.locator('.af-st-advanced-panel')).toBeVisible();
+    await historyPanel.locator('.af-st-history-filters').getByRole('combobox', { name: 'Date window', exact: true }).selectOption('custom');
+    const range = historyPanel.locator('.af-st-history-filters > .af-st-custom-range');
+    await expect(range).toBeVisible();
+    await expect(range.getByLabel('From (inclusive, UTC)')).toBeVisible();
+    await expect(range.getByLabel('Until (exclusive, UTC)')).toBeVisible();
+    // R6 R4.3 [O2]: DOM order = visual order: toolbar → details → From/Until → note.
+    expect(
+      await historyPanel.locator('.af-st-history-filters').evaluate(el => [...el.children].map(child =>
+        child.matches('.af-st-history-toolbar') ? 'toolbar'
+          : child.matches('details.af-st-history-advanced') ? 'details'
+            : child.matches('.af-st-custom-range') ? 'range'
+              : child.matches('p.af-st-history-note') ? 'note' : child.className)),
+      'filters DOM order with a custom range',
+    ).toEqual(['toolbar', 'details', 'range', 'note']);
+    const geometry = await historyFilterGeometry(page);
+    expect(geometry).not.toBeNull();
+    const { search, summary, customRange, note, panel, filters } = geometry!;
+    expect(customRange, 'custom range').not.toBeNull();
+    expect(note, 'note').not.toBeNull();
+    expect(panel, 'open advanced panel').not.toBeNull();
+    if (geometry!.supported) {
+      expect(customRange!.top, 'From/Until under the control row').toBeGreaterThanOrEqual(Math.max(search!.bottom, summary!.bottom) - 0.5);
+      expect(Math.abs(customRange!.left - (filters!.left + geometry!.filtersPaddingLeft)), 'From/Until take a full row').toBeLessThanOrEqual(1);
+    }
+    expect(panel!.top, 'open panel under the control row').toBeGreaterThanOrEqual(Math.max(search!.bottom, summary!.bottom) - 0.5);
+    expect(customRange!.top, 'From/Until under the open panel').toBeGreaterThanOrEqual(panel!.bottom - 0.5);
+    expect(note!.top, 'note under From/Until').toBeGreaterThanOrEqual(customRange!.bottom - 0.5);
+  });
+
+  // R6 R5.2 [O2, FC3 / R4.3]: with Date window = Custom range, keyboard order matches what is drawn
+  // (WCAG 2.4.3): Media type → "Advanced archive filters" (row 1) → From → Until (the range row).
+  // r5 went Media type → From → Until → back up to the summary.
+  for (const width of [1440, 1024] as const) {
+    test(`History Tab order follows the visual order with Custom range at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupSeededStreamingAudit(page, { theme: 'dark' });
+      await page.goto('/?tab=streaming');
+      await page.locator('#streaming-tab-history').click();
+      const historyPanel = page.locator('#streaming-tabpanel-history');
+      await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
+      const filters = historyPanel.locator('.af-st-history-filters');
+      await filters.getByRole('combobox', { name: 'Date window', exact: true }).selectOption('custom');
+      const range = filters.locator('.af-st-custom-range');
+      await expect(range).toBeVisible();
+      const summary = filters.locator('details.af-st-history-advanced > summary');
+      await expect(summary).toBeVisible();
+      await expect(filters.locator('details.af-st-history-advanced')).toHaveJSProperty('open', false);
+
+      const describeFocus = () => page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return 'none';
+        if (el.matches('details.af-st-history-advanced > summary')) return 'summary';
+        if (el.closest('.af-st-custom-range')) {
+          const inputs = [...document.querySelectorAll('.af-st-custom-range input')];
+          return `range-${inputs.indexOf(el as HTMLInputElement)}`;
+        }
+        const label = el.getAttribute('aria-label') || el.closest('label')?.textContent || el.tagName;
+        return `other:${label.replace(/\s+/g, ' ').trim().slice(0, 40)}`;
+      });
+      await filters.getByRole('combobox', { name: 'Media type', exact: true }).focus();
+      // Two real key presses only: date inputs keep focus across their own segments on Tab
+      // (Chromium and Firefox), so From → Until is checked through the tab sequence below.
+      const order: string[] = [];
+      for (let step = 0; step < 2; step += 1) {
+        await page.keyboard.press('Tab');
+        order.push(await describeFocus());
+      }
+      expect(order, 'Tab after Media type, Custom range shown, Advanced closed').toEqual(['summary', 'range-0']);
+
+      // Sequential focus order (no positive tabindex, so DOM order) of the filters' tab stops.
+      const sequence = await filters.evaluate(root => {
+        const stops = [...root.querySelectorAll<HTMLElement>('input, select, button, summary, textarea, a[href], [tabindex]')]
+          .filter(el => el.tabIndex >= 0 && !(el as HTMLInputElement).disabled && el.checkVisibility());
+        return stops.map(el => {
+          if (el.matches('details.af-st-history-advanced > summary')) return 'summary';
+          if (el.closest('.af-st-custom-range')) return el === root.querySelector('.af-st-custom-range input') ? 'from' : 'until';
+          if (el.closest('.af-st-history-toolbar')) return 'toolbar';
+          return 'other';
+        });
+      });
+      const firstNonToolbar = sequence.findIndex(stop => stop !== 'toolbar');
+      expect(sequence.slice(firstNonToolbar, firstNonToolbar + 3), 'tab stops after the toolbar').toEqual(['summary', 'from', 'until']);
+
+      // Visual order check for the same three stops: the summary is on the control row, above From/Until.
+      const geo = await page.evaluate(() => {
+        const r = (sel: string) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
+        return {
+          summary: r('#streaming-tabpanel-history details.af-st-history-advanced > summary'),
+          from: r('#streaming-tabpanel-history .af-st-custom-range input'),
+        };
+      });
+      expect(geo.summary && geo.from, 'summary and From are laid out').toBeTruthy();
+      expect(geo.summary!.bottom, 'the summary is drawn above From').toBeLessThanOrEqual(geo.from!.top + 0.5);
+
+      // Shift+Tab from From walks back to the summary.
+      await page.keyboard.press('Shift+Tab');
+      expect(await describeFocus(), 'Shift+Tab from From returns to the summary').toBe('summary');
+
+      // R6 R4.3: with Advanced open too, its panel is drawn between the control row and From/Until,
+      // and its controls come between the summary and From in the tab sequence.
+      await summary.click();
+      await expect(filters.locator('.af-st-advanced-panel')).toBeVisible();
+      const open = await filters.evaluate(root => {
+        const stops = [...root.querySelectorAll<HTMLElement>('input, select, button, summary, textarea, a[href], [tabindex]')]
+          .filter(el => el.tabIndex >= 0 && !(el as HTMLInputElement).disabled && el.checkVisibility())
+          .map(el => {
+            if (el.matches('details.af-st-history-advanced > summary')) return 'summary';
+            if (el.closest('.af-st-advanced-panel')) return 'panel';
+            if (el.closest('.af-st-custom-range')) return el === root.querySelector('.af-st-custom-range input') ? 'from' : 'until';
+            if (el.closest('.af-st-history-toolbar')) return 'toolbar';
+            return 'other';
+          });
+        const panel = root.querySelector('.af-st-advanced-panel')?.getBoundingClientRect();
+        const from = root.querySelector('.af-st-custom-range input')?.getBoundingClientRect();
+        return { stops, panelBottom: panel?.bottom ?? null, fromTop: from?.top ?? null };
+      });
+      const firstStop = open.stops.findIndex(stop => stop !== 'toolbar');
+      const tail = open.stops.slice(firstStop);
+      expect(tail[0], 'the summary follows the toolbar').toBe('summary');
+      const fromAt = tail.indexOf('from');
+      expect(fromAt, 'From is a tab stop').toBeGreaterThan(1);
+      expect(tail.slice(1, fromAt).every(stop => stop === 'panel'), `advanced controls sit between the summary and From: ${tail.join(', ')}`).toBe(true);
+      expect(tail[fromAt + 1], 'Until follows From').toBe('until');
+      expect(open.panelBottom !== null && open.fromTop !== null, 'open panel and From are laid out').toBe(true);
+      expect(open.panelBottom!, 'the open panel is drawn above From').toBeLessThanOrEqual(open.fromTop! + 0.5);
+    });
+  }
+
+  // R4.5 / D12 in touch mode: the count line (one catalog string with the "↑ ↓ and Enter" hint) is
+  // hidden. R6 R4.2 / R4.7: rows are 44px in every mode, so the ten-row viewport is 485px (45px
+  // header + 10 × 44; the viewport border covers the tenth row's rule). R6 R4.5 [O4, FC5]: the
+  // footer's own "{n} rows" leads "Page n · As of …", whose first line sits 18px under the divider so
+  // the 44px pager centres on it.
+  test('History touch-mode footer and ten-row viewport', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', touchMode: true });
+    await page.goto('/?tab=streaming');
+    await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+    await page.locator('#streaming-tab-history').click();
+    const tablePanel = page.locator('#streaming-tabpanel-history .af-st-history-table-panel');
+    await expect(tablePanel.locator('[role="grid"]')).toBeVisible();
+    const footer = await tablePanel.evaluate(panel => {
+      const gridEl = panel.querySelector<HTMLElement>('.af-grid');
+      const countLine = panel.querySelector<HTMLElement>(':scope > div > p');
+      const foot = panel.querySelector<HTMLElement>(':scope > .af-st-table-foot');
+      if (!gridEl || !foot) return null;
+      const mid = (el: Element | null) => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { mid: (r.top + r.bottom) / 2, left: r.left, right: r.right };
+      };
+      return {
+        maxHeight: getComputedStyle(gridEl).maxHeight,
+        countDisplay: countLine ? getComputedStyle(countLine).display : 'missing',
+        footGap: foot.getBoundingClientRect().top + parseFloat(getComputedStyle(foot).paddingTop) - gridEl.getBoundingClientRect().bottom,
+        footText: (foot.textContent || '').replace(/\s+/g, ' ').trim(),
+        touchCount: mid(foot.querySelector('.af-st-table-count')),
+        indicator: mid(foot.querySelector('.af-st-page-indicator')),
+        rowHeights: [...gridEl.querySelectorAll<HTMLElement>('tbody tr:not([data-grid-spacer])')]
+          .filter(tr => tr.checkVisibility())
+          .map(tr => Math.round(tr.getBoundingClientRect().height * 10) / 10),
+      };
+    });
+    expect(footer).not.toBeNull();
+    expect(footer!.maxHeight).toBe('485px');
+    expect(footer!.rowHeights).toHaveLength(3);
+    for (const height of footer!.rowHeights) {
+      expect(Math.abs(height - 44), `touch row is ${height}px`).toBeLessThanOrEqual(0.5);
+    }
+    expect(footer!.countDisplay, 'touch mode hides the count + keyboard hint line').toBe('none');
+    const touchCount = tablePanel.locator('.af-st-table-foot .af-st-table-count');
+    await expect(touchCount).toBeVisible();
+    await expect(touchCount).toHaveText('3 rows');
+    expect(footer!.footText, 'the footer leads with the row count').toMatch(/^3 rows\s*Page 1/);
+    expect(footer!.touchCount && footer!.indicator, 'count and "Page n" are laid out').toBeTruthy();
+    expect(Math.abs(footer!.touchCount!.mid - footer!.indicator!.mid), 'count and "Page n" share a line').toBeLessThanOrEqual(1);
+    expect(footer!.touchCount!.right, 'the count comes before "Page n"').toBeLessThanOrEqual(footer!.indicator!.left + 0.5);
+    expect(footer!.footGap).toBeGreaterThanOrEqual(-0.5);
+    expect(footer!.footGap).toBeLessThanOrEqual(18);
+  });
+
+  // R6 R5.2 [S1 / R4.6]: when the width tiers hide columns (a table panel under 1378px), a faint
+  // localized hint under the footer says so; at full width it is hidden. It is the table panel's
+  // last child, under the footer row, inside the panel.
+  for (const width of [1920, 1440, 1024, 390] as const) {
+    test(`History hidden-columns hint follows the column tiers at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupSeededStreamingAudit(page, { theme: 'dark' });
+      await page.goto('/?tab=streaming');
+      await page.locator('#streaming-tab-history').click();
+      const tablePanel = page.locator('#streaming-tabpanel-history .af-st-history-table-panel');
+      await expect(tablePanel.locator('[role="grid"]')).toBeVisible();
+      const hint = tablePanel.locator(':scope > p.af-v2-hint.af-st-table-hint');
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText('Some columns are hidden at this width. Open a row for every field.');
+      const layout = await tablePanel.evaluate(panel => {
+        const hintEl = panel.querySelector<HTMLElement>(':scope > .af-st-table-hint');
+        const foot = panel.querySelector<HTMLElement>(':scope > .af-st-table-foot');
+        if (!hintEl || !foot) return null;
+        const shownKeys = [...panel.querySelectorAll<HTMLElement>('th[data-grid-col]')]
+          .filter(th => th.checkVisibility({ visibilityProperty: true }) && th.getBoundingClientRect().width > 0);
+        const box = panel.getBoundingClientRect();
+        const cs = getComputedStyle(panel);
+        const h = hintEl.getBoundingClientRect();
+        return {
+          panelWidth: panel.clientWidth,
+          columns: shownKeys.length,
+          last: panel.lastElementChild === hintEl,
+          visible: hintEl.checkVisibility() && h.height > 0,
+          hintTop: h.top,
+          hintLeft: h.left,
+          hintRight: h.right,
+          footBottom: foot.getBoundingClientRect().bottom,
+          contentLeft: box.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft),
+          contentRight: box.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight),
+        };
+      });
+      expect(layout).not.toBeNull();
+      expect(layout!.last, 'the hint is the table panel\'s last child').toBe(true);
+      if (layout!.panelWidth >= 1378) {
+        expect(layout!.columns, 'a full-width panel shows all ten columns').toBe(10);
+        expect(layout!.visible, `the hint is hidden at a ${layout!.panelWidth}px panel`).toBe(false);
+      } else {
+        expect(layout!.columns, `a ${layout!.panelWidth}px panel hides columns`).toBeLessThan(10);
+        expect(layout!.visible, `the hint shows at a ${layout!.panelWidth}px panel`).toBe(true);
+        expect(layout!.hintTop, 'the hint sits under the footer').toBeGreaterThanOrEqual(layout!.footBottom - 0.5);
+        expect(Math.abs(layout!.hintLeft - layout!.contentLeft), 'the hint starts at the panel content edge').toBeLessThanOrEqual(1);
+        expect(layout!.hintRight, 'the hint stays inside the panel').toBeLessThanOrEqual(layout!.contentRight + 0.5);
+      }
+    });
+  }
+});
+
+// R5 R3.3 / R3.5: the cohort overlap caveat shows ONCE, under the "Cohort drilldowns" head (no
+// longer inside the Libraries and Genres panels); every enabled cohort row ends with a faint
+// decorative chevron, and identity lines start with the provider's display label.
+test('History cohort drilldowns show one caveat, row chevrons and display labels', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const cohorts = page.getByRole('region', { name: 'Cohort drilldowns' });
+  await expect(cohorts).toBeVisible();
+  const caveat = 'Library and genre labels may overlap; their play counts can exceed the cohort total.';
+  await expect(page.getByText(caveat, { exact: true })).toHaveCount(1);
+  const hint = cohorts.locator(':scope > p.af-v2-hint.af-st-cohorts-hint');
+  await expect(hint).toBeVisible();
+  await expect(hint).toHaveText(caveat);
+  expect(
+    await hint.evaluate(el => el.nextElementSibling?.classList.contains('af-st-cohorts-grid') ?? false),
+    'caveat sits right before the cohort grid',
+  ).toBe(true);
+  for (const name of ['Libraries', 'Genres']) {
+    await expect(cohorts.getByRole('region', { name, exact: true })).not.toContainText(caveat);
+  }
+
+  const buttons = cohorts.locator('button.af-st-cohort-btn');
+  await expect(buttons.first()).toBeVisible();
+  const rows = await buttons.evaluateAll(list => list.map(btn => {
+    const chev = btn.querySelector(':scope > svg.af-st-cohort-chev');
+    return {
+      disabled: (btn as HTMLButtonElement).disabled,
+      chevrons: btn.querySelectorAll('svg.af-st-cohort-chev').length,
+      hidden: chev?.getAttribute('aria-hidden') ?? null,
+      chevRightGap: chev ? btn.getBoundingClientRect().right - chev.getBoundingClientRect().right : null,
+    };
+  }));
+  expect(rows.filter(row => !row.disabled).length, 'enabled cohort rows').toBeGreaterThanOrEqual(4);
+  for (const row of rows) {
+    expect(row.chevrons, `${row.disabled ? 'disabled' : 'enabled'} cohort row chevrons`).toBe(row.disabled ? 0 : 1);
+    if (!row.disabled) {
+      expect(row.hidden, 'chevron is decorative').toBe('true');
+      expect(Math.abs(row.chevRightGap! - 6), 'chevron sits 6px from the row end').toBeLessThanOrEqual(1);
+    }
+  }
+  // Accessible names are unchanged by the icon.
+  await expect(cohorts.getByRole('region', { name: 'Viewers', exact: true }).getByRole('button', { name: /^maya/ })).toBeVisible();
+
+  const identity = cohorts.getByRole('region', { name: 'Viewers', exact: true }).locator('.af-st-cohort-meta').first();
+  await expect(identity).toHaveText('Jellyfin · jf-atlas-01 · u-maya');
+});
+
+// R6 R5.2 [FC6 / R2.1]: a History row (no live session) shows its Record facts (watch time,
+// evidence, policy) in the drawer's first view, right after Session, and they leave the collapsed
+// "Full playback metadata" facts, so each field renders once. At 1024 the grid hides the Evidence
+// and Policy columns, so the drawer is the only place they show.
+test('History drawer shows the Record facts without opening Full playback metadata', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const grid = page.locator('#streaming-tabpanel-history [role="grid"]');
+  await expect(grid).toBeVisible();
+  await expect(grid.locator('th[data-grid-col="provenance"]')).toBeHidden();
+  const row = grid.locator('tbody tr').filter({ hasText: 'Interstellar Horizon' });
+  await row.locator('td[data-grid-col="startedAt"] button.af-grid-detail').click();
+  const drawer = page.getByRole('dialog').filter({ has: page.locator('section.af-drawer-group') });
+  await expect(drawer).toBeVisible();
+  const groups = drawer.locator('section.af-drawer-group');
+  const titles = (await groups.locator('h4').allTextContents()).map(t => t.trim());
+  expect(titles.slice(0, 2), 'Record follows Session').toEqual(['Session', 'Record']);
+  const record = groups.filter({ has: page.locator('h4', { hasText: /^Record$/ }) });
+  await expect(record).toBeVisible();
+  // The fixture records watch time, provenance and policy, not timestamp certainty or byte accuracy.
+  expect((await record.locator('dt').allTextContents()).map(t => t.trim())).toEqual(['Watch time', 'Evidence', 'Policy']);
+  for (const dd of await record.locator('dd').all()) {
+    await expect(dd).toBeVisible();
+    await expect(dd).not.toHaveText(/^\s*$/);
+  }
+  const meta = drawer.locator('details.af-st-drawer-meta');
+  await expect(meta).toHaveJSProperty('open', false);
+  for (const label of ['Watch time', 'Evidence', 'Policy', 'Provenance', 'Policy status']) {
+    await expect(
+      meta.locator('dl.af-st-drawer-meta-facts dt').filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) }),
+      `"${label}" is not repeated under Full playback metadata`,
+    ).toHaveCount(0);
+  }
+});
+
+// R6 R5.2 [F6 / R3.4]: the five cohort drilldowns leave no empty cell. Above 1200px they are 3 + 2
+// (the second row two equal halves); at <=1200px 2 + 2 + 1 with the last panel spanning the row.
+for (const width of [1920, 1024] as const) {
+  test(`History cohort drilldowns fill their grid at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    const grid = page.locator('#streaming-tabpanel-history .af-st-cohorts-grid');
+    await expect(grid).toBeVisible();
+    const cells = await grid.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const gap = parseFloat(getComputedStyle(el).columnGap) || 0;
+      return {
+        width: r.width,
+        gap,
+        panels: [...el.children].filter(child => (child as HTMLElement).checkVisibility())
+          .map(child => { const b = child.getBoundingClientRect(); return { top: b.top, left: b.left, width: b.width }; }),
+      };
+    });
+    expect(cells.panels, 'five cohort panels').toHaveLength(5);
+    const [a, b, c, d, e] = cells.panels;
+    const near = (x: number, y: number) => Math.abs(x - y) <= 1;
+    if (width > 1200) {
+      expect(near(a.top, b.top) && near(b.top, c.top), 'row 1 holds three panels').toBe(true);
+      expect(near(a.width, b.width) && near(b.width, c.width), 'row 1 panels are equal').toBe(true);
+      expect(near(d.top, e.top), 'row 2 holds two panels').toBe(true);
+      expect(d.top, 'row 2 is under row 1').toBeGreaterThan(a.top + 1);
+      expect(near(d.width, e.width), 'row 2 panels are equal halves').toBe(true);
+      expect(Math.abs(d.width - (cells.width - cells.gap) / 2), 'row 2 panels fill the row').toBeLessThanOrEqual(1);
+    } else {
+      expect(near(a.top, b.top) && near(c.top, d.top), 'two rows of two').toBe(true);
+      expect(e.top, 'the fifth panel has its own row').toBeGreaterThan(c.top + 1);
+      expect(Math.abs(e.width - cells.width), 'the fifth panel spans the row').toBeLessThanOrEqual(1);
+    }
+  });
+}
+
+// R6 R5.2 [S4, F5 / R3.2]: on a phone the History analytics KPIs are two columns like the Live KPIs:
+// the first of three tiles spans the row, the other two share the next row as halves.
+test('History analytics KPIs use two columns at 390px', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const kpis = page.locator('#streaming-tabpanel-history .af-st-hist-kpis');
+  await expect(kpis).toBeVisible();
+  const tiles = await kpis.evaluate(el => ({
+    width: el.getBoundingClientRect().width,
+    gap: parseFloat(getComputedStyle(el).columnGap) || 0,
+    tiles: [...el.children].map(child => { const b = child.getBoundingClientRect(); return { top: b.top, width: b.width }; }),
+  }));
+  expect(tiles.tiles, 'three History KPI tiles').toHaveLength(3);
+  const [first, second, third] = tiles.tiles;
+  expect(Math.abs(first.width - tiles.width), 'the first tile spans the row').toBeLessThanOrEqual(1);
+  expect(Math.abs(second.top - third.top), 'tiles 2 and 3 share a row').toBeLessThanOrEqual(1);
+  expect(second.top, 'tiles 2 and 3 sit under tile 1').toBeGreaterThan(first.top + 1);
+  for (const tile of [second, third]) {
+    expect(Math.abs(tile.width - (tiles.width - tiles.gap) / 2), 'tiles 2 and 3 are halves').toBeLessThanOrEqual(1);
+  }
+});
+
+// R6 R5.2 [S2 / R4.15]: about 24px separate the History table panel from the next section head
+// ("History analytics"), like other sections; r5 had 14px.
+test('History analytics sits 24px under the table panel', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const tablePanel = page.locator('#streaming-tabpanel-history .af-st-history-stack > .af-st-history-table-panel');
+  await expect(tablePanel.locator('[role="grid"]')).toBeVisible();
+  await expect(page.locator('#streaming-tabpanel-history .af-st-history-analytics').first()).toBeVisible();
+  const gap = await tablePanel.evaluate(panel => {
+    let next = panel.nextElementSibling as HTMLElement | null;
+    while (next && !(next.checkVisibility() && next.getBoundingClientRect().height > 0)) next = next.nextElementSibling as HTMLElement | null;
+    return next ? next.getBoundingClientRect().top - panel.getBoundingClientRect().bottom : null;
+  });
+  expect(gap, 'a section follows the table panel').not.toBeNull();
+  expect(Math.abs(gap! - 24), `gap under the table panel is ${gap}px`).toBeLessThanOrEqual(1);
+});
+
+// R5 R3.6: on a phone, the lone last select in the Distribution & trends filters ("Media") spans
+// the full row; Window and Method stay half width.
+test('Streaming trends filters give the lone last select a full row at 390px', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  const filters = page.locator('.af-st-filters[role="group"]').first();
+  await filters.scrollIntoViewIfNeeded();
+  await expect(filters).toBeVisible();
+  const widths = await filters.evaluate(el => {
+    const style = getComputedStyle(el);
+    const content = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const labels = [...el.querySelectorAll<HTMLElement>(':scope > label.af-v2-select--inline')];
+    return { content, labels: labels.map(label => label.getBoundingClientRect().width) };
+  });
+  expect(widths.labels).toHaveLength(3);
+  const [windowWidth, methodWidth, mediaWidth] = widths.labels;
+  expect(Math.abs(mediaWidth - widths.content), `Media spans the ${widths.content}px row`).toBeLessThanOrEqual(1);
+  expect(windowWidth, 'Window is half width').toBeLessThan(widths.content * 0.6);
+  expect(Math.abs(windowWidth - methodWidth), 'Window and Method are equal halves').toBeLessThanOrEqual(1);
+});
+
+// R5 R4.2 / R4.8: User bindings show the provider's display label. On desktop the table has five
+// columns (AF user ID, Provider, Server ID, Provider user ID, Actions) and is unchanged.
+// R7 R4.3 [P4, S4, F13]: at <=640px the Provider, Server ID and Provider user ID columns are
+// hidden, and the first cell stacks the binding: "#2 (maya)", then "Jellyfin · jf-atlas-01" as
+// faint meta, then a VISIBLE "Provider user ID" label and the mono id. The id is one line: a
+// 12-character id is whole (beside the label in en/zh/dk, under it in de/es/fr), and a 32-character
+// Jellyfin/Emby id ends in an ellipsis short of the sticky Actions cell, with its full value as
+// the span's text and `title`. r6 broke ids mid-token ("7f3a91c0c2 / 1e") behind an sr-only label.
+// R8 R5.2 [R4.7; S7-6, FC7-4]: on phones the id has its own line in the stacked cell, so a
+// 32-character id WRAPS (`overflow-wrap: anywhere`) and shows whole, never ellipsized beside Delete;
+// a 12-character id stays one line. Desktop (1440) is unchanged.
+const SHORT_PROVIDER_USER_ID = '7f3a91c0c21e';
+const LONG_PROVIDER_USER_ID = '4f9c2b7e81d34a6c9e05b1f7a2c8d3e6';
+for (const width of [390, 360, 1440] as const) {
+  test(`Streaming User bindings show the provider label and the provider user id at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    // Registered after the seeded routes, so it wins (Playwright matches the newest route first).
+    await page.route('**/api/v1/admin/streaming/user-links', route => route.fulfill({
+      json: {
+        links: [
+          { afUserId: 2, afUsername: 'maya', provider: 'jellyfin', serverId: 'jf-atlas-01', providerUserId: SHORT_PROVIDER_USER_ID },
+          { afUserId: 3, afUsername: 'sam', provider: 'emby', serverId: 'em-nova-01', providerUserId: LONG_PROVIDER_USER_ID },
+        ],
+      },
+    }));
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-administration').click();
+    await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+    await page.evaluate(() => {
+      const details = document.querySelector<HTMLDetailsElement>('#streaming-tabpanel-administration [data-admin-section="bindings"] details')
+        ?? document.querySelector<HTMLDetailsElement>('#streaming-tabpanel-administration details[data-admin-section="bindings"]');
+      if (details) details.open = true;
+    });
+    const section = page.locator('[data-admin-section="bindings"]');
+    const row = section.locator('table tbody tr').filter({ hasText: '#2 (maya)' });
+    const longRow = section.locator('table tbody tr').filter({ hasText: '#3 (sam)' });
+    await expect(row).toBeVisible();
+    await expect(longRow).toBeVisible();
+    await expect(row.locator('td.af-st-binding-user .af-st-binding-name')).toHaveText('#2 (maya)');
+    // The id span carries the full value as its text and title at every width.
+    await expect(row.locator('.af-st-binding-remote-id')).toHaveAttribute('title', SHORT_PROVIDER_USER_ID);
+    await expect(longRow.locator('.af-st-binding-remote-id')).toHaveAttribute('title', LONG_PROVIDER_USER_ID);
+    await expect(longRow.locator('.af-st-binding-remote-id')).toHaveText(LONG_PROVIDER_USER_ID);
+
+    // The bindings form's Provider select shows display labels over unchanged API values.
+    const providerSelect = section.locator('select').filter({ has: page.locator('option[value="plex"]') }).first();
+    expect(await providerSelect.locator('option').evaluateAll(options =>
+      options.map(option => [(option as HTMLOptionElement).value, (option.textContent || '').trim()]))).toEqual([
+      ['jellyfin', 'Jellyfin'], ['emby', 'Emby'], ['plex', 'Plex'],
+    ]);
+
+    const visibleHeads = () => section.locator('table thead th').evaluateAll(ths => ths
+      .filter(th => (th as HTMLElement).checkVisibility() && th.getBoundingClientRect().width > 0)
+      .map(th => (th.textContent || '').replace(/\s+/g, ' ').trim()));
+
+    if (width === 1440) {
+      expect(await visibleHeads()).toEqual(['AF user ID', 'Provider', 'Server ID', 'Provider user ID', 'Actions']);
+      await expect(row.locator('td.af-st-binding-provider')).toHaveText('Jellyfin');
+      await expect(row.locator('td.af-st-binding-server')).toHaveText('jf-atlas-01');
+      await expect(row.locator('td.af-st-binding-remote-col')).toHaveText(SHORT_PROVIDER_USER_ID);
+      await expect(longRow.locator('td.af-st-binding-remote-col')).toHaveText(LONG_PROVIDER_USER_ID);
+      // The first cell's meta and id lines are desktop-hidden; it reads "#2 (maya)" only.
+      await expect(row.locator('.af-st-binding-meta')).toBeHidden();
+      await expect(row.locator('.af-st-binding-remote')).toBeHidden();
+      expect(await row.locator('td.af-st-binding-user').evaluate(td => (td as HTMLElement).innerText.trim())).toBe('#2 (maya)');
+      return;
+    }
+
+    // Phone: only the stacked binding and Actions show.
+    expect(await visibleHeads()).toEqual(['AF user ID', 'Actions']);
+    for (const cls of ['af-st-binding-provider', 'af-st-binding-server', 'af-st-binding-remote-col']) {
+      await expect(row.locator(`td.${cls}`)).toBeHidden();
+    }
+    await expect(row.locator('.af-st-binding-meta')).toBeVisible();
+    expect(await row.locator('.af-st-binding-meta').evaluate(el => (el.textContent || '').replace(/\s+/g, ' ').trim())).toBe('Jellyfin · jf-atlas-01');
+
+    const measure = (tr: Element) => {
+      const name = tr.querySelector<HTMLElement>('.af-st-binding-name');
+      const meta = tr.querySelector<HTMLElement>('.af-st-binding-meta');
+      const label = tr.querySelector<HTMLElement>('.af-st-binding-remote-label');
+      const id = tr.querySelector<HTMLElement>('.af-st-binding-remote-id');
+      const actions = tr.querySelector<HTMLElement>('td:last-child');
+      const wrap = tr.closest<HTMLElement>('.af-st-table-wrap');
+      if (!name || !meta || !label || !id || !actions || !wrap) return null;
+      const style = getComputedStyle(id);
+      const range = document.createRange();
+      range.selectNodeContents(id);
+      const rects = [...range.getClientRects()].filter(r => r.width > 0);
+      const tops = new Set(rects.map(r => Math.round(r.top)));
+      const l = label.getBoundingClientRect();
+      const i = id.getBoundingClientRect();
+      const cell = tr.querySelector<HTMLElement>('td.af-st-binding-user')?.getBoundingClientRect();
+      return {
+        metaTop: meta.getBoundingClientRect().top,
+        nameBottom: name.getBoundingClientRect().bottom,
+        metaBottom: meta.getBoundingClientRect().bottom,
+        metaFaint: getComputedStyle(meta).color !== getComputedStyle(name).color,
+        labelText: (label.textContent || '').trim(),
+        labelShown: label.checkVisibility() && l.width > 0 && l.height > 0,
+        labelTop: l.top,
+        labelRight: l.right,
+        idLeft: i.left,
+        idHeight: i.height,
+        idText: (id.textContent || '').trim(),
+        idLines: tops.size,
+        idClipped: id.scrollWidth > id.clientWidth + 0.5,
+        idEllipsis: style.textOverflow,
+        // R8 R4.7: the painted glyphs, not just the span box, end left of Actions and in the cell.
+        idTextRight: rects.length ? Math.max(...rects.map(r => r.right)) : i.right,
+        idTextLeft: rects.length ? Math.min(...rects.map(r => r.left)) : i.left,
+        cellLeft: cell?.left ?? null,
+        idWrap: style.overflowWrap,
+        idRight: i.right,
+        idTop: i.top,
+        idFontSize: style.fontSize,
+        idMono: /mono/i.test(style.fontFamily),
+        actionsLeft: actions.getBoundingClientRect().left,
+        actionsSticky: getComputedStyle(actions).position === 'sticky',
+        wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
+      };
+    };
+    const short = await row.evaluate(measure);
+    const long = await longRow.evaluate(measure);
+    for (const [name, m, full] of [['12-character', short, SHORT_PROVIDER_USER_ID], ['32-character', long, LONG_PROVIDER_USER_ID]] as const) {
+      const at = `${width}px ${name} id`;
+      expect(m, at).not.toBeNull();
+      expect(m!.metaTop, `${at}: meta line under the user`).toBeGreaterThanOrEqual(m!.nameBottom - 0.5);
+      expect(m!.metaFaint, `${at}: meta is faint`).toBe(true);
+      expect(m!.labelShown, `${at}: the "Provider user ID" label is visible`).toBe(true);
+      expect(m!.labelText, `${at}: label text`).toBe('Provider user ID');
+      expect(m!.labelTop, `${at}: label line under the meta line`).toBeGreaterThanOrEqual(m!.metaBottom - 0.5);
+      expect(m!.idTop, `${at}: id is not above its label`).toBeGreaterThanOrEqual(m!.labelTop - 4);
+      expect(m!.idText, `${at}: full text`).toBe(full);
+      expect(m!.idFontSize).toBe('12px');
+      expect(m!.idMono, `${at}: mono`).toBe(true);
+      expect(m!.actionsSticky, `${at}: Actions is sticky`).toBe(true);
+      expect(m!.idRight, `${at}: ends left of the sticky Actions cell`).toBeLessThanOrEqual(m!.actionsLeft + 0.5);
+      expect(m!.idTextRight, `${at}: the id's glyphs end left of the sticky Actions cell`).toBeLessThanOrEqual(m!.actionsLeft + 0.5);
+      expect(m!.cellLeft, `${at}: stacked cell`).not.toBeNull();
+      expect(m!.idTextLeft, `${at}: the id's glyphs start inside the stacked cell`).toBeGreaterThanOrEqual(m!.cellLeft! - 0.5);
+      // R8 R4.7: whole on every line, never clipped or ellipsized.
+      expect(m!.idClipped, `${at}: whole, not clipped`).toBe(false);
+      expect(m!.idEllipsis, `${at}: never ellipsized`).not.toBe('ellipsis');
+      expect(m!.wrapOverflow, `${at}: the bindings table does not scroll sideways`).toBeLessThanOrEqual(0);
+    }
+    expect(short!.idLines, `${width}px the 12-character id stays one line`).toBe(1);
+    expect(short!.idHeight, `${width}px the 12-character id is one line high`).toBeLessThanOrEqual(17);
+    // In en at 390 the 12-character id fits beside its label, on the label's line.
+    if (width === 390) {
+      expect(Math.abs(short!.idTop - short!.labelTop), `${width}px the 12-character id shares the label's line`).toBeLessThanOrEqual(4);
+      expect(short!.idLeft, `${width}px the 12-character id sits after its label`).toBeGreaterThanOrEqual(short!.labelRight - 0.5);
+    }
+    expect(long!.idWrap, `${width}px the 32-character id may break anywhere`).toBe('anywhere');
+    // B4, both engines: one line of its own at 390 in en, two at 360.
+    expect(long!.idLines, `${width}px the 32-character id wraps instead of an ellipsis`).toBeGreaterThanOrEqual(1);
+    expect(long!.idLines, `${width}px the 32-character id wraps to two lines at most`).toBeLessThanOrEqual(2);
+    if (width === 390) expect(long!.idLines, '390px the 32-character id is one line in en').toBe(1);
+  });
+}
+
+// R5 R4.6: Administration form actions are right-aligned like the Save buttons, except "Export
+// native JSON archive", which heads the Archive and restore form (with its hint under it).
+test('Streaming Administration form actions align to the form end at 1920px', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-administration').click();
+  await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+  await page.evaluate(() => {
+    for (const details of document.querySelectorAll<HTMLDetailsElement>('#streaming-tabpanel-administration details')) {
+      details.open = true;
+    }
+  });
+  await expect(page.getByRole('button', { name: 'Generate server dry-run diff', exact: true })).toBeVisible();
+  const rows = await page.evaluate(() => {
+    const names = [
+      'Validate and preview normalized batch',
+      'Sync Jellyfin item summaries & metadata',
+      'Preview restore diff',
+      'Generate server dry-run diff',
+      'Export native JSON archive',
+    ];
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('#streaming-tabpanel-administration button')];
+    return names.map(name => {
+      const button = buttons.find(btn => (btn.textContent || '').replace(/\s+/g, ' ').trim() === name);
+      const actions = button?.closest<HTMLElement>('.af-st-form-actions');
+      if (!button || !actions) return { name, found: false, leftGap: 0, rightGap: 0 };
+      const style = getComputedStyle(actions);
+      const a = actions.getBoundingClientRect();
+      const b = button.getBoundingClientRect();
+      return {
+        name,
+        found: true,
+        leftGap: b.left - (a.left + parseFloat(style.paddingLeft)),
+        rightGap: a.right - parseFloat(style.paddingRight) - b.right,
+      };
+    });
+  });
+  for (const row of rows) {
+    expect(row.found, `${row.name} sits in .af-st-form-actions`).toBe(true);
+    if (row.name === 'Export native JSON archive') {
+      expect(Math.abs(row.leftGap), `${row.name} stays at the start`).toBeLessThanOrEqual(1);
+    } else {
+      expect(Math.abs(row.rightGap), `${row.name} ends at the form's end`).toBeLessThanOrEqual(1);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 7 (B5 R5.3) specs.
+// ---------------------------------------------------------------------------------------------
+
+// Measures horizontal overflow of `#main-content` the way `capture_streaming.mjs` reports
+// `mainOverflow` (R5.2): main scrolls sideways, main is wider than the viewport, or a rendered
+// descendant pokes past main's client box with no horizontally clipping ancestor between it and
+// main. A `pre` that scrolls inside its card is clipped by itself, so only its own box counts.
+function measureMainContentOverflow() {
+  const main = document.querySelector<HTMLElement>('#main-content');
+  if (!main) return null;
+  const mr = main.getBoundingClientRect();
+  const left = mr.left + main.clientLeft;
+  const right = Math.min(left + main.clientWidth, window.innerWidth);
+  const offenders: { el: string; pastPx: number; width: number }[] = [];
+  for (const el of main.querySelectorAll<HTMLElement>('*')) {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.position === 'fixed') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1) continue;
+    const past = Math.max(r.right - right, left - r.left);
+    if (past <= 1) continue;
+    let clipped = false;
+    for (let a = el.parentElement; a && a !== main; a = a.parentElement) {
+      if (getComputedStyle(a).overflowX !== 'visible') { clipped = true; break; }
+    }
+    if (clipped) continue;
+    const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
+    offenders.push({ el: `${el.tagName.toLowerCase()}${cls ? `.${cls}` : ''}`, pastPx: Math.round(past), width: Math.round(r.width) });
+  }
+  return {
+    viewport: window.innerWidth,
+    mainWidth: Math.round(mr.width * 10) / 10,
+    mainWiderThanViewportPx: Math.max(0, Math.round(mr.right - window.innerWidth), Math.round(-mr.left)),
+    mainScrollOverflowPx: main.scrollWidth - main.clientWidth,
+    docOverflowPx: document.documentElement.scrollWidth - window.innerWidth,
+    offenders: offenders.slice(0, 12),
+    offenderCount: offenders.length,
+  };
+}
+
+// R7 R5.3 [R4.2; S1, P2, F1]: in r6 the phone Administration "Current import capabilities and
+// checkpoints" `<pre>` ran past its card to the screen edge (#main-content 393px in a 390px
+// viewport) because `.af-st-sub-disclosure` had no `minmax(0, 1fr)` track. With every section
+// and every nested disclosure open, nothing inside #main-content may be wider than its client
+// box, and each `pre` whose JSON is wider than the card must scroll inside it.
+// B4 r7: at 360 a second level overflowed too (`.af-st-form` / `.af-st-admin-body` auto tracks; de
+// "Exportieren Sie das native JSON-Archiv" 12px past its card), so 360 and de/zh/fr join en at 390.
+type AdminOverflowCase = { width: 390 | 360; theme: 'dark' | 'light'; mode: 'fine' | 'touch'; locale: 'en' | 'de' | 'zh' | 'fr' };
+const ADMIN_OVERFLOW_CASES: AdminOverflowCase[] = [
+  ...(['dark', 'light'] as const).flatMap(theme => (['fine', 'touch'] as const).map(mode => ({ width: 390 as const, theme, mode, locale: 'en' as const }))),
+  { width: 390, theme: 'light', mode: 'fine', locale: 'de' },
+  { width: 360, theme: 'dark', mode: 'fine', locale: 'en' },
+  { width: 360, theme: 'dark', mode: 'touch', locale: 'en' },
+  { width: 360, theme: 'light', mode: 'touch', locale: 'de' },
+  { width: 360, theme: 'dark', mode: 'touch', locale: 'zh' },
+  { width: 360, theme: 'light', mode: 'fine', locale: 'fr' },
+];
+for (const { width, theme, mode, locale } of ADMIN_OVERFLOW_CASES) {
+  {
+    test(`Streaming Administration has no overflow in #main-content at ${width}px with every section open in ${theme} ${mode} mode${locale === 'en' ? '' : ` in ${locale}`}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await setupSeededStreamingAudit(page, { theme, touchMode: mode === 'touch', locale });
+      // Real-length JSON (the seeded fixture's empty arrays cannot overflow anything): long
+      // provider ids and checkpoints, as `capture_streaming.mjs` serves for mobile-administration.
+      await page.route('**/api/v1/admin/streaming/imports/status', route => route.fulfill({
+        json: {
+          maxBatchEvents: 500,
+          capabilities: [
+            { provider: 'jellyfin', serverId: 'jf-atlas-01', jsonBatchImportSupported: true },
+            { provider: 'emby', serverId: '4f9c2b7e81d34a6c9e05b1f7a2c8d3e6', jsonBatchImportSupported: true },
+          ],
+          checkpoints: [
+            { provider: 'jellyfin', serverId: 'jf-atlas-01', source: 'jellystat', checkpoint: 'js-2026-11-30T00:00:00Z' },
+            { provider: 'plex', serverId: 'px-atlas-01', source: 'tautulli', checkpoint: 'tt-row-18420-0b6f8e2a4c1d9f7e3a5b' },
+          ],
+        },
+      }));
+      await page.goto('/?tab=streaming');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html[data-touch-mode="true"]')).toHaveCount(mode === 'touch' ? 1 : 0);
+      await page.locator('#streaming-tab-administration').click();
+      await expect(page.locator('#streaming-tabpanel-administration [data-admin-section]').first()).toBeVisible();
+      const openAll = () => page.evaluate(() => {
+        for (const details of document.querySelectorAll<HTMLDetailsElement>('#streaming-tabpanel-administration details')) {
+          details.open = true;
+        }
+      });
+      // Repeated: nested disclosures (the sub-disclosures inside a section) mount with their
+      // section. Locale-neutral: the capabilities JSON is the sub-disclosure `pre` holding the id.
+      const capabilities = page.locator('#streaming-tabpanel-administration details.af-st-sub-disclosure pre')
+        .filter({ hasText: '4f9c2b7e81d34a6c9e05b1f7a2c8d3e6' });
+      await expect.poll(async () => {
+        await openAll();
+        return capabilities.count();
+      }, { message: 'the nested import-capabilities disclosure mounts' }).toBeGreaterThan(0);
+      await openAll();
+      await expect(capabilities.first()).toBeVisible();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+      const overflow = await page.evaluate(measureMainContentOverflow);
+      expect(overflow, '#main-content exists').not.toBeNull();
+      const label = `${theme} ${mode} ${locale} ${width}px Administration`;
+      expect(overflow!.mainWiderThanViewportPx, `${label}: #main-content is ${overflow!.mainWidth}px in a ${width}px viewport`).toBeLessThanOrEqual(1);
+      expect(overflow!.mainScrollOverflowPx, `${label}: #main-content scrolls sideways`).toBeLessThanOrEqual(1);
+      expect(overflow!.docOverflowPx, `${label}: the document scrolls sideways`).toBeLessThanOrEqual(1);
+      expect(overflow!.offenders, `${label}: elements wider than #main-content`).toEqual([]);
+
+      const pres = await page.locator('#streaming-tabpanel-administration pre').evaluateAll(list => list
+        .filter(pre => (pre as HTMLElement).checkVisibility())
+        .map(pre => {
+          const el = pre as HTMLElement;
+          const card = el.closest<HTMLElement>('.af-v2-panel, details[data-admin-section], .af-st-sub-disclosure') ?? el.parentElement!;
+          const r = el.getBoundingClientRect();
+          const c = card.getBoundingClientRect();
+          return {
+            text: (el.textContent || '').trim().slice(0, 40),
+            right: r.right,
+            left: r.left,
+            cardLeft: c.left + card.clientLeft,
+            cardRight: c.left + card.clientLeft + card.clientWidth,
+            wider: el.scrollWidth > el.clientWidth + 1,
+            overflowX: getComputedStyle(el).overflowX,
+          };
+        }));
+      expect(pres.length, 'Administration renders its JSON previews').toBeGreaterThan(0);
+      for (const pre of pres) {
+        expect(pre.right, `${label}: pre "${pre.text}" stays inside its card`).toBeLessThanOrEqual(pre.cardRight + 0.5);
+        expect(pre.left, `${label}: pre "${pre.text}" stays inside its card`).toBeGreaterThanOrEqual(pre.cardLeft - 0.5);
+        if (pre.wider) {
+          expect(['auto', 'scroll'], `${label}: pre "${pre.text}" scrolls inside its card`).toContain(pre.overflowX);
+        }
+      }
+    });
+  }
+}
+
+// R7 R5.3 [coordinator fix after the r6 code review]: the DataGrid does not expose its filtered
+// count, so in touch mode the History footer's "{n} rows" would be wrong while "Filter rows" has
+// text. It is hidden until the filter is cleared.
+test('History touch-mode row count hides while Filter rows has text', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark', touchMode: true });
+  await page.goto('/?tab=streaming');
+  await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+  await page.locator('#streaming-tab-history').click();
+  const tablePanel = page.locator('#streaming-tabpanel-history .af-st-history-table-panel');
+  await expect(tablePanel.locator('[role="grid"]')).toBeVisible();
+  const touchCount = tablePanel.locator('.af-st-table-foot .af-st-table-count');
+  await expect(touchCount).toBeVisible();
+  await expect(touchCount).toHaveText('3 rows');
+
+  const filter = tablePanel.getByPlaceholder('Filter rows', { exact: true });
+  await expect(filter).toHaveCount(1);
+  await filter.fill('Interstellar');
+  await expect(touchCount, 'the page row count hides while the grid filter has text').toBeHidden();
+  // The rest of the footer stays: "Page n" and the pager.
+  await expect(tablePanel.locator('.af-st-table-foot .af-st-page-indicator')).toBeVisible();
+
+  await filter.fill('');
+  await expect(touchCount, 'the row count returns when the filter is cleared').toBeVisible();
+  await expect(touchCount).toHaveText('3 rows');
+});
+
+// R7 R5.3 [R4.8; S8, F10]: the "Review exact administrative request" modal offers a ghost Cancel
+// left of the primary "Apply reviewed change", as the server settings modal does. Cancel closes it
+// and sends nothing. Checked for the tracking-policy review and the binding-delete review.
+test('Streaming review modal offers a ghost Cancel left of Apply reviewed change', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  const writes: string[] = [];
+  page.on('request', request => {
+    if (/\/api\/v1\/admin\/streaming\/(policies|user-links)/.test(request.url()) && request.method() !== 'GET') {
+      writes.push(`${request.method()} ${new URL(request.url()).pathname}`);
+    }
+  });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-administration').click();
+  await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+  await page.evaluate(() => {
+    for (const details of document.querySelectorAll<HTMLDetailsElement>('#streaming-tabpanel-administration details[data-admin-section]')) {
+      details.open = true;
+    }
+  });
+
+  const checkCancel = async (open: () => Promise<void>, label: string) => {
+    await open();
+    const dialog = page.getByRole('dialog', { name: /Review exact administrative request/ });
+    await expect(dialog, `${label}: the review modal opens`).toBeVisible();
+    const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+    const apply = dialog.getByRole('button', { name: 'Apply reviewed change', exact: true });
+    await expect(cancel, `${label}: the review modal has a Cancel`).toBeVisible();
+    await expect(apply).toBeVisible();
+    const geometry = await cancel.evaluate((btn, applyHandle) => {
+      const c = btn.getBoundingClientRect();
+      const a = (applyHandle as HTMLElement).getBoundingClientRect();
+      return {
+        sameLine: Math.abs((c.top + c.bottom) / 2 - (a.top + a.bottom) / 2),
+        cancelRight: c.right,
+        applyLeft: a.left,
+        primary: btn.classList.contains('af-v2-btn-primary'),
+        ghost: btn.getAttribute('data-variant') === 'ghost' || [...btn.classList].some(cls => /ghost/.test(cls)),
+      };
+    }, await apply.elementHandle());
+    expect(geometry.sameLine, `${label}: Cancel shares the primary's line`).toBeLessThanOrEqual(1);
+    expect(geometry.cancelRight, `${label}: Cancel sits left of Apply reviewed change`).toBeLessThanOrEqual(geometry.applyLeft);
+    expect(geometry.primary, `${label}: Cancel is not a second primary`).toBe(false);
+    expect(geometry.ghost, `${label}: Cancel is a ghost button`).toBe(true);
+    await cancel.click();
+    await expect(dialog, `${label}: Cancel closes the review modal`).toBeHidden();
+  };
+
+  await checkCancel(async () => {
+    await page.getByLabel('Minimum watch (secs)').fill('60');
+    await page.getByRole('button', { name: 'Save tracking policy', exact: true }).click();
+  }, 'tracking policy');
+  await checkCancel(async () => {
+    await page.getByRole('button', { name: 'Delete binding for #2 (maya)' }).click();
+  }, 'binding delete');
+  expect(writes, 'Cancel sends no administrative write').toEqual([]);
+});
+
+// R7 R5.3 [R3.1; P3, S3, F7]: where the History analytics chart grid is two columns (<=1200px,
+// e.g. 1024), the three trend charts laid out 2 + 1 with an empty slot about 440 x 265px. Every
+// row of the grid must now be filled edge to edge, whatever the arrangement; 1440 (three columns)
+// is the control. 1280 at B3's request (notes/requests-B5.md, r7).
+for (const width of [1024, 1280, 1440] as const) {
+  test(`History analytics chart grid leaves no orphan slot at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    const grid = page.locator('#streaming-tabpanel-history .af-st-history-analytics div:has(> .af-st-chart-panel)').first();
+    await grid.scrollIntoViewIfNeeded();
+    await expect(grid).toBeVisible();
+    const layout = await grid.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      const contentLeft = r.left + el.clientLeft + parseFloat(s.paddingLeft);
+      const contentRight = r.left + el.clientLeft + el.clientWidth - parseFloat(s.paddingRight);
+      return {
+        contentLeft,
+        contentRight,
+        gap: parseFloat(s.columnGap) || 0,
+        panels: [...el.children].filter(child => (child as HTMLElement).checkVisibility())
+          .map(child => {
+            const b = child.getBoundingClientRect();
+            return { top: b.top, left: b.left, right: b.right, height: b.height, title: child.querySelector('h3')?.textContent?.trim() ?? '' };
+          }),
+      };
+    });
+    expect(layout.panels, 'three trend charts').toHaveLength(3);
+    const rows: (typeof layout.panels)[] = [];
+    for (const panel of [...layout.panels].sort((a, b) => a.top - b.top || a.left - b.left)) {
+      const row = rows.find(list => Math.abs(list[0].top - panel.top) <= 1);
+      if (row) row.push(panel); else rows.push([panel]);
+    }
+    if (width <= 1200) {
+      expect(rows.length, 'the two-column tier wraps the charts onto more than one row').toBeGreaterThan(1);
+    }
+    for (const row of rows) {
+      row.sort((a, b) => a.left - b.left);
+      const names = row.map(p => p.title).join(' + ');
+      expect(Math.abs(row[0].left - layout.contentLeft), `${width}px row [${names}] starts at the grid's start`).toBeLessThanOrEqual(1);
+      expect(Math.abs(layout.contentRight - row[row.length - 1].right), `${width}px row [${names}] ends at the grid's end (no orphan slot)`).toBeLessThanOrEqual(1);
+      for (let i = 1; i < row.length; i += 1) {
+        expect(Math.abs(row[i].left - row[i - 1].right - layout.gap), `${width}px row [${names}] has no hole between charts`).toBeLessThanOrEqual(1);
+      }
+    }
+  });
+}
+
+// R7 R5.3 [R3.1 audit; B3 request]: every Streaming panel grid fills each row it uses. For every
+// visible `.af-st-grid-3`, `.af-st-grid-2e` and `section.af-st-kpis` on Live and History, the
+// children are grouped by row, and each row's widths plus its column gaps equal the grid's content
+// width (±2px), so no orphan slot remains (e.g. Live's five KPI tiles at 1280 are 3 + 2 with
+// tiles 4 and 5 as equal halves). `.af-st-lib-grid` is excluded on purpose: it keeps the
+// `data-cols` columns aligned across servers (`library_grid_columns`).
+// R8 R3.1 [S7-3, F7; B3]: the Live KPI strip (`.af-live-summary-grid`) is excluded too: it is now
+// 3 + 2 on EQUAL tracks at 901–1320px, with a short last row by design, like the target. The
+// "equal tracks" spec at the end of this file checks it and the library tiles instead.
+for (const width of [1024, 1280] as const) {
+  test(`Streaming panel grids fill every row on Live and History at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await expect(page.getByTestId('live-session-card').first()).toBeVisible();
+    const audit = (panelSelector: string) => page.evaluate(selector => {
+      const panel = document.querySelector(selector);
+      if (!panel) return null;
+      const grids = [...panel.querySelectorAll<HTMLElement>('.af-st-grid-3, .af-st-grid-2e, section.af-st-kpis')]
+        .filter(el => !el.classList.contains('af-st-lib-grid') && !el.closest('.af-st-lib-grid'))
+        .filter(el => !el.classList.contains('af-live-summary-grid'))
+        .filter(el => el.checkVisibility() && getComputedStyle(el).display.includes('grid'));
+      return grids.map(el => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        const contentWidth = el.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+        const gap = parseFloat(s.columnGap) || 0;
+        const kids = [...el.children]
+          .filter(child => (child as HTMLElement).checkVisibility() && getComputedStyle(child).position !== 'absolute')
+          .map(child => { const b = child.getBoundingClientRect(); return { top: Math.round(b.top), width: b.width }; })
+          .filter(kid => kid.width > 0);
+        const rows: { top: number; widths: number[] }[] = [];
+        for (const kid of kids) {
+          const row = rows.find(rw => Math.abs(rw.top - kid.top) <= 1);
+          if (row) row.widths.push(kid.width); else rows.push({ top: kid.top, widths: [kid.width] });
+        }
+        const cls = el.className.trim().split(/\s+/).join('.');
+        const heading = el.closest('section')?.querySelector('h2, h3')?.textContent?.trim() ?? '';
+        return {
+          grid: `${el.tagName.toLowerCase()}.${cls}${heading ? ` [${heading}]` : ''} @${Math.round(r.top)}`,
+          contentWidth,
+          rows: rows.map(rw => ({
+            count: rw.widths.length,
+            filled: Math.round((rw.widths.reduce((a, b) => a + b, 0) + gap * (rw.widths.length - 1)) * 10) / 10,
+          })),
+        };
+      });
+    }, panelSelector);
+
+    const check = async (tab: string) => {
+      const grids = await audit(`#streaming-tabpanel-${tab}`);
+      expect(grids, `${tab} tab panel exists`).not.toBeNull();
+      expect(grids!.length, `${tab} has panel grids to audit`).toBeGreaterThan(0);
+      const holes = grids!.flatMap(g => g.rows
+        .filter(row => Math.abs(row.filled - g.contentWidth) > 2)
+        .map(row => `${g.grid}: a row of ${row.count} fills ${row.filled}px of ${Math.round(g.contentWidth)}px`));
+      expect(holes, `${tab} at ${width}px: panel grid rows with an empty slot`).toEqual([]);
+    };
+
+    await check('live');
+    await page.locator('#streaming-tab-history').click();
+    await expect(page.locator('#streaming-tabpanel-history .af-st-chart-panel').first()).toBeVisible();
+    await check('history');
+  });
+}
+
+// R7 R5.3 [R1.1; P5, S6, F4]: de/dk/es/fr durations put a NO-BREAK space (U+00A0) between each
+// number and its unit ("2 Std. 20 Min."); r6 glued them ("2Std. 20Min."). An ordinary space still
+// separates the two parts, and en and zh stay compact. Playwright's string `toHaveText` normalises
+// U+00A0 to a space, so this reads the raw `textContent`. The History header's watch-time figure
+// comes from a catalog key with plain spaces and is out of scope.
+const HISTORY_WATCHED_RAW: Record<'en' | 'de' | 'dk' | 'es' | 'fr' | 'zh', string[]> = {
+  // Fixture watchedSecs: 8400, 3480, 6240.
+  en: ['2h 20m', '58m', '1h 44m'],
+  zh: ['2小时 20分钟', '58分钟', '1小时 44分钟'],
+  de: ['2 Std. 20 Min.', '58 Min.', '1 Std. 44 Min.'],
+  dk: ['2 t. 20 min.', '58 min.', '1 t. 44 min.'],
+  es: ['2 h 20 min', '58 min', '1 h 44 min'],
+  fr: ['2 h 20 min', '58 min', '1 h 44 min'],
+};
+for (const locale of ['de', 'dk', 'es', 'fr', 'en', 'zh'] as const) {
+  test(`History Watched durations keep each number with its unit in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    const cells = page.locator('#streaming-tabpanel-history [role="grid"] td[data-grid-col="watchedSecs"]');
+    await expect(cells).toHaveCount(3);
+    await expect(cells.first()).toBeVisible();
+    const raw = await cells.evaluateAll(tds => tds.map(td => (td.textContent || '').trim()));
+    expect([...raw].sort(), `${locale} raw Watched text`).toEqual([...HISTORY_WATCHED_RAW[locale]].sort());
+    for (const value of raw) {
+      if (locale !== 'en' && locale !== 'zh') {
+        // Neither glued ("2Std.") nor a breakable ordinary space between a number and its unit.
+        expect(value, `${locale} "${value}" keeps each number with its unit`).not.toMatch(/\d[ \p{L}]/u);
+      }
+      if (locale === 'de') {
+        expect(value, `de "${value}"`).toMatch(/^\d+ (T\.|Std\.|Min\.|Sek\.)( \d+ (Std\.|Min\.|Sek\.))?$/);
+      }
+    }
+  });
+}
+
+// R7 R5.3 [R4.4; F3, S9]: on a phone the History head's three buttons (New snapshot, Export CSV ·
+// all matches, Export JSON · this page) are one row of equal thirds with their icons hidden, the
+// filter note moves inside "Advanced archive filters", and the grid starts higher. B4 measured the
+// grid header (thead top, page coordinates, 390×844, en) at 757 touch / 667 fine (r6 868 / 750).
+// The de CSV label is shortened ("CSV exportieren · alle Treffer") so no button passes 3 lines.
+// R8 R5.2 [R4.4; P7-2, F6]: under 640px each button is ONE line. The scope suffix ("· all matches",
+// "· this page") is `span.af-st-btn-scope`, hidden visually (sr-only clip) but kept in the accessible
+// name. The buttons are a wrapping row of content-sized buttons that fills its width, no longer
+// equal thirds: en shares one row at 390 and 360; de wraps 2 + 1, the last button on a full row of
+// its own (B4, both engines). So assert one line per button, not one row, except in en.
+const HISTORY_HEAD_NAMES: Record<'en' | 'de', RegExp[]> = {
+  en: [/^New snapshot$/, /^Export CSV\s*·\s*all matches$/, /^Export JSON\s*·\s*this page$/],
+  de: [/^Neuer Schnappschuss$/, /^CSV exportieren\s*·\s*alle Treffer$/, /^JSON exportieren\s*·\s*diese Seite$/],
+};
+for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as const) for (const locale of ['en', 'de'] as const) {
+  test(`History phone head keeps each button on one line and moves the note at ${width}px ${mode} in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', locale, touchMode: mode === 'touch' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    const historyPanel = page.locator('#streaming-tabpanel-history');
+    await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
+    const head = await page.evaluate(() => {
+      const tools = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-stack > .af-v2-section-head > .af-v2-tools');
+      const thead = document.querySelector<HTMLElement>('#streaming-tabpanel-history [role="grid"] thead');
+      if (!tools || !thead) return null;
+      // R8 R4.4: the lines the button's VISIBLE text occupies. Text inside a hidden or visually
+      // hidden (sr-only: clipped to 1px) element is not counted.
+      const paintedTextLines = (btn: HTMLElement) => {
+        const shown = (el: Element | null) => {
+          for (let node = el; node && node !== btn.parentElement; node = node.parentElement) {
+            if (!(node as HTMLElement).checkVisibility({ checkOpacity: true, visibilityProperty: true })) return false;
+            const r = node.getBoundingClientRect();
+            if (r.width <= 1 || r.height <= 1) return false;
+            const cs = getComputedStyle(node);
+            if ((cs.clip !== 'auto' && cs.clip !== '') || (cs.clipPath !== 'none' && cs.clipPath !== '')) return false;
+          }
+          return true;
+        };
+        const tops: number[] = [];
+        const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!(node.textContent || '').trim() || !shown(node.parentElement)) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (rect.width < 0.5) continue;
+            if (!tops.some(top => Math.abs(top - rect.top) <= 3)) tops.push(rect.top);
+          }
+        }
+        return tops.length;
+      };
+      const buttons = [...tools.querySelectorAll<HTMLElement>(':scope > button')].map(btn => {
+        const r = btn.getBoundingClientRect();
+        const icon = btn.querySelector('svg');
+        const iconRect = icon?.getBoundingClientRect();
+        const iconShown = !!icon && !!iconRect && iconRect.width > 0;
+        return {
+          text: (btn.textContent || '').replace(/\s+/g, ' ').trim(),
+          top: r.top, width: r.width, height: r.height,
+          lines: paintedTextLines(btn),
+          iconShown,
+          iconInside: !iconShown || (iconRect!.left >= r.left - 0.5 && iconRect!.right <= r.right + 0.5
+            && iconRect!.top >= r.top - 0.5 && iconRect!.bottom <= r.bottom + 0.5),
+          cut: btn.scrollWidth > btn.clientWidth + 0.5,
+          left: r.left, right: r.right, bottom: r.bottom,
+          scopeWidths: [...btn.querySelectorAll<HTMLElement>('span.af-st-btn-scope')].map(el => el.getBoundingClientRect().width),
+        };
+      });
+      // INT r7: measured from the Streaming section's top, not the page's. The seeded fixture has no
+      // realtime mock, so the shell shows its "Connection lost — reconnecting..." banner above the
+      // page and pushes every section down by 64px; the capture fixture (where B4 measured) has none.
+      const section = document.querySelector<HTMLElement>('section.af-streaming');
+      const sectionTop = section ? section.getBoundingClientRect().top : 0;
+      const toolsRect = tools.getBoundingClientRect();
+      return { buttons, theadTop: thead.getBoundingClientRect().top - sectionTop, toolsLeft: toolsRect.left, toolsRight: toolsRect.right };
+    });
+    expect(head, 'History head tools and grid').not.toBeNull();
+    const label = `${locale} ${mode} ${width}px`;
+    expect(head!.buttons, `${label} three head buttons`).toHaveLength(3);
+    // en fits one row at both widths; elsewhere the buttons may wrap, but to two rows at most.
+    const rowTops = head!.buttons.map(btn => btn.top).filter((top, i, all) => all.findIndex(t => Math.abs(t - top) <= 1) === i);
+    if (locale === 'en') {
+      expect(rowTops, `${label} the three buttons share one row`).toHaveLength(1);
+    } else {
+      expect(rowTops.length, `${label} the buttons wrap to two rows at most`).toBeLessThanOrEqual(2);
+    }
+    // Export CSV and Export JSON hide their scope suffix visually (sr-only, ≤ 1px wide).
+    expect(head!.buttons.map(btn => btn.scopeWidths.length), `${label} scope spans`).toEqual([0, 1, 1]);
+    for (const btn of head!.buttons) {
+      expect(btn.left, `${label} "${btn.text}" starts inside the tools row`).toBeGreaterThanOrEqual(head!.toolsLeft - 0.5);
+      expect(btn.right, `${label} "${btn.text}" ends inside the tools row`).toBeLessThanOrEqual(head!.toolsRight + 0.5);
+      for (const w of btn.scopeWidths) expect(w, `${label} "${btn.text}" scope is visually hidden`).toBeLessThanOrEqual(1);
+      for (const other of head!.buttons) {
+        if (other === btn) continue;
+        const overlap = Math.min(btn.right, other.right) - Math.max(btn.left, other.left) > 0.5
+          && Math.min(btn.bottom, other.bottom) - Math.max(btn.top, other.top) > 0.5;
+        expect(overlap, `${label} "${btn.text}" and "${other.text}" do not overlap`).toBe(false);
+      }
+      expect(btn.iconInside, `${label} "${btn.text}" keeps any icon inside the button`).toBe(true);
+      expect(btn.cut, `${label} "${btn.text}" is not cut`).toBe(false);
+      expect(btn.lines, `${label} "${btn.text}" shows its label on one line`).toBe(1);
+      expect(btn.height, `${label} "${btn.text}" is one line high`).toBeLessThanOrEqual(44.5);
+      expect(btn.height, `${label} "${btn.text}" keeps its target size`).toBeGreaterThanOrEqual(mode === 'touch' ? 43.5 : 39.5);
+    }
+    // R8 R4.4: the hidden scope suffix stays in each button's accessible name.
+    const headButtons = historyPanel.locator('.af-st-history-stack > .af-v2-section-head > .af-v2-tools > button');
+    for (const [index, name] of HISTORY_HEAD_NAMES[locale].entries()) {
+      await expect(headButtons.nth(index), `${label} button ${index + 1} accessible name`).toHaveAccessibleName(name);
+    }
+    if (locale === 'en' && width === 390) {
+      // Grid header y below the Streaming section's top. B4's page-y 757 touch / 667 fine (r6 868 /
+      // 750) less the banner-free section top (102.5) is 654.5 / 564.5 (r6 766 / 648); the
+      // integrator measured 654.4 / 564.4 on the seeded fixture. Same slack as before for font drift.
+      // R8 R4.3: without `field-sizing` (Firefox 148: 706.4 / 604.4) Date window and Server provider
+      // take a row each, one filter row more (52px touch / 40px fine).
+      const fieldSizing = await page.evaluate(() => CSS.supports('field-sizing', 'content'));
+      const extraRow = fieldSizing ? 0 : mode === 'touch' ? 52 : 40;
+      expect(head!.theadTop, `${label} grid header y`).toBeLessThanOrEqual((mode === 'touch' ? 688 : 598) + extraRow);
+    }
+
+    // The note after the filters is hidden on the phone; its copy leads the Advanced panel.
+    await expect(historyPanel.locator('.af-st-history-filters > p.af-st-history-note')).toBeHidden();
+    const inner = historyPanel.locator('.af-st-history-advanced .af-st-advanced-panel > p.af-v2-hint.af-st-advanced-note');
+    await expect(inner).toHaveCount(1);
+    await expect(inner).toBeHidden();
+    await historyPanel.locator('.af-st-history-advanced > summary').click();
+    await expect(inner).toBeVisible();
+    if (locale === 'en') await expect(inner).toContainText('Archive filters apply after leaving the field.');
+  });
+}
+
+// R7 R5.3 [R4.4]: above 640px the in-panel note copy stays hidden and the filters keep theirs.
+test('History keeps the filter note after the filters at 1440px', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const historyPanel = page.locator('#streaming-tabpanel-history');
+  await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
+  await historyPanel.locator('.af-st-history-advanced > summary').click();
+  await expect(historyPanel.locator('.af-st-advanced-panel')).toBeVisible();
+  await expect(historyPanel.locator('.af-st-advanced-note')).toBeHidden();
+  await expect(historyPanel.locator('.af-st-history-filters > p.af-st-history-note')).toBeVisible();
+  // R8 R5.2 [R4.4]: above 640px the head buttons show their scope suffix and their icons again.
+  const tools = historyPanel.locator('.af-st-history-stack > .af-v2-section-head > .af-v2-tools');
+  for (const [name, scope] of [['Export CSV', '· all matches'], ['Export JSON', '· this page']] as const) {
+    const button = tools.getByRole('button', { name: `${name} ${scope}` });
+    await expect(button).toBeVisible();
+    await expect(button.locator('span.af-st-btn-scope')).toHaveText(new RegExp(`^\\s*${scope}$`));
+    expect((await button.locator('span.af-st-btn-scope').boundingBox())?.width ?? 0, `${name} scope shows at 1440px`).toBeGreaterThan(20);
+    await expect(button.locator('svg').first()).toBeVisible();
+  }
+});
+
+// R7 R5.3 [R4.5, R4.6, R4.7]: in German at 1024 the archive search ends in an ellipsis and reads
+// the shorter "Archiv wörtlich durchsuchen"; the footer's date-semantics segment is "UTC" again
+// (it read "koordinierte Weltzeit" and wrapped alone under "Seite 1"), and every space inside that
+// segment is a no-break space. The "Advanced archive filters" summary leads with the page's
+// disclosure chevron: right (-90deg) when closed, down when open; the SlidersHorizontal icon is gone.
+test('History de search, footer segment and Advanced chevron at 1024px', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark', locale: 'de' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const historyPanel = page.locator('#streaming-tabpanel-history');
+  await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
+
+  const search = historyPanel.locator('.af-st-history-search > input');
+  await expect(search).toHaveAttribute('placeholder', 'Archiv wörtlich durchsuchen');
+  // INT r7: Chromium and Firefox force `overflow: clip` on <input> from the UA sheet (!important), so
+  // the author `overflow: hidden` computes to "clip"; the ellipsis renders either way. Any value
+  // other than "visible" lets text-overflow apply.
+  const searchOverflow = await search.evaluate(el => {
+    const cs = getComputedStyle(el);
+    return [cs.textOverflow, cs.overflowX];
+  });
+  expect(searchOverflow[0]).toBe('ellipsis');
+  expect(['hidden', 'clip']).toContain(searchOverflow[1]);
+
+  const scope = historyPanel.locator('.af-st-table-foot .af-st-scope-meta');
+  await expect(scope).toBeVisible();
+  const scopeText = await scope.evaluate(el => (el.textContent || '').trim());
+  expect(scopeText, 'the date-semantics segment ends the scope line').toMatch(/·\s*UTC$/);
+  expect(scopeText).not.toContain('koordinierte');
+
+  const summary = historyPanel.locator('.af-st-history-advanced > summary');
+  const chevronState = () => summary.evaluate(el => {
+    const first = el.firstElementChild;
+    const svgs = el.querySelectorAll('svg');
+    return {
+      leads: !!first && first.matches('svg.af-st-chev'),
+      svgCount: svgs.length,
+      leftOfLabel: !!first && !!el.querySelector('span')
+        && first.getBoundingClientRect().right <= el.querySelector('span')!.getBoundingClientRect().left + 0.5,
+      transform: first ? getComputedStyle(first).transform : '',
+    };
+  });
+  const closed = await chevronState();
+  expect(closed.leads, 'the chevron leads the summary').toBe(true);
+  expect(closed.svgCount, 'one icon: the chevron').toBe(1);
+  expect(closed.leftOfLabel, 'the chevron sits before the label').toBe(true);
+  expect(closed.transform, 'closed: the chevron points right').toBe('matrix(0, -1, 1, 0, 0, 0)');
+  await summary.click();
+  await expect(historyPanel.locator('.af-st-advanced-panel')).toBeVisible();
+  await expect.poll(async () => (await chevronState()).transform, { message: 'open: the chevron points down' }).toBe('none');
+});
+
+// R7 R5.3 [R2.1; S10]: the hardware-transcode callout keeps "Encode 4.2× · Throttled" together on
+// phones: both tokens sit in one `.af-fact-group.af-st-tc-status` on one line, neither cut.
+for (const width of [390, 360] as const) {
+  test(`Live transcode callout keeps Encode and Throttled on one line at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+    const group = page.locator('.af-st-tc-tokens .af-st-tc-status').first();
+    await expect(group).toBeAttached();
+    await group.evaluate(el => {
+      for (let node = el.parentElement; node; node = node.parentElement) {
+        if (node instanceof HTMLDetailsElement) node.open = true;
+      }
+      el.scrollIntoView({ block: 'center' });
+    });
+    await expect(group).toBeVisible();
+    const status = await group.evaluate(el => {
+      const tokens = [...el.querySelectorAll<HTMLElement>('.af-fact-token')];
+      return {
+        text: (el.textContent || '').replace(/\s+/g, ' ').trim(),
+        tops: tokens.map(t => Math.round(t.getBoundingClientRect().top)),
+        heights: tokens.map(t => t.getBoundingClientRect().height),
+        cut: tokens.filter(t => {
+          const inner = t.querySelector<HTMLElement>('.af-fact-token-text') ?? t;
+          return inner.scrollWidth > inner.clientWidth + 0.5;
+        }).map(t => (t.textContent || '').trim()),
+        groupRight: el.getBoundingClientRect().right,
+        lineRight: (el.closest('.af-fact-line') as HTMLElement).getBoundingClientRect().right,
+      };
+    });
+    expect(status.text, 'rate and Throttled share the group').toMatch(/Encode.*Throttled/);
+    expect(status.tops.length, 'two status tokens').toBe(2);
+    expect(new Set(status.tops).size, `${width}px "${status.text}" is one line`).toBe(1);
+    expect(status.cut, `${width}px no status token is cut`).toEqual([]);
+    expect(status.groupRight, `${width}px the group stays inside its line`).toBeLessThanOrEqual(status.lineRight + 0.5);
+  });
+}
+
+// R7 R5.3 [R3.2; P6, F8]: Top watchers rows have Top titles' rhythm (`.af-st-rank-who` is as tall
+// as the 36px poster), so the stretched pair ends together instead of leaving ~57px under the last
+// watcher (r6 rows were ~41 against ~53px).
+for (const width of [1440, 1920] as const) {
+  test(`Live Top watchers and Top titles rows share one rhythm at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+    const lists = page.locator('.af-st-grid-2e:has(> section.af-st-rank-panel) > section.af-st-rank-panel');
+    await expect(lists).toHaveCount(2);
+    await lists.first().scrollIntoViewIfNeeded();
+    const rhythm = await lists.evaluateAll(panels => panels.map(panel => {
+      const rows = [...panel.querySelectorAll<HTMLElement>('li.af-st-rank-row')];
+      return {
+        name: panel.getAttribute('aria-label') || '',
+        heights: rows.map(r => r.getBoundingClientRect().height),
+        lastBottom: rows.length ? rows[rows.length - 1]!.getBoundingClientRect().bottom : null,
+        panelTop: panel.getBoundingClientRect().top,
+      };
+    }));
+    const [watchers, titles] = rhythm;
+    expect(watchers!.heights.length, 'Top watchers rows').toBeGreaterThan(0);
+    expect(titles!.heights.length, 'Top titles rows').toBeGreaterThan(0);
+    expect(Math.abs(watchers!.panelTop - titles!.panelTop), 'the pair shares a row').toBeLessThanOrEqual(1);
+    const n = Math.min(watchers!.heights.length, titles!.heights.length);
+    for (let i = 0; i < n; i += 1) {
+      expect(Math.abs(watchers!.heights[i]! - titles!.heights[i]!), `${width}px rank row ${i + 1}: watcher ${watchers!.heights[i]}px vs title ${titles!.heights[i]}px`).toBeLessThanOrEqual(1);
+    }
+    if (watchers!.heights.length === titles!.heights.length) {
+      expect(Math.abs(watchers!.lastBottom! - titles!.lastBottom!), `${width}px both lists end together`).toBeLessThanOrEqual(1);
+    }
+  });
+}
+
+// R7 R5.3 [R3.3; P7]: one 4px gap between a KPI number and its unit. The space before a unit lives
+// in a zero-width `span.af-st-unit-gap` (textContent unchanged: "1,257.6 h", "63.0 Mbps") and the
+// unit carries a 4px start margin. Checked on Live (B2's stat segments) and History analytics.
+for (const tab of ['live', 'history'] as const) {
+  test(`Streaming KPI values use one 4px unit gap on ${tab}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+    if (tab === 'history') {
+      await page.locator('#streaming-tab-history').click();
+      await expect(page.locator('#streaming-tabpanel-history .af-st-hist-kpis')).toBeVisible();
+    } else {
+      await expect(page.locator('section.af-st-kpis').first()).toBeVisible();
+    }
+    const gaps = await page.evaluate(() => {
+      const out: { value: string; gap: number }[] = [];
+      for (const gapEl of document.querySelectorAll<HTMLElement>('section.af-streaming[data-ui="v2"] .af-v2-stat-value .af-st-unit-gap')) {
+        if (!gapEl.closest<HTMLElement>('.af-v2-stat-value')!.checkVisibility()) continue;
+        const prev = gapEl.previousSibling;
+        const unit = gapEl.nextElementSibling;
+        if (!prev || !unit || !unit.classList.contains('af-v2-stat-unit')) continue;
+        if (!/\d\s*$/.test(prev.textContent || '')) continue;
+        const before = document.createRange();
+        before.selectNodeContents(prev);
+        const prevRects = [...before.getClientRects()].filter(r => r.width > 0);
+        const after = document.createRange();
+        after.selectNodeContents(unit);
+        const unitRects = [...after.getClientRects()].filter(r => r.width > 0);
+        if (!prevRects.length || !unitRects.length) continue;
+        out.push({
+          value: (gapEl.closest('.af-v2-stat-value')!.textContent || '').replace(/\s+/g, ' ').trim(),
+          gap: Math.round((unitRects[0]!.left - prevRects[prevRects.length - 1]!.right) * 10) / 10,
+        });
+      }
+      return out;
+    });
+    expect(gaps.length, `${tab}: KPI values with a unit gap`).toBeGreaterThan(0);
+    for (const { value, gap } of gaps) {
+      expect(Math.abs(gap - 4), `${tab} "${value}" number-to-unit gap is ${gap}px`).toBeLessThanOrEqual(0.5);
+    }
+  });
+}
+
+// R7 R5.3 [R3.4; F11]: at 1440 the five-tile Live KPI strip stays 110px: the Play methods legend
+// is at most two lines (tile 2 is 1.25fr at 1321–1700px, so tile widths are NOT equal here), and
+// every tile is the same height.
+test('Live Play methods legend stays two lines and the KPI tiles share a height at 1440px', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  const legend = page.locator('section.af-st-kpis .af-st-method-legend').first();
+  await expect(legend).toBeVisible();
+  const strip = await legend.evaluate(el => {
+    const kpis = el.closest('section.af-st-kpis')!;
+    return {
+      legendHeight: el.getBoundingClientRect().height,
+      tiles: [...kpis.querySelectorAll<HTMLElement>('.af-live-summary-tile')]
+        .filter(t => t.checkVisibility())
+        .map(t => ({ top: t.getBoundingClientRect().top, height: t.getBoundingClientRect().height })),
+    };
+  });
+  expect(strip.legendHeight, `Play methods legend is ${strip.legendHeight}px`).toBeLessThanOrEqual(40);
+  expect(strip.tiles.length, 'KPI tiles').toBeGreaterThan(1);
+  for (const tile of strip.tiles) {
+    expect(Math.abs(tile.height - strip.tiles[0]!.height), 'KPI tiles share a height').toBeLessThanOrEqual(0.5);
+  }
+});
+
+// R8 R5.2 [R4.3; S7-1, F4, P7-3, INT7-obs1]: on a phone r7 cut the History "Server provider" label
+// to "Server provi…" while ~28px sat unused between the value "All" and the chevron, and cut fr
+// "Fournisseur de serv…" / "Tout le te…" at 360. The selects now shrink to their value (chevron
+// pinned to the control's end), and Date window and Server provider are no longer fixed halves:
+// each takes its content width and grows to fill, so they share a row where both fit whole and
+// each takes a full row where they don't (B4: en at 360, de/es/fr; Firefox, with no
+// `field-sizing`, sizes a select to its widest option, so en at 390 takes two rows there). So no
+// row count or 50% width is asserted: every label and every value is whole, in en at 390, fr at
+// 360 and de at 360. Controls are found by their options (locale-neutral), not by their labels.
+const HISTORY_SELECT_LABELS: Record<'en' | 'fr' | 'de', { window: string; provider: string }> = {
+  en: { window: 'Date window', provider: 'Server provider' },
+  fr: { window: 'Fenêtre de dates', provider: 'Fournisseur de serveur' },
+  de: { window: 'Datumsfenster', provider: 'Serveranbieter' },
+};
+for (const [width, locale] of [[390, 'en'], [360, 'fr'], [360, 'de']] as const) {
+  test(`History phone Server provider label shows in full at ${width}px in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+    for (const [field, option] of [['window', '365d'], ['provider', 'emby']] as const) {
+      const control = page.locator('#streaming-tabpanel-history .af-st-history-toolbar > label.af-st-filter-select')
+        .filter({ has: page.locator(`select option[value="${option}"]`) });
+      await expect(control).toHaveCount(1);
+      await expect(control).toBeVisible();
+      const m = await control.evaluate(label => {
+        const span = label.querySelector<HTMLElement>('.af-v2-select-label');
+        const select = label.querySelector<HTMLSelectElement>('select');
+        if (!span || !select) return null;
+        const lr = label.getBoundingClientRect();
+        const lcs = getComputedStyle(label);
+        const sr = select.getBoundingClientRect();
+        const scs = getComputedStyle(select);
+        const ctx = document.createElement('canvas').getContext('2d')!;
+        ctx.font = `${scs.fontStyle} ${scs.fontWeight} ${scs.fontSize} ${scs.fontFamily}`;
+        const valueText = select.selectedOptions[0]?.textContent?.trim() ?? '';
+        const valueWidth = ctx.measureText(valueText).width;
+        const valueBox = select.clientWidth - parseFloat(scs.paddingLeft) - parseFloat(scs.paddingRight);
+        return {
+          labelText: (span.textContent || '').trim(),
+          labelCut: span.scrollWidth > span.clientWidth + 0.5,
+          valueText,
+          valueWhole: valueWidth <= valueBox + 1,
+          // The chevron is the select's background at `right 8px`: pinned when the select ends at
+          // the control's inner edge.
+          chevronGap: Math.round(((lr.right - parseFloat(lcs.borderRightWidth) - parseFloat(lcs.paddingRight)) - sr.right) * 10) / 10,
+          controlLeft: lr.left,
+          controlRight: lr.right,
+          controlWidth: Math.round(lr.width * 10) / 10,
+          vw: document.documentElement.clientWidth,
+        };
+      });
+      const at = `${locale} ${width}px ${field === 'window' ? 'Date window' : 'Server provider'}`;
+      expect(m, at).not.toBeNull();
+      expect(m!.labelText, `${at} label`).toBe(HISTORY_SELECT_LABELS[locale][field]);
+      expect(m!.labelCut, `${at} label "${m!.labelText}" shows in full (control ${m!.controlWidth}px)`).toBe(false);
+      expect(m!.valueWhole, `${at} value "${m!.valueText}" is whole (control ${m!.controlWidth}px)`).toBe(true);
+      expect(Math.abs(m!.chevronGap), `${at} chevron pinned to the control's end (${m!.chevronGap}px)`).toBeLessThanOrEqual(1);
+      expect(m!.controlLeft, `${at} control starts on screen`).toBeGreaterThanOrEqual(-0.5);
+      expect(m!.controlRight, `${at} control ends on screen`).toBeLessThanOrEqual(m!.vw + 0.5);
+    }
+    expect(await page.evaluate(() => {
+      const main = document.querySelector<HTMLElement>('#main-content');
+      return document.documentElement.scrollWidth <= document.documentElement.clientWidth
+        && (!main || main.scrollWidth <= main.clientWidth + 0.5);
+    }), `${locale} ${width}px no page or #main-content overflow`).toBe(true);
+  });
+}
+
+// R8 R5.2 [R4.6; S7-5, P7-6]: the phone Administration sub-nav no longer cuts an item mid-word at
+// the screen edge ("Import e"). B4 took the wrap option: under 640px the nav is a wrapping flex row
+// of whole items, each >= 44px tall even with a fine pointer, with the item icons hidden so items
+// pair up. It never scrolls. B4 measured, both engines: en at 390 is 2 rows (92px); en at 360 and
+// de/es/fr at 390 and 360 are 3 rows (140px). So assert <= 3 rows, not a count. No decorative
+// gradient or mask fade. Desktop keeps its vertical list with icons (checked at 1440).
+for (const [width, locale] of [[390, 'en'], [360, 'en'], [360, 'de']] as const) {
+  test(`Streaming Administration phone sub-nav wraps into whole items at ${width}px${locale === 'en' ? '' : ` in ${locale}`}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-administration').click();
+    const nav = page.locator('#streaming-tabpanel-administration nav.af-st-admin-nav');
+    await expect(nav).toBeVisible();
+    await expect(nav.locator('.af-st-admin-nav-item')).toHaveCount(5);
+    const strip = await nav.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const items = [...el.querySelectorAll<HTMLElement>('.af-st-admin-nav-item')].map(item => {
+        const range = document.createRange();
+        range.selectNodeContents(item);
+        const rects = [...range.getClientRects()].filter(rect => rect.width > 0.5);
+        const box = item.getBoundingClientRect();
+        const icon = item.querySelector<SVGElement>('svg');
+        return {
+          text: (item.textContent || '').replace(/\s+/g, ' ').trim(),
+          left: box.left, right: box.right, top: box.top, height: box.height,
+          textLeft: rects.length ? Math.min(...rects.map(rect => rect.left)) : 0,
+          textRight: rects.length ? Math.max(...rects.map(rect => rect.right)) : 0,
+          labelCut: item.scrollWidth > item.clientWidth + 0.5,
+          iconShown: !!icon && icon.getBoundingClientRect().width > 0,
+        };
+      });
+      const cs = getComputedStyle(el);
+      const pseudo = (which: '::before' | '::after') => getComputedStyle(el, which).backgroundImage;
+      return {
+        left: r.left, right: r.right,
+        display: cs.display, flexWrap: cs.flexWrap,
+        scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+        coarse: matchMedia('(pointer: coarse)').matches,
+        items,
+        backgrounds: [cs.backgroundImage, pseudo('::before'), pseudo('::after')],
+        mask: cs.maskImage || (cs as unknown as Record<string, string>).webkitMaskImage || 'none',
+      };
+    });
+    const at = `${locale} ${width}px sub-nav`;
+    expect(strip.coarse, `${at} runs with a fine pointer`).toBe(false);
+    expect(strip.backgrounds.every(bg => bg === 'none'), `${at} has no gradient (${strip.backgrounds.join(' | ')})`).toBe(true);
+    expect(strip.mask, `${at} has no mask fade`).toBe('none');
+    expect([strip.display, strip.flexWrap], `${at} is a wrapping flex row`).toEqual(['flex', 'wrap']);
+    expect(strip.scrollWidth, `${at} does not scroll (${strip.scrollWidth} > ${strip.clientWidth})`).toBeLessThanOrEqual(strip.clientWidth);
+    expect(await page.evaluate(() => {
+      const main = document.querySelector<HTMLElement>('#main-content');
+      return document.documentElement.scrollWidth <= document.documentElement.clientWidth
+        && (!main || main.scrollWidth <= main.clientWidth + 0.5);
+    }), `${at} no page or #main-content overflow`).toBe(true);
+    for (const item of strip.items) {
+      const name = `${at} "${item.text}"`;
+      expect(item.labelCut, `${name} label is not ellipsized`).toBe(false);
+      expect(item.left, `${name} starts inside the nav`).toBeGreaterThanOrEqual(strip.left - 0.5);
+      expect(item.right, `${name} ends inside the nav`).toBeLessThanOrEqual(strip.right + 0.5);
+      expect(item.textLeft >= item.left - 0.5 && item.textRight <= item.right + 0.5, `${name} label ${item.textLeft.toFixed(1)}–${item.textRight.toFixed(1)} is whole inside its item`).toBe(true);
+      expect(item.height, `${name} is a 44px target with a fine pointer`).toBeGreaterThanOrEqual(43.5);
+      expect(item.iconShown, `${name} hides its icon on a phone`).toBe(false);
+    }
+    const rows = new Set(strip.items.map(item => Math.round(item.top))).size;
+    expect(rows, `${at} wraps to rows`).toBeGreaterThan(1);
+    expect(rows, `${at} wraps to three rows at most`).toBeLessThanOrEqual(3);
+  });
+}
+
+test('Streaming Administration desktop sub-nav keeps its vertical list with icons at 1440px', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-administration').click();
+  const nav = page.locator('#streaming-tabpanel-administration nav.af-st-admin-nav');
+  await expect(nav).toBeVisible();
+  const items = await nav.locator('.af-st-admin-nav-item').evaluateAll(els => els.map(el => ({
+    left: el.getBoundingClientRect().left,
+    top: el.getBoundingClientRect().top,
+    iconShown: (el.querySelector('svg')?.getBoundingClientRect().width ?? 0) > 0,
+  })));
+  expect(items).toHaveLength(5);
+  for (const [i, item] of items.entries()) {
+    expect(Math.abs(item.left - items[0]!.left), `item ${i + 1} shares the list's left edge`).toBeLessThanOrEqual(0.5);
+    if (i > 0) expect(item.top, `item ${i + 1} sits below item ${i}`).toBeGreaterThan(items[i - 1]!.top + 1);
+    expect(item.iconShown, `item ${i + 1} shows its icon`).toBe(true);
+  }
+});
+
+// R8 R5.2 [R4.5; S7-7, P7-3]: the History counts sentence and the footer's "As of … · expires …"
+// line break only BETWEEN facts. history.rs renders each " · " fact as `span.af-st-seg` (an
+// inline-block), joined by plain " · " text, so textContent is unchanged; no fact is split across
+// lines ("4 / undated", "expires Dec 4, / 4:25 PM" in r7).
+for (const width of [390, 360] as const) for (const locale of ['en', 'de'] as const) {
+  test(`History counts and footer meta break only between facts at ${width}px in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await setupSeededStreamingAudit(page, { theme: 'dark', locale });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-history').click();
+    await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+    const lines = await page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#streaming-tabpanel-history');
+      if (!panel) return null;
+      return ['.af-st-history-counts', '.af-st-scope-meta'].map(selector => {
+        const host = panel.querySelector<HTMLElement>(selector);
+        if (!host) return { selector, found: false, shown: false, joined: false, segs: [] as { text: string; tops: number }[] };
+        const segs = [...host.querySelectorAll<HTMLElement>(':scope > .af-st-seg')].map(seg => {
+          const range = document.createRange();
+          range.selectNodeContents(seg);
+          const rects = [...range.getClientRects()].filter(r => r.width > 0.5 && r.height > 0.5);
+          return {
+            text: (seg.textContent || '').replace(/\s+/g, ' ').trim(),
+            tops: new Set(rects.map(r => Math.round(r.top))).size,
+          };
+        });
+        const raw = (host.textContent || '').replace(/\s+/g, ' ').trim();
+        return {
+          selector,
+          found: true,
+          shown: host.checkVisibility() && host.getBoundingClientRect().height > 0,
+          joined: raw === segs.map(seg => seg.text).join(' · '),
+          segs,
+        };
+      });
+    });
+    expect(lines, 'History panel').not.toBeNull();
+    for (const host of lines!) {
+      const at = `${locale} ${width}px ${host.selector}`;
+      expect(host.found, `${at} exists`).toBe(true);
+      expect(host.shown, `${at} is shown`).toBe(true);
+      expect(host.segs.length, `${at} has its facts as segments`).toBeGreaterThanOrEqual(2);
+      expect(host.joined, `${at} text is its segments joined by " · "`).toBe(true);
+      const broken = host.segs.filter(seg => seg.tops !== 1).map(seg => `"${seg.text}" on ${seg.tops} lines`);
+      expect(broken, `${at} facts split across lines`).toEqual([]);
+    }
+  });
+}
+
+// R8 R5.2 [R4.8; P7-5]: the "Review exact administrative request" modal shows the request preview
+// up to `min(60vh, 560px)` (r7 capped it at 20rem, so a 492px policy request scrolled inside the
+// modal at 1920). At 1920x1080 the cap is 560px and the policy request shows whole; at 390x844
+// it is 60vh (506.4px) and the modal's Apply button stays on screen, uncovered.
+for (const [width, height] of [[1920, 1080], [390, 844]] as const) {
+  test(`Streaming review modal request preview is up to 560px tall at ${width}x${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await page.locator('#streaming-tab-administration').click();
+    await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
+    await page.evaluate(() => {
+      for (const details of document.querySelectorAll<HTMLDetailsElement>('#streaming-tabpanel-administration details[data-admin-section]')) {
+        details.open = true;
+      }
+    });
+    await page.getByLabel('Minimum watch (secs)').fill('60');
+    await page.getByRole('button', { name: 'Save tracking policy', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: /Review exact administrative request/ });
+    await expect(dialog).toBeVisible();
+    const preview = dialog.locator('.af-st-review-endpoint + .af-st-code-preview');
+    await expect(preview).toHaveCount(1);
+    await expect(preview).toBeVisible();
+    const m = await preview.evaluate(pre => ({
+      maxHeight: parseFloat(getComputedStyle(pre).maxHeight),
+      scrollHeight: pre.scrollHeight,
+      clientHeight: pre.clientHeight,
+      vh: window.innerHeight,
+    }));
+    const cap = Math.min(0.6 * m.vh, 560);
+    expect(Math.abs(m.maxHeight - cap), `${width}x${height} preview max-height ${m.maxHeight}px is min(60vh, 560px) = ${cap}px`).toBeLessThanOrEqual(0.5);
+    if (width === 1920) {
+      expect(m.maxHeight, '1920x1080 max-height').toBe(560);
+      expect(m.scrollHeight, `1920x1080 the policy request (${m.scrollHeight}px) shows whole, with no inner scroll`).toBeLessThanOrEqual(m.clientHeight + 1);
+    }
+    const apply = dialog.getByRole('button', { name: 'Apply reviewed change', exact: true });
+    await expect(apply).toBeVisible();
+    const reach = await apply.evaluate(btn => {
+      const r = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+      return { top: r.top, bottom: r.bottom, vh: window.innerHeight, uncovered: !!hit && (hit === btn || btn.contains(hit)) };
+    });
+    expect(reach.top, `${width}x${height} Apply starts on screen`).toBeGreaterThanOrEqual(0);
+    expect(reach.bottom, `${width}x${height} Apply ends on screen`).toBeLessThanOrEqual(reach.vh);
+    expect(reach.uncovered, `${width}x${height} Apply is not covered`).toBe(true);
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog).toBeHidden();
+  });
+}
+
+// R8 R5.2 [R3.1; S7-3, F7; B3]: the Live KPI strip and the Media library tiles sit on EQUAL tracks.
+// r7 used six-track grids with spans (KPIs 2/2/2 then 3/3; library tiles of mixed widths per
+// server). B3 measured (Chromium and Firefox, fine and touch):
+// - KPI strip at 1024 and 1280: five equal tiles, 3 + 2, the short last row on the first two
+//   columns (1024: 290px; 1280: 322px). 1440 is R3.4's one-row 1.25fr strip, checked elsewhere.
+// - Library at 1280 and 1440 (the side-by-side pair): every server's tiles are equal and share
+//   three column edges, 5 tiles → 3 + 2, 4 tiles → 3 + 1 (1280: 171px; 1440: 200px). At 1024
+//   (full-width panel) each server is one row of equal `data-cols` tiles (165px).
+const LIB_FIXTURE_TILES = [5, 4];
+for (const width of [1024, 1280, 1440] as const) {
+  test(`Streaming Live KPI strip and library tiles sit on equal tracks at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setupSeededStreamingAudit(page, { theme: 'dark' });
+    await page.goto('/?tab=streaming');
+    await expect(page.getByTestId('live-session-card').first()).toBeVisible();
+    await expect(page.locator('#streaming-tabpanel-live .af-st-lib-grid').first()).toBeVisible();
+    const layout = await page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#streaming-tabpanel-live');
+      if (!panel) return null;
+      const tiles = (grid: Element) => [...grid.children]
+        .filter(el => (el as HTMLElement).checkVisibility() && el.getBoundingClientRect().width > 0)
+        .map(el => {
+          const r = el.getBoundingClientRect();
+          return { left: Math.round(r.left * 10) / 10, top: Math.round(r.top), width: Math.round(r.width * 10) / 10 };
+        });
+      const kpi = panel.querySelector<HTMLElement>('section.af-live-summary-grid');
+      return {
+        kpi: kpi && kpi.checkVisibility() ? tiles(kpi) : null,
+        libs: [...panel.querySelectorAll<HTMLElement>('.af-st-lib-grid')]
+          .filter(grid => grid.checkVisibility())
+          .map(grid => tiles(grid)),
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    expect(layout, 'Live panel').not.toBeNull();
+    expect(layout!.overflow, `${width}px no page overflow`).toBeLessThanOrEqual(0);
+    type Tile = { left: number; top: number; width: number };
+    const rowsOf = (list: Tile[]) => {
+      const rows: Tile[][] = [];
+      for (const tile of list) {
+        const row = rows.find(r => Math.abs(r[0]!.top - tile.top) <= 1);
+        if (row) row.push(tile); else rows.push([tile]);
+      }
+      return rows.map(r => r.sort((a, b) => a.left - b.left));
+    };
+    const distinct = (values: number[]) => values.filter((v, i) => values.findIndex(w => Math.abs(w - v) <= 1) === i);
+
+    if (width !== 1440) {
+      const kpi = layout!.kpi;
+      expect(kpi, `${width}px Live KPI strip`).not.toBeNull();
+      expect(kpi!).toHaveLength(5);
+      for (const tile of kpi!) {
+        expect(Math.abs(tile.width - kpi![0]!.width), `${width}px KPI tiles share one track width (${kpi!.map(t => t.width).join(', ')})`).toBeLessThanOrEqual(1);
+      }
+      const rows = rowsOf(kpi!);
+      expect(rows.map(r => r.length), `${width}px KPI rows`).toEqual([3, 2]);
+      for (const [i, tile] of rows[1]!.entries()) {
+        expect(Math.abs(tile.left - rows[0]![i]!.left), `${width}px KPI row 2 tile ${i + 1} sits on column ${i + 1}`).toBeLessThanOrEqual(1);
+      }
+    }
+
+    const libs = layout!.libs;
+    expect(libs.map(l => l.length), `${width}px library tiles per server`).toEqual(LIB_FIXTURE_TILES);
+    const all = libs.flat();
+    for (const tile of all) {
+      expect(Math.abs(tile.width - all[0]!.width), `${width}px library tiles share one track width (${libs.map(l => l.map(t => t.width).join('/')).join(' | ')})`).toBeLessThanOrEqual(1);
+    }
+    const lefts = distinct(all.map(t => t.left));
+    if (width === 1024) {
+      // Full-width panel: one row of `data-cols` columns per server, aligned across servers.
+      for (const [i, lib] of libs.entries()) {
+        expect(rowsOf(lib).length, `1024px server ${i + 1} is one row`).toBe(1);
+      }
+      expect(lefts.length, '1024px servers share their column edges').toBe(Math.max(...LIB_FIXTURE_TILES));
+    } else {
+      for (const [i, lib] of libs.entries()) {
+        expect(rowsOf(lib).map(r => r.length), `${width}px server ${i + 1} rows`).toEqual(lib.length === 5 ? [3, 2] : [3, 1]);
+      }
+      expect(lefts.length, `${width}px every server shares three column edges (${lefts.join(', ')})`).toBe(3);
+    }
+  });
+}
+
+// R8 R5.2 [R3.2; P7-4] (optional): a scheduled task's status and its time are one meta fact
+// ("Completed Dec 3, 10:00 AM"), so the middots sit only between facts: category · server ·
+// status-and-time. r7 also put a middot between "Completed" and its time.
+test('Streaming scheduled task meta keeps the status with its time', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await expect(page.locator('.af-st-tasks-panel .af-st-task-meta').first()).toBeVisible();
+  const metas = await page.locator('.af-st-tasks-panel .af-st-task-meta').evaluateAll(els => els
+    .filter(el => (el as HTMLElement).checkVisibility())
+    .map(el => {
+      const kids = [...el.children];
+      return {
+        tokens: kids.filter(kid => !kid.classList.contains('af-v2-sep')).map(kid => (kid.textContent || '').trim()),
+        seps: kids.filter(kid => kid.classList.contains('af-v2-sep')).length,
+        alternates: kids.every((kid, i) => kid.classList.contains('af-v2-sep') === (i % 2 === 1)),
+      };
+    }));
+  expect(metas.length, 'visible task meta lines').toBeGreaterThan(0);
+  let statusTokens = 0;
+  for (const meta of metas) {
+    const at = `task meta [${meta.tokens.join(' | ')}]`;
+    expect(meta.seps, `${at}: one middot between each pair of facts`).toBe(meta.tokens.length - 1);
+    expect(meta.alternates, `${at}: facts and middots alternate`).toBe(true);
+    for (const token of meta.tokens) {
+      expect(token, `${at}: no fact is a bare time`).not.toMatch(/^(\d|\p{Lu}\p{Ll}{2} \d{1,2}\b)/u);
+      if (/^(Last completed|Completed|Failed)\b/.test(token)) {
+        statusTokens += 1;
+        expect(token, `${at}: "${token}" carries its time`).toMatch(/^(Last completed|Completed|Failed) .*\d/);
+      }
+    }
+  }
+  expect(statusTokens, 'status facts checked').toBeGreaterThan(0);
 });

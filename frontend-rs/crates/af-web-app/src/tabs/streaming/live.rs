@@ -3,15 +3,21 @@ use super::common::*;
 use super::types::*;
 use crate::state::app;
 use crate::tabs::contracts;
-use crate::tabs::l10n::{
-    fmt_label, fmt_time, tt, tt_with, Badge, ConfirmDialog, Drawer, EmptyState, Modal, Section,
-};
+use crate::tabs::l10n::{fmt_label, fmt_time, tt, tt_with, ConfirmDialog, Drawer, Modal};
 use af_web_core::api::{api_url, percent_encode_header_component, ApiClient};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
+
+mod details;
+mod library;
+mod session;
+pub(super) use details::*;
+pub(super) use library::*;
+pub(super) use session::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StreamingDemoRequest<'a> {
@@ -71,12 +77,16 @@ pub(super) fn session_artwork_url(
     )))
 }
 
+/// Whether a live Jellyfin, Emby or Plex server is connected. Provider and
+/// status compare case-insensitively (r5 R2.2), like the Library list's
+/// `is_connected_status`, so a "Connected" server also hides the demo seed
+/// controls and blocks seeding.
 pub(super) fn has_connected_live_provider(servers: &[ProviderStatus]) -> bool {
     servers.iter().any(|server| {
         matches!(
             server.provider.trim().to_ascii_lowercase().as_str(),
             "jellyfin" | "emby" | "plex"
-        ) && server.status == "connected"
+        ) && is_connected_status(&server.status)
     })
 }
 
@@ -176,23 +186,399 @@ pub(super) fn session_media_context(locale: &str, session: &PlaybackSession) -> 
     session_media_context_parts(locale, session).join(" · ")
 }
 
-/// Builds the client/device/server origin tokens directly from structured fields
-/// without splitting display strings on `'·'` (FR4C-N6).
-pub(super) fn session_origin_tokens(session: &PlaybackSession) -> Vec<String> {
+/// Builds the client + device origin tokens for the v2 session card viewer row
+/// (the server name is displayed separately in the card footer).
+pub(super) fn session_client_device_tokens(session: &PlaybackSession) -> Vec<String> {
     let client_ver = match (session.client_name.trim(), session.app_version.trim()) {
         ("", "") => String::new(),
         (c, "") => c.to_string(),
         ("", v) => v.to_string(),
         (c, v) => format!("{c} {v}"),
     };
-    [
-        client_ver,
-        session.device_name.trim().to_string(),
-        session.server_name.trim().to_string(),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect()
+    [client_ver, session.device_name.trim().to_string()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn is_grapheme_extend(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}' // Combining Diacritical Marks
+        | '\u{0483}'..='\u{0489}' // Cyrillic combining marks
+        | '\u{0591}'..='\u{05BD}' // Hebrew combining marks
+        | '\u{05BF}' | '\u{05C1}'..='\u{05C2}' | '\u{05C4}'..='\u{05C5}' | '\u{05C7}'
+        | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}'
+        | '\u{0901}'..='\u{0903}' | '\u{093C}' | '\u{093E}'..='\u{094F}'
+        | '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        | '\u{1AB0}'..='\u{1AFF}' // Combining Diacritical Marks Extended
+        | '\u{1DC0}'..='\u{1DFF}' // Combining Diacritical Marks Supplement
+        | '\u{20D0}'..='\u{20FF}' // Combining Diacritical Marks for Symbols
+        | '\u{3099}'..='\u{309A}' // Kana voiced sound marks
+        | '\u{FE00}'..='\u{FE0F}' // Variation Selectors
+        | '\u{FE20}'..='\u{FE2F}' // Combining Half Marks
+        | '\u{1F3FB}'..='\u{1F3FF}' // Emoji Fitzpatrick modifiers
+        | '\u{E0100}'..='\u{E01EF}' // Variation Selectors Supplement
+    )
+}
+
+fn first_grapheme(s: &str) -> Option<&str> {
+    let mut iter = s.char_indices().peekable();
+    let (start, first) = iter.next()?;
+    let mut end = start + first.len_utf8();
+    if matches!(first, '\u{1F1E6}'..='\u{1F1FF}') {
+        if let Some(&(idx, next)) = iter.peek() {
+            if matches!(next, '\u{1F1E6}'..='\u{1F1FF}') {
+                end = idx + next.len_utf8();
+                iter.next();
+            }
+        }
+    }
+    while let Some(&(idx, ch)) = iter.peek() {
+        if is_grapheme_extend(ch) {
+            end = idx + ch.len_utf8();
+            iter.next();
+        } else if ch == '\u{200D}' {
+            end = idx + ch.len_utf8();
+            iter.next();
+            if let Some((j_idx, joined)) = iter.next() {
+                end = j_idx + joined.len_utf8();
+            }
+        } else {
+            break;
+        }
+    }
+    Some(&s[start..end])
+}
+
+/// Returns the neutral initial grapheme for a viewer avatar.
+/// Takes the first grapheme (starting at the first alphanumeric character when
+/// present), keeps the original base character if uppercasing expands to
+/// multiple characters (e.g. `"ß"` stays `"ß"`), and returns `"?"` for
+/// empty or whitespace-only names.
+pub(in crate::tabs::streaming) fn avatar_initial(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "?".to_string();
+    }
+    let start_idx = trimmed
+        .char_indices()
+        .find(|(_, ch)| ch.is_alphanumeric())
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let Some(cluster) = first_grapheme(&trimmed[start_idx..]) else {
+        return "?".to_string();
+    };
+    let mut chars = cluster.chars();
+    let Some(base) = chars.next() else {
+        return "?".to_string();
+    };
+    let rest = chars.as_str();
+    let mut upper = base.to_uppercase();
+    let single_upper = match (upper.next(), upper.next()) {
+        (Some(u), None) => u,
+        _ => base,
+    };
+    let mut out = String::with_capacity(cluster.len());
+    out.push(single_upper);
+    out.push_str(rest);
+    out
+}
+
+/// Maps a normalized play-method token to its UI v2 semantic tone.
+/// Direct play = ok (green), Direct stream = accent (indigo), Transcode = warn (amber).
+pub(in crate::tabs::streaming) fn play_method_tone(method_token: &str) -> Option<&'static str> {
+    match method_token {
+        "direct-play" => Some("ok"),
+        "direct-stream" => Some("accent"),
+        "transcode" => Some("warn"),
+        _ => None,
+    }
+}
+
+/// Maps `provider_status_tone` (types.rs: `"success"`, `"warning"`, `"danger"`,
+/// `"muted"`) onto UI v2 `data-tone` values (`"ok"`, `"warn"`, `"bad"`, `"muted"`).
+pub(super) fn provider_status_v2_tone(status_tone: &str) -> &'static str {
+    match status_tone {
+        "success" => "ok",
+        "warning" => "warn",
+        "danger" => "bad",
+        _ => "muted",
+    }
+}
+
+/// Stable row key for a projected provider row in keyed `<For>` lists (A2.2).
+pub(super) fn provider_view_row_key(server: &ProviderStatusView) -> String {
+    let sid = server.server_id.trim();
+    if !sid.is_empty() {
+        format!("{}:{}", server.provider.trim().to_ascii_lowercase(), sid)
+    } else {
+        format!(
+            "{}:{}",
+            server.provider.trim().to_ascii_lowercase(),
+            server.name.trim().to_ascii_lowercase()
+        )
+    }
+}
+
+/// Resolves the UI v2 callout tone for a provider connection issue banner from
+/// its status string: warning-only states (`degraded`, `unconfigured`) stay
+/// `"warn"`, while broken/disconnected/error providers use `"bad"` (A2.2 / B2.7).
+pub(super) fn provider_issue_callout_tone_for_status(status: &str) -> &'static str {
+    match provider_status_tone(status) {
+        "warning" => "warn",
+        _ => "bad",
+    }
+}
+
+/// Builds a concise screen-reader summary of active provider connection issues
+/// for the always-mounted `role="status"` live region (A2.2).
+pub(super) fn provider_issue_status_summary(
+    context: crate::state::AppContext,
+    issues: &[ProviderStatusView],
+) -> String {
+    issues
+        .iter()
+        .filter_map(|server| {
+            let issue_key =
+                provider_connection_issue(&server.status, server.error_message.as_deref())?;
+            let name = if server.name.trim().is_empty() {
+                fmt_label(&server.provider)
+            } else {
+                server.name.clone()
+            };
+            Some(format!("{name}: {}", tt(context, issue_key)))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Formats a megabits-per-second throughput value using the shared locale
+/// decimal formatter and localized `"Mbps"` catalog unit (A2.1).
+pub(super) fn format_live_mbps(context: crate::state::AppContext, mbps: f64) -> String {
+    let loc = crate::tabs::l10n::locale(context);
+    format!(
+        "{} {}",
+        format_locale_decimal(mbps, 1, &loc),
+        tt(context, "Mbps")
+    )
+}
+
+/// Formats a bits-per-second bitrate with locale decimals and a localized
+/// unit: `"Mbps"` (one decimal) from 1 Mbps up, `"kbps"` (whole numbers)
+/// below that (A2.1, r4 A2.1). A sub-megabit rate that would round to
+/// "1000 kbps" is shown as megabits instead.
+pub(super) fn format_live_bitrate(
+    context: crate::state::AppContext,
+    bits_per_second: f64,
+) -> String {
+    if !bits_per_second.is_finite() || bits_per_second < 0.0 {
+        return String::new();
+    }
+    let kbps = (bits_per_second / 1_000.0).round();
+    if kbps >= 1_000.0 {
+        format_live_mbps(context, bits_per_second / 1_000_000.0)
+    } else {
+        let loc = crate::tabs::l10n::locale(context);
+        format!(
+            "{} {}",
+            format_locale_decimal(kbps, 0, &loc),
+            tt(context, "kbps")
+        )
+    }
+}
+
+/// Formats a framerate value with locale decimals and the localized `"fps"`
+/// catalog unit (A2.1).
+pub(super) fn format_live_fps(
+    context: crate::state::AppContext,
+    fps: f64,
+    decimals: usize,
+) -> String {
+    let loc = crate::tabs::l10n::locale(context);
+    format!(
+        "{} {}",
+        format_locale_decimal(fps, decimals, &loc),
+        tt(context, "fps")
+    )
+}
+
+/// Resolves the UI v2 callout tone for session conversion/transcode notes (D9 / B2.2):
+/// amber (`"warn"`) only when the play method is Transcode; indigo (`"accent"`) for
+/// Direct stream remux/conversion notes and other non-transcode conversion notes.
+pub(super) fn session_conversion_callout_tone(play_method: &str) -> &'static str {
+    if is_transcode_method(play_method) {
+        "warn"
+    } else {
+        "accent"
+    }
+}
+
+/// Splits a localized identity string around the parenthesised server ID
+/// (supporting both ASCII `(...)` and full-width `（...）`) so the ID can sit in
+/// a `white-space: nowrap` span without breaking mid-identifier on narrow screens (B2.5).
+pub(super) fn split_parenthesised_server_id<'a>(
+    text: &'a str,
+    id: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if id.is_empty() {
+        return None;
+    }
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        let needle = format!("{open}{id}{close}");
+        if let Some(start) = text.find(&needle) {
+            let end = start + needle.len();
+            return Some((&text[..start], &text[start..end], &text[end..]));
+        }
+    }
+    None
+}
+
+/// Formats the play-method chip text on session cards and the details drawer:
+/// appends localized `· HW` or `· SW` only for video hardware/software
+/// transcodes, never for audio-only transcodes, non-transcode streams, or
+/// historical rows (`!is_live`) whose `hwAccel` is empty or `"unknown"`.
+pub(super) fn session_method_chip_label(
+    context: crate::state::AppContext,
+    play_method: &str,
+    hw_accel: &str,
+    is_video_direct: Option<bool>,
+    is_live: bool,
+) -> String {
+    let base = play_method_label(context, play_method);
+    if base.is_empty() || !is_transcode_method(play_method) {
+        return base;
+    }
+    let trimmed_hw = hw_accel.trim();
+    if !is_live && (trimmed_hw.is_empty() || trimmed_hw.eq_ignore_ascii_case("unknown")) {
+        return base;
+    }
+    match hw_accel_display(play_method, trimmed_hw, is_video_direct) {
+        HwDisplay::Hardware(_) => format!("{base} · {}", tt(context, "HW")),
+        HwDisplay::Software => format!("{base} · {}", tt(context, "SW")),
+        HwDisplay::AudioOnly | HwDisplay::None => base,
+    }
+}
+
+/// A piece of a stat headline: a number, a quieter unit or word, or a faint
+/// `"·"` separator between two counts (r5 R2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tabs::streaming) enum StatSegment {
+    Value,
+    Unit,
+    Sep,
+}
+
+/// Splits a localized stat headline like `"63.0 Mbps"`, `"312h 26m"`,
+/// `"2.5 TiB"`, `"2 LAN · 1 WAN"`, or `"1 HW · 1 SW"` into segments so numbers
+/// stay prominent, units and words render in the quieter `.af-v2-stat-unit`
+/// style, and a `"·"` between counts renders as a faint `.af-v2-sep`, without
+/// altering `textContent` or catalog translations.
+pub(in crate::tabs::streaming) fn split_stat_value_segments(
+    text: &str,
+) -> Vec<(String, StatSegment)> {
+    if !text.chars().any(|c| c.is_ascii_digit()) {
+        return vec![(text.to_string(), StatSegment::Value)];
+    }
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut buf = String::new();
+    let mut in_num = false;
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_num_char = ch.is_ascii_digit()
+            || ((ch == '.' || ch == ',' || ch == '\u{202f}')
+                && in_num
+                && chars.get(idx + 1).is_some_and(char::is_ascii_digit));
+        if idx == 0 {
+            in_num = is_num_char;
+            buf.push(ch);
+        } else if is_num_char == in_num {
+            buf.push(ch);
+        } else {
+            runs.push((std::mem::take(&mut buf), in_num));
+            in_num = is_num_char;
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        runs.push((buf, in_num));
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    for (run, is_num) in runs {
+        if is_num {
+            out.push((run, StatSegment::Value));
+            continue;
+        }
+        let mut pieces = run.split('·').peekable();
+        while let Some(piece) = pieces.next() {
+            if !piece.is_empty() {
+                out.push((piece.to_string(), StatSegment::Unit));
+            }
+            if pieces.peek().is_some() {
+                out.push(("·".to_string(), StatSegment::Sep));
+            }
+        }
+    }
+    out
+}
+
+/// Renders a localized stat headline with prominent numbers, quieter unit
+/// labels and faint separators while keeping byte-identical `textContent`
+/// across all locales.
+pub(in crate::tabs::streaming) fn render_stat_segments(value: &str) -> AnyView {
+    split_stat_value_segments(value)
+        .into_iter()
+        .map(|(seg, kind)| match kind {
+            StatSegment::Value => view! { <span>{seg}</span> }.into_any(),
+            // r7 R3.3 (B3 request): the space before a unit goes into a zero-width
+            // `.af-st-unit-gap` span so B3's unit margin alone sets one gap on every KPI value;
+            // textContent stays byte-identical. A whitespace-only unit (after a "·") is unchanged.
+            StatSegment::Unit => {
+                let unit_start = seg.len() - seg.trim_start().len();
+                if unit_start == seg.len() {
+                    view! { <span class="af-v2-stat-unit">{seg}</span> }.into_any()
+                } else {
+                    let lead = seg[..unit_start].to_string();
+                    let unit = seg[unit_start..].to_string();
+                    view! {
+                        {(!lead.is_empty())
+                            .then(|| view! { <span class="af-st-unit-gap">{lead}</span> })}
+                        <span class="af-v2-stat-unit">{unit}</span>
+                    }
+                    .into_any()
+                }
+            }
+            StatSegment::Sep => view! {
+                <span class="af-v2-sep af-st-stat-sep" aria-hidden="true">{seg}</span>
+            }
+            .into_any(),
+        })
+        .collect_view()
+        .into_any()
+}
+
+/// Splits a codec or container pipeline string containing `" → "` into its left
+/// and right halves so the arrow glyph can take the subtle amber accent color
+/// while preserving exact `textContent`.
+pub(super) fn split_pipeline_arrow(text: &str) -> Option<(&str, &str)> {
+    text.split_once(" → ")
+}
+
+/// Renders a codec or container pipeline string with a subtly accented arrow
+/// while keeping exact `textContent` (e.g. `"HEVC → H.264"`).
+pub(super) fn render_pipeline_text(value: String) -> AnyView {
+    if let Some((left, right)) = split_pipeline_arrow(&value) {
+        let left = format!("{left} ");
+        let right = format!(" {right}");
+        view! {
+            {left}
+            <span class="af-st-arrow">{"→"}</span>
+            {right}
+        }
+        .into_any()
+    } else {
+        view! { {value} }.into_any()
+    }
 }
 
 /// Builds structured series/episode subtitle tokens for the details drawer header
@@ -447,8 +833,8 @@ pub(super) enum TranscodeRateDisplay {
 }
 
 /// Formats a transcode encoder framerate identically across live cards and the
-/// details drawer (FS5): integer when >=10 fps, one decimal below 10 fps.
-pub(super) fn format_transcode_fps(fps: f64) -> Option<String> {
+/// details drawer (FS5 / A2.1): integer when >=10 fps, one decimal below 10 fps.
+pub(super) fn format_transcode_fps(context: crate::state::AppContext, fps: f64) -> Option<String> {
     if !fps.is_finite() || fps <= 0.0 {
         return None;
     }
@@ -457,9 +843,9 @@ pub(super) fn format_transcode_fps(fps: f64) -> Option<String> {
         return None;
     }
     if tenths >= 100.0 {
-        Some(format!("{:.0} fps", fps.round()))
+        Some(format_live_fps(context, fps.round(), 0))
     } else {
-        Some(format!("{:.1} fps", tenths / 10.0))
+        Some(format_live_fps(context, tenths / 10.0, 1))
     }
 }
 
@@ -467,15 +853,20 @@ pub(super) fn format_transcode_fps(fps: f64) -> Option<String> {
 /// rounds-to-zero values, preferring multiplier speed over FPS, and ignoring
 /// `transcodeFps` on Plex where older peers reported speed in that field (OR6/F12/FS5).
 pub(super) fn format_transcode_speed(
+    context: crate::state::AppContext,
     session: &PlaybackSession,
 ) -> Option<(&'static str, TranscodeRateDisplay)> {
     session
         .transcode_speed
         .filter(|v| v.is_finite() && (*v * 10.0).round() > 0.0)
         .map(|spd| {
+            let loc = crate::tabs::l10n::locale(context);
             (
                 "Transcode speed",
-                TranscodeRateDisplay::Multiplier(format!("{spd:.1}×")),
+                TranscodeRateDisplay::Multiplier(format!(
+                    "{}×",
+                    format_locale_decimal(spd, 1, &loc)
+                )),
             )
         })
         .or_else(|| {
@@ -484,7 +875,7 @@ pub(super) fn format_transcode_speed(
             }
             session
                 .transcode_fps
-                .and_then(format_transcode_fps)
+                .and_then(|fps| format_transcode_fps(context, fps))
                 .map(|fps| ("Transcode FPS", TranscodeRateDisplay::Fps(fps)))
         })
 }
@@ -661,14 +1052,17 @@ pub(super) fn resolve_drawer_session(
 }
 
 /// Returns the stream rate for the card meta row in a consistent slot even when paused.
-pub(super) fn session_card_rate(session: &PlaybackSession) -> Option<String> {
+pub(super) fn session_card_rate(
+    context: crate::state::AppContext,
+    session: &PlaybackSession,
+) -> Option<String> {
     session
         .bandwidth_mbps
         .trim()
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| format!("{v:.1} Mbps"))
+        .map(|v| format_live_mbps(context, v))
         .or_else(|| {
             session
                 .bitrate_bps
@@ -676,7 +1070,7 @@ pub(super) fn session_card_rate(session: &PlaybackSession) -> Option<String> {
                 .parse::<f64>()
                 .ok()
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .map(bitrate)
+                .map(|bps| format_live_bitrate(context, bps))
         })
 }
 
@@ -707,7 +1101,7 @@ pub(super) fn format_audio_layout(layout: &str, channels: &str) -> String {
 }
 
 pub(super) fn active_sessions_grid_class() -> &'static str {
-    "af-hairline-grid af-sessions-grid empty:hidden"
+    "af-sessions-grid af-st-sessions empty:hidden"
 }
 
 fn session_state_label(context: crate::state::AppContext, state: &str) -> (&'static str, String) {
@@ -740,7 +1134,6 @@ pub(super) struct LiveSummaryStats {
     pub hw_engines: Vec<String>,
     pub hw_named_count: i64,
     pub hw_generic_count: i64,
-    pub updated_at: String,
 }
 
 pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummaryStats {
@@ -871,12 +1264,6 @@ pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummarySt
         .filter(|v| v.is_finite() && *v >= 0.0)
         .or_else(|| any_bw_known.then_some(bw_fallback));
 
-    let updated_at = if s.updated_at.trim().is_empty() {
-        dashboard.updated_at.clone()
-    } else {
-        s.updated_at.clone()
-    };
-
     LiveSummaryStats {
         active_count: sessions.len(),
         playing_count,
@@ -895,13 +1282,12 @@ pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummarySt
         hw_engines,
         hw_named_count,
         hw_generic_count,
-        updated_at,
     }
 }
 
 /// Formats the headline for the Transcode engine summary tile (FR5-N4):
-/// `"None"` when no transcodes are active, otherwise `"{hw} HW / {sw} SW"`
-/// (including `"0 HW / 0 SW"` when all transcodes are audio-only, paired with `"N audio-only"`).
+/// `"None"` when no transcodes are active, otherwise `"{hw} HW · {sw} SW"`
+/// (including `"0 HW · 0 SW"` when all transcodes are audio-only, paired with `"N audio-only"`).
 pub(super) fn format_transcode_engine_headline(
     context: crate::state::AppContext,
     st: &LiveSummaryStats,
@@ -909,14 +1295,10 @@ pub(super) fn format_transcode_engine_headline(
     if st.transcode == 0 {
         tt(context, "None")
     } else {
-        tt_with(
-            context,
-            "{hw} HW / {sw} SW",
-            &[
-                ("hw", &st.hw_transcodes.to_string()),
-                ("sw", &st.sw_transcodes.to_string()),
-            ],
-        )
+        let loc = crate::tabs::l10n::locale(context);
+        let hw = format_library_count(st.hw_transcodes.max(0) as u64, &loc);
+        let sw = format_library_count(st.sw_transcodes.max(0) as u64, &loc);
+        tt_with(context, "{hw} HW · {sw} SW", &[("hw", &hw), ("sw", &sw)])
     }
 }
 
@@ -931,40 +1313,37 @@ pub(super) fn format_transcode_engine_sub_parts(
         parts.push(tt(context, "No active transcodes"));
         return parts;
     }
+    let loc = crate::tabs::l10n::locale(context);
     if st.hw_transcodes > 0 && !st.hw_engines.is_empty() {
         let named = st.hw_engines.join(", ");
         let other_hw = st
             .hw_generic_count
             .max(st.hw_transcodes.saturating_sub(st.hw_named_count));
         if other_hw > 0 {
+            let count = format_library_count(other_hw.max(0) as u64, &loc);
             parts.push(tt_with(
                 context,
                 "{engines} + {count} other HW",
-                &[("engines", &named), ("count", &other_hw.to_string())],
+                &[("engines", &named), ("count", &count)],
             ));
         } else {
             parts.push(named);
         }
     } else if st.hw_transcodes > 0 {
-        parts.push(tt_with(
-            context,
-            "{count} HW",
-            &[("count", &st.hw_transcodes.to_string())],
-        ));
+        let count = format_library_count(st.hw_transcodes.max(0) as u64, &loc);
+        parts.push(tt_with(context, "{count} HW", &[("count", &count)]));
     }
     if st.sw_transcodes > 0 {
+        let count = format_library_count(st.sw_transcodes.max(0) as u64, &loc);
         parts.push(tt_with(
             context,
             "{count} Software CPU",
-            &[("count", &st.sw_transcodes.to_string())],
+            &[("count", &count)],
         ));
     }
     if st.audio_only_transcodes > 0 {
-        parts.push(tt_with(
-            context,
-            "{count} audio-only",
-            &[("count", &st.audio_only_transcodes.to_string())],
-        ));
+        let count = format_library_count(st.audio_only_transcodes.max(0) as u64, &loc);
+        parts.push(tt_with(context, "{count} audio-only", &[("count", &count)]));
     }
     parts
 }
@@ -1164,13 +1543,21 @@ pub(super) struct SessionCardMediaTokens {
     pub video_tokens: Vec<(String, bool)>,
     pub audio_container: Option<String>,
     pub audio_tokens: Vec<(String, bool)>,
+    /// Container pipeline for video cards, shown in the Transfer fact
+    /// ("17.2 GiB · MKV → MP4", r4 B2.3) instead of the Video fact.
+    pub transfer_container: Option<String>,
 }
 
-/// Builds the video/audio fact tokens for a live session card (FR5-N1 / OC5-1 / FC5-F2 / FR6-N2).
+/// Builds the video/audio fact tokens for a live session card (FR5-N1 / OC5-1 / FC5-F2 / FR6-N2 / B2.4).
 /// When `!has_video`, `video_tokens` is empty and any container pipeline moves to
-/// `audio_container` at the front of the AUDIO row (deduplicated when identical to the audio
-/// codec pipeline, e.g. `FLAC → AAC`), where it is rendered with a visible muted Container label.
-pub(super) fn session_card_media_tokens(s: &PlaybackSession) -> SessionCardMediaTokens {
+/// `audio_container` (deduplicated when identical to the audio codec pipeline, e.g. `FLAC → AAC`),
+/// rendered in its own Container fact cell on audio-only cards. Video cards carry the container
+/// pipeline in `transfer_container`, rendered after the transfer size (r4 B2.3), so it is never a
+/// Video token.
+pub(super) fn session_card_media_tokens(
+    context: crate::state::AppContext,
+    s: &PlaybackSession,
+) -> SessionCardMediaTokens {
     let has_video = session_has_video(s);
     let container_pipe = format_container_pipeline(&s.container, &s.target_container);
     let video_tokens: Vec<(String, bool)> = if has_video {
@@ -1179,7 +1566,7 @@ pub(super) fn session_card_media_tokens(s: &PlaybackSession) -> SessionCardMedia
         let fps_str = s
             .video_framerate
             .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| format!("{v:.2} fps"))
+            .map(|v| format_live_fps(context, v, 2))
             .unwrap_or_default();
         let video_res = resolution_label(&s.video_resolution);
         [
@@ -1187,7 +1574,6 @@ pub(super) fn session_card_media_tokens(s: &PlaybackSession) -> SessionCardMedia
             (s.video_range.trim().to_string(), false),
             (video_codec, true),
             (fps_str, true),
-            (container_pipe.clone(), true),
         ]
         .into_iter()
         .filter(|(p, _)| !p.is_empty())
@@ -1202,7 +1588,8 @@ pub(super) fn session_card_media_tokens(s: &PlaybackSession) -> SessionCardMedia
     let audio_container = (!has_video
         && !container_pipe.is_empty()
         && !container_pipe.eq_ignore_ascii_case(&audio_codec))
-    .then_some(container_pipe);
+    .then_some(container_pipe.clone());
+    let transfer_container = (has_video && !container_pipe.is_empty()).then_some(container_pipe);
     let audio_tokens = [
         (audio_codec, true),
         (audio_layout, true),
@@ -1217,2682 +1604,7 @@ pub(super) fn session_card_media_tokens(s: &PlaybackSession) -> SessionCardMedia
         video_tokens,
         audio_container,
         audio_tokens,
-    }
-}
-
-#[component]
-fn LiveSession(
-    session: Memo<PlaybackSession>,
-    raw_dashboard: RwSignal<Value>,
-    servers: Signal<Vec<ProviderStatus>>,
-    on_inspect: Callback<Value>,
-) -> impl IntoView {
-    let context = app();
-    let artwork_url = session_artwork_memo(context, session, servers);
-    let artwork_failed = RwSignal::new(false);
-    Effect::new(move |_| {
-        reset_artwork_failure_on_url_change(artwork_url, artwork_failed);
-    });
-    let artwork_state = artwork_branch_state(artwork_url, artwork_failed);
-    let artwork_view = build_artwork_branch(
-        artwork_state,
-        move |url| {
-            view! {
-                <img
-                    src=url
-                    alt=move || session.with(|s| display(context, &s.item_name))
-                    class="w-full h-full object-cover"
-                    on:error=move |_| artwork_failed.set(true)
-                />
-            }
-            .into_any()
-        },
-        move || {
-            view! {
-                <span
-                    role="img"
-                    aria-label=move || {
-                        let item_name = session.with(|s| display(context, &s.item_name));
-                        tt_with(
-                            context,
-                            "Artwork unavailable for {item}",
-                            &[("item", &item_name)],
-                        )
-                    }
-                    class="text-xs text-slate-400 px-1 text-center"
-                >
-                    {move || {
-                        let kind = session.with(|s| s.item_type.clone());
-                        if kind.eq_ignore_ascii_case("Audio") {
-                            tt(context, "Audio")
-                        } else {
-                            tt(context, "Media")
-                        }
-                    }}
-                </span>
-            }
-            .into_any()
-        },
-    );
-    let tile_class = move || {
-        session.with(|s| {
-            if s.state.trim().eq_ignore_ascii_case("paused") {
-                "af-session-card af-session-paused"
-            } else {
-                "af-session-card"
-            }
-        })
-    };
-    view! {
-        <article data-testid="live-session-card" class=tile_class>
-            <div class="af-session-card-inner">
-                <div class="af-session-header flex items-start gap-3">
-                    <div class="af-thumb w-16 h-24 shrink-0 flex items-center justify-center">
-                        {artwork_view}
-                    </div>
-                    <div class="flex-1 min-w-0 space-y-1">
-                        <div class="af-session-head">
-                            <h3
-                                class="af-item-title min-w-0 line-clamp-2 break-words"
-                                title=move || session.with(|s| s.item_name.trim().to_string())
-                            >
-                                {move || {
-                                    session.with(|s| {
-                                        let base = display(context, &s.item_name);
-                                        let year = s.production_year.trim();
-                                        let show_year = !year.is_empty()
-                                            && year != "0"
-                                            && s.series_name.trim().is_empty()
-                                            && !base.contains(year);
-                                        view! {
-                                            <span>{base}</span>
-                                            {show_year.then(|| view! {
-                                                <span class="text-xs font-normal text-slate-400 ml-1.5 tabular-nums">
-                                                    {format!("({year})")}
-                                                </span>
-                                            })}
-                                        }
-                                    })
-                                }}
-                            </h3>
-                            <div class="af-session-chips">
-                                {move || {
-                                    let (state_token, label) = session.with(|s| session_state_label(context, &s.state));
-                                    let icon = match state_token {
-                                        "playing" => view! {
-                                            <svg viewBox="0 0 10 10" class="af-session-state-icon" aria-hidden="true">
-                                                <polygon points="2,1 9,5 2,9" fill="currentColor" />
-                                            </svg>
-                                        }
-                                        .into_any(),
-                                        "paused" => view! {
-                                            <svg viewBox="0 0 10 10" class="af-session-state-icon" aria-hidden="true">
-                                                <rect x="2" y="1.5" width="2.2" height="7" fill="currentColor" />
-                                                <rect x="5.8" y="1.5" width="2.2" height="7" fill="currentColor" />
-                                            </svg>
-                                        }
-                                        .into_any(),
-                                        "buffering" => view! {
-                                            <svg viewBox="0 0 10 10" class="af-session-state-icon" aria-hidden="true">
-                                                <circle cx="5" cy="5" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="14 6" />
-                                            </svg>
-                                        }
-                                        .into_any(),
-                                        _ => ().into_any(),
-                                    };
-                                    view! {
-                                        <span
-                                            data-testid="session-state"
-                                            class="af-session-state"
-                                            data-state=state_token
-                                        >
-                                            {icon}
-                                            {label}
-                                        </span>
-                                    }
-                                }}
-                                {move || {
-                                    let (method_token, method) = session.with(|s| {
-                                        (
-                                            play_method_token(&s.play_method),
-                                            play_method_label(context, &s.play_method),
-                                        )
-                                    });
-                                    (!method.is_empty()).then(|| view! {
-                                        <span class="af-method-badge" data-method=method_token>
-                                            {method}
-                                        </span>
-                                    })
-                                }}
-                            </div>
-                        </div>
-                        {move || {
-                            let locale = crate::tabs::l10n::locale(context);
-                            session.with(|s| {
-                                let user = if s.user_name.trim().is_empty() {
-                                    tt(context, "Unrecorded")
-                                } else {
-                                    s.user_name.trim().to_string()
-                                };
-                                let user_title = user.clone();
-                                let media_parts = session_media_context_parts(&locale, s);
-                                let media_type_raw = s.item_type.trim().to_string();
-                                let net_pill = s.is_lan.map(|is_lan| {
-                                    if is_lan {
-                                        ("lan", tt(context, "LAN"))
-                                    } else {
-                                        ("wan", tt(context, "WAN"))
-                                    }
-                                });
-                                view! {
-                                    <div class="af-fact-dd text-xs text-slate-400">
-                                        <div class="af-fact-line items-center">
-                                            <span class="af-fact-token">
-                                                <span
-                                                    data-testid="session-user"
-                                                    class="truncate min-w-0 text-sm font-medium text-[var(--af-fg-primary)]"
-                                                    title=user_title
-                                                >
-                                                    {user}
-                                                </span>
-                                            </span>
-                                            {(!media_parts.is_empty()).then(|| view! {
-                                                <span
-                                                    data-testid="session-media-type"
-                                                    data-media-type=media_type_raw
-                                                    class="af-fact-group text-sm"
-                                                >
-                                                    {media_parts
-                                                        .into_iter()
-                                                        .map(|part| view! {
-                                                            <span class="af-fact-token af-fact-token-wrap">
-                                                                {part}
-                                                            </span>
-                                                        })
-                                                        .collect_view()}
-                                                </span>
-                                            })}
-                                            {net_pill.map(|(net_token, net)| view! {
-                                                <span class="af-fact-token-plain">
-                                                    <span class="af-net-pill" data-net=net_token>{net}</span>
-                                                </span>
-                                            })}
-                                        </div>
-                                    </div>
-                                }
-                            })
-                        }}
-                        {move || {
-                            let origin_parts = session.with(session_origin_tokens);
-                            let origin_title = origin_parts.join(" · ");
-                            (!origin_parts.is_empty()).then(|| view! {
-                                <div
-                                    class="af-origin-dd text-xs text-slate-400"
-                                    title=origin_title
-                                >
-                                    <div class="af-origin-line">
-                                        {origin_parts
-                                            .into_iter()
-                                            .map(|part| view! {
-                                                <span class="af-origin-token">
-                                                    <span class="af-fact-token-text">{part}</span>
-                                                </span>
-                                            })
-                                            .collect_view()}
-                                    </div>
-                                </div>
-                            })
-                        }}
-                    </div>
-                </div>
-                <div class="space-y-1.5 min-w-0">
-                {move || {
-                    session.with(|s| {
-                        let (playhead, buffer_seg) = session_buffer_geometry(s);
-                        let buffered = effective_buffered_secs(s);
-                        let is_paused_or_buf = matches!(
-                            s.state.trim().to_ascii_lowercase().as_str(),
-                            "paused" | "buffering"
-                        );
-                        let play_cls = if is_paused_or_buf {
-                            "af-meter-paused"
-                        } else {
-                            "af-meter-play"
-                        };
-                        let progress_str = format!("{playhead:.0}");
-                        let aria = match buffered {
-                            Some(secs) => tt_with(
-                                context,
-                                "Playback progress: {progress}%, buffered ahead {buffer}",
-                                &[
-                                    ("progress", &progress_str),
-                                    ("buffer", &format_buffer_ahead(secs)),
-                                ],
-                            ),
-                            None => tt_with(
-                                context,
-                                "Playback progress: {progress}%",
-                                &[("progress", &progress_str)],
-                            ),
-                        };
-                        let title_attr = aria.clone();
-                        view! {
-                            <div
-                                role="progressbar"
-                                aria-valuemin="0"
-                                aria-valuemax="100"
-                                aria-valuenow=progress_str
-                                aria-label=aria
-                                title=title_attr
-                                class="af-meter-wrap"
-                            >
-                                <svg
-                                    viewBox="0 0 100 6"
-                                    preserveAspectRatio="none"
-                                    class="af-meter h-1.5"
-                                    aria-hidden="true"
-                                >
-                                    {buffer_seg.map(|(bx, bw)| view! {
-                                        <rect
-                                            x=format!("{bx:.2}")
-                                            y="0"
-                                            width=format!("{bw:.2}")
-                                            height="6"
-                                            class="af-meter-buffer"
-                                        />
-                                    })}
-                                    <rect
-                                        x="0"
-                                        y="0"
-                                        width=format!("{playhead:.2}")
-                                        height="6"
-                                        class=play_cls
-                                    />
-                                    {(playhead > 0.0 && playhead < 100.0 && buffer_seg.is_some()).then(|| {
-                                        let gx = format!("{playhead:.2}");
-                                        view! {
-                                            <line
-                                                x1=gx.clone()
-                                                y1="0"
-                                                x2=gx
-                                                y2="6"
-                                                vector-effect="non-scaling-stroke"
-                                                shape-rendering="crispEdges"
-                                                class="af-meter-gap"
-                                            />
-                                        }
-                                    })}
-                                </svg>
-                            </div>
-                        }
-                    })
-                }}
-                {move || {
-                    session.with(|s| {
-                        let pos = s.position_secs.filter(|v| v.is_finite() && *v >= 0.0);
-                        let dur = s.duration_secs.filter(|v| v.is_finite() && *v > 0.0);
-                        let (playhead, _) = session_buffer_geometry(s);
-                        let clock_text = match (pos, dur) {
-                            (Some(p), Some(d)) => format!(
-                                "{} / {} ({:.0}%)",
-                                format_playback_clock(p),
-                                format_playback_clock(d),
-                                playhead
-                            ),
-                            (Some(p), None) => format_playback_clock(p),
-                            (None, Some(d)) => format_playback_clock(d),
-                            (None, None) => String::new(),
-                        };
-                        let started = if s.started_at_observed && !s.started_at.trim().is_empty() {
-                            let formatted = fmt_time(context, s.started_at.trim());
-                            if !formatted.is_empty() && formatted != "—" {
-                                tt_with(context, "Started {time}", &[("time", &formatted)])
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        };
-                        let time_parts: Vec<String> = [clock_text, started]
-                            .into_iter()
-                            .filter(|p| !p.is_empty())
-                            .collect();
-
-                        let buffered = effective_buffered_secs(s);
-                        let buffer_label = buffered.map(|secs| {
-                            let ahead = format_buffer_ahead(secs);
-                            let label = tt_with(context, "Buffer {ahead}", &[("ahead", &ahead)]);
-                            let tip = tt_with(
-                                context,
-                                "Playback progress: {progress}%, buffered ahead {buffer}",
-                                &[("progress", &format!("{playhead:.0}")), ("buffer", &ahead)],
-                            );
-                            (label, tip)
-                        });
-                        let throttled = s.transcode_throttled == Some(true);
-                        let is_paused = s.state.trim().eq_ignore_ascii_case("paused");
-                        let speed_info = format_transcode_speed(s).and_then(|(title_key, display)| {
-                            let rendered = match display {
-                                TranscodeRateDisplay::Multiplier(spd) => {
-                                    tt_with(context, "Encode {speed}", &[("speed", &spd)])
-                                }
-                                TranscodeRateDisplay::Fps(fps) => {
-                                    if is_paused {
-                                        return None;
-                                    }
-                                    tt_with(context, "Encode {fps}", &[("fps", &fps)])
-                                }
-                            };
-                            Some((tt(context, title_key), rendered))
-                        });
-                        let bw_label = session_card_rate(s).map(|rate| {
-                            if is_paused {
-                                (
-                                    "af-rate-paused font-medium",
-                                    Some(tt(context, "Stream bitrate")),
-                                    rate,
-                                )
-                            } else {
-                                ("text-[var(--af-fg-secondary)] font-medium", None, rate)
-                            }
-                        });
-                        view! {
-                            <div class="af-session-meta-row text-xs tabular-nums">
-                                <div class="af-session-meta-time af-fact-dd text-slate-400">
-                                    {(!time_parts.is_empty()).then(|| view! {
-                                        <div class="af-fact-line">
-                                            {time_parts
-                                                .into_iter()
-                                                .map(|part| {
-                                                    let tip = part.clone();
-                                                    view! {
-                                                        <span class="af-fact-token" title=tip>
-                                                            <span class="af-fact-token-text">{part}</span>
-                                                        </span>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </div>
-                                    })}
-                                </div>
-                                <div class="af-session-meta-chips flex flex-wrap items-center gap-x-3 gap-y-1">
-                                    {buffer_label.map(|(lbl, tip)| view! {
-                                        <span class="af-buffer-label" title=tip>
-                                            <span class="af-buffer-swatch" aria-hidden="true"></span>
-                                            <span>{lbl}</span>
-                                        </span>
-                                    })}
-                                    {throttled.then(|| view! {
-                                        <span
-                                            class="af-tag"
-                                            title=tt(context, "Transcoder is comfortably ahead and idling")
-                                        >
-                                            {tt(context, "Throttled")}
-                                        </span>
-                                    })}
-                                    {speed_info.map(|(tip, spd)| view! {
-                                        <span class="text-slate-400 tabular-nums whitespace-nowrap" title=tip>{spd}</span>
-                                    })}
-                                    {bw_label.map(|(cls, tip, bw)| view! {
-                                        <span class=cls title=tip>{bw}</span>
-                                    })}
-                                </div>
-                            </div>
-                        }
-                    })
-                }}
-            </div>
-            <div class="af-session-facts-slot min-w-0">
-                {move || {
-                    session.with(|s| {
-                        let SessionCardMediaTokens {
-                            has_video,
-                            video_tokens,
-                            audio_container,
-                            audio_tokens,
-                        } = session_card_media_tokens(s);
-
-                        let sub_parts = [
-                            s.subtitle_language.trim().to_string(),
-                            s.subtitle_codec.trim().to_string(),
-                        ]
-                        .into_iter()
-                        .filter(|p| !p.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                        let burn_in = has_subtitle_burn_in(s);
-
-                        let is_transcode = is_transcode_method(&s.play_method);
-                        let hw_display =
-                            hw_accel_display(&s.play_method, &s.hw_accel, s.is_video_direct);
-                        let reasons_full = s
-                            .transcode_reasons
-                            .iter()
-                            .map(|r| fmt_label(r.trim()))
-                            .filter(|r| !r.is_empty())
-                            .collect::<Vec<_>>();
-                        let reasons_summary = if reasons_full.len() > 2 {
-                            format!(
-                                "{} (+{})",
-                                reasons_full[..2].join(", "),
-                                reasons_full.len() - 2
-                            )
-                        } else {
-                            reasons_full.join(", ")
-                        };
-                        let reasons_tooltip = reasons_full.join(", ");
-                        let show_transcode_row = is_transcode || !reasons_full.is_empty();
-                        let transcode_row_label = if is_transcode {
-                            tt(context, "Transcode")
-                        } else {
-                            tt(context, "Conversion")
-                        };
-
-                        let transfer_bytes = s
-                            .session_data_bytes
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .map(crate::tabs::settings::bytes)
-                            .unwrap_or_default();
-
-                        let has_any = (has_video && !video_tokens.is_empty())
-                            || audio_container.is_some()
-                            || !audio_tokens.is_empty()
-                            || !sub_parts.is_empty()
-                            || burn_in
-                            || show_transcode_row
-                            || !transfer_bytes.is_empty();
-
-                        has_any.then(|| {
-                            let burn_cls = if sub_parts.is_empty() {
-                                "af-burn-in"
-                            } else {
-                                "af-burn-in ml-1.5"
-                            };
-                            let transcode_title =
-                                (!reasons_tooltip.is_empty()).then_some(reasons_tooltip);
-                            let mut engine_tokens: Vec<(&'static str, String)> = Vec::new();
-                            match hw_display {
-                                HwDisplay::Hardware(engine) => {
-                                    engine_tokens.push((
-                                        "af-fact-token font-medium text-[var(--af-fg-primary)]",
-                                        "HW".to_string(),
-                                    ));
-                                    if !engine.eq_ignore_ascii_case("HW") {
-                                        engine_tokens.push((
-                                            "af-fact-token font-medium text-[var(--af-fg-primary)]",
-                                            engine,
-                                        ));
-                                    }
-                                }
-                                HwDisplay::Software => {
-                                    engine_tokens.push((
-                                        "af-fact-token font-medium text-[var(--af-fg-secondary)]",
-                                        tt(context, "Software"),
-                                    ));
-                                }
-                                HwDisplay::AudioOnly => {
-                                    engine_tokens.push((
-                                        "af-fact-token font-medium text-[var(--af-fg-secondary)]",
-                                        tt(context, "Audio transcode"),
-                                    ));
-                                }
-                                HwDisplay::None => {}
-                            }
-                            view! {
-                                <dl class="af-session-facts text-xs pt-2 border-t border-[var(--af-rule-soft)]">
-                                    {has_video.then(|| view! {
-                                        <div class="min-w-0 af-session-fact-video">
-                                            <dt class="af-caps">{tt(context, "Video")}</dt>
-                                            <dd class="af-fact-dd text-[var(--af-fg-secondary)] tabular-nums mt-0.5">
-                                                {if video_tokens.is_empty() {
-                                                    view! { <span class="text-slate-500">{"—"}</span> }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <div class="af-fact-line">
-                                                            {video_tokens
-                                                                .into_iter()
-                                                                .map(|(tok, nowrap)| {
-                                                                    if nowrap {
-                                                                        let tip = tok.clone();
-                                                                        view! {
-                                                                            <span class="af-fact-token" title=tip>
-                                                                                <span class="af-fact-token-text">{tok}</span>
-                                                                            </span>
-                                                                        }
-                                                                        .into_any()
-                                                                    } else {
-                                                                        view! {
-                                                                            <span class="af-fact-token af-fact-token-wrap">{tok}</span>
-                                                                        }
-                                                                        .into_any()
-                                                                    }
-                                                                })
-                                                                .collect_view()}
-                                                        </div>
-                                                    }
-                                                    .into_any()
-                                                }}
-                                            </dd>
-                                        </div>
-                                    })}
-                                    <div class="min-w-0 af-session-fact-audio">
-                                        <dt class="af-caps">{tt(context, "Audio")}</dt>
-                                        <dd class="af-fact-dd text-[var(--af-fg-secondary)] mt-0.5">
-                                            {if audio_container.is_none() && audio_tokens.is_empty() {
-                                                view! { <span class="text-slate-500">{"—"}</span> }.into_any()
-                                            } else {
-                                                let container_label = audio_container
-                                                    .as_ref()
-                                                    .map(|_| detail_label(context, "containerPipeline"));
-                                                view! {
-                                                    <div class="af-fact-line">
-                                                        {audio_container.zip(container_label).map(|(tok, label)| {
-                                                            let tip = format!("{label} {tok}");
-                                                            view! {
-                                                                <span class="af-fact-token" title=tip>
-                                                                    <span class="af-fact-token-label">{label}</span>
-                                                                    {" "}
-                                                                    <span class="af-fact-token-text">{tok}</span>
-                                                                </span>
-                                                            }
-                                                        })}
-                                                        {audio_tokens
-                                                            .into_iter()
-                                                            .map(|(tok, nowrap)| {
-                                                                if nowrap {
-                                                                    let tip = tok.clone();
-                                                                    view! {
-                                                                        <span class="af-fact-token" title=tip>
-                                                                            <span class="af-fact-token-text">{tok}</span>
-                                                                        </span>
-                                                                    }
-                                                                    .into_any()
-                                                                } else {
-                                                                    view! {
-                                                                        <span class="af-fact-token af-fact-token-wrap">{tok}</span>
-                                                                    }
-                                                                    .into_any()
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </div>
-                                                }
-                                                .into_any()
-                                            }}
-                                        </dd>
-                                    </div>
-                                    <div class="min-w-0">
-                                        <dt class="af-caps">{tt(context, "Subtitles")}</dt>
-                                        <dd class="text-[var(--af-fg-secondary)] break-words mt-0.5">
-                                            {if sub_parts.is_empty() && !burn_in {
-                                                view! { <span class="text-slate-500">{tt(context, "None")}</span> }.into_any()
-                                            } else {
-                                                view! {
-                                                    {(!sub_parts.is_empty()).then(|| view! { <span>{sub_parts}</span> })}
-                                                    {burn_in.then(|| view! {
-                                                        <span class=burn_cls>{tt(context, "burn-in")}</span>
-                                                    })}
-                                                }
-                                                .into_any()
-                                            }}
-                                        </dd>
-                                    </div>
-                                    <div class="min-w-0">
-                                        <dt class="af-caps">{tt(context, "Transfer")}</dt>
-                                        <dd class="text-[var(--af-fg-secondary)] tabular-nums mt-0.5">
-                                            {if transfer_bytes.is_empty() {
-                                                view! { <span class="text-slate-500">{"—"}</span> }.into_any()
-                                            } else {
-                                                view! { <span>{transfer_bytes}</span> }.into_any()
-                                            }}
-                                        </dd>
-                                    </div>
-                                    {show_transcode_row.then(|| view! {
-                                        <div class="min-w-0 af-session-facts-wide">
-                                            <dt class="af-caps">{transcode_row_label}</dt>
-                                            <dd class="af-fact-dd text-[var(--af-fg-secondary)] mt-0.5" title=transcode_title>
-                                                <div class="af-fact-line">
-                                                    {engine_tokens
-                                                        .into_iter()
-                                                        .map(|(cls, tok)| {
-                                                            let tip = tok.clone();
-                                                            view! {
-                                                                <span class=cls title=tip>
-                                                                    <span class="af-fact-token-text">{tok}</span>
-                                                                </span>
-                                                            }
-                                                        })
-                                                        .collect_view()}
-                                                    {(!reasons_summary.is_empty()).then(|| view! {
-                                                        <span class="af-fact-token af-fact-token-wrap text-slate-400">
-                                                            {reasons_summary}
-                                                        </span>
-                                                    })}
-                                                </div>
-                                            </dd>
-                                        </div>
-                                    })}
-                                </dl>
-                            }
-                        })
-                    })
-                }}
-            </div>
-            <div class="af-session-footer pt-1">
-                <button
-                    type="button"
-                    class="af-btn af-details-link"
-                    on:click=move |_| {
-                        let current = session.get_untracked();
-                        let raw = raw_dashboard
-                            .with_untracked(|data| {
-                                find_raw_live_session(data, &current.provider, &current.session_id)
-                            })
-                            .unwrap_or_else(|| serde_json::to_value(current).unwrap_or_default());
-                        on_inspect.run(raw);
-                    }
-                >
-                    <span>{move || tt(context, "Playback details")}</span>
-                    <span aria-hidden="true">{"›"}</span>
-                </button>
-            </div>
-            </div>
-        </article>
-    }
-}
-
-/// Grouped playback fields for the details drawer (FN9). Source and target codecs
-/// and containers stay paired on one row via `*Pipeline` keys; empty sections are omitted.
-const DETAIL_GROUPS: [(&str, &[&str]); 6] = [
-    (
-        "Session",
-        &[
-            "provider",
-            "serverName",
-            "serverId",
-            "userName",
-            "itemType",
-            "seriesName",
-            "seasonNumber",
-            "episodeNumber",
-            "clientName",
-            "appVersion",
-            "deviceName",
-            "deviceId",
-            "isLan",
-            "ipAddress",
-            "state",
-            "playMethod",
-            "positionSecs",
-            "watchedSecs",
-            "durationSecs",
-            "startedAt",
-            "lastSeenAt",
-            "provenance",
-            "timestampCertainty",
-            "byteAccuracy",
-            "policyStatus",
-        ],
-    ),
-    (
-        "Video",
-        &[
-            "videoResolution",
-            "videoRange",
-            "videoCodecPipeline",
-            "videoFramerate",
-            "containerPipeline",
-        ],
-    ),
-    (
-        "Audio",
-        &["audioCodecPipeline", "audioLayout", "audioLanguage"],
-    ),
-    (
-        "Subtitles",
-        &["subtitleCodec", "subtitleLanguage", "subtitleDelivery"],
-    ),
-    (
-        "Transcode",
-        &[
-            "hwAccel",
-            "transcodeProgressPct",
-            "transcodeSpeed",
-            "transcodeFps",
-            "transcodeThrottled",
-        ],
-    ),
-    (
-        "Transfer",
-        &[
-            "bitrateBps",
-            "bandwidthMbps",
-            "bufferedSecs",
-            "sessionDataBytes",
-        ],
-    ),
-];
-
-/// Returns the ordered keys rendered for a drawer group (FR5-N1 / OC5-1 / FC5-F2 / OC6-6).
-/// Audio-only sessions omit the Video group and prepend `containerPipeline` to `DETAIL_GROUPS`'s
-/// Audio key list without hard-coding a second copy.
-pub(super) fn drawer_group_keys(
-    group_title: &str,
-    default_keys: &'static [&'static str],
-    has_video: bool,
-) -> Vec<&'static str> {
-    if !has_video {
-        if group_title == "Video" {
-            return Vec::new();
-        }
-        if group_title == "Audio" {
-            let mut keys = Vec::with_capacity(default_keys.len() + 1);
-            if !default_keys.contains(&"containerPipeline") {
-                keys.push("containerPipeline");
-            }
-            keys.extend_from_slice(default_keys);
-            return keys;
-        }
-    }
-    default_keys.to_vec()
-}
-
-fn detail_tooltip_raw(row: &Value, key: &str) -> String {
-    if matches!(
-        key,
-        "videoCodecPipeline"
-            | "audioCodecPipeline"
-            | "containerPipeline"
-            | "audioLayout"
-            | "subtitleDelivery"
-    ) {
-        return String::new();
-    }
-    format_tooltip_raw_value(&row[key])
-}
-
-fn json_flag(stored: &Value) -> Option<bool> {
-    match stored {
-        Value::Bool(b) => Some(*b),
-        Value::Number(n) => {
-            if n.as_i64() == Some(1) || n.as_u64() == Some(1) || n.as_f64() == Some(1.0) {
-                Some(true)
-            } else if n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0) {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => Some(true),
-            "false" | "0" | "no" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// The label for a playback field. Fields that the page already names
-/// elsewhere reuse that wording, and a value shown with its own unit gets a
-/// label without one; every other field uses the catalog entry for its name.
-fn detail_label(context: crate::state::AppContext, key: &str) -> String {
-    let key = match key {
-        "videoCodecPipeline" => "videoCodec",
-        "audioCodecPipeline" => "audioCodec",
-        "containerPipeline" => "container",
-        other => other,
-    };
-    let named = match key {
-        "provider" => "Provider",
-        "serverId" => "Server ID",
-        "userName" => "Viewer",
-        "itemType" => "Media type",
-        "seriesName" => "Series",
-        "clientName" => "Client",
-        "appVersion" => "App version",
-        "deviceName" => "Device",
-        "deviceId" => "Device ID",
-        "isLan" => "Network",
-        "ipAddress" => "IP address",
-        "state" => "State",
-        "playMethod" => "Play method",
-        "videoRange" => "Video range",
-        "videoFramerate" => "Framerate",
-        "audioLayout" => "Audio layout",
-        "subtitleLanguage" => "Subtitle language",
-        "subtitleDelivery" => "Subtitle delivery",
-        "bufferedSecs" => "Buffer ahead",
-        "transcodeProgressPct" => "Transcode progress",
-        "transcodeSpeed" => "Transcode speed",
-        "transcodeFps" => "Transcode FPS",
-        "transcodeThrottled" => "Transcoder throttled",
-        "sessionDataBytes" => "Session data",
-        "positionSecs" => "Position",
-        "watchedSecs" => "Watch time",
-        "durationSecs" => "Duration",
-        "bitrateBps" => "Stream bitrate",
-        "bandwidthMbps" => "Current throughput",
-        "hwAccel" => "Transcode engine",
-        _ => "",
-    };
-    if !named.is_empty() {
-        return tt(context, named);
-    }
-    let translated = tt(context, key);
-    if translated == key {
-        fmt_label(key)
-    } else {
-        translated
-    }
-}
-
-fn detail_label_for_row(context: crate::state::AppContext, row: &Value, key: &str) -> String {
-    if key == "startedAt"
-        && !text(row, "sessionId").trim().is_empty()
-        && json_flag(&row["startedAtObserved"]) != Some(true)
-    {
-        return tt(context, "First seen");
-    }
-    detail_label(context, key)
-}
-
-/// A playback field's value for people: rates, durations, times and provider
-/// enums are formatted. Empty when nothing was recorded.
-fn detail_value(context: crate::state::AppContext, row: &Value, key: &str) -> String {
-    if matches!(key, "ipAddress" | "deviceId") && !context.is_admin() {
-        return String::new();
-    }
-    if key == "videoCodecPipeline" {
-        return format_codec_pipeline(
-            &text(row, "videoCodec"),
-            &text(row, "targetVideoCodec"),
-            json_flag(&row["isVideoDirect"]),
-        );
-    }
-    if key == "audioCodecPipeline" {
-        return format_codec_pipeline(
-            &text(row, "audioCodec"),
-            &text(row, "targetAudioCodec"),
-            json_flag(&row["isAudioDirect"]),
-        );
-    }
-    if key == "containerPipeline" {
-        return format_container_pipeline(&text(row, "container"), &text(row, "targetContainer"));
-    }
-    if key == "audioLayout" {
-        return format_audio_layout(&text(row, "audioLayout"), &text(row, "audioChannels"));
-    }
-    if key == "subtitleDelivery" {
-        if has_subtitle_burn_in_row(row) {
-            return tt(context, "Burn-in");
-        }
-        if !text(row, "subtitleCodec").trim().is_empty()
-            || !text(row, "subtitleLanguage").trim().is_empty()
-        {
-            return tt(context, "Direct");
-        }
-        return String::new();
-    }
-    // Contracts 8, 12, 13 (OR2/NR1/FC3/FC3-M2/OC3-F3/NC3-4):
-    // - audio-only transcodes -> "Audio only"
-    // - live sessions map empty/"unknown"/software sentinels -> "Software"
-    // - history rows (no sessionId) omit empty, map "unknown" -> "Unknown", sentinels -> "Software"
-    // - literal "HW" renders as plain "HW" (never "HW · HW")
-    if key == "hwAccel" {
-        let play_method = text(row, "playMethod");
-        if !is_transcode_method(&play_method) {
-            return String::new();
-        }
-        let is_live = !text(row, "sessionId").trim().is_empty();
-        let hw = text(row, "hwAccel");
-        let hw = hw.trim();
-        if json_flag(&row["isVideoDirect"]) == Some(true) || is_audio_only_hw_accel(hw) {
-            return tt(context, "Audio only");
-        }
-        if hw.is_empty() {
-            return if is_live {
-                tt(context, "Software")
-            } else {
-                String::new()
-            };
-        }
-        if hw.eq_ignore_ascii_case("unknown") {
-            return if is_live {
-                tt(context, "Software")
-            } else {
-                tt(context, "Unknown")
-            };
-        }
-        return if is_hardware_accel(hw) {
-            let upper = hw.to_ascii_uppercase();
-            if upper == "HW" {
-                "HW".to_string()
-            } else {
-                format!("HW · {upper}")
-            }
-        } else {
-            tt(context, "Software")
-        };
-    }
-    // NR3: reuse effective_buffered_secs (transcodeProgressPct fallback + remaining-duration clamp).
-    if key == "bufferedSecs" {
-        let decoded_session = contracts::decode::<PlaybackSession>(row);
-        return effective_buffered_secs(&decoded_session)
-            .map(format_buffer_ahead)
-            .unwrap_or_default();
-    }
-    // OR6: ignore transcodeFps on Plex (older peers reported speed there), and hide when speed exists.
-    if key == "transcodeFps" {
-        if text(row, "provider").trim().eq_ignore_ascii_case("plex") {
-            return String::new();
-        }
-        let speed_val = &row["transcodeSpeed"];
-        let has_speed = speed_val
-            .as_f64()
-            .or_else(|| speed_val.as_str()?.trim().parse::<f64>().ok())
-            .is_some_and(|v| v.is_finite() && (v * 10.0).round() > 0.0);
-        if has_speed {
-            return String::new();
-        }
-    }
-
-    let stored = &row[key];
-    if key == "isLan" {
-        return match json_flag(stored) {
-            Some(true) => tt(context, "LAN"),
-            Some(false) => tt(context, "WAN"),
-            None => String::new(),
-        };
-    }
-    if key == "transcodeThrottled" {
-        return match json_flag(stored) {
-            Some(true) => tt(context, "Grid.yes"),
-            Some(false) => tt(context, "Grid.no"),
-            None => String::new(),
-        };
-    }
-    if let Value::Bool(flag) = stored {
-        return if *flag {
-            tt(context, "Grid.yes")
-        } else {
-            tt(context, "Grid.no")
-        };
-    }
-    let value = text(row, key);
-    let value = value.trim();
-    if value.is_empty() {
-        return String::new();
-    }
-    let amount = stored
-        .as_f64()
-        .or_else(|| value.parse::<f64>().ok())
-        .filter(|amount| amount.is_finite() && *amount >= 0.0);
-    match (key, amount) {
-        ("bitrateBps", Some(bits)) if bits > 0.0 => bitrate(bits),
-        ("bitrateBps", _) => String::new(),
-        ("bandwidthMbps", Some(megabits)) => format!("{megabits:.1} Mbps"),
-        ("bandwidthMbps", _) => String::new(),
-        ("sessionDataBytes", Some(bytes)) if bytes > 0.0 => crate::tabs::settings::bytes(bytes),
-        ("sessionDataBytes", _) => String::new(),
-        ("transcodeProgressPct", Some(pct)) if pct > 0.0 => format!("{pct:.1}%"),
-        ("transcodeProgressPct", _) => String::new(),
-        ("transcodeSpeed", Some(spd)) if (spd * 10.0).round() > 0.0 => format!("{spd:.1}×"),
-        ("transcodeSpeed", _) => String::new(),
-        ("transcodeFps", Some(fps)) => format_transcode_fps(fps).unwrap_or_default(),
-        ("transcodeFps", _) => String::new(),
-        ("videoFramerate", Some(fps)) if fps > 0.0 => format!("{fps:.2} fps"),
-        ("videoFramerate", _) => String::new(),
-        ("positionSecs", Some(seconds)) => format_playback_clock(seconds),
-        ("positionSecs", _) => String::new(),
-        ("durationSecs", Some(seconds)) if seconds > 0.0 => format_playback_clock(seconds),
-        ("durationSecs", _) => String::new(),
-        ("watchedSecs", Some(seconds)) => {
-            duration(&crate::tabs::l10n::locale(context), Some(seconds))
-        }
-        ("watchedSecs", _) => String::new(),
-        ("startedAt" | "lastSeenAt", _) => fmt_time(context, value),
-        ("state", _) => session_state_label(context, value).1,
-        ("playMethod", _) => play_method_label(context, value),
-        ("videoResolution", _) => resolution_label(value),
-        ("videoCodec" | "targetVideoCodec" | "audioCodec" | "targetAudioCodec", _) => {
-            codec_label(value)
-        }
-        ("container" | "targetContainer", _) => value.to_ascii_uppercase(),
-        ("deviceId" | "serverId" | "ipAddress", _) => value.to_string(),
-        (
-            "provider" | "itemType" | "provenance" | "timestampCertainty" | "byteAccuracy"
-            | "policyStatus",
-            _,
-        ) => value_label(context, value),
-        _ => tt(context, value),
-    }
-}
-
-/// Transcode reasons as a sentence fragment, whether the provider sent a list
-/// or one comma-separated string. Empty when the stream is not transcoding.
-fn transcode_reasons(stored: &Value) -> String {
-    let parts: Vec<String> = match stored {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                Value::Null | Value::Array(_) | Value::Object(_) => None,
-            })
-            .collect(),
-        Value::String(joined) => joined.split(',').map(str::to_owned).collect(),
-        _ => Vec::new(),
-    };
-    parts
-        .iter()
-        .map(|part| fmt_label(part.trim()))
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-#[component]
-pub(super) fn StreamingDetails(
-    open: RwSignal<bool>,
-    session: RwSignal<Value>,
-    raw_dashboard: RwSignal<Value>,
-    decoded: Memo<Dashboard>,
-    servers: Signal<Vec<ProviderStatus>>,
-    on_changed: Callback<()>,
-) -> impl IntoView {
-    let context = app();
-    let busy = RwSignal::new(false);
-    let command_ticket = RwSignal::new(0u64);
-    let stop_confirm = RwSignal::new(false);
-    let message = RwSignal::new(String::new());
-    let last_seen_raw = RwSignal::new(None::<(String, String, Value)>);
-    let last_seen_live = RwSignal::new(None::<(String, String, PlaybackSession)>);
-    Effect::new(move |_| {
-        context.session_epoch.track();
-        context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
-        command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        open.set(false);
-        stop_confirm.set(false);
-        busy.set(false);
-        message.set(String::new());
-        last_seen_raw.set(None);
-        last_seen_live.set(None);
-    });
-    Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Services) {
-            command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-            busy.set(false);
-            stop_confirm.set(false);
-        }
-    });
-    // NC3-5: keep the last-seen live row while the drawer is open so an ended
-    // session never reverts to the click-time snapshot.
-    Effect::new(move |_| {
-        if !open.get() {
-            last_seen_raw.set(None);
-            last_seen_live.set(None);
-            return;
-        }
-        let snapshot = session.get();
-        let provider = text(&snapshot, "provider");
-        let sid = text(&snapshot, "sessionId");
-        if sid.trim().is_empty() {
-            last_seen_raw.set(None);
-            last_seen_live.set(None);
-            return;
-        }
-        if let Some(raw) = raw_dashboard.with(|data| find_raw_live_session(data, &provider, &sid)) {
-            last_seen_raw.set(Some((provider.clone(), sid.clone(), raw)));
-        }
-        if let Some(live) = decoded.with(|d| {
-            d.active_sessions
-                .iter()
-                .find(|s| s.session_id == sid && s.provider == provider)
-                .cloned()
-        }) {
-            last_seen_live.set(Some((provider, sid, live)));
-        }
-    });
-    // NR4/FC2/OR15/NC3-5: refresh displayed fields, controls, and ended state from live data.
-    let drawer_state = Memo::new(move |_| {
-        let snapshot = session.get();
-        let cached_raw = last_seen_raw.get();
-        let cached_live = last_seen_live.get();
-        raw_dashboard.with(|raw_data| {
-            decoded.with(|d| {
-                resolve_drawer_state(
-                    &snapshot,
-                    raw_data,
-                    &d.active_sessions,
-                    cached_raw.as_ref(),
-                    cached_live.as_ref(),
-                )
-            })
-        })
-    });
-    let active_row = Memo::new(move |_| drawer_state.with(|state| state.raw_row.clone()));
-    let live_session = Memo::new(move |_| drawer_state.with(|state| state.session.clone()));
-    let formatted_metadata = formatted_metadata_memo(context, active_row);
-    let is_ended = move || drawer_state.with(|state| state.is_ended);
-    let drawer_wrap = NodeRef::<leptos::html::Div>::new();
-    let focus_drawer_close = move || {
-        // Use Promise microtasks (not setTimeout/rAF) so focus returns immediately after
-        // ConfirmDialog's Modal Effect closes the top-layer dialog, even under fake clocks.
-        spawn_local(async move {
-            for _ in 0..2 {
-                let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(
-                    &wasm_bindgen::JsValue::UNDEFINED,
-                ))
-                .await;
-            }
-            if open.try_get_untracked() != Some(true)
-                || stop_confirm.try_get_untracked() != Some(false)
-            {
-                return;
-            }
-            if let Some(button) = drawer_wrap
-                .get_untracked()
-                .and_then(|wrap| wrap.query_selector(".af-modal-head button").ok().flatten())
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            {
-                let _ = button.focus();
-            }
-        });
-    };
-    Effect::new(move |_| {
-        if sync_stop_confirm_open(open.get(), is_ended(), stop_confirm) {
-            focus_drawer_close();
-        }
-    });
-    let controllable = move || {
-        context.is_admin()
-            && context.can_write_area(crate::state::PeerArea::Services)
-            && live_session.with(PlaybackSession::controllable)
-    };
-    let command = Callback::new(move |command: String| {
-        let state = drawer_state.get_untracked();
-        let was_confirm_open = stop_confirm.get_untracked();
-        if block_command_if_ended(state.is_ended, stop_confirm) {
-            if was_confirm_open && open.get_untracked() {
-                focus_drawer_close();
-            }
-            return;
-        }
-        let current = state.session;
-        if busy.get_untracked()
-            || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
-            || !current.controllable()
-        {
-            return;
-        }
-        if command == "message"
-            && (!current.can_send_message || message.get_untracked().trim().is_empty())
-        {
-            return;
-        }
-        let id = current.session_id.clone();
-        let body = json!({"command":command,"provider":current.provider,"header":"AetherFlow Notice","message":message.get_untracked()});
-        command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        let ticket = command_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
-            context,
-            crate::state::PeerArea::Services,
-            true,
-            true,
-            command_ticket,
-            ticket,
-        );
-        busy.set(true);
-        let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, command_ticket, ticket);
-        spawn_local(async move {
-            let result = ApiClient
-                .post(
-                    &format!(
-                        "/api/v1/admin/streaming/sessions/{}/command",
-                        js_sys::encode_uri_component(&id)
-                            .as_string()
-                            .unwrap_or_default()
-                    ),
-                    Some(&body),
-                )
-                .await;
-            if busy.try_get_untracked().is_none() || !fence.is_valid() {
-                return;
-            }
-            busy_guard.release();
-            match result {
-                Ok(_) => {
-                    context.toast(tt(context, "Playback command accepted."), false);
-                    on_changed.run(());
-                    if command == "message" {
-                        message.set(String::new());
-                    } else {
-                        open.set(false);
-                    }
-                }
-                Err(e) => context.toast(tt(context, &e.message), true),
-            }
-            stop_confirm.set(false);
-        });
-    });
-    let is_paused = move || live_session.with(|s| s.state.trim().eq_ignore_ascii_case("paused"));
-    let is_playing = move || live_session.with(|s| s.state.trim().eq_ignore_ascii_case("playing"));
-    view! {
-        <div class="af-streaming-drawer" node_ref=drawer_wrap>
-            <Drawer open title="Playback session details">
-                <div class="af-drawer-shell">
-                    <div class="af-drawer-body space-y-4 min-w-0">
-                        <div class="space-y-0.5 min-w-0">
-                            <div class="flex items-start justify-between gap-2">
-                                <h3 class="af-item-title break-words min-w-0">
-                                    {move || recorded(&crate::tabs::l10n::locale(context), &active_row.get(), "itemName")}
-                                </h3>
-                                <Show when=is_ended>
-                                    <span
-                                        class="af-session-state shrink-0"
-                                        data-state="ended"
-                                        role="status"
-                                    >
-                                        {move || tt(context, "Ended")}
-                                    </span>
-                                </Show>
-                            </div>
-                            {move || {
-                                let sub_parts = active_row.with(session_episode_subtitle_parts);
-                                (!sub_parts.is_empty()).then(|| view! {
-                                    <div class="af-fact-dd text-sm text-slate-300">
-                                        <div class="af-fact-line">
-                                            {sub_parts
-                                                .into_iter()
-                                                .map(|part| view! {
-                                                    <span class="af-fact-token af-fact-token-wrap">
-                                                        {part}
-                                                    </span>
-                                                })
-                                                .collect_view()}
-                                        </div>
-                                    </div>
-                                })
-                            }}
-                        </div>
-                        {move || {
-                            let row = active_row.get();
-                            let id = text(&row, "serverId");
-                            let provider = text(&row, "provider");
-                            if id.is_empty() {
-                                return view! {
-                                    <p class="text-sm text-slate-400">
-                                        {tt(context, "Server identity is unrecorded for this playback record.")}
-                                    </p>
-                                }
-                                .into_any();
-                            }
-                            match servers
-                                .get()
-                                .into_iter()
-                                .find(|s| s.provider == provider && s.server_id == id)
-                            {
-                                Some(server) => {
-                                    let identity_part = tt_with(
-                                        context,
-                                        "Server identity matches {name} ({id})",
-                                        &[("name", &server.name), ("id", &id)],
-                                    );
-                                    let status_part = tt(context, server.status_key());
-                                    let status_tip = status_part.clone();
-                                    view! {
-                                        <div class="af-fact-dd text-xs text-slate-400">
-                                            <div class="af-fact-line">
-                                                <span class="af-fact-token af-fact-token-wrap">
-                                                    {identity_part}
-                                                </span>
-                                                <span class="af-fact-token" title=status_tip>
-                                                    <span class="af-fact-token-text">{status_part}</span>
-                                                </span>
-                                            </div>
-                                        </div>
-                                    }
-                                    .into_any()
-                                }
-                                None => view! {
-                                    <p class="text-sm text-slate-400">
-                                        {tt_with(context, "Server identity {id} does not match a currently verified server. Check its binding before importing history.", &[("id", &id)])}
-                                    </p>
-                                }
-                                .into_any(),
-                            }
-                        }}
-                        <div class="space-y-4 min-w-0">
-                            {move || {
-                                let row = active_row.get();
-                                let ended = is_ended();
-                                let has_video = row_has_video(&row);
-                                let reasons = transcode_reasons(&row["transcodeReasons"]);
-                                DETAIL_GROUPS
-                                    .iter()
-                                    .filter_map(|&(group_title, default_keys)| {
-                                        let keys =
-                                            drawer_group_keys(group_title, default_keys, has_video);
-                                        let entries: Vec<(String, String, Option<String>)> = keys
-                                            .iter()
-                                            .filter_map(|&key| {
-                                                let value = if key == "state" && ended {
-                                                    tt(context, "Ended")
-                                                } else {
-                                                    detail_value(context, &row, key)
-                                                };
-                                                (!value.is_empty()).then(|| {
-                                                    let stored = detail_tooltip_raw(&row, key);
-                                                    let precise = (!stored.is_empty()
-                                                        && stored != value)
-                                                        .then_some(stored);
-                                                    (
-                                                        detail_label_for_row(context, &row, key),
-                                                        value,
-                                                        precise,
-                                                    )
-                                                })
-                                            })
-                                            .collect();
-                                        let show_reasons =
-                                            group_title == "Transcode" && !reasons.is_empty();
-                                        (!entries.is_empty() || show_reasons).then(|| {
-                                            let count = entries.len();
-                                            let reasons_line = reasons.clone();
-                                            view! {
-                                                <section class="af-drawer-group min-w-0">
-                                                    <h4 class="af-caps af-drawer-group-title">
-                                                        {tt(context, group_title)}
-                                                    </h4>
-                                                    <dl class="af-drawer-dl text-sm">
-                                                        {entries
-                                                            .into_iter()
-                                                            .enumerate()
-                                                            .map(|(idx, (label, value, precise))| {
-                                                                let cell_cls = if count % 2 == 1
-                                                                    && idx + 1 == count
-                                                                {
-                                                                    "min-w-0 af-drawer-dl-odd-last"
-                                                                } else {
-                                                                    "min-w-0"
-                                                                };
-                                                                view! {
-                                                                    <div class=cell_cls>
-                                                                        <dt class="text-xs text-slate-400">{label}</dt>
-                                                                        <dd class="break-words tabular-nums" title=precise>{value}</dd>
-                                                                    </div>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                        {show_reasons.then(|| view! {
-                                                            <div class="min-w-0 af-drawer-dl-full">
-                                                                <dt class="text-xs text-slate-400">
-                                                                    {tt(context, "Transcode reasons")}
-                                                                </dt>
-                                                                <dd class="break-words">{reasons_line}</dd>
-                                                            </div>
-                                                        })}
-                                                    </dl>
-                                                </section>
-                                            }
-                                        })
-                                    })
-                                    .collect_view()
-                            }}
-                        </div>
-                        <details>
-                            <summary class="af-disclosure">
-                                {move || tt(context, "Full playback metadata")}
-                            </summary>
-                            <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
-                                {move || formatted_metadata.get()}
-                            </pre>
-                        </details>
-                    </div>
-                    <Show when=controllable>
-                        <footer class="af-drawer-footer">
-                            <div class="af-actions af-drawer-actions">
-                                <button
-                                    type="button"
-                                    class="af-btn"
-                                    disabled=move || busy.get() || is_ended() || is_paused()
-                                    on:click=move |_| command.run("pause".into())
-                                >
-                                    {move || tt(context, "Pause")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="af-btn"
-                                    disabled=move || busy.get() || is_ended() || is_playing()
-                                    on:click=move |_| command.run("resume".into())
-                                >
-                                    {move || tt(context, "Resume")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="af-btn"
-                                    data-tone="danger"
-                                    disabled=move || busy.get() || is_ended()
-                                    on:click=move |_| stop_confirm.set(true)
-                                >
-                                    {move || tt(context, "Stop")}
-                                </button>
-                            </div>
-                            <Show when=move || live_session.with(|s| s.can_send_message)>
-                                <div class="af-drawer-message-row">
-                                    <label class="af-drawer-message-field text-xs text-slate-400">
-                                        <span class="sr-only">
-                                            {move || tt(context, "Message viewer")}
-                                        </span>
-                                        <input
-                                            class="af-input w-full"
-                                            placeholder=move || tt(context, "Message viewer")
-                                            disabled=move || busy.get() || is_ended()
-                                            prop:value=move || message.get()
-                                            on:input=move |e| message.set(event_target_value(&e))
-                                        />
-                                    </label>
-                                    <div class="af-actions af-drawer-actions shrink-0">
-                                        <button
-                                            type="button"
-                                            class="af-btn"
-                                            data-tone="accent"
-                                            aria-label=move || tt(context, "Send on-screen message")
-                                            disabled=move || {
-                                                busy.get()
-                                                    || is_ended()
-                                                    || message.get().trim().is_empty()
-                                            }
-                                            on:click=move |_| command.run("message".into())
-                                        >
-                                            {move || tt(context, "Send")}
-                                        </button>
-                                    </div>
-                                </div>
-                            </Show>
-                        </footer>
-                    </Show>
-                </div>
-            </Drawer>
-        </div>
-        <ConfirmDialog
-            open=stop_confirm
-            title="Stop this playback session?"
-            message="This immediately stops the selected viewer's playback. Verify the viewer and media title before confirming."
-            busy=Signal::derive(move || busy.get())
-            on_confirm=Callback::new(move |()| command.run("stop".into()))
-        />
-    }
-}
-
-pub(super) fn library_servers(servers: &[ProviderStatus]) -> Vec<ProviderStatus> {
-    servers
-        .iter()
-        .filter(|server| {
-            matches!(server.status.as_str(), "connected" | "demo")
-                && server.library_counts.is_some()
-        })
-        .cloned()
-        .collect()
-}
-
-#[component]
-pub(super) fn LibraryOverview(servers: Signal<Vec<ProviderStatus>>) -> impl IntoView {
-    let context = app();
-    let connected_libraries = Memo::new(move |_| servers.with(|list| library_servers(list)));
-    view! {
-        <Show when=move || !connected_libraries.with(Vec::is_empty)>
-            <Section title="Media library">
-                <div class="space-y-6">
-                    {move || {
-                        let locale = crate::tabs::l10n::locale(context);
-                        let list = connected_libraries.get();
-                        list.into_iter()
-                            .filter_map(|server| {
-                                let counts = server.library_counts.clone()?;
-                                let entries = counts.metric_entries();
-                                let grid_cls = if entries.len() >= 5 {
-                                    "af-hairline-grid grid-cols-2 xl:grid-cols-5"
-                                } else {
-                                    "af-hairline-grid grid-cols-2 lg:grid-cols-4"
-                                };
-                                let server_name = if server.name.trim().is_empty() {
-                                    fmt_label(&server.provider)
-                                } else {
-                                    server.name.clone()
-                                };
-                                let provider_label = fmt_label(&server.provider);
-                                let mut meta_parts: Vec<String> = Vec::new();
-                                if !provider_label.is_empty()
-                                    && !server_name.eq_ignore_ascii_case(&provider_label)
-                                {
-                                    meta_parts.push(provider_label);
-                                }
-                                let version = server.version.trim();
-                                if !version.is_empty() {
-                                    meta_parts.push(version.to_string());
-                                }
-                                let provider_attr = server.provider.trim().to_ascii_lowercase();
-                                let locale_copy = locale.clone();
-                                Some(view! {
-                                    <div class="space-y-2">
-                                        <div class="flex flex-wrap items-baseline justify-between gap-2">
-                                            <h3 class="af-item-title min-w-0 break-words">
-                                                {server_name}
-                                            </h3>
-                                            {(!meta_parts.is_empty()).then(|| view! {
-                                                <div class="af-fact-dd text-xs text-slate-400">
-                                                    <div class="af-fact-line">
-                                                        {meta_parts
-                                                            .into_iter()
-                                                            .map(|part| {
-                                                                let tip = part.clone();
-                                                                view! {
-                                                                    <span class="af-fact-token" title=tip>
-                                                                        <span class="af-fact-token-text">{part}</span>
-                                                                    </span>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </div>
-                                                </div>
-                                            })}
-                                        </div>
-                                        <div
-                                            class=grid_cls
-                                            data-testid="streaming-library-grid"
-                                            data-provider=provider_attr
-                                        >
-                                            {entries
-                                                .into_iter()
-                                                .map(|(label, key, count)| {
-                                                    let formatted = format_library_count(count, &locale_copy);
-                                                    let test_id = format!("library-count-{key}");
-                                                    view! {
-                                                        <div class="af-tile">
-                                                            <p class="af-caps">{tt(context, label)}</p>
-                                                            <p
-                                                                class="text-xl font-semibold tabular-nums mt-1"
-                                                                data-testid=test_id
-                                                            >
-                                                                {formatted}
-                                                            </p>
-                                                        </div>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </div>
-                                    </div>
-                                })
-                            })
-                            .collect_view()
-                    }}
-                </div>
-            </Section>
-        </Show>
-    }
-}
-
-pub(super) fn partition_scheduled_tasks(
-    tasks: &[ScheduledTask],
-) -> (Vec<ScheduledTask>, Vec<ScheduledTask>) {
-    let mut highlighted = Vec::new();
-    let mut rest = Vec::new();
-    for task in tasks {
-        if task.is_highlighted() {
-            highlighted.push(task.clone());
-        } else {
-            rest.push(task.clone());
-        }
-    }
-    (highlighted, rest)
-}
-
-#[component]
-fn ScheduledTaskRow(
-    task: ScheduledTask,
-    busy_task: RwSignal<Option<String>>,
-    on_trigger: Callback<(String, String, &'static str)>,
-) -> impl IntoView {
-    let context = app();
-    let task_id = task.id.clone();
-    let provider = task.provider.clone();
-    let row_key = format!("{}:{}", provider, task_id);
-    let is_running = task.is_running();
-    let is_cancelling = task.is_cancelling();
-    let progress = task.progress_clamped();
-    let progress_text = task.format_progress();
-    let state_key = task.state_key();
-    let state_tone = task.state_tone();
-    let task_name = task.name.clone();
-    let task_name_aria = task_name.clone();
-    let task_key_attr = task.key.clone();
-    let description = task.description.trim().to_string();
-    let last_error = task.last_error_message.trim().to_string();
-    let last_failed = task.last_execution_status.eq_ignore_ascii_case("failed");
-    let mut meta_tokens: Vec<String> = Vec::new();
-    if !task.category.trim().is_empty() {
-        meta_tokens.push(task.category.trim().to_string());
-    }
-    if !task.server_name.trim().is_empty() {
-        meta_tokens.push(task.server_name.trim().to_string());
-    } else if !task.provider.trim().is_empty() {
-        meta_tokens.push(fmt_label(&task.provider));
-    }
-    if !task.last_execution_status.trim().is_empty() {
-        let status_label = fmt_label(&task.last_execution_status);
-        let ended = if !task.last_execution_end.trim().is_empty() {
-            fmt_time(context, &task.last_execution_end)
-        } else {
-            String::new()
-        };
-        if !ended.is_empty() && ended != "—" {
-            meta_tokens.push(format!("{status_label} · {ended}"));
-        } else {
-            meta_tokens.push(status_label);
-        }
-    }
-    let can_control = context.is_admin()
-        && matches!(provider.as_str(), "jellyfin" | "emby")
-        && !task_id.is_empty();
-    let row_key_busy = row_key.clone();
-    view! {
-        <div
-            class="af-row py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-            data-testid="scheduled-task-row"
-            data-task-key=task_key_attr
-            data-task-state=state_key
-        >
-            <div class="min-w-0 flex-1 space-y-1.5">
-                <div class="flex flex-wrap items-center gap-2">
-                    <span class="af-item-title min-w-0 break-words">{task_name}</span>
-                    <Badge
-                        label=Signal::derive(move || tt(context, state_key))
-                        tone=state_tone
-                    />
-                    {progress_text.map(|pct| view! {
-                        <span
-                            class="text-xs font-mono text-slate-300 tabular-nums"
-                            data-testid="scheduled-task-progress"
-                        >
-                            {pct}
-                        </span>
-                    })}
-                </div>
-                {progress.filter(|_| is_running).map(|pct| view! {
-                    <progress
-                        class="w-full"
-                        max="100"
-                        value=format!("{pct:.1}")
-                        aria-label=task_name_aria
-                    ></progress>
-                })}
-                {(!description.is_empty()).then(|| view! {
-                    <p class="text-xs text-slate-400 break-words">{description}</p>
-                })}
-                {(!meta_tokens.is_empty()).then(|| view! {
-                    <div class="af-fact-dd text-xs text-slate-400">
-                        <div class="af-fact-line">
-                            {meta_tokens
-                                .into_iter()
-                                .map(|token| {
-                                    let tip = token.clone();
-                                    view! {
-                                        <span class="af-fact-token" title=tip>
-                                            <span class="af-fact-token-text">{token}</span>
-                                        </span>
-                                    }
-                                })
-                                .collect_view()}
-                        </div>
-                    </div>
-                })}
-                {(last_failed && !last_error.is_empty()).then(|| view! {
-                    <p role="status" class="text-xs text-rose-300 break-words">{last_error}</p>
-                })}
-            </div>
-            {can_control.then(|| {
-                let id_click = task_id.clone();
-                let provider_click = provider.clone();
-                let busy_key = row_key_busy.clone();
-                let action: &'static str = if is_running { "stop" } else { "start" };
-                let tone_attr = if is_running { "danger" } else { "accent" };
-                let label_key = if is_cancelling {
-                    "Cancelling"
-                } else if is_running {
-                    "Stop"
-                } else {
-                    "Run"
-                };
-                view! {
-                    <div class="af-actions shrink-0">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            data-tone=tone_attr
-                            disabled=move || {
-                                is_cancelling
-                                    || busy_task.with(|b| b.as_deref() == Some(busy_key.as_str()))
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| {
-                                on_trigger.run((provider_click.clone(), id_click.clone(), action));
-                            }
-                        >
-                            {move || tt(context, label_key)}
-                        </button>
-                    </div>
-                }
-            })}
-        </div>
-    }
-}
-
-#[component]
-pub(super) fn ScheduledTasksSection(
-    decoded: Memo<Dashboard>,
-    on_changed: Callback<()>,
-) -> impl IntoView {
-    let context = app();
-    let tasks = Memo::new(move |_| decoded.with(|d| d.scheduled_tasks.clone()));
-    let busy_task = RwSignal::new(None::<String>);
-    let generation = RwSignal::new(0u64);
-    Effect::new(move |_| {
-        context.session_epoch.track();
-        context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
-        generation.update(|n| *n = n.wrapping_add(1));
-        busy_task.set(None);
-    });
-    let trigger = Callback::new(
-        move |(provider, task_id, action): (String, String, &'static str)| {
-            if !context.is_admin_untracked()
-                || !context.can_write_area_untracked(crate::state::PeerArea::Services)
-                || busy_task.with_untracked(Option::is_some)
-            {
-                return;
-            }
-            let session_epoch = context.session_epoch.get_untracked();
-            let server_epoch = context.server_epoch.get_untracked();
-            let grant_epoch =
-                context.area_revocation_epoch_untracked(crate::state::PeerArea::Services);
-            generation.update(|n| *n = n.wrapping_add(1));
-            let ticket = generation.get_untracked();
-            let key = format!("{provider}:{task_id}");
-            busy_task.set(Some(key));
-            let encoded_id = percent_encode_header_component(&task_id);
-            let path = format!("/api/v1/admin/streaming/tasks/{encoded_id}/command");
-            let body = json!({
-                "provider": provider,
-                "action": action,
-            });
-            spawn_local(async move {
-                let result = ApiClient.post(&path, Some(&body)).await;
-                let is_current = generation.try_get_untracked() == Some(ticket)
-                    && context.session_epoch.try_get_untracked() == Some(session_epoch)
-                    && context.server_epoch.try_get_untracked() == Some(server_epoch)
-                    && context.area_revocation_epoch_untracked(crate::state::PeerArea::Services)
-                        == grant_epoch;
-                if !is_current {
-                    return;
-                }
-                busy_task.set(None);
-                match result {
-                    Ok(data) => {
-                        let msg = data["message"].as_str().unwrap_or(if action == "stop" {
-                            "Scheduled task stop requested."
-                        } else {
-                            "Scheduled task started."
-                        });
-                        context.toast(tt(context, msg), false);
-                        on_changed.run(());
-                    }
-                    Err(error) => {
-                        context.toast(tt(context, &error.message), true);
-                    }
-                }
-            });
-        },
-    );
-
-    view! {
-        <Show when=move || !tasks.with(Vec::is_empty)>
-            <Section title="Scheduled tasks">
-                {move || {
-                    let all_tasks = tasks.get();
-                    let (highlighted, rest) = partition_scheduled_tasks(&all_tasks);
-                    let rest_count = rest.len();
-                    let running_count = all_tasks.iter().filter(|t| t.is_running()).count();
-                    view! {
-                        <div class="space-y-4">
-                            {(running_count > 0).then(|| view! {
-                                <p class="text-xs text-slate-400 tabular-nums" role="status">
-                                    {tt_with(
-                                        context,
-                                        "Running tasks: {count}",
-                                        &[("count", &running_count.to_string())],
-                                    )}
-                                </p>
-                            })}
-                            {(!highlighted.is_empty()).then(|| view! {
-                                <div>
-                                    {highlighted
-                                        .into_iter()
-                                        .map(|task| {
-                                            view! {
-                                                <ScheduledTaskRow
-                                                    task
-                                                    busy_task
-                                                    on_trigger=trigger
-                                                />
-                                            }
-                                        })
-                                        .collect_view()}
-                                </div>
-                            })}
-                            {(rest_count > 0).then(|| view! {
-                                <details>
-                                    <summary class="af-disclosure">
-                                        {tt_with(
-                                            context,
-                                            "More scheduled tasks ({count})",
-                                            &[("count", &rest_count.to_string())],
-                                        )}
-                                    </summary>
-                                    <div>
-                                        {rest
-                                            .into_iter()
-                                            .map(|task| {
-                                                view! {
-                                                    <ScheduledTaskRow
-                                                        task
-                                                        busy_task
-                                                        on_trigger=trigger
-                                                    />
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </div>
-                                </details>
-                            })}
-                        </div>
-                    }
-                }}
-            </Section>
-        </Show>
-    }
-}
-
-#[component]
-pub(super) fn ProviderCards(
-    servers: Signal<Vec<ProviderStatus>>,
-    config: RwSignal<ProviderStatus>,
-    config_open: RwSignal<bool>,
-) -> impl IntoView {
-    let context = app();
-    view! {
-            <div class="af-hairline-grid grid-cols-1 md:grid-cols-3 empty:hidden">
-                {move || {
-                    servers
-                        .get()
-                        .into_iter()
-                        .map(|server| {
-                            let selected = server.clone();
-                            let server = StoredValue::new(server);
-                            view! {
-                                <section class="af-tile flex flex-col gap-2">
-                                        <div class="flex items-start justify-between gap-3">
-                                            <h3 class="af-item-title min-w-0 break-words">{move || server.with_value(|server| if server.name.trim().is_empty() { tt(context, "Unnamed server") } else { server.name.clone() })}</h3>
-                                            <Badge
-                                                label=Signal::derive(move || server.with_value(|server| tt(context, server.status_key())))
-                                                tone=server.with_value(|server| server.status_tone())
-                                            />
-                                        </div>
-                                        {move || {
-                                            // Provider, version and identity: only the parts
-                                            // the server reported.
-                                            let facts = server
-                                                .with_value(|server| {
-                                                    [
-                                                        fmt_label(&server.provider),
-                                                        server.version.trim().to_string(),
-                                                        server.server_id.trim().to_string(),
-                                                    ]
-                                                })
-                                                .into_iter()
-                                                .filter(|part| !part.is_empty())
-                                                .collect::<Vec<_>>()
-                                                .join(" · ");
-                                            (!facts.is_empty())
-                                                .then(|| view! { <p class="text-xs text-slate-400 break-all">{facts}</p> })
-                                        }}
-                                        {move || {
-                                            let locale = crate::tabs::l10n::locale(context);
-                                            let summary_tokens = server.with_value(|server| {
-                                                if !matches!(server.status.as_str(), "connected" | "demo") {
-                                                    return Vec::new();
-                                                }
-                                                server
-                                                    .library_counts
-                                                    .as_ref()
-                                                    .filter(|counts| counts.total() > 0)
-                                                    .map(|counts| {
-                                                        counts
-                                                            .metric_entries()
-                                                            .into_iter()
-                                                            .filter(|(_, _, count)| *count > 0)
-                                                            .map(|(label, _, count)| {
-                                                                format!(
-                                                                    "{}: {}",
-                                                                    tt(context, label),
-                                                                    format_library_count(count, &locale)
-                                                                )
-                                                            })
-                                                            .collect::<Vec<_>>()
-                                                    })
-                                                    .unwrap_or_default()
-                                            });
-                                            (!summary_tokens.is_empty()).then(|| {
-                                                view! {
-                                                    <div class="af-fact-dd text-xs text-slate-300 tabular-nums">
-                                                        <div class="af-fact-line">
-                                                            {summary_tokens
-                                                                .into_iter()
-                                                                .map(|token| {
-                                                                    let tip = token.clone();
-                                                                    view! {
-                                                                        <span class="af-fact-token" title=tip>
-                                                                            <span class="af-fact-token-text">{token}</span>
-                                                                        </span>
-                                                                    }
-                                                                })
-                                                                .collect_view()}
-                                                        </div>
-                                                    </div>
-                                                }
-                                            })
-                                        }}
-                                        {move || {
-                                            // The explanation takes the colour of the status
-                                            // above it instead of adding a second signal.
-                                            let (message, tone) = server
-                                                .with_value(|server| {
-                                                    (
-                                                        server.error_message.clone().unwrap_or_default(),
-                                                        match server.status_tone() {
-                                                            "danger" => "text-xs break-words text-rose-300",
-                                                            "warning" => "text-xs break-words text-amber-300",
-                                                            _ => "text-xs break-words text-slate-400",
-                                                        },
-                                                    )
-                                                });
-                                            (!message.trim().is_empty())
-                                                .then(|| view! { <p role="status" class=tone>{tt(context, &message)}</p> })
-                                        }}
-                                        {context
-                                            .is_admin()
-                                            .then(|| {
-                                                view! {
-                                                    <div class="af-actions mt-auto">
-                                                    <button
-                                                        class="af-btn"
-                                                        disabled=move || {
-                                                            !context.can_write_area(
-                                                                crate::state::PeerArea::Settings,
-                                                            )
-                                                        }
-                                                        title=move || {
-                                                            context
-                                                                .area_block_reason(
-                                                                    crate::state::PeerArea::Settings,
-                                                                    true,
-                                                                )
-                                                                .unwrap_or_default()
-                                                        }
-                                                        on:click=move |_| {
-                                                            if !context.is_admin_untracked()
-                                                                || !context.can_write_area_untracked(
-                                                                    crate::state::PeerArea::Settings,
-                                                                )
-                                                            {
-                                                                return;
-                                                            }
-                                                            config.set(selected.clone());
-                                                            config_open.set(true);
-                                                        }
-                                                    >
-                                                        {move || tt(context, "Connection & identity")}
-                                                    </button>
-                                                    </div>
-                                                }
-                                            })}
-                                </section>
-                            }
-                        })
-                        .collect_view()
-                }}
-            </div>
-    }
-}
-#[component]
-pub(super) fn DemoTelemetryBanner(
-    dashboard: crate::state::ApiResource,
-    decoded: Memo<Dashboard>,
-    servers: Signal<Vec<ProviderStatus>>,
-    on_changed: Callback<()>,
-) -> impl IntoView {
-    let context = app();
-    let is_demo_mode = Memo::new(move |_| decoded.with(|d| d.live_summary.is_demo_mode));
-    let show_banner = Signal::derive(move || {
-        !dashboard.data.with(Value::is_null)
-            && servers
-                .with(|list| demo_controls_visible(context.is_admin(), list, is_demo_mode.get()))
-    });
-    let confirm_open = RwSignal::new(false);
-    let pending_action = RwSignal::new(String::new());
-    let typed_confirmation = RwSignal::new(String::new());
-    let stale_error = RwSignal::new(None::<&'static str>);
-    let busy = RwSignal::new(false);
-    let demo_ticket = RwSignal::new(0u64);
-
-    let block_reason = Signal::derive(move || {
-        let action = pending_action.get();
-        if action.is_empty() {
-            return None;
-        }
-        let loaded = !dashboard.data.with(Value::is_null);
-        let has_error = dashboard.error.with(Option::is_some);
-        let demo = is_demo_mode.get();
-        servers.with(|list| {
-            demo_submission_block_reason(context.is_admin(), loaded, has_error, list, demo, &action)
-        })
-    });
-
-    let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm_open);
-
-    Effect::new(move |_| {
-        context.session_epoch.track();
-        context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
-        demo_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        busy.set(false);
-        confirm_open.set(false);
-        pending_action.set(String::new());
-        typed_confirmation.set(String::new());
-        stale_error.set(None);
-    });
-    Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Services) {
-            demo_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-            busy.set(false);
-            confirm_open.set(false);
-            typed_confirmation.set(String::new());
-            stale_error.set(None);
-        }
-    });
-    Effect::new(move |_| {
-        if !confirm_open.get() {
-            typed_confirmation.set(String::new());
-            stale_error.set(None);
-        }
-    });
-
-    let open_confirm = move |action: &'static str| {
-        if !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
-            || busy.get_untracked()
-            || dashboard.data.with_untracked(Value::is_null)
-            || dashboard.error.with_untracked(Option::is_some)
-        {
-            return;
-        }
-        let demo = is_demo_mode.get_untracked();
-        if servers.with_untracked(|list| {
-            demo_submission_block_reason(
-                context.is_admin_untracked(),
-                true,
-                false,
-                list,
-                demo,
-                action,
-            )
-            .is_some()
-        }) {
-            return;
-        }
-        stale_error.set(None);
-        pending_action.set(action.into());
-        typed_confirmation.set(String::new());
-        confirm_open.set(true);
-    };
-
-    let submit_demo = Callback::new(move |()| {
-        if busy.get_untracked()
-            || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
-        {
-            return;
-        }
-        let server_epoch = context.server_epoch.get_untracked();
-        let current_server = context.active_server_id.get_untracked();
-        if let Some(captured) = confirm_captured.get_untracked() {
-            if captured.server_epoch != server_epoch || captured.server_id != current_server {
-                confirm_open.set(false);
-                context.toast(tt(context, "PeerSwitch.staleConfirmBlocked"), true);
-                return;
-            }
-        }
-        let action = pending_action.get_untracked();
-        let typed = typed_confirmation.get_untracked();
-        if !demo_action_confirmed(&action, &typed) {
-            return;
-        }
-        let loaded = !dashboard.data.with_untracked(Value::is_null);
-        let has_error = dashboard.error.with_untracked(Option::is_some);
-        let demo = is_demo_mode.get_untracked();
-        let blocked = servers.with_untracked(|list| {
-            demo_submission_block_reason(
-                context.is_admin_untracked(),
-                loaded,
-                has_error,
-                list,
-                demo,
-                &action,
-            )
-        });
-        if let Some(reason) = blocked {
-            stale_error.set(Some(reason));
-            context.toast(tt(context, reason), true);
-            return;
-        }
-        stale_error.set(None);
-        demo_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        let ticket = demo_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
-            context,
-            crate::state::PeerArea::Services,
-            true,
-            true,
-            demo_ticket,
-            ticket,
-        );
-        busy.set(true);
-        let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, demo_ticket, ticket);
-        spawn_local(async move {
-            let body =
-                serde_json::to_value(StreamingDemoRequest { action: &action }).unwrap_or_default();
-            let result = ApiClient
-                .post("/api/v1/admin/streaming/demo", Some(&body))
-                .await;
-            if busy.try_get_untracked().is_none() || !fence.is_valid() {
-                return;
-            }
-            busy_guard.release();
-            match result {
-                Ok(value) => {
-                    let _response = contracts::decode::<StreamingDemoResponse>(&value);
-                    confirm_open.set(false);
-                    typed_confirmation.set(String::new());
-                    stale_error.set(None);
-                    on_changed.run(());
-                    let fallback = if action == "clear" {
-                        "Demo telemetry cleared."
-                    } else {
-                        "Demo Jellyfin streams, codecs, and bandwidth telemetry loaded."
-                    };
-                    context.toast(tt(context, fallback), false);
-                }
-                Err(error) => {
-                    context.toast(tt(context, &error.message), true);
-                }
-            }
-        });
-    });
-
-    view! {
-        <Show when=move || show_banner.get()>
-            <section class="af-notice af-notice-info">
-                <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-                    <div class="space-y-1 min-w-0">
-                        <h3 class="af-item-title">
-                            {move || {
-                                if is_demo_mode.get() {
-                                    tt(
-                                        context,
-                                        "Demo Telemetry Active — Connect Your Jellyfin Server Anytime",
-                                    )
-                                } else {
-                                    tt(
-                                        context,
-                                        "Connect Jellyfin to Track Live Streams, Bandwidth & Play Statistics",
-                                    )
-                                }
-                            }}
-                        </h3>
-                        <p class="text-xs text-slate-400">
-                            {move || tt(
-                                context,
-                                "Demo telemetry writes synthetic Jellyfin session and history entries for previewing charts without a live server.",
-                            )}
-                        </p>
-                    </div>
-                    <div class="af-actions af-actions-end">
-                        <Show
-                            when=move || is_demo_mode.get()
-                            fallback=move || {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="af-btn"
-                                        data-tone="accent"
-                                        disabled=move || {
-                                            busy.get()
-                                                || dashboard.error.with(Option::is_some)
-                                                || !context.can_write_area(
-                                                    crate::state::PeerArea::Services,
-                                                )
-                                        }
-                                        title=move || {
-                                            context
-                                                .area_block_reason(
-                                                    crate::state::PeerArea::Services,
-                                                    true,
-                                                )
-                                                .unwrap_or_default()
-                                        }
-                                        on:click=move |_| open_confirm("seed")
-                                    >
-                                        {move || tt(context, "Load Demo Telemetry")}
-                                    </button>
-                                }
-                            }
-                        >
-                            <button
-                                type="button"
-                                class="af-btn"
-                                data-tone="danger"
-                                disabled=move || {
-                                    busy.get()
-                                        || dashboard.error.with(Option::is_some)
-                                        || !context.can_write_area(crate::state::PeerArea::Services)
-                                }
-                                title=move || {
-                                    context
-                                        .area_block_reason(crate::state::PeerArea::Services, true)
-                                        .unwrap_or_default()
-                                }
-                                on:click=move |_| open_confirm("clear")
-                            >
-                                {move || tt(context, "Clear Demo Data")}
-                            </button>
-                        </Show>
-                    </div>
-                </div>
-            </section>
-        </Show>
-        <Modal
-            open=confirm_open
-            title=Signal::derive(move || {
-                let base = if pending_action.get() == "clear" {
-                    "Clear streaming demo telemetry?"
-                } else {
-                    "Load streaming demo telemetry?"
-                };
-                let server = confirm_captured
-                    .get()
-                    .and_then(|c| c.server_name)
-                    .or_else(|| context.active_server_name());
-                crate::tabs::l10n::confirm_dialog_title(context, base, server.as_deref())
-            })
-        >
-            <div class="space-y-4">
-                <p class="text-sm text-slate-300">
-                    {move || {
-                        if pending_action.get() == "clear" {
-                            tt(
-                                context,
-                                "This removes synthetic demo streaming history and disables demo mode.",
-                            )
-                        } else {
-                            tt(
-                                context,
-                                "This seeds synthetic Jellyfin streams and demo history into the streaming database.",
-                            )
-                        }
-                    }}
-                </p>
-                {move || {
-                    block_reason
-                        .get()
-                        .or_else(|| stale_error.get())
-                        .map(|reason| {
-                            view! {
-                                <p role="alert" class="af-notice af-notice-warn">
-                                    {move || tt(context, reason)}
-                                </p>
-                            }
-                        })
-                }}
-                <label class="block text-xs text-slate-400">
-                    <span class="block mb-1.5">
-                        {move || {
-                            let act = pending_action.get();
-                            tt_with(
-                                context,
-                                "Type {phrase} to confirm demo telemetry change",
-                                &[("phrase", demo_confirmation_phrase(&act))],
-                            )
-                        }}
-                    </span>
-                    <input
-                        type="text"
-                        class="af-input w-full"
-                        autocomplete="off"
-                        spellcheck="false"
-                        disabled=move || busy.get()
-                        prop:value=move || typed_confirmation.get()
-                        on:input=move |event| typed_confirmation.set(event_target_value(&event))
-                    />
-                </label>
-                <div class="af-actions af-actions-end">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || busy.get()
-                        on:click=move |_| confirm_open.set(false)
-                    >
-                        {move || tt(context, "Common.cancel")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn-primary"
-                        disabled=move || {
-                            busy.get()
-                                || !context.is_admin()
-                                || !context.can_write_area(crate::state::PeerArea::Services)
-                                || block_reason.get().is_some()
-                                || !demo_action_confirmed(
-                                    &pending_action.get(),
-                                    &typed_confirmation.get(),
-                                )
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Services, true)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| submit_demo.run(())
-                    >
-                        {move || tt(context, "Common.confirm")}
-                    </button>
-                </div>
-            </div>
-        </Modal>
-    }
-}
-
-#[component]
-pub(super) fn ActiveSessions(
-    dashboard: crate::state::ApiResource,
-    decoded: Memo<Dashboard>,
-    servers: Signal<Vec<ProviderStatus>>,
-    on_inspect: Callback<Value>,
-) -> impl IntoView {
-    let context = app();
-    let inspect = on_inspect;
-    let summary_stats = Memo::new(move |_| {
-        decoded.with(|record| {
-            (!record.active_sessions.is_empty()).then(|| compute_live_summary_stats(record))
-        })
-    });
-    let session_keys = Memo::new(move |_| {
-        decoded.with(|record| {
-            record
-                .active_sessions
-                .iter()
-                .map(|r| (r.provider.clone(), r.session_id.clone()))
-                .collect::<Vec<_>>()
-        })
-    });
-    let session_count = Memo::new(move |_| decoded.with(|record| record.active_sessions.len()));
-    let is_demo_mode = Memo::new(move |_| decoded.with(|record| record.live_summary.is_demo_mode));
-    view! {
-            <Section title="Active playback sessions">
-                <div class="space-y-4">
-                    {move || {
-                        // A summary of nothing says nothing: stat tiles render only
-                        // while there are active sessions to summarise.
-                        summary_stats.get().map(|st| {
-                            let updated = fmt_time(context, &st.updated_at);
-                            let mut state_parts: Vec<String> = Vec::new();
-                            if st.playing_count > 0 {
-                                state_parts.push(tt_with(
-                                    context,
-                                    "{playing} playing",
-                                    &[("playing", &st.playing_count.to_string())],
-                                ));
-                            }
-                            if st.paused_count > 0 {
-                                state_parts.push(tt_with(
-                                    context,
-                                    "{paused} paused",
-                                    &[("paused", &st.paused_count.to_string())],
-                                ));
-                            }
-                            if st.buffering_count > 0 {
-                                state_parts.push(tt_with(
-                                    context,
-                                    "{buffering} buffering",
-                                    &[("buffering", &st.buffering_count.to_string())],
-                                ));
-                            }
-                            let show_bw_tile = st.total_bandwidth_mbps.is_some()
-                                || st.active_session_bytes.is_some();
-                            let bw_text = st
-                                .total_bandwidth_mbps
-                                .map(|v| format!("{v:.1} Mbps"))
-                                .unwrap_or_else(|| "—".to_string());
-                            let bytes_sub = st.active_session_bytes.map(|b| {
-                                tt_with(
-                                    context,
-                                    "{bytes} transferred",
-                                    &[("bytes", &crate::tabs::settings::bytes(b))],
-                                )
-                            });
-                            let net_text = match (st.lan_streams, st.wan_streams) {
-                                (Some(lan), Some(wan)) => Some(tt_with(
-                                    context,
-                                    "{lan} LAN / {wan} WAN",
-                                    &[
-                                        ("lan", &lan.to_string()),
-                                        ("wan", &wan.to_string()),
-                                    ],
-                                )),
-                                _ => None,
-                            };
-                            let transcode_main = format_transcode_engine_headline(context, &st);
-                            let transcode_sub_parts =
-                                format_transcode_engine_sub_parts(context, &st);
-                            let dp = st.direct_play;
-                            let ds = st.direct_stream;
-                            let tc = st.transcode;
-                            let tile_count = 3
-                                + usize::from(show_bw_tile)
-                                + usize::from(net_text.is_some());
-                            let summary_grid_cls = match tile_count {
-                                5 => "af-hairline-grid af-live-summary-grid grid-cols-2 xl:grid-cols-5",
-                                4 => "af-hairline-grid af-live-summary-grid grid-cols-2 xl:grid-cols-4",
-                                _ => "af-hairline-grid af-live-summary-grid grid-cols-2 lg:grid-cols-3",
-                            };
-                            let row_cls = |count: i64| {
-                                if count == 0 {
-                                    "flex items-center gap-1.5 af-method-row-zero"
-                                } else {
-                                    "flex items-center gap-1.5"
-                                }
-                            };
-                            view! {
-                                <div class="space-y-2">
-                                    {(!updated.is_empty() && updated != "—").then(|| view! {
-                                        <p class="text-xs text-slate-400 tabular-nums" role="status">
-                                            {tt_with(context, "Updated {updated}", &[("updated", &updated)])}
-                                        </p>
-                                    })}
-                                    <section
-                                        class=summary_grid_cls
-                                        data-tiles=tile_count.to_string()
-                                        role="region"
-                                        aria-label=tt(context, "Live playback summary")
-                                    >
-                                        <div class="af-tile af-live-summary-tile">
-                                            <p class="af-caps">{tt(context, "Active streams")}</p>
-                                            <p
-                                                class="text-xl font-semibold tabular-nums mt-1"
-                                                data-testid="live-summary-active"
-                                            >
-                                                {st.active_count}
-                                            </p>
-                                            {(!state_parts.is_empty()).then(|| view! {
-                                                <div class="af-fact-dd text-xs text-slate-400 tabular-nums mt-0.5">
-                                                    <div class="af-fact-line">
-                                                        {state_parts
-                                                            .into_iter()
-                                                            .map(|part| {
-                                                                let tip = part.clone();
-                                                                view! {
-                                                                    <span class="af-fact-token" title=tip>
-                                                                        <span class="af-fact-token-text">{part}</span>
-                                                                    </span>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </div>
-                                                </div>
-                                            })}
-                                        </div>
-                                        <div class="af-tile af-live-summary-tile">
-                                            <p class="af-caps">{tt(context, "Play methods")}</p>
-                                            <ul class="mt-1 space-y-0.5 text-xs tabular-nums">
-                                                <li class=row_cls(dp)>
-                                                    <span class="af-method-dot" data-method="direct-play" aria-hidden="true"></span>
-                                                    <span>{format!("{dp} {}", tt(context, "Direct Play"))}</span>
-                                                </li>
-                                                <li class=row_cls(ds)>
-                                                    <span class="af-method-dot" data-method="direct-stream" aria-hidden="true"></span>
-                                                    <span>{format!("{ds} {}", tt(context, "Direct Stream"))}</span>
-                                                </li>
-                                                <li class=row_cls(tc)>
-                                                    <span class="af-method-dot" data-method="transcode" aria-hidden="true"></span>
-                                                    <span>{format!("{tc} {}", tt(context, "Transcode"))}</span>
-                                                </li>
-                                            </ul>
-                                        </div>
-                                        {show_bw_tile.then(|| view! {
-                                            <div class="af-tile af-live-summary-tile">
-                                                <p class="af-caps">{tt(context, "Total bandwidth")}</p>
-                                                <p class="text-xl font-semibold tabular-nums mt-1">{bw_text}</p>
-                                                {bytes_sub.map(|sub| view! {
-                                                    <p class="text-xs text-slate-400 tabular-nums mt-0.5">{sub}</p>
-                                                })}
-                                            </div>
-                                        })}
-                                        {net_text.map(|net| view! {
-                                            <div class="af-tile af-live-summary-tile">
-                                                <p class="af-caps">{tt(context, "Network")}</p>
-                                                <p class="text-xl font-semibold tabular-nums mt-1">{net}</p>
-                                            </div>
-                                        })}
-                                        <div class="af-tile af-live-summary-tile">
-                                            <p class="af-caps">{tt(context, "Transcode engine")}</p>
-                                            <p class="text-xl font-semibold tabular-nums mt-1">{transcode_main}</p>
-                                            {(!transcode_sub_parts.is_empty()).then(|| view! {
-                                                <div class="af-fact-dd text-xs text-slate-400 mt-0.5">
-                                                    <div class="af-fact-line">
-                                                        {transcode_sub_parts
-                                                            .into_iter()
-                                                            .map(|part| {
-                                                                let tip = part.clone();
-                                                                view! {
-                                                                    <span class="af-fact-token" title=tip>
-                                                                        <span class="af-fact-token-text">{part}</span>
-                                                                    </span>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </div>
-                                                </div>
-                                            })}
-                                        </div>
-                                    </section>
-                                </div>
-                            }
-                        })
-                    }}
-                    <Show when=move || is_demo_mode.get()>
-                        <p class="af-notice af-notice-info text-sm">{move || tt(context, "Demo playback")}</p>
-                    </Show>
-                    {move || {
-                        let issues = servers.with(|servers| servers.iter().filter_map(|server| {
-                            let issue = server.connection_issue()?;
-                            let name = if server.name.trim().is_empty() { fmt_label(&server.provider) } else { server.name.clone() };
-                            Some(format!("{} · {}", name, tt(context, issue)))
-                        }).collect::<Vec<_>>());
-                        (!issues.is_empty()).then(|| view! {
-                            <p class="af-notice af-notice-warn text-sm" role="status">{issues.join(" / ")}</p>
-                        })
-                    }}
-                    <div
-                        class=active_sessions_grid_class()
-                        data-count=move || session_count.get().to_string()
-                    >
-                        <For
-                            each=move || session_keys.get()
-                            key=|key| key.clone()
-                            children=move |(provider, id)| {
-                                let session = Memo::new(move |_| {
-                                    decoded.with(|record| {
-                                        record
-                                            .active_sessions
-                                            .iter()
-                                            .find(|s| s.session_id == id && s.provider == provider)
-                                            .cloned()
-                                            .unwrap_or_default()
-                                    })
-                                });
-                                view! {
-                                    <LiveSession
-                                        session
-                                        raw_dashboard=dashboard.data
-                                        servers
-                                        on_inspect=inspect
-                                    />
-                                }
-                            }
-                        />
-                    </div>
-                    <Show when=move || {
-                        !dashboard.loading.get()
-                            && dashboard.error.with(Option::is_none)
-                            && !dashboard.data.with(Value::is_null)
-                            && decoded.with(|d| d.active_sessions.is_empty())
-                    }>
-                        <EmptyState
-                            title="No active playback sessions"
-                            description="Live sessions refresh every five seconds while this page is visible."
-                        />
-                    </Show>
-                </div>
-            </Section>
+        transfer_container,
     }
 }
 
@@ -4061,6 +1773,19 @@ mod tests {
         assert!(!demo_controls_visible(true, &emby_connected, false));
         assert!(!demo_controls_visible(true, &plex_connected, false));
         assert!(demo_controls_visible(true, &connected, true));
+
+        // r5 R2.2: status (and provider) compare case-insensitively.
+        let capitalized = vec![ProviderStatus {
+            provider: "Jellyfin".into(),
+            status: " Connected ".into(),
+            ..Default::default()
+        }];
+        assert!(has_connected_live_provider(&capitalized));
+        assert!(!demo_controls_visible(true, &capitalized, false));
+        assert!(
+            demo_submission_block_reason(true, true, false, &capitalized, false, "seed").is_some()
+        );
+        assert!(!has_connected_live_provider(&unconfigured));
 
         assert!(!demo_action_confirmed("seed", ""));
         assert!(!demo_action_confirmed("seed", "CLEAR"));
@@ -4282,82 +2007,156 @@ mod tests {
             assert!(is_hardware_accel(hw), "{hw}");
         }
 
-        // Paused session keeps bitrate in same slot (F2)
-        let paused = PlaybackSession {
-            state: "paused".into(),
-            bandwidth_mbps: "0".into(),
-            bitrate_bps: "6400000".into(),
-            ..Default::default()
-        };
-        assert_eq!(session_card_rate(&paused).as_deref(), Some("6.4 Mbps"));
+        // Paused session keeps bitrate in same slot (F2) and respects locale decimals/units (A2.1)
+        let owner = Owner::new();
+        owner.with(|| {
+            let context = crate::state::AppContext::new();
+            context.locale.set("en".into());
 
-        // Transcode speed filters rounds-to-zero and negatives, prefers speed over FPS,
-        // and ignores transcode_fps on Plex (OR6/F12)
-        let plex = PlaybackSession {
-            provider: "plex".into(),
-            transcode_speed: Some(4.2),
-            transcode_fps: Some(4.2),
-            ..Default::default()
-        };
-        assert_eq!(
-            format_transcode_speed(&plex),
-            Some((
-                "Transcode speed",
-                TranscodeRateDisplay::Multiplier("4.2×".to_string())
-            ))
-        );
-        let old_plex = PlaybackSession {
-            provider: "plex".into(),
-            transcode_speed: None,
-            transcode_fps: Some(4.2),
-            ..Default::default()
-        };
-        assert_eq!(format_transcode_speed(&old_plex), None);
-        let jellyfin_fps = PlaybackSession {
-            provider: "jellyfin".into(),
-            transcode_speed: None,
-            transcode_fps: Some(31.4),
-            ..Default::default()
-        };
-        assert_eq!(
-            format_transcode_speed(&jellyfin_fps),
-            Some((
-                "Transcode FPS",
-                TranscodeRateDisplay::Fps("31 fps".to_string())
-            ))
-        );
-        let zero_speed = PlaybackSession {
-            provider: "jellyfin".into(),
-            transcode_speed: Some(0.01),
-            transcode_fps: Some(0.04),
-            ..Default::default()
-        };
-        assert_eq!(format_transcode_speed(&zero_speed), None);
-        let low_fps = PlaybackSession {
-            provider: "jellyfin".into(),
-            transcode_speed: None,
-            transcode_fps: Some(5.6),
-            ..Default::default()
-        };
-        assert_eq!(
-            format_transcode_speed(&low_fps),
-            Some((
-                "Transcode FPS",
-                TranscodeRateDisplay::Fps("5.6 fps".to_string())
-            ))
-        );
-        assert_eq!(format_transcode_fps(9.96).as_deref(), Some("10 fps"));
-        assert_eq!(format_transcode_fps(10.0).as_deref(), Some("10 fps"));
-        assert_eq!(format_transcode_fps(31.4).as_deref(), Some("31 fps"));
-        assert_eq!(format_transcode_fps(0.04), None);
+            let paused = PlaybackSession {
+                state: "paused".into(),
+                bandwidth_mbps: "0".into(),
+                bitrate_bps: "6400000".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                session_card_rate(context, &paused).as_deref(),
+                Some("6.4 Mbps")
+            );
+            let live_bw = PlaybackSession {
+                state: "playing".into(),
+                bandwidth_mbps: "48.2".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                session_card_rate(context, &live_bw).as_deref(),
+                Some("48.2 Mbps")
+            );
 
-        let neg_speed = PlaybackSession {
-            provider: "jellyfin".into(),
-            transcode_speed: Some(-2.0),
-            transcode_fps: Some(-5.0),
-            ..Default::default()
-        };
-        assert_eq!(format_transcode_speed(&neg_speed), None);
+            // Transcode speed filters rounds-to-zero and negatives, prefers speed over FPS,
+            // and ignores transcode_fps on Plex (OR6/F12)
+            let plex = PlaybackSession {
+                provider: "plex".into(),
+                transcode_speed: Some(4.2),
+                transcode_fps: Some(4.2),
+                ..Default::default()
+            };
+            assert_eq!(
+                format_transcode_speed(context, &plex),
+                Some((
+                    "Transcode speed",
+                    TranscodeRateDisplay::Multiplier("4.2×".to_string())
+                ))
+            );
+            let old_plex = PlaybackSession {
+                provider: "plex".into(),
+                transcode_speed: None,
+                transcode_fps: Some(4.2),
+                ..Default::default()
+            };
+            assert_eq!(format_transcode_speed(context, &old_plex), None);
+            let jellyfin_fps = PlaybackSession {
+                provider: "jellyfin".into(),
+                transcode_speed: None,
+                transcode_fps: Some(31.4),
+                ..Default::default()
+            };
+            assert_eq!(
+                format_transcode_speed(context, &jellyfin_fps),
+                Some((
+                    "Transcode FPS",
+                    TranscodeRateDisplay::Fps("31 fps".to_string())
+                ))
+            );
+            let zero_speed = PlaybackSession {
+                provider: "jellyfin".into(),
+                transcode_speed: Some(0.01),
+                transcode_fps: Some(0.04),
+                ..Default::default()
+            };
+            assert_eq!(format_transcode_speed(context, &zero_speed), None);
+            let low_fps = PlaybackSession {
+                provider: "jellyfin".into(),
+                transcode_speed: None,
+                transcode_fps: Some(5.6),
+                ..Default::default()
+            };
+            assert_eq!(
+                format_transcode_speed(context, &low_fps),
+                Some((
+                    "Transcode FPS",
+                    TranscodeRateDisplay::Fps("5.6 fps".to_string())
+                ))
+            );
+            assert_eq!(
+                format_transcode_fps(context, 9.96).as_deref(),
+                Some("10 fps")
+            );
+            assert_eq!(
+                format_transcode_fps(context, 10.0).as_deref(),
+                Some("10 fps")
+            );
+            assert_eq!(
+                format_transcode_fps(context, 31.4).as_deref(),
+                Some("31 fps")
+            );
+            assert_eq!(format_transcode_fps(context, 0.04), None);
+
+            let neg_speed = PlaybackSession {
+                provider: "jellyfin".into(),
+                transcode_speed: Some(-2.0),
+                transcode_fps: Some(-5.0),
+                ..Default::default()
+            };
+            assert_eq!(format_transcode_speed(context, &neg_speed), None);
+
+            // A2.1: German & French locales format Live Mbps, bitrate, speed, and framerate with
+            // comma decimals and localized units matching Trends.
+            for loc in ["de", "fr"] {
+                context.locale.set(loc.into());
+                assert_eq!(format_live_mbps(context, 63.0), "63,0 Mbit/s", "{loc}");
+                assert_eq!(
+                    session_card_rate(context, &live_bw).as_deref(),
+                    Some("48,2 Mbit/s"),
+                    "{loc}"
+                );
+                assert_eq!(
+                    session_card_rate(context, &paused).as_deref(),
+                    Some("6,4 Mbit/s"),
+                    "{loc}"
+                );
+                assert_eq!(
+                    format_transcode_speed(context, &plex),
+                    Some((
+                        "Transcode speed",
+                        TranscodeRateDisplay::Multiplier("4,2×".to_string())
+                    )),
+                    "{loc}"
+                );
+                assert_eq!(
+                    format_live_fps(context, 23.976, 2),
+                    format!("23,98 {}", tt(context, "fps")),
+                    "{loc}"
+                );
+            }
+
+            // r4 A2.1: sub-megabit rates use the localized "kbps" unit, not the
+            // hard-coded English fallback, and never read "1000 kbps".
+            context.locale.set("de".into());
+            assert_eq!(
+                format_live_bitrate(context, 320_000.0),
+                format!("320 {}", tt(context, "kbps"))
+            );
+            assert_eq!(
+                format_live_bitrate(context, 999_600.0),
+                format!("1,0 {}", tt(context, "Mbps"))
+            );
+            assert_eq!(format_live_bitrate(context, 1_500_000.0), "1,5 Mbit/s");
+            assert_eq!(format_live_bitrate(context, f64::NAN), "");
+            context.locale.set("en".into());
+            assert_eq!(format_live_bitrate(context, 320_000.0), "320 kbps");
+            assert_eq!(format_live_bitrate(context, 0.0), "0 kbps");
+        });
 
         // OC3-F5: subtitle burn-in requires video transcode (!is_video_direct) or explicit SubtitleBurnIn
         let burn_sess = PlaybackSession {
@@ -4405,8 +2204,8 @@ mod tests {
             vec!["Orbital Drift", "S2 E7"]
         );
         assert_eq!(
-            session_origin_tokens(&multi_origin),
-            vec!["Plex Web 4.142.1", "Firefox · Workstation", "Atlas Plex"]
+            session_client_device_tokens(&multi_origin),
+            vec!["Plex Web 4.142.1", "Firefox · Workstation"]
         );
 
         let walle = PlaybackSession {
@@ -4424,8 +2223,8 @@ mod tests {
             vec!["WALL·E", "S1 E2"]
         );
         assert_eq!(
-            session_origin_tokens(&walle),
-            vec!["WALL·E Player 1.0", "WALL·E TV", "Axiom·Core"]
+            session_client_device_tokens(&walle),
+            vec!["WALL·E Player 1.0", "WALL·E TV"]
         );
         assert_eq!(
             session_episode_subtitle_parts(&json!({
@@ -4519,7 +2318,12 @@ mod tests {
         assert_eq!(srv_stats.wan_streams, Some(1));
         assert_eq!(srv_stats.hw_transcodes, 1);
         assert_eq!(srv_stats.sw_transcodes, 0);
-        assert_eq!(srv_stats.updated_at, "2026-12-01T20:00:00Z");
+
+        // Changing only updated_at must leave LiveSummaryStats equal so the KPI strip memo does not rebuild on unchanged polls (A2.4).
+        let mut next_poll_dash = server_summary_dash.clone();
+        next_poll_dash.live_summary.updated_at = "2026-12-01T20:00:05Z".into();
+        next_poll_dash.updated_at = "2026-12-01T20:00:05Z".into();
+        assert_eq!(compute_live_summary_stats(&next_poll_dash), srv_stats);
     }
 
     #[test]
@@ -4804,7 +2608,8 @@ mod tests {
                 "HW · NVENC"
             );
 
-            // Unobserved live start is labelled "First seen"; observed start keeps "Started at" (Contract 1)
+            // Unobserved live start is labelled "First seen"; observed start reads "Started"
+            // (Contract 1; r5 D14 shortens the mockup label from "Started at").
             assert_eq!(
                 detail_label_for_row(context, &transcode_row, "startedAt"),
                 "First seen"
@@ -4816,7 +2621,7 @@ mod tests {
             });
             assert_eq!(
                 detail_label_for_row(context, &observed_row, "startedAt"),
-                "Started at"
+                "Started"
             );
 
             // NR4/FC2 + OR15 + FC11: live drawer resolution, raw JSON preservation, integer formatting
@@ -4921,20 +2726,37 @@ mod tests {
             assert!(transfer_keys.contains(&"bufferedSecs"));
             assert!(!transcode_keys.contains(&"bufferedSecs"));
 
-            // Contract 14 (NC4-1): Device hardware ID in Session group is admin-only,
-            // matching ipAddress redaction (card deviceName remains visible to everyone).
+            // Contract 14 (NC4-1): the device hardware ID in the Session group's Device
+            // fact is admin-only, matching ipAddress redaction in the Network fact (card
+            // deviceName remains visible to everyone). r5 D14 folds both into composites.
             let session_keys = DETAIL_GROUPS
                 .iter()
                 .find(|(name, _)| *name == "Session")
                 .map(|(_, keys)| *keys)
                 .unwrap();
-            assert!(session_keys.contains(&"deviceId"));
+            assert!(session_keys.contains(&"deviceSummary"));
+            assert!(session_keys.contains(&"networkSummary"));
             assert_eq!(detail_label(context, "deviceId"), "Device ID");
-            let dev_row = json!({"sessionId": "s-dev", "deviceId": "100012587 (G000X)"});
+            assert_eq!(detail_label(context, "deviceSummary"), "Device");
+            let dev_row = json!({
+                "sessionId": "s-dev",
+                "deviceName": "Pixel 9 Pro",
+                "deviceId": "100012587 (G000X)",
+                "isLan": false,
+                "ipAddress": "198.51.100.89"
+            });
             context
                 .user
                 .set(Some(json!({"id": 2, "username": "viewer", "role": "user"})));
             assert_eq!(detail_value(context, &dev_row, "deviceId"), "");
+            assert_eq!(
+                detail_value_parts(context, &dev_row, "deviceSummary"),
+                vec!["Pixel 9 Pro".to_string()]
+            );
+            assert_eq!(
+                detail_value_parts(context, &dev_row, "networkSummary"),
+                vec!["WAN".to_string()]
+            );
             context
                 .user
                 .set(Some(json!({"id": 1, "username": "admin", "role": "admin"})));
@@ -4942,6 +2764,55 @@ mod tests {
                 detail_value(context, &dev_row, "deviceId"),
                 "100012587 (G000X)"
             );
+            assert_eq!(
+                detail_value(context, &dev_row, "deviceSummary"),
+                "Pixel 9 Pro · 100012587 (G000X)"
+            );
+            assert_eq!(
+                detail_value(context, &dev_row, "networkSummary"),
+                "WAN · 198.51.100.89"
+            );
+
+            // A2.1: Drawer throughput, bitrate, framerate, progress, and speed follow locale
+            // decimal style and localized units in de and fr.
+            let drawer_units_row = json!({
+                "sessionId": "s-loc",
+                "bandwidthMbps": 18.6,
+                "bitrateBps": 6400000,
+                "videoFramerate": 23.976,
+                "transcodeProgressPct": 46.5,
+                "transcodeSpeed": 4.2,
+                "transcodeFps": 5.6
+            });
+            for loc in ["de", "fr"] {
+                context.locale.set(loc.into());
+                assert_eq!(
+                    detail_value(context, &drawer_units_row, "bandwidthMbps"),
+                    "18,6 Mbit/s",
+                    "{loc}"
+                );
+                assert_eq!(
+                    detail_value(context, &drawer_units_row, "bitrateBps"),
+                    "6,4 Mbit/s",
+                    "{loc}"
+                );
+                assert_eq!(
+                    detail_value(context, &drawer_units_row, "videoFramerate"),
+                    format!("23,98 {}", tt(context, "fps")),
+                    "{loc}"
+                );
+                assert_eq!(
+                    detail_value(context, &drawer_units_row, "transcodeProgressPct"),
+                    "46,5%",
+                    "{loc}"
+                );
+                assert_eq!(
+                    detail_value(context, &drawer_units_row, "transcodeSpeed"),
+                    "4,2×",
+                    "{loc}"
+                );
+            }
+            context.locale.set("en".into());
 
             // OC3-F5 in drawer subtitleDelivery: DirectStream with SubtitleCodecNotSupported is Direct
             assert_eq!(
@@ -5111,7 +2982,7 @@ mod tests {
                 vec!["NVENC"]
             );
 
-            // FR5-N4: all-audio-only transcode headline reads "0 HW / 0 SW" with "1 audio-only"
+            // FR5-N4: all-audio-only transcode headline reads "0 HW · 0 SW" with "1 audio-only"
             // sub-line (never "Audio only" + "1 audio-only").
             let audio_only = LiveSummaryStats {
                 transcode: 1,
@@ -5122,7 +2993,7 @@ mod tests {
             };
             assert_eq!(
                 format_transcode_engine_headline(context, &audio_only),
-                "0 HW / 0 SW"
+                "0 HW · 0 SW"
             );
             assert_eq!(
                 format_transcode_engine_sub_parts(context, &audio_only),
@@ -5161,7 +3032,7 @@ mod tests {
             assert_eq!(uc_st.audio_only_transcodes, 1);
             assert_eq!(
                 format_transcode_engine_headline(context, &uc_st),
-                "1 HW / 0 SW"
+                "1 HW · 0 SW"
             );
             assert_eq!(
                 format_transcode_engine_sub_parts(context, &uc_st),
@@ -5206,11 +3077,11 @@ mod tests {
             assert_eq!(ur_st.audio_only_transcodes, 0);
             assert_eq!(
                 format_transcode_engine_headline(context, &ur_st),
-                "0 HW / 0 SW"
+                "0 HW · 0 SW"
             );
             assert!(
                 format_transcode_engine_sub_parts(context, &ur_st).is_empty(),
-                "unreconciled 0 HW / 0 SW transcodes must not fabricate a 'Software CPU' sub-line"
+                "unreconciled 0 HW · 0 SW transcodes must not fabricate a 'Software CPU' sub-line"
             );
         });
     }
@@ -5469,339 +3340,362 @@ mod tests {
 
     #[test]
     fn fr5_n1_audio_only_sessions_omit_video_and_move_container_to_audio() {
-        // Music transcode where container pipeline equals audio codec pipeline -> deduplicated once in AUDIO
-        let music = PlaybackSession {
-            item_type: "Audio".into(),
-            container: "FLAC".into(),
-            target_container: "AAC".into(),
-            audio_codec: "FLAC".into(),
-            target_audio_codec: "AAC".into(),
-            audio_layout: "Stereo".into(),
-            audio_channels: "2".into(),
-            audio_language: "ENG".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&music);
-        assert!(!has_video);
-        assert!(video_tokens.is_empty());
-        assert_eq!(audio_container, None);
-        assert_eq!(
-            audio_tokens,
-            vec![
-                ("FLAC → AAC".into(), true),
-                ("Stereo (2ch)".into(), true),
-                ("ENG".into(), true),
-            ]
-        );
-
-        // Music fixture (FLAC -> M4A container, FLAC -> AAC audio, no video) has NO VIDEO
-        // and carries the container token separately so the AUDIO row prefixes it with "Container" (FR6-N2).
-        let music_fixture = PlaybackSession {
-            item_type: "Audio".into(),
-            container: "FLAC".into(),
-            target_container: "M4A".into(),
-            audio_codec: "FLAC".into(),
-            target_audio_codec: "AAC".into(),
-            audio_layout: "Stereo".into(),
-            audio_channels: "2".into(),
-            audio_language: "ENG".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&music_fixture);
-        assert!(!has_video);
-        assert!(video_tokens.is_empty());
-        assert_eq!(audio_container.as_deref(), Some("FLAC → M4A"));
-        assert_eq!(
-            audio_tokens,
-            vec![
-                ("FLAC → AAC".into(), true),
-                ("Stereo (2ch)".into(), true),
-                ("ENG".into(), true),
-            ]
-        );
-
-        // Distinct container on audio track -> labeled container token leads AUDIO row
-        let m4a_track = PlaybackSession {
-            item_type: "track".into(),
-            container: "m4a".into(),
-            audio_codec: "alac".into(),
-            audio_layout: "Stereo".into(),
-            audio_channels: "2".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&m4a_track);
-        assert!(!has_video);
-        assert!(video_tokens.is_empty());
-        assert_eq!(audio_container.as_deref(), Some("M4A"));
-        assert_eq!(
-            audio_tokens,
-            vec![("ALAC".into(), true), ("Stereo (2ch)".into(), true)]
-        );
-
-        // Unknown/empty item type with no video fields also omits VIDEO and moves container to AUDIO
-        let no_video_fields = PlaybackSession {
-            container: "ogg".into(),
-            audio_codec: "opus".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&no_video_fields);
-        assert!(!has_video);
-        assert!(video_tokens.is_empty());
-        assert_eq!(audio_container.as_deref(), Some("OGG"));
-        assert_eq!(audio_tokens, vec![("Opus".into(), true)]);
-
-        // Contract 17 (OC6-1 / FC6-F1 / NC6-1): itemType "Audio" (Jellyfin/Emby MusicVideo)
-        // with real video HEVC -> H.264 at 1080p KEEPS VIDEO on card and in drawer.
-        let music_video = PlaybackSession {
-            item_type: "Audio".into(),
-            video_resolution: "1080p".into(),
-            video_codec: "hevc".into(),
-            target_video_codec: "h264".into(),
-            container: "mkv".into(),
-            target_container: "mp4".into(),
-            audio_codec: "aac".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&music_video);
-        assert!(has_video);
-        assert_eq!(
-            video_tokens,
-            vec![
-                ("1080p FHD".into(), true),
-                ("HEVC → H.264".into(), true),
-                ("MKV → MP4".into(), true),
-            ]
-        );
-        assert_eq!(audio_container, None);
-        assert_eq!(audio_tokens, vec![("AAC".into(), true)]);
-        assert!(row_has_video(&json!({
-            "itemType": "Audio",
-            "videoResolution": "1080p",
-            "videoCodec": "hevc",
-            "targetVideoCodec": "h264"
-        })));
-
-        // Contract 17: itemType "Audio" with only a cover-art "mjpeg" codec (even with
-        // cover-art resolution/fps/range) has NO VIDEO.
-        let cover_art_audio = PlaybackSession {
-            item_type: "Audio".into(),
-            video_codec: "mjpeg".into(),
-            video_resolution: "600x600".into(),
-            video_framerate: Some(90000.0),
-            video_range: "SDR".into(),
-            container: "mp3".into(),
-            audio_codec: "mp3".into(),
-            ..Default::default()
-        };
-        assert!(!session_has_video(&cover_art_audio));
-        assert!(!row_has_video(&json!({
-            "itemType": "Audio",
-            "videoCodec": "mjpeg",
-            "videoResolution": "600x600",
-            "videoRange": "SDR"
-        })));
-        for image_codec in ["mjpeg", "mjpg", "png", "jpeg", "jpg", "bmp", "gif", "webp"] {
-            assert!(
-                !session_has_video_fields("Audio", image_codec, "", "1080p", Some(24.0)),
-                "image codec {image_codec} must not count as video on audio items"
-            );
-            assert!(
-                !session_has_video_fields("", image_codec, "", "", None),
-                "image codec {image_codec} must not count as video on unknown item types"
-            );
-            assert!(
-                !session_has_video_fields("", image_codec, "", "600x600", Some(90000.0)),
-                "image codec {image_codec} + cover-art dimensions/fps must not count as video on empty item types"
-            );
-            assert!(
-                !session_has_video_fields("unknown", image_codec, "", "600x600", Some(24.0)),
-                "image codec {image_codec} + cover-art dimensions/fps must not count as video on unknown item types"
-            );
-        }
-
-        // Contract 17 (FC7-2 / OC7-5): unknown/empty item types.
-        // - resolution only -> video
-        assert!(session_has_video_fields("", "", "", "1080p", None));
-        assert!(session_has_video_fields("unknown", "", "", "1080p", None));
-        assert!(row_has_video(&json!({
-            "itemType": "",
-            "videoResolution": "1080p"
-        })));
-        // - fps only -> video
-        assert!(session_has_video_fields("", "", "", "", Some(24.0)));
-        assert!(session_has_video_fields("unknown", "", "", "", Some(29.97)));
-        assert!(row_has_video(&json!({
-            "itemType": "",
-            "videoFramerate": 24.0
-        })));
-        // - literal "unknown" with a real codec -> video
-        assert!(session_has_video_fields("unknown", "hevc", "", "", None));
-        assert!(session_has_video_fields("Unknown", "", "h264", "", None));
-        assert!(row_has_video(&json!({
-            "itemType": "unknown",
-            "videoCodec": "hevc"
-        })));
-        // - mjpeg + "600x600" -> NO video (cover art on unknown/empty type)
-        assert!(!session_has_video_fields("", "mjpeg", "", "600x600", None));
-        assert!(!session_has_video_fields(
-            "unknown",
-            "mjpeg",
-            "",
-            "600x600",
-            Some(90000.0)
-        ));
-        assert!(!row_has_video(&json!({
-            "itemType": "",
-            "videoCodec": "mjpeg",
-            "videoResolution": "600x600"
-        })));
-        // - non-image targetVideoCodec still counts as video even on empty type
-        assert!(session_has_video_fields(
-            "", "mjpeg", "h264", "600x600", None
-        ));
-
-        // Contract 17 (OC6-5 / NC6-5): sparse Movie (container "MKV" -> "TS", no codecs/res/fps)
-        // KEEPS VIDEO, with container in VIDEO and not AUDIO.
-        let sparse_movie = PlaybackSession {
-            item_type: "Movie".into(),
-            container: "MKV".into(),
-            target_container: "TS".into(),
-            audio_codec: "aac".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&sparse_movie);
-        assert!(has_video);
-        assert_eq!(video_tokens, vec![("MKV → TS".into(), true)]);
-        assert_eq!(audio_container, None);
-        assert_eq!(audio_tokens, vec![("AAC".into(), true)]);
-        assert!(row_has_video(&json!({
-            "itemType": "Movie",
-            "container": "MKV",
-            "targetContainer": "TS"
-        })));
-
-        // Contract 17 (NC6-2): Plex audio item with videoRange "SDR" only has NO VIDEO,
-        // and videoRange alone is never video evidence even when itemType is empty/unknown.
-        let plex_audio_sdr = PlaybackSession {
-            item_type: "Audio".into(),
-            video_range: "SDR".into(),
-            audio_codec: "flac".into(),
-            ..Default::default()
-        };
-        assert!(!session_has_video(&plex_audio_sdr));
-        assert!(!row_has_video(&json!({
-            "itemType": "Audio",
-            "videoRange": "SDR",
-            "audioCodec": "flac"
-        })));
-        assert!(!row_has_video(&json!({
-            "itemType": "",
-            "videoRange": "SDR",
-            "audioCodec": "flac"
-        })));
-        assert!(!row_has_video(&json!({
-            "itemType": "podcast",
-            "videoRange": "SDR",
-            "videoResolution": "600x600",
-            "audioCodec": "aac"
-        })));
-
-        // Video session keeps VIDEO row with container and leaves Audio without container
-        let movie = PlaybackSession {
-            item_type: "Movie".into(),
-            video_resolution: "1080p".into(),
-            video_codec: "hevc".into(),
-            container: "mkv".into(),
-            audio_codec: "eac3".into(),
-            ..Default::default()
-        };
-        let SessionCardMediaTokens {
-            has_video,
-            video_tokens,
-            audio_container,
-            audio_tokens,
-        } = session_card_media_tokens(&movie);
-        assert!(has_video);
-        assert_eq!(
-            video_tokens,
-            vec![
-                ("1080p FHD".into(), true),
-                ("HEVC".into(), true),
-                ("MKV".into(), true),
-            ]
-        );
-        assert_eq!(audio_container, None);
-        assert_eq!(audio_tokens, vec![("E-AC-3".into(), true)]);
-
-        // Drawer omits Video group and prepends containerPipeline to DETAIL_GROUPS's Audio keys (OC6-6)
-        let audio_row = json!({
-            "itemType": "Audio",
-            "container": "FLAC",
-            "targetContainer": "AAC",
-            "audioCodec": "FLAC",
-            "targetAudioCodec": "AAC"
-        });
-        assert!(!row_has_video(&audio_row));
-        let video_default = DETAIL_GROUPS
-            .iter()
-            .find(|(name, _)| *name == "Video")
-            .unwrap()
-            .1;
-        let audio_default = DETAIL_GROUPS
-            .iter()
-            .find(|(name, _)| *name == "Audio")
-            .unwrap()
-            .1;
-        assert!(drawer_group_keys("Video", video_default, false).is_empty());
-        let mut expected_audio_only = vec!["containerPipeline"];
-        expected_audio_only.extend_from_slice(audio_default);
-        assert_eq!(
-            drawer_group_keys("Audio", audio_default, false),
-            expected_audio_only
-        );
-        assert_eq!(
-            drawer_group_keys("Video", video_default, true),
-            video_default
-        );
-        assert_eq!(
-            drawer_group_keys("Audio", audio_default, true),
-            audio_default
-        );
-
-        // FR6-N2: container label reuses the existing "container" catalog key (no new key needed).
         let owner = Owner::new();
         owner.with(|| {
             let context = crate::state::AppContext::new();
+            context.locale.set("en".into());
+
+            // Music transcode where container pipeline equals audio codec pipeline -> deduplicated once in AUDIO
+            let music = PlaybackSession {
+                item_type: "Audio".into(),
+                container: "FLAC".into(),
+                target_container: "AAC".into(),
+                audio_codec: "FLAC".into(),
+                target_audio_codec: "AAC".into(),
+                audio_layout: "Stereo".into(),
+                audio_channels: "2".into(),
+                audio_language: "ENG".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &music);
+            assert!(!has_video);
+            assert!(video_tokens.is_empty());
+            assert_eq!(transfer_container, None);
+            assert_eq!(audio_container, None);
+            assert_eq!(
+                audio_tokens,
+                vec![
+                    ("FLAC → AAC".into(), true),
+                    ("Stereo (2ch)".into(), true),
+                    ("ENG".into(), true),
+                ]
+            );
+
+            // Music fixture (FLAC -> M4A container, FLAC -> AAC audio, no video) has NO VIDEO
+            // and carries the container token separately for its own Container fact cell (B2.4).
+            let music_fixture = PlaybackSession {
+                item_type: "Audio".into(),
+                container: "FLAC".into(),
+                target_container: "M4A".into(),
+                audio_codec: "FLAC".into(),
+                target_audio_codec: "AAC".into(),
+                audio_layout: "Stereo".into(),
+                audio_channels: "2".into(),
+                audio_language: "ENG".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &music_fixture);
+            assert!(!has_video);
+            assert!(video_tokens.is_empty());
+            assert_eq!(transfer_container, None);
+            assert_eq!(audio_container.as_deref(), Some("FLAC → M4A"));
+            assert_eq!(
+                audio_tokens,
+                vec![
+                    ("FLAC → AAC".into(), true),
+                    ("Stereo (2ch)".into(), true),
+                    ("ENG".into(), true),
+                ]
+            );
+
+            // Distinct container on audio track -> exposed in audio_container for Container cell
+            let m4a_track = PlaybackSession {
+                item_type: "track".into(),
+                container: "m4a".into(),
+                audio_codec: "alac".into(),
+                audio_layout: "Stereo".into(),
+                audio_channels: "2".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &m4a_track);
+            assert!(!has_video);
+            assert!(video_tokens.is_empty());
+            assert_eq!(transfer_container, None);
+            assert_eq!(audio_container.as_deref(), Some("M4A"));
+            assert_eq!(
+                audio_tokens,
+                vec![("ALAC".into(), true), ("Stereo (2ch)".into(), true)]
+            );
+
+            // Unknown/empty item type with no video fields also omits VIDEO and moves container to audio_container
+            let no_video_fields = PlaybackSession {
+                container: "ogg".into(),
+                audio_codec: "opus".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &no_video_fields);
+            assert!(!has_video);
+            assert!(video_tokens.is_empty());
+            assert_eq!(transfer_container, None);
+            assert_eq!(audio_container.as_deref(), Some("OGG"));
+            assert_eq!(audio_tokens, vec![("Opus".into(), true)]);
+
+            // Contract 17 (OC6-1 / FC6-F1 / NC6-1): itemType "Audio" (Jellyfin/Emby MusicVideo)
+            // with real video HEVC -> H.264 at 1080p KEEPS VIDEO on card and in drawer.
+            let music_video = PlaybackSession {
+                item_type: "Audio".into(),
+                video_resolution: "1080p".into(),
+                video_codec: "hevc".into(),
+                target_video_codec: "h264".into(),
+                container: "mkv".into(),
+                target_container: "mp4".into(),
+                audio_codec: "aac".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &music_video);
+            assert!(has_video);
+            assert_eq!(
+                video_tokens,
+                vec![("1080p FHD".into(), true), ("HEVC → H.264".into(), true),]
+            );
+            // r4 B2.3: the container token lives in the Transfer fact on video cards.
+            assert_eq!(transfer_container.as_deref(), Some("MKV → MP4"));
+            assert_eq!(audio_container, None);
+            assert_eq!(audio_tokens, vec![("AAC".into(), true)]);
+            assert!(row_has_video(&json!({
+                "itemType": "Audio",
+                "videoResolution": "1080p",
+                "videoCodec": "hevc",
+                "targetVideoCodec": "h264"
+            })));
+
+            // Contract 17: itemType "Audio" with only a cover-art "mjpeg" codec (even with
+            // cover-art resolution/fps/range) has NO VIDEO.
+            let cover_art_audio = PlaybackSession {
+                item_type: "Audio".into(),
+                video_codec: "mjpeg".into(),
+                video_resolution: "600x600".into(),
+                video_framerate: Some(90000.0),
+                video_range: "SDR".into(),
+                container: "mp3".into(),
+                audio_codec: "mp3".into(),
+                ..Default::default()
+            };
+            assert!(!session_has_video(&cover_art_audio));
+            assert!(!row_has_video(&json!({
+                "itemType": "Audio",
+                "videoCodec": "mjpeg",
+                "videoResolution": "600x600",
+                "videoRange": "SDR"
+            })));
+            for image_codec in ["mjpeg", "mjpg", "png", "jpeg", "jpg", "bmp", "gif", "webp"] {
+                assert!(
+                    !session_has_video_fields("Audio", image_codec, "", "1080p", Some(24.0)),
+                    "image codec {image_codec} must not count as video on audio items"
+                );
+                assert!(
+                    !session_has_video_fields("", image_codec, "", "", None),
+                    "image codec {image_codec} must not count as video on unknown item types"
+                );
+                assert!(
+                    !session_has_video_fields("", image_codec, "", "600x600", Some(90000.0)),
+                    "image codec {image_codec} + cover-art dimensions/fps must not count as video on empty item types"
+                );
+                assert!(
+                    !session_has_video_fields("unknown", image_codec, "", "600x600", Some(24.0)),
+                    "image codec {image_codec} + cover-art dimensions/fps must not count as video on unknown item types"
+                );
+            }
+
+            // Contract 17 (FC7-2 / OC7-5): unknown/empty item types.
+            // - resolution only -> video
+            assert!(session_has_video_fields("", "", "", "1080p", None));
+            assert!(session_has_video_fields("unknown", "", "", "1080p", None));
+            assert!(row_has_video(&json!({
+                "itemType": "",
+                "videoResolution": "1080p"
+            })));
+            // - fps only -> video
+            assert!(session_has_video_fields("", "", "", "", Some(24.0)));
+            assert!(session_has_video_fields("unknown", "", "", "", Some(29.97)));
+            assert!(row_has_video(&json!({
+                "itemType": "",
+                "videoFramerate": 24.0
+            })));
+            // - literal "unknown" with a real codec -> video
+            assert!(session_has_video_fields("unknown", "hevc", "", "", None));
+            assert!(session_has_video_fields("Unknown", "", "h264", "", None));
+            assert!(row_has_video(&json!({
+                "itemType": "unknown",
+                "videoCodec": "hevc"
+            })));
+            // - mjpeg + "600x600" -> NO video (cover art on unknown/empty type)
+            assert!(!session_has_video_fields("", "mjpeg", "", "600x600", None));
+            assert!(!session_has_video_fields(
+                "unknown",
+                "mjpeg",
+                "",
+                "600x600",
+                Some(90000.0)
+            ));
+            assert!(!row_has_video(&json!({
+                "itemType": "",
+                "videoCodec": "mjpeg",
+                "videoResolution": "600x600"
+            })));
+            // - non-image targetVideoCodec still counts as video even on empty type
+            assert!(session_has_video_fields(
+                "", "mjpeg", "h264", "600x600", None
+            ));
+
+            // Contract 17 (OC6-5 / NC6-5): sparse Movie (container "MKV" -> "TS", no codecs/res/fps)
+            // KEEPS VIDEO (its row shows "—"), with the container in Transfer (r4 B2.3), not AUDIO.
+            let sparse_movie = PlaybackSession {
+                item_type: "Movie".into(),
+                container: "MKV".into(),
+                target_container: "TS".into(),
+                audio_codec: "aac".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &sparse_movie);
+            assert!(has_video);
+            assert!(video_tokens.is_empty());
+            assert_eq!(transfer_container.as_deref(), Some("MKV → TS"));
+            assert_eq!(audio_container, None);
+            assert_eq!(audio_tokens, vec![("AAC".into(), true)]);
+            assert!(row_has_video(&json!({
+                "itemType": "Movie",
+                "container": "MKV",
+                "targetContainer": "TS"
+            })));
+
+            // Contract 17 (NC6-2): Plex audio item with videoRange "SDR" only has NO VIDEO,
+            // and videoRange alone is never video evidence even when itemType is empty/unknown.
+            let plex_audio_sdr = PlaybackSession {
+                item_type: "Audio".into(),
+                video_range: "SDR".into(),
+                audio_codec: "flac".into(),
+                ..Default::default()
+            };
+            assert!(!session_has_video(&plex_audio_sdr));
+            assert!(!row_has_video(&json!({
+                "itemType": "Audio",
+                "videoRange": "SDR",
+                "audioCodec": "flac"
+            })));
+            assert!(!row_has_video(&json!({
+                "itemType": "",
+                "videoRange": "SDR",
+                "audioCodec": "flac"
+            })));
+            assert!(!row_has_video(&json!({
+                "itemType": "podcast",
+                "videoRange": "SDR",
+                "videoResolution": "600x600",
+                "audioCodec": "aac"
+            })));
+
+            // Video session keeps VIDEO row with container and leaves Audio without container
+            let movie = PlaybackSession {
+                item_type: "Movie".into(),
+                video_resolution: "1080p".into(),
+                video_codec: "hevc".into(),
+                video_framerate: Some(23.976),
+                container: "mkv".into(),
+                audio_codec: "eac3".into(),
+                ..Default::default()
+            };
+            let SessionCardMediaTokens {
+                has_video,
+                video_tokens,
+                audio_container,
+                audio_tokens,
+                transfer_container,
+            } = session_card_media_tokens(context, &movie);
+            assert!(has_video);
+            assert_eq!(
+                video_tokens,
+                vec![
+                    ("1080p FHD".into(), true),
+                    ("HEVC".into(), true),
+                    ("23.98 fps".into(), true),
+                ]
+            );
+            assert_eq!(transfer_container.as_deref(), Some("MKV"));
+            assert_eq!(audio_container, None);
+            assert_eq!(audio_tokens, vec![("E-AC-3".into(), true)]);
+
+            // A2.1: framerate in card video tokens uses locale decimal separator in de.
+            context.locale.set("de".into());
+            let de_tokens = session_card_media_tokens(context, &movie);
+            assert!(de_tokens
+                .video_tokens
+                .iter()
+                .any(|(tok, _)| tok == &format!("23,98 {}", tt(context, "fps"))));
+            context.locale.set("en".into());
+
+            // Drawer omits Video group and prepends containerPipeline to DETAIL_GROUPS's Audio keys (OC6-6)
+            let audio_row = json!({
+                "itemType": "Audio",
+                "container": "FLAC",
+                "targetContainer": "AAC",
+                "audioCodec": "FLAC",
+                "targetAudioCodec": "AAC"
+            });
+            assert!(!row_has_video(&audio_row));
+            let video_default = DETAIL_GROUPS
+                .iter()
+                .find(|(name, _)| *name == "Video")
+                .unwrap()
+                .1;
+            let audio_default = DETAIL_GROUPS
+                .iter()
+                .find(|(name, _)| *name == "Audio")
+                .unwrap()
+                .1;
+            assert!(drawer_group_keys("Video", video_default, false).is_empty());
+            let mut expected_audio_only = vec!["containerPipeline"];
+            expected_audio_only.extend_from_slice(audio_default);
+            assert_eq!(
+                drawer_group_keys("Audio", audio_default, false),
+                expected_audio_only
+            );
+            assert_eq!(
+                drawer_group_keys("Video", video_default, true),
+                video_default
+            );
+            assert_eq!(
+                drawer_group_keys("Audio", audio_default, true),
+                audio_default
+            );
+
+            // FR6-N2: container label reuses the existing "container" catalog key (no new key needed).
             assert_eq!(detail_label(context, "containerPipeline"), "Container");
         });
     }
@@ -5881,7 +3775,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(tasks[0].format_progress().as_deref(), Some("84%"));
+        assert_eq!(tasks[0].format_progress("en").as_deref(), Some("84%"));
         assert!(tasks[0].is_running());
         assert!(tasks[0].is_trickplay());
         let (highlighted, rest) = partition_scheduled_tasks(&tasks);
@@ -5890,5 +3784,600 @@ mod tests {
         assert_eq!(highlighted[1].id, "t-scan");
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].id, "t-cache");
+    }
+
+    #[test]
+    fn v2_session_card_helpers_format_avatars_tones_chips_and_stat_segments() {
+        assert_eq!(avatar_initial("maya"), "M");
+        assert_eq!(avatar_initial("  sam.operator@atlas.example.com"), "S");
+        assert_eq!(avatar_initial("42user"), "4");
+        assert_eq!(avatar_initial("   "), "?");
+        assert_eq!(avatar_initial(""), "?");
+        // Real accounts literally named "Unknown" / "Inconnu" / "未知" keep their initial (A2.3).
+        assert_eq!(avatar_initial("Unknown"), "U");
+        assert_eq!(avatar_initial("Unrecorded"), "U");
+        assert_eq!(avatar_initial("Inconnu"), "I");
+        assert_eq!(avatar_initial("未知"), "未");
+        assert_eq!(avatar_initial("Ursula"), "U");
+        // Multi-char uppercase expansion keeps the original single char (A2.5).
+        assert_eq!(avatar_initial("ßeta"), "ß");
+        assert_eq!(avatar_initial("ﬁle"), "ﬁ");
+        // Decomposed grapheme cluster preserves combining mark; emoji & ZWJ stay intact (A2.5).
+        assert_eq!(avatar_initial("e\u{0301}lena"), "E\u{0301}");
+        assert_eq!(avatar_initial("🔥"), "🔥");
+        assert_eq!(avatar_initial("👩‍🚀"), "👩‍🚀");
+
+        assert_eq!(play_method_tone("direct-play"), Some("ok"));
+        assert_eq!(play_method_tone("direct-stream"), Some("accent"));
+        assert_eq!(play_method_tone("transcode"), Some("warn"));
+        assert_eq!(play_method_tone("other"), None);
+
+        // Conversion callout tone (D9 / B2.2): warn only for Transcode, accent for Direct stream.
+        assert_eq!(session_conversion_callout_tone("Transcode"), "warn");
+        assert_eq!(session_conversion_callout_tone("transcoding"), "warn");
+        assert_eq!(session_conversion_callout_tone("DirectStream"), "accent");
+        assert_eq!(session_conversion_callout_tone("direct_stream"), "accent");
+        assert_eq!(session_conversion_callout_tone("Direct stream"), "accent");
+        assert_eq!(session_conversion_callout_tone("DirectPlay"), "accent");
+        assert_eq!(session_conversion_callout_tone(""), "accent");
+
+        // Parenthesised server ID split keeps ID unbroken across locales (B2.5).
+        assert_eq!(
+            split_parenthesised_server_id(
+                "Server identity matches Atlas Jellyfin (jf-atlas-01)",
+                "jf-atlas-01"
+            ),
+            Some((
+                "Server identity matches Atlas Jellyfin ",
+                "(jf-atlas-01)",
+                ""
+            ))
+        );
+        assert_eq!(
+            split_parenthesised_server_id(
+                "服务器身份匹配 Atlas Jellyfin（jf-atlas-01）",
+                "jf-atlas-01"
+            ),
+            Some(("服务器身份匹配 Atlas Jellyfin", "（jf-atlas-01）", ""))
+        );
+        assert_eq!(
+            split_parenthesised_server_id("Server identity matches Atlas", ""),
+            None
+        );
+
+        // Provider status v2 tones, projection keys, and status summary (A2.9 / B2.7 / A2.2).
+        assert_eq!(provider_status_v2_tone("success"), "ok");
+        assert_eq!(provider_status_v2_tone("warning"), "warn");
+        assert_eq!(provider_status_v2_tone("danger"), "bad");
+        assert_eq!(provider_status_v2_tone("muted"), "muted");
+        assert_eq!(
+            provider_issue_callout_tone_for_status("disconnected"),
+            "bad"
+        );
+        assert_eq!(provider_issue_callout_tone_for_status("degraded"), "warn");
+        let issue_a = ProviderStatus {
+            provider: "emby".into(),
+            name: "Nova Emby".into(),
+            server_id: "emby-01".into(),
+            status: "disconnected".into(),
+            error_message: Some("Connection refused".into()),
+            ..Default::default()
+        }
+        .ui_projection();
+        let issue_b = ProviderStatus {
+            provider: "plex".into(),
+            name: "Archive".into(),
+            server_id: String::new(),
+            status: "degraded".into(),
+            ..Default::default()
+        }
+        .ui_projection();
+        assert_eq!(provider_view_row_key(&issue_a), "emby:emby-01");
+        assert_eq!(provider_view_row_key(&issue_b), "plex:archive");
+        let summary_owner = Owner::new();
+        summary_owner.with(|| {
+            let context = crate::state::AppContext::new();
+            context.locale.set("en".into());
+            assert_eq!(provider_issue_status_summary(context, &[]), "");
+            assert_eq!(
+                provider_issue_status_summary(context, &[issue_a.clone(), issue_b.clone()]),
+                "Nova Emby: Disconnected; Archive: Degraded"
+            );
+        });
+
+        // Pipeline arrow splits strictly on " → " and only on pipeline detail fields (A2.6).
+        assert_eq!(
+            split_pipeline_arrow("HEVC → H.264"),
+            Some(("HEVC", "H.264"))
+        );
+        assert_eq!(split_pipeline_arrow("HEVC→H.264"), None);
+        assert_eq!(split_pipeline_arrow("HEVC"), None);
+        assert_eq!(
+            drawer_value_pipeline_parts("videoCodecPipeline", "HEVC → H.264"),
+            Some(("HEVC", "H.264"))
+        );
+        assert_eq!(
+            drawer_value_pipeline_parts("audioCodecPipeline", "FLAC → AAC"),
+            Some(("FLAC", "AAC"))
+        );
+        assert_eq!(
+            drawer_value_pipeline_parts("containerPipeline", "MKV → MP4"),
+            Some(("MKV", "MP4"))
+        );
+        // A media title, series, or viewer name containing "→" renders unstyled (A2.6).
+        assert_eq!(
+            drawer_value_pipeline_parts("itemName", "Point A → Point B"),
+            None
+        );
+        assert_eq!(
+            drawer_value_pipeline_parts("seriesName", "East → West"),
+            None
+        );
+        assert_eq!(drawer_value_pipeline_parts("userName", "maya → tv"), None);
+
+        use StatSegment::{Sep, Unit, Value as Num};
+        let seg = |text: &str, kind: StatSegment| (text.to_string(), kind);
+        assert_eq!(
+            split_stat_value_segments("63.0 Mbps"),
+            vec![seg("63.0", Num), seg(" Mbps", Unit)]
+        );
+        assert_eq!(
+            split_stat_value_segments("312h 26m"),
+            vec![
+                seg("312", Num),
+                seg("h ", Unit),
+                seg("26", Num),
+                seg("m", Unit)
+            ]
+        );
+        assert_eq!(
+            split_stat_value_segments("2.5 TiB"),
+            vec![seg("2.5", Num), seg(" TiB", Unit)]
+        );
+        assert_eq!(
+            split_stat_value_segments("1,234h 26m"),
+            vec![
+                seg("1,234", Num),
+                seg("h ", Unit),
+                seg("26", Num),
+                seg("m", Unit)
+            ]
+        );
+        assert_eq!(
+            split_stat_value_segments("1\u{202f}234 Mbps"),
+            vec![seg("1\u{202f}234", Num), seg(" Mbps", Unit)]
+        );
+        // r5 R2.5: the "·" between two counts is its own faint separator segment.
+        assert_eq!(
+            split_stat_value_segments("2 LAN · 1 WAN"),
+            vec![
+                seg("2", Num),
+                seg(" LAN ", Unit),
+                seg("·", Sep),
+                seg(" ", Unit),
+                seg("1", Num),
+                seg(" WAN", Unit),
+            ]
+        );
+        assert_eq!(
+            split_stat_value_segments("1 HW · 1 SW"),
+            vec![
+                seg("1", Num),
+                seg(" HW ", Unit),
+                seg("·", Sep),
+                seg(" ", Unit),
+                seg("1", Num),
+                seg(" SW", Unit),
+            ]
+        );
+        // A separator with no surrounding spaces still splits cleanly.
+        assert_eq!(
+            split_stat_value_segments("2 LAN·1 WAN"),
+            vec![
+                seg("2", Num),
+                seg(" LAN", Unit),
+                seg("·", Sep),
+                seg("1", Num),
+                seg(" WAN", Unit),
+            ]
+        );
+        assert_eq!(split_stat_value_segments("None"), vec![seg("None", Num)]);
+        assert_eq!(split_stat_value_segments("—"), vec![seg("—", Num)]);
+        // Joining segments preserves exact localized textContent byte-for-byte.
+        for sample in [
+            "1 HW · 1 SW",
+            "1 Matériel · 1 Logiciel",
+            "2 Lokal · 1 Extern",
+            "2 LAN / 1 WAN",
+            "63.0 Mbps",
+            "312h 26m",
+            "2.5 TiB",
+        ] {
+            let rejoined: String = split_stat_value_segments(sample)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+            assert_eq!(rejoined, sample);
+        }
+
+        let s = PlaybackSession {
+            client_name: "Swiftfin".into(),
+            app_version: "1.3.2".into(),
+            device_name: "Living Room Apple TV 4K".into(),
+            server_name: "Atlas Jellyfin".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            session_client_device_tokens(&s),
+            vec!["Swiftfin 1.3.2", "Living Room Apple TV 4K"]
+        );
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let context = crate::state::AppContext::new();
+            assert_eq!(
+                session_method_chip_label(context, "DirectPlay", "", None, true),
+                "Direct play"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "DirectStream", "", None, true),
+                "Direct stream"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "nvenc", Some(false), true),
+                "Transcode · HW"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "HW", Some(false), true),
+                "Transcode · HW"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "unknown", Some(false), true),
+                "Transcode · SW"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "", Some(false), true),
+                "Transcode · SW"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "audio-only", Some(true), true),
+                "Transcode"
+            );
+            // Non-live (history) rows with empty or "unknown" hwAccel omit HW/SW suffix (A2.2).
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "", Some(false), false),
+                "Transcode"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "unknown", Some(false), false),
+                "Transcode"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "UNKNOWN", None, false),
+                "Transcode"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "software", Some(false), false),
+                "Transcode · SW"
+            );
+            assert_eq!(
+                session_method_chip_label(context, "Transcode", "nvenc", Some(false), false),
+                "Transcode · HW"
+            );
+        });
+    }
+
+    #[test]
+    fn r5_drawer_order_compact_session_numeric_tabular_reasons_dot_and_localized_hw() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let context = crate::state::AppContext::new();
+            context.locale.set("en".into());
+
+            // r5 D14 (amended): one group order for every play method, the
+            // mockup's Session → Video → Audio → Transcode, then Subtitles and
+            // Transfer, which the mockup does not show.
+            let names: Vec<&str> = DETAIL_GROUPS.iter().map(|(name, _)| *name).collect();
+            assert_eq!(
+                names,
+                vec![
+                    "Session",
+                    "Video",
+                    "Audio",
+                    "Transcode",
+                    "Subtitles",
+                    "Transfer"
+                ]
+            );
+            // r5 D14: Session is six composite facts in mockup order.
+            assert_eq!(
+                DETAIL_GROUPS[0].1,
+                &[
+                    "userName",
+                    "clientSummary",
+                    "deviceSummary",
+                    "networkSummary",
+                    "positionSummary",
+                    "startedAt"
+                ]
+            );
+            // Nothing disappears: every field the r4 drawer showed is still a group fact,
+            // part of a composite, or a fact under "Full playback metadata", once each.
+            let mut r4_keys = vec![
+                "provider",
+                "serverName",
+                "serverId",
+                "userName",
+                "itemType",
+                "seriesName",
+                "seasonNumber",
+                "episodeNumber",
+                "clientName",
+                "appVersion",
+                "deviceName",
+                "deviceId",
+                "isLan",
+                "ipAddress",
+                "state",
+                "playMethod",
+                "positionSecs",
+                "watchedSecs",
+                "durationSecs",
+                "startedAt",
+                "lastSeenAt",
+                "provenance",
+                "timestampCertainty",
+                "byteAccuracy",
+                "policyStatus",
+                "videoResolution",
+                "videoRange",
+                "videoCodecPipeline",
+                "videoFramerate",
+                "containerPipeline",
+                "audioCodecPipeline",
+                "audioLayout",
+                "audioLanguage",
+                "subtitleCodec",
+                "subtitleLanguage",
+                "subtitleDelivery",
+                "hwAccel",
+                "transcodeProgressPct",
+                "transcodeSpeed",
+                "transcodeFps",
+                "transcodeThrottled",
+                "bitrateBps",
+                "bandwidthMbps",
+                "bufferedSecs",
+                "sessionDataBytes",
+            ];
+            r4_keys.sort_unstable();
+            // r6 R2.1: the same holds for live sessions and for History rows, whose
+            // Record group (after Session) takes its keys out of the metadata facts.
+            assert_eq!(drawer_groups(true), DETAIL_GROUPS.to_vec());
+            let history_groups = drawer_groups(false);
+            assert_eq!(history_groups[0].0, "Session");
+            assert_eq!(history_groups[1], HISTORY_RECORD_GROUP);
+            assert_eq!(&history_groups[2..], &DETAIL_GROUPS[1..]);
+            for is_live in [true, false] {
+                let mut shown: Vec<&str> = drawer_groups(is_live)
+                    .iter()
+                    .flat_map(|(_, keys)| keys.iter().copied())
+                    .flat_map(|key| {
+                        if is_composite_detail_key(key) {
+                            composite_part_keys(key).to_vec()
+                        } else {
+                            vec![key]
+                        }
+                    })
+                    .chain(drawer_metadata_keys(is_live))
+                    .collect();
+                shown.sort_unstable();
+                let before = shown.len();
+                shown.dedup();
+                assert_eq!(
+                    before,
+                    shown.len(),
+                    "a field renders twice (live: {is_live})"
+                );
+                assert_eq!(shown, r4_keys, "live: {is_live}");
+            }
+            assert_eq!(drawer_metadata_keys(true), DRAWER_METADATA_KEYS.to_vec());
+            for key in HISTORY_RECORD_GROUP.1 {
+                assert!(!drawer_metadata_keys(false).contains(key), "{key}");
+            }
+
+            // r5 D14 composites on the transcode fixture (Signal Lost).
+            let signal_lost = json!({
+                "sessionId": "sess-jf-204",
+                "provider": "jellyfin",
+                "userName": "jordan",
+                "clientName": "Jellyfin Android",
+                "appVersion": "2.6.3",
+                "deviceName": "Pixel 9 Pro",
+                "deviceId": "px9-jordan",
+                "isLan": false,
+                "ipAddress": "198.51.100.89",
+                "positionSecs": 1440,
+                "durationSecs": 3000,
+                "videoResolution": "1080p FHD",
+                "videoRange": "SDR",
+                "startedAt": "2026-12-02T02:08:00Z",
+                "startedAtObserved": true
+            });
+            context
+                .user
+                .set(Some(json!({"id": 1, "username": "admin", "role": "admin"})));
+            let facts = |row: &Value| -> Vec<(String, String)> {
+                drawer_facts(context, row, DETAIL_GROUPS[0].1, false)
+                    .into_iter()
+                    .map(|fact| (fact.label, fact.parts.join(" · ")))
+                    .collect()
+            };
+            let session = facts(&signal_lost);
+            let pairs: Vec<(&str, &str)> = session
+                .iter()
+                .take(5)
+                .map(|(label, value)| (label.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("Viewer", "jordan"),
+                    ("Client", "Jellyfin Android · 2.6.3"),
+                    ("Device", "Pixel 9 Pro · px9-jordan"),
+                    ("Network", "WAN · 198.51.100.89"),
+                    ("Position", "24:00 of 50:00"),
+                ]
+            );
+            assert_eq!(session[5].0, "Started");
+            assert_eq!(session.len(), 6);
+            // r6 R2.2: composite facts keep a raw-value tooltip built from their
+            // parts' stored values; one shown exactly as stored gets none.
+            let precise: Vec<Option<String>> =
+                drawer_facts(context, &signal_lost, DETAIL_GROUPS[0].1, false)
+                    .into_iter()
+                    .map(|fact| fact.precise)
+                    .collect();
+            assert_eq!(precise[0], None, "Viewer");
+            assert_eq!(precise[1], None, "Client");
+            assert_eq!(precise[2], None, "Device");
+            assert_eq!(precise[3].as_deref(), Some("false / 198.51.100.89"));
+            assert_eq!(precise[4].as_deref(), Some("1440 / 3000"));
+            assert_eq!(precise[5].as_deref(), Some("2026-12-02T02:08:00Z"));
+            assert_eq!(
+                composite_tooltip_raw(context, &json!({"positionSecs": 61.5}), "positionSummary")
+                    .as_deref(),
+                Some("61.5")
+            );
+
+            // r6 R2.1: a History row (no sessionId) shows its record in the first
+            // view, as a Record group after Session, with the History grid's names.
+            let history_row = json!({
+                "provider": "jellyfin",
+                "userName": "jordan",
+                "durationSecs": 3000,
+                "watchedSecs": 1800,
+                "provenance": "observed",
+                "timestampCertainty": "exact",
+                "byteAccuracy": "estimated",
+                "policyStatus": "included",
+                "startedAt": "2026-12-02T02:08:00Z"
+            });
+            assert!(!is_live_session_row(&history_row));
+            assert!(is_live_session_row(&signal_lost));
+            let record = drawer_facts(context, &history_row, HISTORY_RECORD_GROUP.1, false);
+            assert_eq!(record.len(), 5);
+            assert_eq!(record[0].label, tt(context, "Watch time"));
+            assert_eq!(record[1].label, tt(context, "Evidence"));
+            assert_eq!(record[4].label, tt(context, "Policy"));
+            assert_eq!(
+                record[1].parts,
+                vec![detail_value(context, &history_row, "provenance")]
+            );
+            let history_meta: Vec<String> =
+                drawer_facts(context, &history_row, &drawer_metadata_keys(false), false)
+                    .into_iter()
+                    .map(|fact| fact.label)
+                    .collect();
+            assert_eq!(history_meta, vec![tt(context, "Provider")]);
+            // Admin-only parts stay out of the tooltip for members.
+            context.user.set(Some(
+                json!({"id": 2, "username": "member", "role": "member"}),
+            ));
+            assert_eq!(
+                composite_tooltip_raw(context, &signal_lost, "networkSummary").as_deref(),
+                Some("false")
+            );
+            assert_eq!(
+                composite_tooltip_raw(context, &signal_lost, "deviceSummary"),
+                None
+            );
+            context
+                .user
+                .set(Some(json!({"id": 1, "username": "admin", "role": "admin"})));
+            assert_eq!(
+                detail_value(context, &signal_lost, "videoResolutionSummary"),
+                "1080p FHD · SDR"
+            );
+            assert_eq!(
+                detail_label_for_row(context, &signal_lost, "videoResolutionSummary"),
+                detail_label(context, "videoResolution")
+            );
+            // A composite missing its leading field takes the label of what it shows.
+            let sparse =
+                json!({"sessionId": "s-sparse", "durationSecs": 3000, "videoRange": "HDR10"});
+            assert_eq!(detail_value(context, &sparse, "positionSummary"), "50:00");
+            assert_eq!(
+                detail_label_for_row(context, &sparse, "positionSummary"),
+                detail_label(context, "durationSecs")
+            );
+            assert_eq!(
+                detail_value(context, &sparse, "videoResolutionSummary"),
+                "HDR10"
+            );
+            assert_eq!(
+                detail_label_for_row(context, &sparse, "videoResolutionSummary"),
+                detail_label(context, "videoRange")
+            );
+            assert!(detail_value_parts(context, &sparse, "clientSummary").is_empty());
+            // An ended session's metadata State reads "Ended".
+            let ended_state = drawer_facts(
+                context,
+                &json!({"sessionId": "s-end", "state": "playing"}),
+                &DRAWER_METADATA_KEYS,
+                true,
+            );
+            assert_eq!(ended_state.len(), 1);
+            assert_eq!(ended_state[0].parts, vec![tt(context, "Ended")]);
+
+            // B2.4: tabular figures only on numeric values, never on identifiers or words.
+            for key in [
+                "positionSecs",
+                "startedAt",
+                "bitrateBps",
+                "sessionDataBytes",
+                "transcodeProgressPct",
+            ] {
+                assert!(is_numeric_detail_key(key), "{key}");
+            }
+            for key in [
+                "serverId",
+                "deviceId",
+                "deviceName",
+                "subtitleDelivery",
+                "appVersion",
+                "ipAddress",
+                "hwAccel",
+            ] {
+                assert!(!is_numeric_detail_key(key), "{key}");
+            }
+
+            // B2.5: drawer reasons use the cards' " · " separator.
+            assert_eq!(
+                transcode_reasons(&json!([
+                    "VideoCodecNotSupported",
+                    "ContainerBitrateExceedsLimit"
+                ])),
+                format!(
+                    "{} · {}",
+                    fmt_label("VideoCodecNotSupported"),
+                    fmt_label("ContainerBitrateExceedsLimit")
+                )
+            );
+            assert!(!transcode_reasons(&json!("A,B")).contains(", "));
+
+            // A2.3: the drawer's hardware value uses the same localized "HW" as the card chip.
+            let nvenc = json!({"sessionId": "s-hw", "playMethod": "Transcode", "hwAccel": "nvenc"});
+            let literal = json!({"sessionId": "s-hw2", "playMethod": "Transcode", "hwAccel": "HW"});
+            assert_eq!(detail_value(context, &nvenc, "hwAccel"), "HW · NVENC");
+            context.locale.set("de".into());
+            let hw = tt(context, "HW");
+            assert_eq!(
+                detail_value(context, &nvenc, "hwAccel"),
+                format!("{hw} · NVENC")
+            );
+            assert_eq!(detail_value(context, &literal, "hwAccel"), hw);
+            assert_eq!(hw, "Hardware");
+        });
     }
 }

@@ -235,7 +235,7 @@ test.describe('WASM restored workflows', () => {
       });
     });
     await page.goto('/?tab=streaming');
-    await page.getByRole('tab', { name: 'Canonical playback history' }).click();
+    await page.getByRole('tab', { name: 'History', exact: true }).click();
     await expect(page.getByRole('region', { name: 'Cohort drilldowns' })).toContainText('2 distinct plays');
     await page.getByText('Advanced archive filters').click();
     await page.getByLabel('Page size').selectOption('25');

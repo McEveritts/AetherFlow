@@ -457,9 +457,13 @@ test.describe('WASM operator parity workflows', () => {
     await expect.poll(() => artworkRequests.some(url => url.includes('item-42?provider=jellyfin&serverId=srv-1'))).toBe(true);
     expect(artworkRequests.some(url => url.includes('item-99'))).toBe(false);
 
-    // Filter controls update the dashboard query parameters cleanly.
-    await page.getByLabel('Play method').selectOption('Transcode');
-    await page.getByLabel('Media type').selectOption('Movie');
+    // Filter controls update the dashboard query parameters cleanly (WCAG 2.5.3: visible short label = name, full label = description).
+    const methodFilter = page.getByRole('combobox', { name: 'Method', exact: true });
+    const mediaFilter = page.getByRole('combobox', { name: 'Media', exact: true });
+    await expect(methodFilter).toHaveAccessibleDescription('Play method');
+    await expect(mediaFilter).toHaveAccessibleDescription('Media type');
+    await methodFilter.selectOption('Transcode');
+    await mediaFilter.selectOption('Movie');
     await expect.poll(() => dashboardUrls.some(url => url.includes('playMethod=Transcode') && url.includes('mediaType=Movie'))).toBe(true);
 
     await page.getByRole('button', { name: 'Load demo telemetry', exact: true }).click();
@@ -971,7 +975,7 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=streaming');
-    await page.getByRole('tab', { name: 'History administration', exact: true }).click();
+    await page.getByRole('tab', { name: 'Administration', exact: true }).click();
 
     await page.getByText('Tracking policy and exclusions', { exact: true }).click();
     await page.getByLabel('Minimum watch (secs)').fill('60');
@@ -984,6 +988,9 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.getByText('Explicit provider user bindings', { exact: true }).click();
     await expect(page.getByText('#2 (alice)')).toBeVisible();
+    // R5 R4.8: the Provider cell shows the display label; the DELETE payload keeps the API id below.
+    const aliceRow = page.getByRole('row').filter({ hasText: '#2 (alice)' });
+    await expect(aliceRow.locator('td').nth(1)).toHaveText('Jellyfin');
     await page.getByRole('button', { name: 'Delete binding for #2 (alice)' }).click();
     await page.getByRole('dialog', { name: 'Review exact administrative request' })
       .getByRole('button', { name: 'Apply reviewed change', exact: true })
@@ -1017,7 +1024,7 @@ test.describe('WASM operator parity workflows', () => {
     });
 
     await page.goto('/?tab=streaming');
-    await page.getByRole('tab', { name: 'History administration', exact: true }).click();
+    await page.getByRole('tab', { name: 'Administration', exact: true }).click();
     await page.getByText('Jellystat / Tautulli / JSON event import', { exact: true }).click();
     const importServer = page.getByLabel('Bind to verified server');
     await importServer.selectOption('emby:srv-emby');
@@ -1334,8 +1341,12 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByRole('region', { name: 'Top watchers' })).toContainText('alice');
     await expect(page.getByRole('region', { name: 'Top titles' })).toContainText('Blade Runner 2049');
 
-    await page.getByRole('combobox', { name: 'Play method' }).selectOption('Transcode');
-    await page.getByRole('combobox', { name: 'Media type' }).selectOption('Movie');
+    const methodFilter = page.getByRole('combobox', { name: 'Method', exact: true });
+    const mediaFilter = page.getByRole('combobox', { name: 'Media', exact: true });
+    await expect(methodFilter).toHaveAccessibleDescription('Play method');
+    await expect(mediaFilter).toHaveAccessibleDescription('Media type');
+    await methodFilter.selectOption('Transcode');
+    await mediaFilter.selectOption('Movie');
 
     await expect.poll(() => dashboardUrls.some(s => s.includes('playMethod=Transcode') && s.includes('mediaType=Movie'))).toBe(true);
     await expect(methodRegion).toContainText('Transcode: 4 (100.0%)');
@@ -1508,7 +1519,14 @@ test.describe('WASM operator parity workflows', () => {
     // Contract 7 + Contract 12 live summary counts (audio-only excluded from HW & SW counts).
     const summary = page.getByRole('region', { name: 'Live playback summary' });
     await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
-    await expect(summary).toContainText('1 HW / 1 SW');
+    await expect(summary).toContainText('1 HW · 1 SW');
+    // R5 R2.5: the KPI "·" is its own faint, aria-hidden separator span; textContent keeps the spaces.
+    const engineValue = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' }).locator('.af-v2-stat-value');
+    await expect(engineValue).toHaveText('1 HW · 1 SW');
+    const engineSep = engineValue.locator('span.af-v2-sep.af-st-stat-sep');
+    await expect(engineSep).toHaveCount(1);
+    await expect(engineSep).toHaveText('·');
+    await expect(engineSep).toHaveAttribute('aria-hidden', 'true');
     // FR4-N2 / NC4-6: engine sub-line reports counted audio-only and Software CPU as separate separator tokens.
     const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 HW$/ })).toHaveCount(1);
@@ -1666,11 +1684,46 @@ test.describe('WASM operator parity workflows', () => {
     const dialog = page.getByRole('dialog', { name: 'Playback session details' });
     await expect(dialog).toBeVisible();
 
-    // Contract 12 drawer display & Contract 14 admin Device ID (visible outside collapsed metadata).
+    // R5 D14 (amended): one group order for every play method, the mockup's visible order:
+    // Session → Video → Audio → Transcode → Subtitles → Transfer. Groups with no facts are omitted,
+    // so the rendered headings must be an in-order subsequence that starts with Session.
+    const drawerGroupHeadings = dialog.locator('.af-st-drawer-groups section.af-drawer-group h4');
+    await expect(drawerGroupHeadings.first()).toHaveText(/^Session$/i);
+    const drawerGroupOrder = ['Session', 'Video', 'Audio', 'Transcode', 'Subtitles', 'Transfer'];
+    const renderedGroups = (await drawerGroupHeadings.allTextContents()).map(text => text.trim());
+    expect(renderedGroups, 'drawer groups').toContain('Transcode');
+    expect(renderedGroups, 'drawer groups follow D14').toEqual(
+      drawerGroupOrder.filter(group => renderedGroups.some(text => text.toLowerCase() === group.toLowerCase()))
+        .map(group => renderedGroups.find(text => text.toLowerCase() === group.toLowerCase())),
+    );
+    // R5 D14: the compact Session group is exactly six facts, in mockup order.
+    const sessionGroup = dialog.locator('.af-st-drawer-groups section.af-drawer-group').filter({
+      has: page.locator('h4', { hasText: /^Session$/i }),
+    });
+    await expect(sessionGroup.locator('dl dt')).toHaveText([
+      /^Viewer$/, /^Client$/, /^Device$/, /^Network$/, /^Position$/, /^Started$/,
+    ]);
+    await expect(sessionGroup.locator('dl dt').filter({ hasText: /^Started at$/ })).toHaveCount(0);
+    // R4 B2.5: transcode reasons join with " · ", as on the session cards.
+    await expect(dialog.locator('.af-st-tc-reasons')).toHaveText(
+      /^Audio codec not supported · Container bitrate exceeds limit$/i,
+    );
+
+    // Contract 12 drawer display & Contract 14 (r5 D14): the admin's composite Device fact carries the
+    // hardware ID ("Pixel 9 Pro · px9-jordan"), visible outside the collapsed metadata. There is no
+    // separate "Device ID" dt any more; the "·" between tokens is CSS-only, so match one part.
     await expect(dialog).toContainText('Audio only');
     await expect(dialog.locator('details')).not.toHaveAttribute('open', '');
-    await expect(dialog.locator('dl dt').filter({ hasText: /^Device ID$/ })).toBeVisible();
-    await expect(dialog.locator('dl dd').filter({ hasText: 'px9-jordan' }).first()).toBeVisible();
+    const deviceFact = dialog.locator('.af-st-drawer-groups dl > div').filter({
+      has: page.locator('dt', { hasText: /^Device$/ }),
+    });
+    await expect(deviceFact.locator('dd')).toBeVisible();
+    await expect(deviceFact.locator('dd .af-fact-token').filter({ hasText: /^px9-jordan$/ })).toBeVisible();
+    await expect(dialog.locator('.af-st-drawer-groups dl dt').filter({ hasText: /^Device ID$/ })).toHaveCount(0);
+    await expect(dialog.locator('.af-st-drawer-groups dl dd').filter({ hasText: 'px9-jordan' }).first()).toBeVisible();
+    // The r4 header/bookkeeping values now live as facts inside the collapsed "Full playback metadata".
+    await expect(dialog.locator('details dl.af-st-drawer-meta-facts')).toBeHidden();
+    await expect(dialog.locator('details dl.af-st-drawer-meta-facts dt').filter({ hasText: /^Play method$/ })).toHaveCount(1);
 
     const pauseBtn = dialog.getByRole('button', { name: 'Pause', exact: true });
     const resumeBtn = dialog.getByRole('button', { name: 'Resume', exact: true });
@@ -1713,9 +1766,10 @@ test.describe('WASM operator parity workflows', () => {
     await expectActionRowInViewport();
 
     const messageInput = dialog.getByLabel('Message viewer');
-    // FR5-N7: accessible name stays "Send on-screen message" via aria-label while visible text is "Send".
-    const sendMessageBtn = dialog.getByRole('button', { name: 'Send on-screen message', exact: true });
+    // WCAG 2.5.3 (A2.1): visible text "Send" is the accessible name; full action lives in aria-describedby.
+    const sendMessageBtn = dialog.getByRole('button', { name: 'Send', exact: true });
     await expect(sendMessageBtn).toHaveText('Send');
+    await expect(sendMessageBtn).toHaveAccessibleDescription('Send on-screen message');
     await expect(messageInput).toBeEnabled();
     await expect(sendMessageBtn).toBeDisabled();
     await messageInput.fill('Maintenance in 5 minutes');
@@ -1950,7 +2004,7 @@ test.describe('WASM operator parity workflows', () => {
     await expect(summary.getByTestId('live-summary-active')).toHaveText('5');
     await expect(summary).toContainText('1 Direct stream');
     await expect(summary).toContainText('4 Transcode');
-    await expect(summary).toContainText('2 HW / 1 SW');
+    await expect(summary).toContainText('2 HW · 1 SW');
 
     // FR4-N2 / FR4C-N5 / NC4-6: engine sub-line folds literal "HW" into "+ 1 other HW",
     // reconciles Software CPU and counted audio-only, and never prints "NVENC, HW".
@@ -1969,25 +2023,43 @@ test.describe('WASM operator parity workflows', () => {
     await expect(nvencCard.locator('[title="Transcode speed"]')).toHaveText('Encode 4.2×');
     await expect(nvencCard).not.toContainText('Speed 4.2×');
 
-    // Contract 15 + FR5-N1 / OC5-1 / FC5-F2 / FR6-N2: Jellyfin music transcode renders as Audio transcode,
-    // omits the VIDEO fact row completely, and moves the container token into the AUDIO row with a
-    // visible muted "Container" label ahead of the audio codec pipeline.
+    // Contract 15 + FR5-N1 / OC5-1 / FC5-F2 / FR6-N2 + R3 B2.4: Jellyfin music transcode renders as
+    // Audio transcode, omits the Video and empty Subtitles rows completely, gives Container its own
+    // label/value fact cell, and keeps only the audio codec/channel tokens in the Audio row.
     const musicCard = cards.filter({ hasText: 'Midnight Nocturne (Live at Kestrel Hall)' });
     await expect(musicCard.getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^audio$/i);
     await expect(musicCard).toContainText('Audio transcode');
     await expect(musicCard).not.toContainText('Software');
+    // R5 D13: the square music poster is top-aligned with the title; the head keeps its 84px
+    // min-height so chip rows still line up across a mixed row.
+    const musicPoster = musicCard.locator('.af-st-sess-top > .af-st-poster.af-v2-poster--sq');
+    await expect(musicPoster).toHaveCount(1);
+    await expect(musicPoster).toHaveCSS('align-self', 'start');
+    const musicHead = await musicCard.locator('.af-st-sess-top').evaluate(head => {
+      const poster = head.querySelector(':scope > .af-st-poster');
+      const style = getComputedStyle(head);
+      return {
+        posterOffset: poster ? poster.getBoundingClientRect().top - head.getBoundingClientRect().top - parseFloat(style.paddingTop) : null,
+        minHeight: style.minHeight,
+      };
+    });
+    expect(musicHead.posterOffset, 'music poster sits at the top of the head').not.toBeNull();
+    expect(Math.abs(musicHead.posterOffset!), 'music poster sits at the top of the head').toBeLessThanOrEqual(1);
+    expect(musicHead.minHeight).toBe('84px');
     await expect(musicCard.locator('.af-session-fact-video')).toHaveCount(0);
     await expect(musicCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(0);
+    await expect(musicCard.locator('dl dt').filter({ hasText: /^Subtitles$/i })).toHaveCount(0);
+    const musicContainerFact = musicCard.locator('.af-session-fact-container');
+    await expect(musicContainerFact).toBeVisible();
+    await expect(musicContainerFact.locator('dt')).toHaveText('Container');
+    await expect(musicContainerFact.locator('.af-fact-token-text')).toHaveText('FLAC → M4A');
     const musicAudioFact = musicCard.locator('.af-session-fact-audio');
     await expect(musicAudioFact).toBeVisible();
     const musicAudioTokens = musicAudioFact.locator('.af-fact-token');
-    await expect(musicAudioTokens).toHaveCount(3);
-    await expect(musicAudioTokens.nth(0)).toHaveText(/^Container\s*FLAC → M4A$/);
-    await expect(musicAudioTokens.nth(0).getByText('Container', { exact: true })).toBeVisible();
-    await expect(musicAudioTokens.nth(0).locator('.af-fact-token-text')).toHaveText('FLAC → M4A');
-    await expect(musicAudioTokens.nth(1)).toHaveText('FLAC → AAC');
-    await expect(musicAudioTokens.nth(1).locator('.af-fact-token-text')).toHaveText('FLAC → AAC');
-    await expect(musicAudioTokens.nth(2)).toHaveText('Stereo (2ch)');
+    await expect(musicAudioTokens).toHaveCount(2);
+    await expect(musicAudioTokens.nth(0)).toHaveText('FLAC → AAC');
+    await expect(musicAudioTokens.nth(0).locator('.af-fact-token-text')).toHaveText('FLAC → AAC');
+    await expect(musicAudioTokens.nth(1)).toHaveText('Stereo (2ch)');
 
     // Contract 15: Jellyfin container remux renders as Direct stream with Conversion & buffer.
     const remuxCard = cards.filter({ hasText: 'Glass Archive' });
@@ -2069,7 +2141,14 @@ test.describe('WASM operator parity workflows', () => {
 
     const dialog = page.getByRole('dialog', { name: 'Playback session details' });
     await expect(dialog).toBeVisible();
-    await expect(dialog.locator('dl dd').filter({ hasText: '100012587 (G000X)' }).first()).toBeVisible();
+    // r5 D14: scope visible facts to the groups; an unscoped `dl dd` also matches the hidden
+    // facts inside the collapsed "Full playback metadata". The device name is the Device fact.
+    const nonAdminDeviceFact = dialog.locator('.af-st-drawer-groups dl > div').filter({
+      has: page.locator('dt', { hasText: /^Device$/ }),
+    });
+    await expect(nonAdminDeviceFact.locator('dd')).toHaveText('100012587 (G000X)');
+    await expect(dialog.locator('.af-st-drawer-groups dl dd').filter({ hasText: '100012587 (G000X)' }).first()).toBeVisible();
+    // Count-0 checks stay unscoped on purpose: they also cover the hidden metadata facts.
     await expect(dialog.locator('dl dt').filter({ hasText: /^Device ID$/ })).toHaveCount(0);
     await expect(dialog.locator('dl dd').filter({ hasText: 'px9-secret-device-id' })).toHaveCount(0);
     await expect(dialog.locator('dl dt').filter({ hasText: /^IP address$/ })).toHaveCount(0);
@@ -2178,7 +2257,7 @@ test.describe('WASM operator parity workflows', () => {
     expect(artworkRequests).toHaveLength(1);
   });
 
-  test('reconciles Transcode engine tile on server under-count (NC5-4) and renders 0 HW / 0 SW for all audio-only (FR5-N4)', async ({ page }) => {
+  test('reconciles Transcode engine tile on server under-count (NC5-4) and renders 0 HW · 0 SW for all audio-only (FR5-N4)', async ({ page }) => {
     await page.clock.install();
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
 
@@ -2278,20 +2357,20 @@ test.describe('WASM operator parity workflows', () => {
     await page.goto('/?tab=streaming');
 
     // NC5-4: server reports transcodeCount=2, hwTranscodeCount=0, swTranscodeCount=0 while
-    // visible sessions have 1 NVENC + 1 audio-only -> reconcile to "1 HW / 0 SW" with "NVENC" + "1 audio-only".
+    // visible sessions have 1 NVENC + 1 audio-only -> reconcile to "1 HW · 0 SW" with "NVENC" + "1 audio-only".
     const summary = page.getByRole('region', { name: 'Live playback summary' });
     await expect(summary.getByTestId('live-summary-active')).toHaveText('2');
     const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
-    await expect(engineTile).toContainText('1 HW / 0 SW');
+    await expect(engineTile).toContainText('1 HW · 0 SW');
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC$/ })).toHaveCount(1);
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
 
-    // FR5-N4: when all active transcodes are audio-only, headline reads "0 HW / 0 SW"
+    // FR5-N4: when all active transcodes are audio-only, headline reads "0 HW · 0 SW"
     // with sub-line "1 audio-only" (never redundant "Audio only" + "1 audio-only").
     mode = 'all-audio-only';
     await page.clock.fastForward('00:06');
     await expect(summary.getByTestId('live-summary-active')).toHaveText('1');
-    await expect(engineTile).toContainText('0 HW / 0 SW');
+    await expect(engineTile).toContainText('0 HW · 0 SW');
     await expect(engineTile).not.toContainText('Audio only');
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC$/ })).toHaveCount(0);
@@ -2437,7 +2516,7 @@ test.describe('WASM operator parity workflows', () => {
     const summary = page.getByRole('region', { name: 'Live playback summary' });
     await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
     const engineTile = summary.locator('.af-live-summary-tile').filter({ hasText: 'Transcode engine' });
-    await expect(engineTile).toContainText('1 HW / 0 SW');
+    await expect(engineTile).toContainText('1 HW · 0 SW');
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^NVENC$/ })).toHaveCount(1);
     await expect(engineTile.locator('.af-fact-token').filter({ hasText: /^1 audio-only$/ })).toHaveCount(1);
 
@@ -2455,7 +2534,11 @@ test.describe('WASM operator parity workflows', () => {
     await expect(musicVideoCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(1);
     await expect(musicVideoFact.locator('.af-fact-token').filter({ hasText: /^1080p FHD$/ })).toHaveCount(1);
     await expect(musicVideoFact.locator('.af-fact-token').filter({ hasText: /^HEVC → H\.264$/ })).toHaveCount(1);
-    await expect(musicVideoFact.locator('.af-fact-token').filter({ hasText: /^MKV → TS$/ })).toHaveCount(1);
+    // R4 B2.3: the container token moved from the Video fact to the Transfer fact.
+    await expect(musicVideoFact).not.toContainText('MKV → TS');
+    await expect(
+      musicVideoCard.locator('.af-session-fact-transfer .af-fact-token').filter({ hasText: /^MKV → TS$/ }),
+    ).toHaveCount(1);
     const musicVideoAudioFact = musicVideoCard.locator('.af-session-fact-audio');
     await expect(musicVideoAudioFact.locator('.af-fact-token').filter({ hasText: /^FLAC → AAC$/ })).toHaveCount(1);
     await expect(musicVideoAudioFact).not.toContainText('MKV → TS');
@@ -2474,19 +2557,21 @@ test.describe('WASM operator parity workflows', () => {
     await musicVideoDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
     await expect(musicVideoDialog).toBeHidden();
 
-    // Contract 17: Audio session with only mjpeg cover art has NO VIDEO row and NO drawer Video group,
-    // and keeps the labeled Container token ahead of the audio codec pipeline.
+    // Contract 17 + R3 B2.4: Audio session with only mjpeg cover art has NO Video row, NO empty
+    // Subtitles row, NO drawer Video group, and puts Container in its own fact cell.
     const coverArtCard = cards.filter({ hasText: 'Velvet Rain (Acoustic Cover)' });
     await expect(coverArtCard).toContainText('Audio transcode');
     await expect(coverArtCard.locator('.af-session-fact-video')).toHaveCount(0);
     await expect(coverArtCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(0);
+    await expect(coverArtCard.locator('dl dt').filter({ hasText: /^Subtitles$/i })).toHaveCount(0);
+    const coverArtContainerFact = coverArtCard.locator('.af-session-fact-container');
+    await expect(coverArtContainerFact).toBeVisible();
+    await expect(coverArtContainerFact.locator('dt')).toHaveText('Container');
+    await expect(coverArtContainerFact.locator('.af-fact-token-text')).toHaveText('FLAC → M4A');
     const coverArtAudioTokens = coverArtCard.locator('.af-session-fact-audio .af-fact-token');
-    await expect(coverArtAudioTokens).toHaveCount(3);
-    await expect(coverArtAudioTokens.nth(0)).toHaveText(/^Container\s*FLAC → M4A$/);
-    await expect(coverArtAudioTokens.nth(0).getByText('Container', { exact: true })).toBeVisible();
-    await expect(coverArtAudioTokens.nth(0).locator('.af-fact-token-text')).toHaveText('FLAC → M4A');
-    await expect(coverArtAudioTokens.nth(1)).toHaveText('FLAC → AAC');
-    await expect(coverArtAudioTokens.nth(2)).toHaveText('Stereo (2ch)');
+    await expect(coverArtAudioTokens).toHaveCount(2);
+    await expect(coverArtAudioTokens.nth(0)).toHaveText('FLAC → AAC');
+    await expect(coverArtAudioTokens.nth(1)).toHaveText('Stereo (2ch)');
 
     await coverArtCard.getByRole('button', { name: /Playback details/i }).click();
     const coverArtDialog = page.getByRole('dialog', { name: 'Playback session details' });
@@ -2501,14 +2586,19 @@ test.describe('WASM operator parity workflows', () => {
     await coverArtDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
     await expect(coverArtDialog).toBeHidden();
 
-    // Contract 17 (OC6-5 / NC6-5 / OC7-5): Sparse Movie with container only keeps VIDEO row with container
-    // in VIDEO on the card AND keeps its Video group (with container) in the Playback details drawer.
+    // Contract 17 (OC6-5 / NC6-5 / OC7-5): Sparse Movie with container only keeps its VIDEO row on the card
+    // (the container token itself is in Transfer since R4 B2.3) AND keeps its Video group (with container)
+    // in the Playback details drawer.
     const sparseMovieCard = cards.filter({ hasText: 'Silent Horizon (Sparse Metadata)' });
     await expect(sparseMovieCard.getByTestId('session-media-type')).toHaveAttribute('data-media-type', /^movie$/i);
     const sparseMovieVideoFact = sparseMovieCard.locator('.af-session-fact-video');
     await expect(sparseMovieVideoFact).toBeVisible();
     await expect(sparseMovieCard.locator('dl dt').filter({ hasText: /^Video$/i })).toHaveCount(1);
-    await expect(sparseMovieVideoFact.locator('.af-fact-token').filter({ hasText: /^MKV → TS$/ })).toHaveCount(1);
+    // R4 B2.3: the Video fact stays (showing "—"); the container token sits in Transfer.
+    await expect(sparseMovieVideoFact).not.toContainText('MKV → TS');
+    await expect(
+      sparseMovieCard.locator('.af-session-fact-transfer .af-fact-token').filter({ hasText: /^MKV → TS$/ }),
+    ).toHaveCount(1);
     await expect(sparseMovieCard.locator('.af-session-fact-audio')).not.toContainText('MKV → TS');
     await expect(sparseMovieCard.locator('.af-session-fact-audio')).not.toContainText('Container');
 
@@ -2659,6 +2749,8 @@ test.describe('WASM operator parity workflows', () => {
       },
     ]);
 
+    // R5 R3.2: no hidden task failed here, so the summary carries no failed chip.
+    await expect(tasksSection.locator('summary.af-disclosure .af-st-tasks-failed')).toHaveCount(0);
     await tasksSection.locator('summary.af-disclosure', { hasText: 'More scheduled tasks (1)' }).click();
     await expect(tasksSection.locator('[data-task-key="CleanCache"]')).toBeVisible();
 

@@ -5,6 +5,7 @@ use crate::state::{app, AppContext};
 use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
 use af_web_core::api::{current_auth_epoch, ApiClient};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -473,10 +474,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         });
     });
     view! {
-        <div class="space-y-4 pt-3">
-            <div class="af-actions">
+        <div class="af-st-form">
+            <div class="af-st-form-actions">
                 <button
-                    class="af-btn"
+                    type="button"
+                    class="af-v2-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                     }
@@ -487,10 +489,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     }
                     on:click=move |_| export.run(())
                 >
+                    <Icon name=IconName::Download />
                     {move || tt(context, "Export native JSON archive")}
                 </button>
             </div>
-            <p class="text-xs text-slate-400">
+            <p class="af-v2-hint">
                 {move || tt(
                     context,
                     "Native JSON export preserves all playback history, labels, and tracking policy up to 100,000 total records and 8 MiB. Routine session and bandwidth samples beyond remaining capacity are truncated (oldest omitted) and flagged in the archive manifest.",
@@ -499,71 +502,77 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             {move || {
                 export_omitted.get().map(|omitted| {
                     view! {
-                        <p
-                            role="alert"
-                            class="af-notice af-notice-warn text-xs"
-                        >
-                            {move || tt_with(
-                                context,
-                                "Partial telemetry archive exported: {session} earlier session samples and {bandwidth} earlier bandwidth samples were omitted to fit the 100,000-record archive limit.",
-                                &[
-                                    ("session", &omitted.session_samples.to_string()),
-                                    ("bandwidth", &omitted.bandwidth_samples.to_string()),
-                                ],
-                            )}
-                        </p>
+                        <div role="alert" class="af-v2-callout" data-tone="warn">
+                            <div class="af-v2-callout-title">
+                                <Icon name=IconName::ShieldAlert />
+                                <span>
+                                    {move || tt_with(
+                                        context,
+                                        "Partial telemetry archive exported: {session} earlier session samples and {bandwidth} earlier bandwidth samples were omitted to fit the 100,000-record archive limit.",
+                                        &[
+                                            ("session", &omitted.session_samples.to_string()),
+                                            ("bandwidth", &omitted.bandwidth_samples.to_string()),
+                                        ],
+                                    )}
+                                </span>
+                            </div>
+                        </div>
                     }
                 })
             }}
-            <label class="block text-xs text-slate-400">
-                {move || tt(context, "Restore mode")}
-                <select
-                    class="af-input"
-                    disabled=move || busy.get()
-                    prop:value=move || mode.get()
-                    on:change=move |e| {
-                        mode.set(event_target_value(&e));
-                        invalidate.run(());
-                    }
-                >
-                    <option value="merge">{move || tt(context, "Merge")}</option>
-                    <option value="replace">{move || tt(context, "Replace history")}</option>
-                </select>
-            </label>
-            <label class="block text-sm">
-                {"Native archive JSON file (maximum 8 MiB raw to fit 10 MiB request limit)"}
-                <input
-                    type="file"
-                    accept=".json,application/json"
-                    disabled=move || busy.get()
-                    on:change=move |e| {
-                        let input = event_target::<web_sys::HtmlInputElement>(&e);
-                        if let Some(file) = input.files().and_then(|files| files.get(0)) {
+            <hr class="af-v2-divider" />
+            <div class="af-st-form-pair">
+                <label class="af-v2-field">
+                    <span>{move || tt(context, "Restore mode")}</span>
+                    <select
+                        class="af-v2-input af-v2-select"
+                        disabled=move || busy.get()
+                        prop:value=move || mode.get()
+                        on:change=move |e| {
+                            mode.set(event_target_value(&e));
                             invalidate.run(());
-                            if file.size() > MAX_ARCHIVE_RAW_BYTES as f64 {
-                                result.set(Some(ERR_ARCHIVE_FILE_TOO_LARGE.into()));
-                                return;
-                            }
-                            let ticket = generation.get_untracked();
-                            spawn_local(async move {
-                                let result_value = JsFuture::from(file.text()).await;
-                                if generation.try_get_untracked() != Some(ticket) {
+                        }
+                    >
+                        <option value="merge">{move || tt(context, "Merge")}</option>
+                        <option value="replace">{move || tt(context, "Replace history")}</option>
+                    </select>
+                </label>
+                <label class="af-v2-field">
+                    <span>{"Native archive JSON file (maximum 8 MiB raw to fit 10 MiB request limit)"}</span>
+                    <input
+                        type="file"
+                        class="af-v2-input af-st-file-input"
+                        accept=".json,application/json"
+                        disabled=move || busy.get()
+                        on:change=move |e| {
+                            let input = event_target::<web_sys::HtmlInputElement>(&e);
+                            if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                                invalidate.run(());
+                                if file.size() > MAX_ARCHIVE_RAW_BYTES as f64 {
+                                    result.set(Some(ERR_ARCHIVE_FILE_TOO_LARGE.into()));
                                     return;
                                 }
-                                match result_value {
-                                    Ok(v) => raw.set(v.as_string().unwrap_or_default()),
-                                    Err(e) => result.set(Some(js_error(e))),
-                                }
-                            });
+                                let ticket = generation.get_untracked();
+                                spawn_local(async move {
+                                    let result_value = JsFuture::from(file.text()).await;
+                                    if generation.try_get_untracked() != Some(ticket) {
+                                        return;
+                                    }
+                                    match result_value {
+                                        Ok(v) => raw.set(v.as_string().unwrap_or_default()),
+                                        Err(e) => result.set(Some(js_error(e))),
+                                    }
+                                });
+                            }
                         }
-                    }
-                />
-            </label>
-            <label class="block text-xs text-slate-400">
-                {move || tt(context, "Archive JSON")}
+                    />
+                </label>
+            </div>
+            <label class="af-v2-field">
+                <span>{move || tt(context, "Archive JSON")}</span>
                 <textarea
-                    rows="5"
-                    class="af-input w-full text-xs font-mono"
+                    rows="8"
+                    class="af-v2-input af-v2-input--mono af-st-json-textarea"
                     disabled=move || busy.get()
                     prop:value=move || raw.get()
                     on:input=move |e| {
@@ -572,10 +581,10 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     }
                 ></textarea>
             </label>
-            <div class="af-actions">
+            <div class="af-st-form-actions">
                 <button
-                    class="af-btn"
-                    data-tone="accent"
+                    type="button"
+                    class="af-v2-btn"
                     disabled=move || {
                         busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
                     }
@@ -589,8 +598,10 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     {move || tt(context, "Preview restore diff")}
                 </button>
             </div>
-            <Show when=move || preview.with(|p| !contracts::decode::<ArchivePreview>(p).approval_token.is_empty())>
-                <div class="af-subsection space-y-3">
+            <Show when=move || {
+                preview.with(|p| !contracts::decode::<ArchivePreview>(p).approval_token.is_empty())
+            }>
+                <div class="af-st-preview-block">
                     {move || {
                         let warning = preview.with(|p| {
                             let summary = contracts::decode::<ArchivePreview>(p);
@@ -598,72 +609,74 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                         });
                         warning.map(|text| {
                             view! {
-                                <p
-                                    role="alert"
-                                    class="af-notice af-notice-warn text-xs"
-                                >
-                                    {text}
-                                </p>
+                                <div role="alert" class="af-v2-callout" data-tone="warn">
+                                    <div class="af-v2-callout-title">
+                                        <Icon name=IconName::ShieldAlert />
+                                        <span>{text}</span>
+                                    </div>
+                                </div>
                             }
                         })
                     }}
-                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
+                    <pre class="af-v2-code af-code af-st-code-preview">
                         {move || {
-                            preview
-                                .with(|p| {
-                                    let summary = contracts::decode::<ArchivePreview>(p);
-                                    serde_json::to_string_pretty(&preview_summary_json(&summary))
-                                        .unwrap_or_default()
-                                })
+                            preview.with(|p| {
+                                let summary = contracts::decode::<ArchivePreview>(p);
+                                serde_json::to_string_pretty(&preview_summary_json(&summary))
+                                    .unwrap_or_default()
+                            })
                         }}
                     </pre>
-                    <label class="text-sm flex gap-2">
+                    <label class="af-st-check-row">
                         <input
                             type="checkbox"
+                            class="af-v2-check"
                             disabled=move || busy.get()
                             prop:checked=move || approved.get()
                             on:change=move |e| approved.set(event_target_checked(&e))
                         />
-                        {move || tt(
-                            context,
-                            "I reviewed the exact merge / replacement plan and authorize this restore.",
-                        )}
+                        <span>
+                            {move || tt(
+                                context,
+                                "I reviewed the exact merge / replacement plan and authorize this restore.",
+                            )}
+                        </span>
                     </label>
-                    <button
-                        class="af-btn-primary"
-                        disabled=move || {
-                            busy.get()
-                                || !approved.get()
-                                || !context.can_write_area(crate::state::PeerArea::Settings)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Settings, true)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if context.can_write_area_untracked(crate::state::PeerArea::Settings) {
-                                confirm.set(true);
+                    <div class="af-st-form-foot">
+                        <button
+                            type="button"
+                            class="af-v2-btn-primary"
+                            disabled=move || {
+                                busy.get()
+                                    || !approved.get()
+                                    || !context.can_write_area(crate::state::PeerArea::Settings)
                             }
-                        }
-                    >
-                        {move || tt(context, "Restore approved archive")}
-                    </button>
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Settings, true)
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                if context
+                                    .can_write_area_untracked(crate::state::PeerArea::Settings)
+                                {
+                                    confirm.set(true);
+                                }
+                            }
+                        >
+                            {move || tt(context, "Restore approved archive")}
+                        </button>
+                    </div>
                 </div>
             </Show>
             {move || {
-                result
-                    .get()
-                    .map(|result| {
-                        view! {
-                            <pre
-                                role="status"
-                                class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-64 overflow-auto"
-                            >
-                                {move || tt(context, &result)}
-                            </pre>
-                        }
-                    })
+                result.get().map(|result| {
+                    view! {
+                        <pre role="status" class="af-v2-code af-code af-st-code-preview">
+                            {move || tt(context, &result)}
+                        </pre>
+                    }
+                })
             }}
             <ConfirmDialog
                 open=confirm

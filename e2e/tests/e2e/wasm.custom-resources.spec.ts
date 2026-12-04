@@ -43,7 +43,7 @@ test('history replaces held filter reads without overlap and aborts the held rea
   });
   try {
     await page.goto('/?tab=streaming');
-    await page.getByRole('tab', { name: 'Canonical playback history', exact: true }).click();
+    await page.getByRole('tab', { name: 'History', exact: true }).click();
     await expect.poll(async () => (await reads(page, historyPath)).attempts.length).toBe(1);
     await page.getByLabel('Server provider').selectOption('emby');
     await expect.poll(async () => (await reads(page, historyPath)).attempts.length).toBe(2);
@@ -60,7 +60,7 @@ test('history replaces held filter reads without overlap and aborts the held rea
     expect(state.maximum).toBe(1);
     await page.getByRole('button', { name: 'New snapshot', exact: true }).click();
     await expect.poll(async () => (await reads(page, historyPath)).attempts.length).toBe(4);
-    await page.getByRole('tab', { name: 'Active playback sessions', exact: true }).click();
+    await page.getByRole('tab', { name: 'Live', exact: true }).click();
     await expect.poll(async () => (await reads(page, historyPath)).active).toBe(0);
     state = await reads(page, historyPath);
     expect(state.attempts[3].outcome).toBe('aborted');

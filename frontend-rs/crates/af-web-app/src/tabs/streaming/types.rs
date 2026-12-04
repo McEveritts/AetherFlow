@@ -13,24 +13,17 @@ fn non_negative_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
         .max(0) as u64)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct LibraryCounts {
-    #[serde(deserialize_with = "non_negative_count")]
+/// UI-facing projection of [`LibraryCounts`] excluding volatile flattened `extra` keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::tabs::streaming) struct LibraryCountsView {
     pub movies: u64,
-    #[serde(deserialize_with = "non_negative_count")]
     pub series: u64,
-    #[serde(deserialize_with = "non_negative_count")]
     pub episodes: u64,
-    #[serde(deserialize_with = "non_negative_count")]
     pub audio: u64,
-    #[serde(deserialize_with = "non_negative_count")]
     pub collections: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
-impl LibraryCounts {
+impl LibraryCountsView {
     /// Ordered `(catalog_key, data_key, count)` rows for the library overview grid.
     /// Always shows Movies, Series, and Episodes; includes Collections when present
     /// and Audio when present or when Collections is zero.
@@ -49,21 +42,66 @@ impl LibraryCounts {
         entries
     }
 
-    pub fn total(&self) -> u64 {
-        self.movies
-            .saturating_add(self.series)
-            .saturating_add(self.episodes)
-            .saturating_add(self.audio)
-            .saturating_add(self.collections)
+    pub fn to_library_counts(&self) -> LibraryCounts {
+        LibraryCounts {
+            movies: self.movies,
+            series: self.series,
+            episodes: self.episodes,
+            audio: self.audio,
+            collections: self.collections,
+            extra: BTreeMap::new(),
+        }
     }
 }
 
-pub(super) fn format_library_count(value: u64, locale: &str) -> String {
-    let sep = match locale {
-        "de" | "dk" | "es" => ".",
-        "fr" => "\u{202f}",
-        _ => ",",
-    };
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct LibraryCounts {
+    #[serde(deserialize_with = "non_negative_count")]
+    pub movies: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub series: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub episodes: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub audio: u64,
+    #[serde(deserialize_with = "non_negative_count")]
+    pub collections: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl LibraryCounts {
+    pub fn ui_projection(&self) -> LibraryCountsView {
+        LibraryCountsView {
+            movies: self.movies,
+            series: self.series,
+            episodes: self.episodes,
+            audio: self.audio,
+            collections: self.collections,
+        }
+    }
+
+    /// Ordered `(catalog_key, data_key, count)` rows for the library overview grid.
+    /// Always shows Movies, Series, and Episodes; includes Collections when present
+    /// and Audio when present or when Collections is zero.
+    #[cfg(test)]
+    pub fn metric_entries(&self) -> Vec<(&'static str, &'static str, u64)> {
+        self.ui_projection().metric_entries()
+    }
+}
+
+/// Returns `(thousands_separator, decimal_separator)` for a supported locale code.
+fn locale_number_separators(locale: &str) -> (&'static str, &'static str) {
+    match locale {
+        "de" | "dk" | "es" => (".", ","),
+        "fr" => ("\u{202f}", ","),
+        _ => (",", "."),
+    }
+}
+
+pub(in crate::tabs::streaming) fn format_library_count(value: u64, locale: &str) -> String {
+    let (sep, _) = locale_number_separators(locale);
     let digits = value.to_string();
     let len = digits.len();
     if len <= 3 {
@@ -77,6 +115,178 @@ pub(super) fn format_library_count(value: u64, locale: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+pub(in crate::tabs::streaming) fn format_locale_decimal(
+    value: f64,
+    decimals: usize,
+    locale: &str,
+) -> String {
+    let safe = if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    };
+    let formatted = format!("{safe:.decimals$}");
+    let (_, decimal_sep) = locale_number_separators(locale);
+    match formatted.split_once('.') {
+        Some((int_part, frac_part)) => {
+            let grouped = int_part
+                .parse::<u64>()
+                .map(|n| format_library_count(n, locale))
+                .unwrap_or_else(|_| int_part.to_string());
+            format!("{grouped}{decimal_sep}{frac_part}")
+        }
+        None => formatted
+            .parse::<u64>()
+            .map(|n| format_library_count(n, locale))
+            .unwrap_or(formatted),
+    }
+}
+
+// One provider-status API: these free functions over the raw `status` token are the only
+// status helpers. Both `ProviderStatus` and `ProviderStatusView` callers pass `&x.status`, so
+// the two layers can never disagree. Tokens compare case-insensitively (backends and fixtures
+// send both `connected` and `Connected`), and surrounding whitespace is ignored.
+
+/// Catalog keys for the known backend status tokens (lower-case, `_` or space separated).
+const PROVIDER_STATUS_KEYS: &[(&str, &str)] = &[
+    ("coming_soon", "Coming soon"),
+    ("coming soon", "Coming soon"),
+    ("unconfigured", "Unconfigured"),
+    ("configured", "Configured"),
+    ("connected", "Connected"),
+    ("degraded", "Degraded"),
+    ("offline", "Offline"),
+    ("unreachable", "Unreachable"),
+    ("unavailable", "Unavailable"),
+    ("disconnected", "Disconnected"),
+    ("failed", "Failed"),
+    ("error", "Error"),
+    ("disabled", "Disabled"),
+];
+
+/// Statuses that mean the provider connection is broken or degraded.
+const PROVIDER_ISSUE_STATUSES: &[&str] = &[
+    "degraded",
+    "offline",
+    "unreachable",
+    "unavailable",
+    "disconnected",
+    "failed",
+    "error",
+];
+
+fn provider_status_is(status: &str, tokens: &[&str]) -> bool {
+    let status = status.trim();
+    tokens
+        .iter()
+        .any(|token| status.eq_ignore_ascii_case(token))
+}
+
+/// Catalog key for a provider status token. Unknown tokens pass through unchanged and an
+/// empty status reads "Unrecorded".
+pub(in crate::tabs::streaming) fn provider_status_key(status: &str) -> &str {
+    let trimmed = status.trim();
+    if trimmed.is_empty() {
+        return "Unrecorded";
+    }
+    PROVIDER_STATUS_KEYS
+        .iter()
+        .find(|(token, _)| trimmed.eq_ignore_ascii_case(token))
+        .map_or(status, |(_, key)| key)
+}
+
+/// Badge tone for the provider state: green while it works, amber when a
+/// person has to act, rose when it is broken, grey for a plain fact.
+pub(in crate::tabs::streaming) fn provider_status_tone(status: &str) -> &'static str {
+    if provider_status_is(status, &["connected"]) {
+        "success"
+    } else if provider_status_is(status, &["degraded", "unconfigured"]) {
+        "warning"
+    } else if provider_status_is(
+        status,
+        &[
+            "offline",
+            "unreachable",
+            "unavailable",
+            "disconnected",
+            "failed",
+            "error",
+        ],
+    ) {
+        "danger"
+    } else {
+        "muted"
+    }
+}
+
+/// The connection problem to surface for a provider, if any: the status's catalog key for a
+/// broken or degraded status, otherwise a non-blank reported error message.
+pub(in crate::tabs::streaming) fn provider_connection_issue<'a>(
+    status: &'a str,
+    error_message: Option<&'a str>,
+) -> Option<&'a str> {
+    if provider_status_is(status, PROVIDER_ISSUE_STATUSES) {
+        Some(provider_status_key(status))
+    } else {
+        error_message.filter(|message| !message.trim().is_empty())
+    }
+}
+
+/// UI-facing projection of [`ProviderStatus`] excluding volatile flattened `extra`
+/// fields (such as `lastConnectedAt`, refreshed on every backend telemetry probe).
+///
+/// # Why there are two layers
+///
+/// - `mod.rs` memoises the dashboard's servers as `Vec<ProviderStatusView>`, so a poll
+///   that only changes volatile `extra` keys does not notify, and the Live panels
+///   don't re-render every 5s.
+/// - The Live, History and Administration children still receive
+///   `Signal<Vec<ProviderStatus>>`, rebuilt from that memo with [`Self::to_provider_status`]
+///   (an empty `extra`). `ProviderStatus` is the type their callbacks hand back:
+///   "Connection & identity" passes the selected server to the connections modal, and
+///   the admin and imports forms use the same type.
+/// - Components that key or compare provider rows re-project with
+///   [`ProviderStatus::ui_projection`]. That is cheap, because the list only changes
+///   when a rendered field changes.
+///
+/// Passing the `ProviderStatusView` signal straight to every child would mean changing
+/// the props of eleven components owned by three builders. Round 4 (A1.2) kept the
+/// current shape, because that change was too risky that late. Status helpers are
+/// shared by both layers: the free functions [`provider_status_key`],
+/// [`provider_status_tone`] and [`provider_connection_issue`] take `&x.status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::tabs::streaming) struct ProviderStatusView {
+    pub provider: String,
+    pub name: String,
+    pub status: String,
+    pub server_id: String,
+    pub version: String,
+    pub url: String,
+    pub enabled: Option<bool>,
+    pub library_counts: Option<LibraryCountsView>,
+    pub error_message: Option<String>,
+}
+
+impl ProviderStatusView {
+    pub fn to_provider_status(&self) -> ProviderStatus {
+        ProviderStatus {
+            provider: self.provider.clone(),
+            name: self.name.clone(),
+            status: self.status.clone(),
+            server_id: self.server_id.clone(),
+            version: self.version.clone(),
+            url: self.url.clone(),
+            enabled: self.enabled,
+            library_counts: self
+                .library_counts
+                .as_ref()
+                .map(LibraryCountsView::to_library_counts),
+            error_message: self.error_message.clone(),
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -98,54 +308,20 @@ pub(super) struct ProviderStatus {
     pub extra: BTreeMap<String, Value>,
 }
 impl ProviderStatus {
-    pub fn connection_issue(&self) -> Option<&str> {
-        if matches!(
-            self.status.as_str(),
-            "degraded"
-                | "offline"
-                | "unreachable"
-                | "unavailable"
-                | "disconnected"
-                | "failed"
-                | "error"
-        ) {
-            Some(self.status_key())
-        } else {
-            self.error_message
-                .as_deref()
-                .filter(|message| !message.trim().is_empty())
-        }
-    }
-
-    pub fn status_key(&self) -> &str {
-        match self.status.as_str() {
-            "coming_soon" | "Coming soon" => "Coming soon",
-            "unconfigured" | "Unconfigured" => "Unconfigured",
-            "configured" => "Configured",
-            "connected" => "Connected",
-            "degraded" => "Degraded",
-            "offline" => "Offline",
-            "unreachable" => "Unreachable",
-            "unavailable" => "Unavailable",
-            "disconnected" => "Disconnected",
-            "failed" => "Failed",
-            "error" => "Error",
-            "disabled" => "Disabled",
-            "" => "Unrecorded",
-            other => other,
-        }
-    }
-
-    /// Badge tone for the provider state: green while it works, amber when a
-    /// person has to act, rose when it is broken, grey for a plain fact.
-    pub fn status_tone(&self) -> &'static str {
-        match self.status.as_str() {
-            "connected" => "success",
-            "degraded" | "unconfigured" | "Unconfigured" => "warning",
-            "offline" | "unreachable" | "unavailable" | "disconnected" | "failed" | "error" => {
-                "danger"
-            }
-            _ => "muted",
+    pub fn ui_projection(&self) -> ProviderStatusView {
+        ProviderStatusView {
+            provider: self.provider.clone(),
+            name: self.name.clone(),
+            status: self.status.clone(),
+            server_id: self.server_id.clone(),
+            version: self.version.clone(),
+            url: self.url.clone(),
+            enabled: self.enabled,
+            library_counts: self
+                .library_counts
+                .as_ref()
+                .map(LibraryCounts::ui_projection),
+            error_message: self.error_message.clone(),
         }
     }
 }
@@ -366,14 +542,17 @@ impl ScheduledTask {
             .map(|v| v.clamp(0.0, 100.0))
     }
 
-    pub fn format_progress(&self) -> Option<String> {
+    /// Percentage label for the running task's meter, with the locale's decimal separator
+    /// ("46.5%" in en, "46,5%" in de), matching the drawer's `format_locale_decimal` output.
+    /// Whole percentages drop the fraction ("84%").
+    pub fn format_progress(&self, locale: &str) -> Option<String> {
         let pct = self.progress_clamped()?;
         let pct_tenths = (pct * 10.0).round() / 10.0;
-        if pct_tenths.fract() == 0.0 {
-            Some(format!("{:.0}%", pct_tenths))
-        } else {
-            Some(format!("{:.1}%", pct_tenths))
-        }
+        let decimals = if pct_tenths.fract() == 0.0 { 0 } else { 1 };
+        Some(format!(
+            "{}%",
+            format_locale_decimal(pct_tenths, decimals, locale)
+        ))
     }
 }
 
@@ -407,7 +586,7 @@ pub(super) struct StreamTypeDistribution {
 }
 
 impl StreamTypeDistribution {
-    pub(super) fn rows(&self, total_plays: i64) -> Vec<(&'static str, i64, f64, &'static str)> {
+    pub(super) fn rows(&self, total_plays: i64) -> Vec<(&'static str, i64, f64)> {
         let known = self.direct_play_count + self.direct_stream_count + self.transcode_count;
         let unknown_count = (total_plays - known).max(0);
         let mut out = vec![
@@ -415,19 +594,16 @@ impl StreamTypeDistribution {
                 "Direct Play",
                 self.direct_play_count,
                 self.direct_play_pct.clamp(0.0, 100.0),
-                "bg-emerald-400",
             ),
             (
                 "Direct Stream",
                 self.direct_stream_count,
                 self.direct_stream_pct.clamp(0.0, 100.0),
-                "bg-cyan-400",
             ),
             (
                 "Transcode",
                 self.transcode_count,
                 self.transcode_pct.clamp(0.0, 100.0),
-                "bg-amber-400",
             ),
         ];
         if unknown_count > 0 {
@@ -436,7 +612,7 @@ impl StreamTypeDistribution {
             } else {
                 0.0
             };
-            out.push(("Unknown", unknown_count, unknown_pct, "bg-slate-400"));
+            out.push(("Unknown", unknown_count, unknown_pct));
         }
         out
     }
@@ -831,16 +1007,45 @@ mod tests {
             error_message: error.map(str::to_owned),
             ..Default::default()
         };
-        assert_eq!(provider("connected", None).connection_issue(), None);
-        assert_eq!(provider("unconfigured", None).connection_issue(), None);
+        let issue = |p: &ProviderStatus| {
+            provider_connection_issue(&p.status, p.error_message.as_deref()).map(str::to_owned)
+        };
+        assert_eq!(issue(&provider("connected", None)), None);
+        assert_eq!(issue(&provider("unconfigured", None)), None);
         assert_eq!(
-            provider("disconnected", Some("Timed out")).connection_issue(),
+            issue(&provider("disconnected", Some("Timed out"))).as_deref(),
             Some("Disconnected")
         );
         assert_eq!(
-            provider("configured", Some("Timed out")).connection_issue(),
+            issue(&provider("configured", Some("Timed out"))).as_deref(),
             Some("Timed out")
         );
+        assert_eq!(
+            issue(&provider("Disconnected", None)).as_deref(),
+            Some("Disconnected")
+        );
+        assert_eq!(issue(&provider("configured", Some("  "))), None);
+    }
+
+    #[test]
+    fn provider_status_helpers_compare_tokens_case_insensitively() {
+        assert_eq!(provider_status_key("connected"), "Connected");
+        assert_eq!(provider_status_key("Connected"), "Connected");
+        assert_eq!(provider_status_key(" OFFLINE "), "Offline");
+        assert_eq!(provider_status_key("Coming soon"), "Coming soon");
+        assert_eq!(provider_status_key("coming_soon"), "Coming soon");
+        assert_eq!(provider_status_key(""), "Unrecorded");
+        assert_eq!(provider_status_key("   "), "Unrecorded");
+        assert_eq!(provider_status_key("rebooting"), "rebooting");
+        assert_eq!(provider_status_tone("Connected"), "success");
+        assert_eq!(provider_status_tone("connected"), "success");
+        assert_eq!(provider_status_tone("Unconfigured"), "warning");
+        assert_eq!(provider_status_tone("DEGRADED"), "warning");
+        assert_eq!(provider_status_tone("Error"), "danger");
+        assert_eq!(provider_status_tone("disconnected"), "danger");
+        assert_eq!(provider_status_tone("configured"), "muted");
+        assert_eq!(provider_status_tone("demo"), "muted");
+        assert_eq!(provider_status_tone(""), "muted");
     }
 
     #[test]
@@ -855,7 +1060,7 @@ mod tests {
         ] {
             let record: ProviderStatus =
                 serde_json::from_value(json!({"status":token,"future":{"enabled":true}})).unwrap();
-            assert_eq!(record.status_key(), key);
+            assert_eq!(provider_status_key(&record.status), key);
             assert_eq!(
                 serde_json::to_value(record).unwrap()["future"]["enabled"],
                 true
@@ -1338,5 +1543,105 @@ mod tests {
         assert_eq!(format_library_count(6506, "de"), "6.506");
         assert_eq!(format_library_count(6506, "fr"), "6\u{202f}506");
         assert_eq!(format_library_count(1_234_567, "en"), "1,234,567");
+    }
+
+    #[test]
+    fn format_locale_decimal_shares_locale_separators_with_counts() {
+        assert_eq!(format_locale_decimal(92.4, 1, "en"), "92.4");
+        assert_eq!(format_locale_decimal(92.4, 1, "de"), "92,4");
+        assert_eq!(format_locale_decimal(92.4, 1, "dk"), "92,4");
+        assert_eq!(format_locale_decimal(92.4, 1, "es"), "92,4");
+        assert_eq!(format_locale_decimal(92.4, 1, "fr"), "92,4");
+        assert_eq!(format_locale_decimal(92.4, 1, "zh"), "92.4");
+        assert_eq!(format_locale_decimal(1234.56, 2, "en"), "1,234.56");
+        assert_eq!(format_locale_decimal(1234.56, 2, "de"), "1.234,56");
+        assert_eq!(format_locale_decimal(1234.56, 2, "fr"), "1\u{202f}234,56");
+        assert_eq!(format_locale_decimal(23.976, 2, "de"), "23,98");
+        assert_eq!(format_locale_decimal(1234.4, 0, "de"), "1.234");
+        assert_eq!(format_locale_decimal(-5.0, 1, "en"), "0.0");
+        assert_eq!(format_locale_decimal(f64::NAN, 1, "fr"), "0,0");
+        assert_eq!(format_locale_decimal(f64::INFINITY, 1, "de"), "0,0");
+    }
+
+    #[test]
+    fn scheduled_task_progress_uses_locale_decimal_separator() {
+        let task = |pct: f64| ScheduledTask {
+            current_progress_pct: Some(pct),
+            ..Default::default()
+        };
+        assert_eq!(task(46.5).format_progress("en").as_deref(), Some("46.5%"));
+        assert_eq!(task(46.5).format_progress("de").as_deref(), Some("46,5%"));
+        assert_eq!(task(46.5).format_progress("fr").as_deref(), Some("46,5%"));
+        assert_eq!(task(46.5).format_progress("zh").as_deref(), Some("46.5%"));
+        assert_eq!(task(84.0).format_progress("de").as_deref(), Some("84%"));
+        assert_eq!(task(99.96).format_progress("de").as_deref(), Some("100%"));
+        assert_eq!(task(150.0).format_progress("en").as_deref(), Some("100%"));
+        assert_eq!(task(f64::NAN).format_progress("en"), None);
+        assert_eq!(ScheduledTask::default().format_progress("en"), None);
+    }
+
+    #[test]
+    fn provider_status_ui_projection_ignores_volatile_extra_fields() {
+        let first: ProviderStatus = serde_json::from_value(json!({
+            "provider": "jellyfin",
+            "name": "Atlas Jellyfin",
+            "status": "connected",
+            "serverId": "jf-atlas-01",
+            "version": "10.11.4",
+            "url": "http://127.0.0.1:8096",
+            "enabled": true,
+            "lastConnectedAt": "2026-12-03T18:00:00Z",
+            "apiKeyMasked": "***1234",
+            "libraryCounts": {
+                "movies": 441,
+                "series": 178,
+                "episodes": 6506,
+                "audio": 0,
+                "collections": 58,
+                "refreshedAt": "2026-12-03T18:00:00Z"
+            }
+        }))
+        .unwrap();
+        let second: ProviderStatus = serde_json::from_value(json!({
+            "provider": "jellyfin",
+            "name": "Atlas Jellyfin",
+            "status": "connected",
+            "serverId": "jf-atlas-01",
+            "version": "10.11.4",
+            "url": "http://127.0.0.1:8096",
+            "enabled": true,
+            "lastConnectedAt": "2026-12-03T18:00:15Z",
+            "apiKeyMasked": "***9999",
+            "libraryCounts": {
+                "movies": 441,
+                "series": 178,
+                "episodes": 6506,
+                "audio": 0,
+                "collections": 58,
+                "refreshedAt": "2026-12-03T18:00:15Z"
+            }
+        }))
+        .unwrap();
+
+        assert_ne!(first, second, "raw ProviderStatus still differs on extra");
+        let p1 = first.ui_projection();
+        let p2 = second.ui_projection();
+        assert_eq!(p1, p2, "projection ignores volatile extra keys");
+        assert_eq!(
+            p1.to_provider_status(),
+            p2.to_provider_status(),
+            "projected ProviderStatus strips volatile extra"
+        );
+        assert!(p1.to_provider_status().extra.is_empty());
+        assert!(p1
+            .to_provider_status()
+            .library_counts
+            .unwrap()
+            .extra
+            .is_empty());
+
+        let mut changed = second;
+        changed.library_counts.as_mut().unwrap().movies = 442;
+        assert_ne!(p1, changed.ui_projection());
     }
 }

@@ -67,7 +67,7 @@ async function historyFixture(page: Page, sameSnapshot = false) {
 
 async function openHistory(page: Page) {
   await page.goto('/?tab=streaming');
-  await page.getByRole('tab', { name: 'Canonical playback history' }).click();
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect(historyGrid(page).getByText('History record 1', { exact: true })).toBeVisible();
 }
 
@@ -286,7 +286,7 @@ test('does not download a held CSV blob after the session changes', async ({ pag
   identity = 2;
   await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'af_login_sync' })));
   await expect.poll(() => sessionReads).toBeGreaterThan(previousReads);
-  await page.getByRole('tab', { name: 'Canonical playback history' }).click();
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect.poll(() => fixture.queries.length).toBeGreaterThan(previousQueries);
   await expect(csvButton(page)).toBeEnabled();
   await page.evaluate(() => (window as Window & { releaseHistoryBlob?: () => void }).releaseHistoryBlob!());
@@ -331,12 +331,12 @@ test('does not download a held JSON worker result after leaving history', async 
   await openHistory(page);
   await page.getByRole('button', { name: 'Export JSON · this page' }).click();
   await expect.poll(() => page.evaluate(() => typeof (window as Window & { releaseHistoryWorker?: () => void }).releaseHistoryWorker)).toBe('function');
-  await page.getByRole('tab', { name: 'Active playback sessions' }).click();
+  await page.getByRole('tab', { name: 'Live', exact: true }).click();
   await expect(csvButton(page)).toHaveCount(0);
   await page.evaluate(() => (window as Window & { releaseHistoryWorker?: () => void }).releaseHistoryWorker!());
   await expect.poll(() => page.evaluate(() => (window as Window & { historyWorkerDone?: boolean }).historyWorkerDone)).toBe(true);
   await settleBrowserTasks(page);
   expect(await page.evaluate(() => (window as Window & { historyDownloads?: number }).historyDownloads)).toBe(0);
-  await page.getByRole('tab', { name: 'Canonical playback history' }).click();
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect(csvButton(page)).toBeEnabled();
 });

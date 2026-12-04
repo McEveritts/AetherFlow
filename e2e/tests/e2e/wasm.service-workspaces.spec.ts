@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
-async function phone(page: Page) {
+async function phone(page: Page, options?: { userRole?: 'admin' | 'user' }) {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route('**/api/v1/**', route => route.fulfill({ json: {} }));
-  await installAetherFlowMocks(page, { preserveStorage: true });
+  await installAetherFlowMocks(page, { preserveStorage: true, userRole: options?.userRole });
   await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
 }
 
@@ -101,11 +101,8 @@ test('service actions follow runtime state and release links have full German to
   expect(overflow).toBeLessThanOrEqual(1);
 });
 
-test('live sessions and failed providers precede the historical filters on a phone', async ({ page }) => {
-  await phone(page);
-  const titles = ['Arrival', 'Dune', 'Gravity'];
-  let empty = false;
-  await page.route('**/api/v1/auth/streaming/dashboard?*', route => route.fulfill({ json: {
+function streamingIssueFixture(titles: string[], empty = false) {
+  return {
     servers: [
       { provider: 'jellyfin', name: 'North', status: 'connected' },
       { provider: 'plex', name: 'Archive', status: 'disconnected', errorMessage: 'Connection failed' },
@@ -113,27 +110,170 @@ test('live sessions and failed providers precede the historical filters on a pho
     ],
     activeSessions: empty ? [] : titles.map((name, i) => ({ provider: 'jellyfin', sessionId: String(i), itemName: name })),
     liveSummary: {}, analytics: {},
-  } }));
+  };
+}
+
+test('live sessions and failed providers precede the historical filters on a phone', async ({ page }) => {
+  await phone(page);
+  const titles = ['Arrival', 'Dune', 'Gravity'];
+  let empty = false;
+  await page.route('**/api/v1/auth/streaming/dashboard?*', route => route.fulfill({
+    json: streamingIssueFixture(titles, empty),
+  }));
   await page.goto('/?tab=streaming');
   const tab = page.getByRole('tabpanel');
   const title = tab.getByRole('heading', { name: titles[0], exact: true });
   await expectAboveDock(page, title);
   await expectAboveDock(page, tab.getByText('Archive · Disconnected', { exact: true }));
+  const issueCallout = tab.locator('.af-st-issue-callout').filter({ hasText: 'Archive · Disconnected' });
+  await expect(issueCallout).toHaveCount(1);
+  await expect(issueCallout).toHaveAttribute('data-tone', 'bad');
+  await expect(issueCallout).toContainText('Connection failed');
+  const issueConfigure = issueCallout.getByRole('button', { name: 'Connection & identity', exact: true });
+  await expect(issueConfigure).toBeVisible();
+  await expect(issueConfigure).toBeEnabled();
+  await issueConfigure.click();
+  const connDialog = page.getByRole('dialog', { name: 'Streaming server connection & identity', exact: true });
+  await expect(connDialog).toBeVisible();
+  await connDialog.getByRole('button', { name: 'Close dialog' }).click();
+  await expect(connDialog).toBeHidden();
   const summary = tab.getByRole('region', { name: 'Live playback summary' });
   await expect(summary).toBeVisible();
   await expect(summary.getByTestId('live-summary-active')).toHaveText('3');
   await expect(tab.getByTestId('live-session-card')).toHaveCount(3);
   const disclosure = tab.locator('summary').filter({ hasText: 'Provider connections' });
-  await expect(tab.getByRole('button', { name: 'Connection & identity' })).toHaveCount(0);
+  const providersDetails = disclosure.locator('..');
+  // R4 B3.5: the disclosure meta reads "N of M connected", not "N/M connected".
+  await expect(disclosure.locator('.af-v2-meta')).toHaveText('2 of 3 connected');
+  await expect(providersDetails.getByRole('button', { name: 'Connection & identity' })).toHaveCount(0);
   await disclosure.press('Enter');
-  await expect(tab.getByRole('button', { name: 'Connection & identity' })).toHaveCount(3);
+  await expect(providersDetails.getByRole('button', { name: 'Connection & identity' })).toHaveCount(3);
   const analytics = tab.locator('section').filter({ has: page.getByRole('heading', { name: 'Distribution & trends' }) }).first();
-  await expect(analytics.getByRole('combobox', { name: 'Estimate window' })).toBeVisible();
+  const windowFilter = analytics.getByRole('combobox', { name: 'Window', exact: true });
+  await expect(windowFilter).toBeVisible();
+  await expect(windowFilter).toHaveAccessibleDescription('Estimate window');
+  // R4 B1.4: the visible label already names the control, so the "all" option reads just "All".
+  for (const name of ['Method', 'Media']) {
+    const select = analytics.getByRole('combobox', { name, exact: true });
+    await expect(select).toHaveValue('all');
+    await expect(select.locator('option[value="all"]')).toHaveText('All');
+  }
   empty = true;
   await page.getByRole('button', { name: 'Refresh live sessions' }).click();
   await expect(tab.getByRole('heading', { name: 'No active playback sessions' })).toBeVisible();
   await expect(title).toHaveCount(0);
   await expect(tab.getByTestId('live-session-card')).toHaveCount(0);
+});
+
+test('provider-issue callout hides Connection & identity for non-admin sessions', async ({ page }) => {
+  await phone(page, { userRole: 'user' });
+  await page.route('**/api/v1/auth/streaming/dashboard?*', route => route.fulfill({
+    json: streamingIssueFixture(['Arrival', 'Dune', 'Gravity']),
+  }));
+  await page.goto('/?tab=streaming');
+  const tab = page.getByRole('tabpanel');
+  const issueCallout = tab.locator('.af-st-issue-callout').filter({ hasText: 'Archive · Disconnected' });
+  await expect(issueCallout).toHaveCount(1);
+  await expect(issueCallout).toHaveAttribute('data-tone', 'bad');
+  await expect(issueCallout).toContainText('Connection failed');
+  await expect(issueCallout.getByRole('button', { name: 'Connection & identity' })).toHaveCount(0);
+});
+
+test('provider-issue callout disables Connection & identity under a peer Settings-read grant', async ({ page }) => {
+  await phone(page);
+  const wgKey = Buffer.alloc(32, 9).toString('base64');
+  const peerId = 'peer-ro-settings';
+  const peerName = 'Read-Only Settings Peer';
+  const now = new Date().toISOString();
+  await page.route(/\/api\/v1\/admin\/peers(?:\?.*)?$/, route => route.fulfill({
+    json: {
+      identity: {
+        wg_pubkey: wgKey,
+        tunnel_ip: '10.231.0.10',
+        wg_port: 51821,
+        listen_port: 51821,
+        created_at: now,
+      },
+      local_protocol_version: 1,
+      peer_protocol: 1,
+      local_capabilities: ['links', 'grants', 'proxy.http.v1', 'proxy.ws.logs.v1', 'proxy.ws.telemetry.v1'],
+      capabilities: ['links', 'grants', 'proxy.http.v1', 'proxy.ws.logs.v1', 'proxy.ws.telemetry.v1'],
+      rtt_warn_ms: 120,
+      peers: [{
+        id: peerId,
+        name: peerName,
+        wg_pubkey: wgKey,
+        tunnel_ip: '10.231.0.21',
+        endpoint: '192.0.2.21',
+        wg_port: 51821,
+        state: 'active',
+        peer_version: '4.0.0',
+        peer_protocol: 1,
+        capabilities: ['links', 'grants', 'proxy.http.v1', 'proxy.ws.logs.v1', 'proxy.ws.telemetry.v1'],
+        compatibility: 'compatible',
+        missing_capabilities: [],
+        rtt_ms: 9,
+        high_latency: false,
+        last_ok_at: now,
+        last_error: null,
+        consecutive_failures: 0,
+        pending_attempt_id: null,
+        pending_expires_at: null,
+        created_at: now,
+        updated_at: now,
+        grants: {
+          inbound: null,
+          outbound: {
+            id: `grant-${peerId}`,
+            run_as_user_id: 1,
+            access: {
+              services: 'read',
+              marketplace: 'read',
+              settings: 'read',
+              files: 'read',
+              users: 'read',
+              network: 'read',
+              updates: 'read',
+              transcoding: 'read',
+            },
+            created_by: 'admin',
+            created_at: now,
+          },
+        },
+        exports: [],
+        mounts: [],
+        transcode_worker: null,
+      }],
+      pairing_windows: [],
+      pairing_attempts: [],
+      detected_endpoints: [],
+    },
+  }));
+  await page.route('**/api/v1/auth/streaming/dashboard?*', route => route.fulfill({
+    json: streamingIssueFixture(['Arrival']),
+  }));
+  await page.route(`**/api/v1/peers/${peerId}/auth/streaming/dashboard?*`, route => route.fulfill({
+    json: streamingIssueFixture(['Arrival', 'Dune', 'Gravity']),
+  }));
+
+  await page.goto('/?tab=streaming');
+  const switcher = page.getByTestId('server-switcher');
+  await expect(switcher).toBeVisible();
+  await switcher.selectOption(peerId);
+
+  const tab = page.getByRole('tabpanel');
+  await expect(tab.getByTestId('live-session-card')).toHaveCount(3);
+  const issueCallout = tab.locator('.af-st-issue-callout').filter({ hasText: 'Archive · Disconnected' });
+  await expect(issueCallout).toHaveCount(1);
+  await expect(issueCallout).toHaveAttribute('data-tone', 'bad');
+  await expect(issueCallout).toContainText('Connection failed');
+  const issueConfigure = issueCallout.getByRole('button', { name: 'Connection & identity', exact: true });
+  await expect(issueConfigure).toBeVisible();
+  await expect(issueConfigure).toBeDisabled();
+  await expect(issueConfigure).toHaveAttribute(
+    'title',
+    `Read-only permission for settings on ${peerName}; write actions require write access.`,
+  );
 });
 
 test('MediaFlow puts a stalled downloader and a pending transcode on the opening phone screen', async ({ page }) => {
