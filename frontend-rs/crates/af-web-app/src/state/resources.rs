@@ -241,9 +241,14 @@ pub fn use_api_typed_when<T: DeserializeOwned + Default + Clone + Send + Sync + 
     resource
 }
 pub fn json_rows(value: &Value) -> Vec<Value> {
+    json_rows_ref(value).to_vec()
+}
+
+/// Borrowing form of `json_rows`: the payload itself when it is an array,
+/// otherwise the first array under a known wrapper key, without cloning rows.
+pub fn json_rows_ref(value: &Value) -> &[Value] {
     value
         .as_array()
-        .cloned()
         .or_else(|| {
             [
                 "items",
@@ -258,7 +263,8 @@ pub fn json_rows(value: &Value) -> Vec<Value> {
                 "quotas",
             ]
             .iter()
-            .find_map(|key| value[*key].as_array().cloned())
+            .find_map(|key| value[*key].as_array())
         })
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }

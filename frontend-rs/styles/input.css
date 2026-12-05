@@ -270,6 +270,14 @@
   --af-v2-accent-rule: var(--af-v2-accent);
   --af-v2-ok-rule: #34d399;
   /* === end Dashboard v2 tokens (B1) === */
+
+  /* === Svc/Mkt v2 tokens (B1) === */
+  --af-v2-accent-soft-hover: rgba(99, 102, 241, 0.22);
+  --af-v2-surface-console: #05070b;
+  /* Neutral lift for ghost/secondary buttons inside a tone callout (fg-primary at low alpha over the tone-soft fill). */
+  --af-v2-callout-ghost: rgba(241, 245, 249, 0.10);
+  --af-v2-callout-ghost-hover: rgba(241, 245, 249, 0.16);
+  /* === end Svc/Mkt v2 tokens (B1) === */
 }
 
 html[data-theme="dark"] {
@@ -457,6 +465,14 @@ html[data-theme="light"] {
   --af-v2-accent-rule: var(--af-v2-accent);
   --af-v2-ok-rule: #059669;
   /* === end Dashboard v2 tokens (B1) === */
+
+  /* === Svc/Mkt v2 tokens (B1) === */
+  --af-v2-accent-soft-hover: rgba(79, 70, 229, 0.15);
+  --af-v2-surface-console: #f7f8fb;
+  /* Neutral lift for ghost/secondary buttons inside a tone callout (fg-primary at low alpha over the tone-soft fill). */
+  --af-v2-callout-ghost: rgba(15, 23, 42, 0.07);
+  --af-v2-callout-ghost-hover: rgba(15, 23, 42, 0.11);
+  /* === end Svc/Mkt v2 tokens (B1) === */
 }
 
 @layer base {
@@ -4413,9 +4429,6 @@ html[data-theme="light"] :is(.text-slate-100, .text-slate-200, .text-slate-300, 
 html[data-theme="light"] :is(.text-slate-400, .text-slate-500, .text-gray-500, .text-zinc-500, .text-neutral-500) {
   color: var(--af-fg-muted);
 }
-html[data-theme="light"] [id^="marketplace-tabpanel-"] > .space-y-6 > p {
-  color: var(--af-fg-secondary);
-}
 html[data-theme="light"] :is(.text-indigo-100, .text-indigo-200, .text-indigo-300, .text-indigo-400) {
   color: #4338ca;
 }
@@ -4665,16 +4678,6 @@ html[data-reduced-motion="true"] *::after {
   overflow-wrap: anywhere;
   word-break: normal;
 }
-
-.af-marketplace-filters {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 1rem;
-}
-
-.af-marketplace-filters > :first-child { flex: 1 1 14rem; }
-.af-marketplace-filters > label { min-inline-size: 0; max-inline-size: 100%; }
 
 .af-stage-summary {
   border-block-end: 1px solid var(--af-rule-soft);
@@ -8110,7 +8113,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
 
   /* Panel and section headings with optional faint meta and right-aligned tools. */
   [data-ui="v2"] .af-v2-panel-head,
-  [data-ui="v2"] .af-v2-section-head {
+  [data-ui="v2"] .af-v2-section-head:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -8134,7 +8137,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-v2-section-head > :is(h2, h3) {
+  [data-ui="v2"] .af-v2-section-head > :is(h2, h3):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     margin: 0;
     font-size: 15px;
     font-weight: 600;
@@ -8147,14 +8150,14 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-v2-meta {
+  [data-ui="v2"] .af-v2-meta:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     font-weight: 400;
     font-size: 12.5px;
     color: var(--af-v2-fg-faint);
     font-variant-numeric: tabular-nums;
   }
 
-  [data-ui="v2"] .af-v2-tools {
+  [data-ui="v2"] .af-v2-tools:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: flex;
     align-items: center;
     gap: 8px 12px;
@@ -8170,7 +8173,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Tonal accent button (extends foundation .af-v2-btn). */
-  [data-ui="v2"] .af-v2-btn[data-tone="accent"] {
+  [data-ui="v2"] .af-v2-btn[data-tone="accent"]:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-accent-soft);
     color: var(--af-v2-accent-fg);
     font-weight: 500;
@@ -8301,7 +8304,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     background-color: var(--af-v2-series-2);
   }
 
-  [data-ui="v2"] progress {
+  [data-ui="v2"] progress:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     appearance: none;
     display: block;
     width: 100%;
@@ -8312,17 +8315,17 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     overflow: hidden;
   }
 
-  [data-ui="v2"] progress::-webkit-progress-bar {
+  [data-ui="v2"] progress:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *))::-webkit-progress-bar {
     background-color: var(--af-v2-track);
     border-radius: 4px;
   }
 
-  [data-ui="v2"] progress::-webkit-progress-value {
+  [data-ui="v2"] progress:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *))::-webkit-progress-value {
     background-color: var(--af-v2-accent);
     border-radius: 4px;
   }
 
-  [data-ui="v2"] progress::-moz-progress-bar {
+  [data-ui="v2"] progress:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *))::-moz-progress-bar {
     background-color: var(--af-v2-accent);
     border-radius: 4px;
   }
@@ -8456,22 +8459,22 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Divided stacked rows inside panels. */
-  [data-ui="v2"] .af-v2-rows {
+  [data-ui="v2"] .af-v2-rows:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: grid;
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-v2-row {
+  [data-ui="v2"] .af-v2-row:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-width: 0;
     padding: 12px 0;
   }
 
-  [data-ui="v2"] .af-v2-row + .af-v2-row {
+  [data-ui="v2"] .af-v2-row + .af-v2-row:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     border-top: 1px solid var(--af-v2-border-subtle);
   }
 
   /* 2px left-rule status callout (radius 0, tone-soft fill, optional right action). */
-  [data-ui="v2"] .af-v2-callout {
+  [data-ui="v2"] .af-v2-callout:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -8486,17 +8489,17 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     color: var(--af-fg-secondary);
   }
 
-  [data-ui="v2"] .af-v2-callout[data-tone="bad"] {
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"]:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     border-left-color: var(--af-v2-bad-rule);
     background-color: var(--af-v2-bad-soft);
   }
 
-  [data-ui="v2"] .af-v2-callout[data-tone="warn"] {
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"]:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     border-left-color: var(--af-v2-warn-rule);
     background-color: var(--af-v2-warn-soft);
   }
 
-  [data-ui="v2"] .af-v2-callout[data-tone="accent"] {
+  [data-ui="v2"] .af-v2-callout[data-tone="accent"]:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     border-left-color: var(--af-v2-accent-rule);
     background-color: var(--af-v2-accent-soft);
   }
@@ -8515,20 +8518,20 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   [data-ui="v2"] .af-v2-callout-main > .af-icon,
-  [data-ui="v2"] .af-v2-callout-title > .af-icon,
-  [data-ui="v2"] .af-v2-callout > .af-icon {
+  [data-ui="v2"] .af-v2-callout-title > .af-icon:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
+  [data-ui="v2"] .af-v2-callout > .af-icon:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     flex: none;
     margin-top: 1px;
     color: var(--af-v2-accent);
   }
 
-  [data-ui="v2"] .af-v2-callout[data-tone="bad"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon,
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
   [data-ui="v2"] .af-v2-callout[data-tone="bad"] > .af-icon {
     color: var(--af-status-bad);
   }
 
-  [data-ui="v2"] .af-v2-callout[data-tone="warn"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon,
-  [data-ui="v2"] .af-v2-callout[data-tone="warn"] > .af-icon {
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"] > .af-icon:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     color: var(--af-status-warn);
   }
 
@@ -8542,7 +8545,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     flex: 1 1 auto;
   }
 
-  [data-ui="v2"] .af-v2-callout-title {
+  [data-ui="v2"] .af-v2-callout-title:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     margin: 0;
     display: flex;
     align-items: center;
@@ -8566,7 +8569,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Filled segmented control (surface-2 track, 26px buttons, horizontal scroll without scrollbar). */
-  [data-ui="v2"] .af-v2-seg {
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: inline-flex;
     align-items: center;
     gap: 2px;
@@ -8578,11 +8581,11 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     scrollbar-width: none;
   }
 
-  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar {
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *))::-webkit-scrollbar {
     display: none;
   }
 
-  [data-ui="v2"] .af-v2-seg button {
+  [data-ui="v2"] .af-v2-seg button:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     height: 26px;
     min-height: 26px;
     display: inline-flex;
@@ -8606,17 +8609,17 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     transition: background-color 140ms ease, color 140ms ease;
   }
 
-  [data-ui="v2"] .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"]) {
+  [data-ui="v2"] .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"]):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-3);
     color: var(--af-fg-primary);
     box-shadow: none;
   }
 
-  html[data-theme="light"] [data-ui="v2"] .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"]) {
+  html[data-theme="light"] [data-ui="v2"] .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"]):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-1);
   }
 
-  [data-ui="v2"] .af-v2-seg button:focus-visible {
+  [data-ui="v2"] .af-v2-seg button:focus-visible:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     outline: 2px solid var(--af-v2-accent);
     outline-offset: -2px;
   }
@@ -8694,7 +8697,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Filter/action toolbar. */
-  [data-ui="v2"] .af-v2-toolbar {
+  [data-ui="v2"] .af-v2-toolbar:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -8708,7 +8711,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Filled borderless select (and inline-labeled select wrapper). */
-  [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input) {
+  [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     appearance: none;
     background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2378869c' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3e%3cpath d='m6 9 6 6 6-6'/%3e%3c/svg%3e");
     background-repeat: no-repeat;
@@ -8716,11 +8719,11 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     background-size: 14px 14px;
   }
 
-  html[data-theme="light"] [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input) {
+  html[data-theme="light"] [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%235b6b82' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3e%3cpath d='m6 9 6 6 6-6'/%3e%3c/svg%3e");
   }
 
-  [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, .af-input) option {
+  [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, .af-input) option:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-1);
     color: var(--af-fg-primary);
   }
@@ -8747,7 +8750,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     outline-offset: 2px;
   }
 
-  [data-ui="v2"] .af-v2-select--inline {
+  [data-ui="v2"] .af-v2-select--inline:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -8773,7 +8776,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     cursor: pointer;
   }
 
-  [data-ui="v2"] .af-v2-select--inline > select {
+  [data-ui="v2"] .af-v2-select--inline > select:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     height: 100%;
     min-width: 0;
     max-width: 100%;
@@ -8788,23 +8791,23 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     cursor: pointer;
   }
 
-  [data-ui="v2"] .af-v2-select--inline > select:focus {
+  [data-ui="v2"] .af-v2-select--inline > select:focus:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     outline: none;
   }
 
-  [data-ui="v2"] .af-v2-select--inline:focus-within {
+  [data-ui="v2"] .af-v2-select--inline:focus-within:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     outline: 2px solid var(--af-v2-accent);
     outline-offset: 2px;
   }
 
   /* Field wrapper and mono code surface. */
-  [data-ui="v2"] .af-v2-field {
+  [data-ui="v2"] .af-v2-field:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: grid;
     gap: 6px;
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-v2-field > label {
+  [data-ui="v2"] .af-v2-field > label:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     font-size: 12.5px;
     font-weight: 500;
     color: var(--af-fg-secondary);
@@ -8815,7 +8818,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     color: var(--af-v2-fg-faint);
   }
 
-  [data-ui="v2"] .af-v2-code {
+  [data-ui="v2"] .af-v2-code:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-sunken);
     border: 0;
     border-radius: var(--af-radius-md);
@@ -8826,7 +8829,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     overflow-x: auto;
   }
 
-  html[data-theme="light"] [data-ui="v2"] .af-v2-code {
+  html[data-theme="light"] [data-ui="v2"] .af-v2-code:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-2);
   }
 
@@ -8846,7 +8849,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Shared Section */
-  [data-ui="v2"] .af-section {
+  [data-ui="v2"] .af-section:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     padding-top: 0;
   }
 
@@ -8865,7 +8868,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Shared Buttons (exclude [role="switch"] so toggle switches keep their track look) */
-  [data-ui="v2"] .af-btn:not([role="switch"]) {
+  [data-ui="v2"] .af-btn:not([role="switch"]):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-height: 32px;
     padding: 0 12px;
     border-radius: var(--af-radius-sm);
@@ -8884,7 +8887,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     color: var(--af-v2-accent-fg);
   }
 
-  [data-ui="v2"] .af-btn:not([role="switch"])[data-tone="danger"] {
+  [data-ui="v2"] .af-btn:not([role="switch"])[data-tone="danger"]:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-bad-tint);
     color: var(--af-v2-bad-fg);
   }
@@ -8905,20 +8908,20 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     background-color: var(--af-v2-surface-1);
   }
 
-  [data-ui="v2"] .af-btn:not([role="switch"]):disabled,
+  [data-ui="v2"] .af-btn:not([role="switch"]):disabled:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
   [data-ui="v2"] .af-btn:not([role="switch"])[aria-disabled="true"] {
     background-color: var(--af-v2-surface-2);
     color: var(--af-control-disabled-fg);
     opacity: 0.6;
   }
 
-  [data-ui="v2"] .af-btn:focus-visible,
-  [data-ui="v2"] .af-btn-primary:focus-visible {
+  [data-ui="v2"] .af-btn:focus-visible:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
+  [data-ui="v2"] .af-btn-primary:focus-visible:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     outline: 2px solid var(--af-v2-accent);
     outline-offset: 2px;
   }
 
-  [data-ui="v2"] .af-btn-primary {
+  [data-ui="v2"] .af-btn-primary:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-height: 32px;
     padding: 0 14px;
     border-radius: var(--af-radius-sm);
@@ -8939,7 +8942,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   }
 
   /* Shared Inputs & SearchInput */
-  [data-ui="v2"] .af-input {
+  [data-ui="v2"] .af-input:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-height: 34px;
     padding: 0 10px;
     border-radius: var(--af-radius-sm);
@@ -8952,17 +8955,17 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     box-shadow: none;
   }
 
-  [data-ui="v2"] .af-input::placeholder {
+  [data-ui="v2"] .af-input:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *))::placeholder {
     color: var(--af-v2-fg-faint);
     opacity: 1;
   }
 
-  [data-ui="v2"] .af-input:focus {
+  [data-ui="v2"] .af-input:focus:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     outline: none;
     border-color: transparent;
   }
 
-  [data-ui="v2"] .af-input:focus-visible {
+  [data-ui="v2"] .af-input:focus-visible:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     outline: 2px solid var(--af-v2-accent);
     outline-offset: 2px;
   }
@@ -9074,7 +9077,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     border-radius: var(--af-radius-md);
   }
 
-  [data-ui="v2"] .af-tag {
+  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     display: inline-flex;
     align-items: center;
     height: 24px;
@@ -9086,27 +9089,27 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     font-weight: 500;
   }
 
-  [data-ui="v2"] .af-tag-accent {
+  [data-ui="v2"] .af-tag-accent:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-accent-soft);
     color: var(--af-v2-accent-fg);
   }
 
-  [data-ui="v2"] dialog.af-modal {
+  [data-ui="v2"] dialog.af-modal:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-1);
     border: 1px solid var(--af-v2-border-default);
     border-radius: var(--af-radius-lg);
     box-shadow: var(--af-v2-shadow-popover);
   }
 
-  [data-ui="v2"] .af-drawer dialog.af-modal {
+  [data-ui="v2"] .af-drawer dialog.af-modal:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     border-radius: 0;
   }
 
-  [data-ui="v2"] dialog.af-modal .af-modal-head {
+  [data-ui="v2"] dialog.af-modal .af-modal-head:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: var(--af-v2-surface-1);
   }
 
-  [data-ui="v2"] .af-modal-head .af-btn:not([role="switch"]) {
+  [data-ui="v2"] .af-modal-head .af-btn:not([role="switch"]):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     background-color: transparent;
     color: var(--af-fg-muted);
     padding: 0;
@@ -9162,23 +9165,23 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
 
   /* Fine-pointer hover states for shared additions and skins. */
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-v2-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover,
+    [data-ui="v2"] .af-v2-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
     [data-ui="v2"] .af-btn:not([role="switch"])[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover {
       background-color: var(--af-v2-accent-tint-hover);
       color: var(--af-v2-accent-fg);
     }
 
-    [data-ui="v2"] .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover {
+    [data-ui="v2"] .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
       background-color: var(--af-v2-surface-3);
       color: var(--af-fg-primary);
     }
 
-    [data-ui="v2"] .af-modal-head .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover {
+    [data-ui="v2"] .af-modal-head .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
       background-color: var(--af-v2-surface-2);
       color: var(--af-fg-primary);
     }
 
-    [data-ui="v2"] .af-btn:not([role="switch"])[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover {
+    [data-ui="v2"] .af-btn:not([role="switch"])[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
       background-color: var(--af-v2-bad-tint-hover);
       color: var(--af-v2-bad-fg);
     }
@@ -9188,15 +9191,15 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
       color: var(--af-v2-warn-fg);
     }
 
-    [data-ui="v2"] .af-btn-primary:not(:disabled):not([aria-disabled="true"]):hover {
+    [data-ui="v2"] .af-btn-primary:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
       background-color: var(--af-v2-accent-strong-hover);
     }
 
-    [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline):not(:disabled):hover {
+    [data-ui="v2"] :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline):not(:disabled):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
       background-color: var(--af-v2-surface-3);
     }
 
-    [data-ui="v2"] .af-v2-seg button:not([aria-pressed="true"]):not([aria-selected="true"]):hover,
+    [data-ui="v2"] .af-v2-seg button:not([aria-pressed="true"]):not([aria-selected="true"]):hover:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)),
     [data-ui="v2"] .af-segmented > .af-tab:not(.af-tab-active):not([aria-pressed="true"]):not([aria-selected="true"]):hover {
       color: var(--af-fg-primary);
     }
@@ -9214,7 +9217,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     }
 
     [data-ui="v2"] .af-v2-panel-head .af-v2-tools,
-    [data-ui="v2"] .af-v2-section-head .af-v2-tools {
+    [data-ui="v2"] .af-v2-section-head .af-v2-tools:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
       width: 100%;
     }
 
@@ -9247,12 +9250,12 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   box-shadow: none;
 }
 
-[data-ui="v2"] .af-empty {
+[data-ui="v2"] .af-empty:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
   padding: 20px 12px;
   color: var(--af-v2-fg-faint);
 }
 
-[data-ui="v2"] .af-empty h3 {
+[data-ui="v2"] .af-empty h3:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
   color: var(--af-fg-secondary);
   font-size: 13.5px;
   font-weight: 500;
@@ -9263,7 +9266,7 @@ html[data-theme="light"] [data-ui="v2"] .af-empty h3:is(.text-slate-100, .text-s
   color: var(--af-fg-secondary);
 }
 
-[data-ui="v2"] .af-empty p {
+[data-ui="v2"] .af-empty p:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
   color: var(--af-v2-fg-faint);
   font-size: 12.5px;
 }
@@ -9290,7 +9293,7 @@ html[data-theme="light"] [data-ui="v2"] .af-empty h3:is(.text-slate-100, .text-s
   font-size: 12px;
 }
 
-[data-ui="v2"] .af-modal-head .af-btn:not([role="switch"]) {
+[data-ui="v2"] .af-modal-head .af-btn:not([role="switch"]):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
   min-width: 32px;
   width: 32px;
   height: 32px;
@@ -9308,7 +9311,7 @@ html[data-theme="light"] [data-ui="v2"] .af-empty h3:is(.text-slate-100, .text-s
     .af-btn,
     .af-btn-primary,
     .af-segmented > .af-tab
-  ) {
+  ):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-height: 44px;
   }
 
@@ -9316,11 +9319,11 @@ html[data-theme="light"] [data-ui="v2"] .af-empty h3:is(.text-slate-100, .text-s
     .af-v2-seg button,
     .af-segmented > .af-tab,
     .af-modal-head .af-btn:not([role="switch"])
-  ) {
+  ):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-width: 44px;
   }
 
-  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(.af-input, .af-v2-select--inline > select) {
+  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(.af-input, .af-v2-select--inline > select):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
     min-height: 44px;
     font-size: 16px;
   }
@@ -9337,7 +9340,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(
   .af-btn-primary,
   .af-segmented > .af-tab,
   .af-input
-) {
+):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
   min-height: 44px;
 }
 
@@ -9345,7 +9348,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(
   .af-v2-seg button,
   .af-segmented > .af-tab,
   .af-modal-head .af-btn:not([role="switch"])
-) {
+):where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *)) {
   min-width: 44px;
 }
 /* === end UI v2 shared additions (Dashboard B1) === */
@@ -11477,3 +11480,3430 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-ov-processes .af-grid .af-grid-v
   color: var(--af-v2-fg-faint);
 }
 /* === end Dashboard v2: history and insights (B4) === */
+
+/* === UI v2 shared additions (Svc/Mkt B1) === */
+@layer components {
+  /* Padded panel modifier. Panels keep the foundation's faint 1px border-subtle outline (owner decision, Dec 3). */
+  [data-ui="v2"] .af-v2-panel--pad:where(:not(.af-flowai *, .af-overview *)) {
+    padding: 16px;
+  }
+
+  /* Accent tonal button variant & compact icon sizing for .af-v2-btn. */
+  [data-ui="v2"] .af-v2-btn:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-btn-primary:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-icon-btn:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    cursor: pointer;
+  }
+
+  [data-ui="v2"] .af-v2-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-accent-soft);
+    color: var(--af-v2-accent-fg);
+    font-weight: 500;
+  }
+
+  [data-ui="v2"] .af-v2-btn:disabled:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-btn[aria-disabled="true"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-v2-fg-faint);
+    opacity: 1;
+    cursor: not-allowed;
+  }
+
+  [data-ui="v2"] .af-v2-btn--sm .af-icon:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-btn-primary--sm .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    width: 14px;
+    height: 14px;
+  }
+
+  /* Compact non-interactive status chips (e.g. Live stream / Error detected in dialogs). */
+  [data-ui="v2"] span.af-v2-chip:not([role="button"]):not([role="switch"]):where(:not(.af-flowai *, .af-overview *)) {
+    min-height: 24px;
+    padding: 0 9px;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  [data-ui="v2"] span.af-v2-chip:not([role="button"]):not([role="switch"]) .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    width: 13px;
+    height: 13px;
+  }
+
+  /* Section heading row: baseline title + faint meta + optional right-aligned tools. */
+  [data-ui="v2"] .af-v2-section-head:where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-v2-section-head > :is(h2, h3):where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-v2-meta:where(:not(.af-flowai *, .af-overview *)) {
+    font-size: 12.5px;
+    font-weight: 400;
+    line-height: 1.4;
+    color: var(--af-v2-fg-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-ui="v2"] .af-v2-section-head > .af-v2-tools:where(:not(.af-flowai *, .af-overview *)) {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-self: center;
+  }
+
+  /* Filter & search toolbar row. */
+  [data-ui="v2"] .af-v2-toolbar:where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-v2-toolbar > .af-v2-input-wrap:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-toolbar > :has(> .obs-search-input):where(:not(.af-flowai *, .af-overview *)) {
+    width: min(320px, 100%);
+    flex: 0 1 320px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-v2-toolbar-end:where(:not(.af-flowai *, .af-overview *)) {
+    margin-inline-start: auto;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--af-v2-fg-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Filled segmented control (.af-v2-seg) + v2 skins for TabsBar (.af-tabs) and .af-segmented. */
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-tabs:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-segmented:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border: 0;
+    border-radius: var(--af-radius-md);
+    background-color: var(--af-v2-surface-1);
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *))::-webkit-scrollbar,
+  [data-ui="v2"] .af-tabs:where(:not(.af-flowai *, .af-overview *))::-webkit-scrollbar,
+  [data-ui="v2"] .af-segmented:where(:not(.af-flowai *, .af-overview *))::-webkit-scrollbar {
+    display: none;
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-tabs:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-segmented:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+  }
+
+  [data-ui="v2"] .af-v2-seg > button:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-tabs > .af-tab:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-segmented > .af-tab:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 30px;
+    height: auto;
+    margin: 0;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--af-fg-muted);
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  [data-ui="v2"] .af-v2-seg > button[aria-pressed="true"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-seg > button[aria-selected="true"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-seg > button.af-tab-active:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-tabs > .af-tab[aria-selected="true"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-tabs > .af-tab.af-tab-active:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-segmented > .af-tab[aria-pressed="true"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-segmented > .af-tab[aria-selected="true"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-segmented > .af-tab.af-tab-active:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-3);
+    color: var(--af-fg-primary);
+    box-shadow: none;
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-v2-seg > button[aria-pressed="true"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-v2-seg > button[aria-selected="true"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-v2-seg > button.af-tab-active:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-tabs > .af-tab[aria-selected="true"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-tabs > .af-tab.af-tab-active:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-segmented > .af-tab[aria-pressed="true"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-segmented > .af-tab[aria-selected="true"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-segmented > .af-tab.af-tab-active:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-1);
+    color: var(--af-fg-primary);
+    box-shadow: none;
+  }
+
+  /* Compact tabular count badge (.af-v2-count). */
+  [data-ui="v2"] .af-v2-count:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-grid;
+    place-items: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-muted);
+    font-family: var(--af-font-ui);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-v2-count:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-3);
+  }
+
+  [data-ui="v2"] .af-v2-count[data-tone="warn"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-v2-count[data-tone="warn"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-warn-tint);
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"] .af-v2-count[data-tone="bad"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-v2-count[data-tone="bad"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"] .af-v2-count[data-tone="accent"]:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-v2-count[data-tone="accent"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-accent-soft);
+    color: var(--af-v2-accent-fg);
+  }
+
+  /* Definition-list key/value grid (.af-v2-facts, --3 modifier, --wide span). */
+  [data-ui="v2"] .af-v2-facts:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
+    margin: 0;
+  }
+
+  [data-ui="v2"] .af-v2-facts--3:where(:not(.af-flowai *, .af-overview *)) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  [data-ui="v2"] .af-v2-facts > div:where(:not(.af-flowai *, .af-overview *)) {
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-v2-facts dt:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0 0 2px;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-v2-facts dd:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--af-fg-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-ui="v2"] .af-v2-facts-wide:where(:not(.af-flowai *, .af-overview *)) {
+    grid-column: span 2;
+  }
+
+  [data-ui="v2"] .af-v2-facts-wide dd:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-facts dd.af-v2-facts-wide:where(:not(.af-flowai *, .af-overview *)) {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  /* Stacked rows with subtle interior dividers only. */
+  [data-ui="v2"] .af-v2-rows:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    gap: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  [data-ui="v2"] .af-v2-row:where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 6px 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-v2-row + .af-v2-row:where(:not(.af-flowai *, .af-overview *)) {
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  /* Left-rule callouts (.af-v2-callout) + .af-notice* skins. */
+  [data-ui="v2"] .af-v2-callout:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-notice:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    padding: 10px 14px;
+    border: 0;
+    border-left: 2px solid var(--af-v2-accent-rule);
+    border-radius: 0;
+    background-color: var(--af-v2-accent-soft);
+    color: var(--af-fg-secondary);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-v2-callout p:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+  }
+
+  /* Neutral (ghost/secondary) buttons inside a callout of any tone: a translucent neutral lift over the
+     tone-soft fill, so the button picks up the callout's hue and steps clearly off it without reading as a
+     tonal danger/warn button. Disabled keeps the same fill, so a busy button never goes transparent; the label
+     colour is untouched. */
+  [data-ui="v2"] :is(.af-v2-callout, .af-notice) :is(.af-v2-btn, .af-btn):not([data-tone]):not(.af-btn-primary):not(.af-menu-trigger):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-callout-ghost);
+  }
+
+  [data-ui="v2"] .af-v2-callout-title:where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    color: var(--af-fg-primary);
+    font-weight: 500;
+  }
+
+  [data-ui="v2"] .af-v2-callout-title .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    width: 15px;
+    height: 15px;
+    color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="accent"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-notice-info:where(:not(.af-flowai *, .af-overview *)) {
+    border-left-color: var(--af-v2-accent-rule);
+    background-color: var(--af-v2-accent-soft);
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-notice-warn:where(:not(.af-flowai *, .af-overview *)) {
+    border-left-color: var(--af-v2-warn-rule);
+    background-color: var(--af-v2-warn-soft);
+  }
+
+  [data-ui="v2"] .af-notice-warn:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"] .af-v2-callout-title:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"] .af-v2-callout-title .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-notice-danger:where(:not(.af-flowai *, .af-overview *)) {
+    border-left-color: var(--af-v2-bad-rule);
+    background-color: var(--af-v2-bad-soft);
+  }
+
+  [data-ui="v2"] .af-notice-danger:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"] .af-v2-callout-title:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"] .af-v2-callout-title .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="ok"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-notice-ok:where(:not(.af-flowai *, .af-overview *)) {
+    border-left-color: var(--af-v2-ok-rule);
+    background-color: var(--af-v2-ok-soft);
+  }
+
+  [data-ui="v2"] .af-notice-ok:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-ok-fg);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="ok"] .af-v2-callout-title:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-ok-fg);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="ok"] .af-v2-callout-title .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-status-ok);
+  }
+
+  /* Form field wrapper (.af-v2-field) + caption + hint. */
+  [data-ui="v2"] .af-v2-field:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-v2-field > :is(label, .af-v2-field-label):where(:not(.af-flowai *, .af-overview *)) {
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-v2-field code:where(:not(.af-flowai *, .af-overview *)) {
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--af-fg-primary);
+    background-color: var(--af-v2-surface-2);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  [data-ui="v2"] .af-v2-hint:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--af-v2-fg-faint);
+  }
+
+  /* Filled borderless select (standalone and inline-labelled). */
+  [data-ui="v2"] select.af-v2-input:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] select.af-v2-select:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] select.af-input:where(:not(.af-flowai *, .af-overview *)) {
+    appearance: none;
+    -webkit-appearance: none;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 30px 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-surface-2);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2378869c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    background-size: 14px 14px;
+    color: var(--af-fg-primary);
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    line-height: 1.2;
+    cursor: pointer;
+  }
+
+  html[data-theme="light"] [data-ui="v2"] select.af-v2-input:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] select.af-v2-select:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] select.af-input:where(:not(.af-flowai *, .af-overview *)) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%235b6b82' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  [data-ui="v2"] :is(select.af-v2-input, select.af-v2-select, select.af-input, .af-v2-select--inline select) option:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-1);
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-v2-select--inline:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    max-width: 100%;
+    padding: 0 4px 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  [data-ui="v2"] .af-v2-select--inline > :is(.af-v2-select-label, span:not(.sr-only), label:not(.sr-only)):where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-fg-faint);
+    white-space: nowrap;
+    flex: none;
+  }
+
+  [data-ui="v2"] .af-v2-select--inline > select:where(:not(.af-flowai *, .af-overview *)) {
+    appearance: none;
+    -webkit-appearance: none;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 30px;
+    height: 30px;
+    padding: 0 24px 0 2px;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: transparent;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2378869c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 4px center;
+    background-size: 14px 14px;
+    color: var(--af-fg-primary);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-v2-select--inline > select:where(:not(.af-flowai *, .af-overview *)) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%235b6b82' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  [data-ui="v2"] textarea.af-v2-input:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] textarea.af-input:where(:not(.af-flowai *, .af-overview *)) {
+    min-height: 88px;
+    height: auto;
+    padding: 8px 10px;
+    resize: vertical;
+  }
+
+  /* Checkbox (.af-v2-check). */
+  [data-ui="v2"] .af-v2-check:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--af-fg-primary);
+    cursor: pointer;
+  }
+
+  [data-ui="v2"] .af-v2-check input[type="checkbox"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] input[type="checkbox"].af-v2-check:where(:not(.af-flowai *, .af-overview *)) {
+    width: 16px;
+    height: 16px;
+    border: 0;
+    border-radius: 4px;
+    background-color: var(--af-v2-surface-3);
+  }
+
+  [data-ui="v2"] .af-v2-check input[type="checkbox"]:checked:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] input[type="checkbox"].af-v2-check:checked:where(:not(.af-flowai *, .af-overview *)) {
+    border: 0;
+    background-color: var(--af-v2-accent-strong);
+  }
+
+  /* Progress meter (.af-v2-meter) and native <progress>.
+     Note: 4px radius on a 4px-tall bar clamps visually to 2px while staying on the v2 radius allow-list. */
+  [data-ui="v2"] .af-v2-meter:where(:not(.af-flowai *, .af-overview *)) {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 4px;
+    border-radius: 4px;
+    background-color: var(--af-v2-surface-3);
+    overflow: hidden;
+  }
+
+  [data-ui="v2"] .af-v2-meter-fill:where(:not(.af-flowai *, .af-overview *)) {
+    position: absolute;
+    inset: 0 auto 0 0;
+    height: 100%;
+    border-radius: 4px;
+    background-color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"] .af-v2-meter-fill[data-tone="ok"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-meter[data-tone="ok"] .af-v2-meter-fill:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-status-ok);
+  }
+
+  [data-ui="v2"] .af-v2-meter-fill[data-tone="warn"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-meter[data-tone="warn"] .af-v2-meter-fill:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] .af-v2-meter-fill[data-tone="bad"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-meter[data-tone="bad"] .af-v2-meter-fill:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-v2-meter-fill[data-tone="muted"]:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-meter[data-tone="muted"] .af-v2-meter-fill:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] progress:where(:not(.af-flowai *, .af-overview *)) {
+    appearance: none;
+    -webkit-appearance: none;
+    display: block;
+    width: 100%;
+    height: 4px;
+    border: 0;
+    border-radius: 4px;
+    background-color: var(--af-v2-surface-3);
+    overflow: hidden;
+  }
+
+  [data-ui="v2"] progress:where(:not(.af-flowai *, .af-overview *))::-webkit-progress-bar {
+    background-color: var(--af-v2-surface-3);
+    border-radius: 4px;
+  }
+
+  [data-ui="v2"] progress:where(:not(.af-flowai *, .af-overview *))::-webkit-progress-value {
+    background-color: var(--af-v2-accent);
+    border-radius: 4px;
+  }
+
+  [data-ui="v2"] progress:where(:not(.af-flowai *, .af-overview *))::-moz-progress-bar {
+    background-color: var(--af-v2-accent);
+    border-radius: 4px;
+  }
+
+  [data-ui="v2"] progress[data-tone="ok"]:where(:not(.af-flowai *, .af-overview *))::-webkit-progress-value {
+    background-color: var(--af-status-ok);
+  }
+
+  [data-ui="v2"] progress[data-tone="ok"]:where(:not(.af-flowai *, .af-overview *))::-moz-progress-bar {
+    background-color: var(--af-status-ok);
+  }
+
+  [data-ui="v2"] progress[data-tone="warn"]:where(:not(.af-flowai *, .af-overview *))::-webkit-progress-value {
+    background-color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] progress[data-tone="warn"]:where(:not(.af-flowai *, .af-overview *))::-moz-progress-bar {
+    background-color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] progress[data-tone="bad"]:where(:not(.af-flowai *, .af-overview *))::-webkit-progress-value {
+    background-color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] progress[data-tone="bad"]:where(:not(.af-flowai *, .af-overview *))::-moz-progress-bar {
+    background-color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] progress[data-tone="muted"]:where(:not(.af-flowai *, .af-overview *))::-webkit-progress-value {
+    background-color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] progress[data-tone="muted"]:where(:not(.af-flowai *, .af-overview *))::-moz-progress-bar {
+    background-color: var(--af-v2-fg-faint);
+  }
+
+  /* Log console container (.af-v2-console). */
+  [data-ui="v2"] .af-v2-console:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-console);
+    border: 0;
+    border-radius: var(--af-radius-md);
+    padding: 12px 14px;
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    line-height: 1.7;
+    color: var(--af-fg-secondary);
+    overflow: auto;
+    min-height: 220px;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-v2-console-line:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    grid-template-columns: 172px 58px minmax(0, 1fr);
+    gap: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  [data-ui="v2"] .af-v2-console-ts:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-fg-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-ui="v2"] .af-v2-console-level:where(:not(.af-flowai *, .af-overview *)) {
+    font-weight: 600;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-v2-console-level[data-level="error"]:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-status-bad);
+  }
+
+  [data-ui="v2"] .af-v2-console-level[data-level="warn"]:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-status-warn);
+  }
+
+  [data-ui="v2"] .af-v2-console-level[data-level="info"]:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-fg-faint);
+  }
+
+  /* Centred empty state (.af-v2-empty + .af-empty skin). */
+  [data-ui="v2"] .af-v2-empty:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-empty:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    justify-items: center;
+    gap: 6px;
+    padding: 48px 16px;
+    text-align: center;
+  }
+
+  [data-ui="v2"] .af-v2-empty-icon:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--af-radius-md);
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-muted);
+    margin-bottom: 6px;
+  }
+
+  [data-ui="v2"] :is(.af-v2-empty, .af-empty) > h3:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] :is(.af-v2-empty, .af-empty) > p:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0 0 8px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--af-fg-muted);
+    max-width: 44ch;
+  }
+
+  /* App logos & fallbacks (.af-v2-logo, --lg, .af-v2-logo-fallback). */
+  [data-ui="v2"] .af-v2-logo:where(:not(.af-flowai *, .af-overview *)) {
+    display: block;
+    width: 32px;
+    height: 32px;
+    flex: none;
+    object-fit: contain;
+    border-radius: var(--af-radius-md);
+  }
+
+  [data-ui="v2"] .af-v2-logo-fallback:where(:not(.af-flowai *, .af-overview *)) {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--af-radius-md);
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-muted);
+    font-family: var(--af-font-ui);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    user-select: none;
+  }
+
+  [data-ui="v2"] .af-v2-logo-fallback .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    width: 17px;
+    height: 17px;
+  }
+
+  [data-ui="v2"] .af-v2-logo--lg:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-logo-fallback.af-v2-logo--lg:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-logo-fallback--lg:where(:not(.af-flowai *, .af-overview *)) {
+    width: 40px;
+    height: 40px;
+    font-size: 13px;
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] :is(.af-v2-logo-fallback.af-v2-logo--lg, .af-v2-logo-fallback--lg) .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    width: 19px;
+    height: 19px;
+  }
+
+  /* Code blocks and inline code (.af-v2-code and .af-code skin). */
+  [data-ui="v2"] .af-v2-code:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-code:where(:not(.af-flowai *, .af-overview *)) {
+    min-width: 0;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: var(--af-radius-md);
+    background-color: var(--af-v2-surface-sunken);
+    color: var(--af-fg-primary);
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    overflow: auto;
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-v2-code:where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-code:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+  }
+
+  [data-ui="v2"] :not(pre) > code.af-v2-code:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] code.af-v2-code--inline:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+  }
+
+  /* === Shared-component skins inside [data-ui="v2"] === */
+
+  /* Page intro & sections (drop v1 hairlines and negative action overhang). */
+  [data-ui="v2"] .af-page-intro:where(:not(.af-flowai *, .af-overview *)) {
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  [data-ui="v2"] .af-page-eyebrow:where(:not(.af-flowai *, .af-overview *)) {
+    margin-bottom: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: normal;
+    text-transform: none;
+    color: var(--af-v2-accent-fg);
+  }
+
+  [data-ui="v2"] .af-page-title:where(:not(.af-flowai *, .af-overview *)) {
+    font-size: 22px;
+    line-height: 1.25;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-page-lede:where(:not(.af-flowai *, .af-overview *)) {
+    margin-top: 4px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"] .af-section:where(:not(.af-flowai *, .af-overview *)) {
+    padding-top: 0;
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+
+  [data-ui="v2"] .af-section-title:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-section-head:where(:not(.af-flowai *, .af-overview *)) {
+    margin-bottom: 0;
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  [data-ui="v2"] .af-section-title:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-section-head > :is(h2, h3):where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-actions:where(:not(.af-flowai *, .af-overview *)) {
+    margin-inline: 0;
+    gap: 8px;
+  }
+
+  [data-ui="v2"] .af-actions > :first-child:not(.af-btn, .af-menu-anchor):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-actions > :last-child:not(.af-btn, .af-menu-anchor):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-modal .af-actions-end > :last-child:not(.af-btn, .af-menu-anchor):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-modal .af-actions-end > .af-btn[data-tone="danger"][data-confirm="true"]:last-child:where(:not(.af-flowai *, .af-overview *)) {
+    margin-inline: 0;
+  }
+
+  [data-ui="v2"] .af-actions-end:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-section-head > .af-actions:last-child:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-page-intro > .af-actions:last-child:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-modal .af-actions-end:where(:not(.af-flowai *, .af-overview *)) {
+    margin-inline-end: 0;
+  }
+
+  /* Buttons (.af-btn and .af-btn-primary skins). */
+  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 32px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    text-decoration: none;
+    box-shadow: none;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  [data-ui="v2"] .af-btn.af-v2-btn--sm:where(:not(.af-flowai *, .af-overview *)) {
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  [data-ui="v2"] .af-btn[data-variant="ghost"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-accent-soft);
+    color: var(--af-v2-accent-fg);
+  }
+
+  [data-ui="v2"] .af-btn[data-tone="warn"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-warn-tint);
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"] .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-modal .af-btn[data-tone="danger"][data-confirm="true"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    border: 0;
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"] .af-btn[aria-pressed="true"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-3);
+    color: var(--af-fg-primary);
+    border-radius: var(--af-radius-sm);
+    box-shadow: none;
+  }
+
+  [data-ui="v2"] .af-btn:disabled:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-btn[aria-disabled="true"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-v2-fg-faint);
+    opacity: 1;
+    cursor: not-allowed;
+  }
+
+  [data-ui="v2"] .af-btn-primary:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 32px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-accent-strong);
+    color: #ffffff;
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    text-decoration: none;
+    box-shadow: none;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  [data-ui="v2"] .af-btn-primary:disabled:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-btn-primary[aria-disabled="true"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-3);
+    color: var(--af-v2-fg-faint);
+    opacity: 1;
+    cursor: not-allowed;
+  }
+
+  /* ActionMenu trigger and popover menu skin. */
+  [data-ui="v2"] .af-menu-trigger:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: transparent;
+    color: var(--af-fg-muted);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  /* Open state: while its popover menu is open the trigger keeps the hover fill and the bright glyph
+     (any pointer, both pages). ActionMenu renders the `[popover].af-menu` as the trigger's next sibling;
+     `[aria-expanded="true"]` covers a trigger that states it explicitly. */
+  [data-ui="v2"] .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *)) {
+    min-width: 224px;
+    max-width: min(280px, calc(100vw - 2rem));
+    padding: 4px;
+    background-color: var(--af-v2-surface-2);
+    border: 1px solid var(--af-v2-border-default);
+    border-radius: var(--af-radius-md);
+    box-shadow: var(--af-v2-shadow-popover);
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-1);
+  }
+
+  @supports (position-area: block-end) {
+    [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *)) {
+      inset: auto;
+      margin: 4px 0 0;
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+    }
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button):where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    width: 100%;
+    min-height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: transparent;
+    color: var(--af-fg-primary);
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.2;
+    text-align: left;
+    white-space: nowrap;
+    text-decoration: none;
+    box-shadow: none;
+    cursor: pointer;
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button) .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    width: 15px;
+    height: 15px;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: transparent;
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-bad-fg);
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)),
+  html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button):disabled:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[aria-disabled="true"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: transparent;
+    color: var(--af-v2-fg-faint);
+    opacity: 1;
+    cursor: not-allowed;
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button):is(:disabled, [aria-disabled="true"]) .af-icon:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-menu > hr:where(:not(.af-flowai *, .af-overview *)) {
+    border: 0;
+    height: 1px;
+    background-color: var(--af-v2-border-subtle);
+    margin: 4px 6px;
+  }
+
+  /* Input & SearchInput skins (.af-input, .obs-search-input). */
+  [data-ui="v2"] .af-input:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .obs-search-input:where(:not(.af-flowai *, .af-overview *)) {
+    min-height: 32px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+    font-family: var(--af-font-ui);
+    font-size: 13px;
+    line-height: 1.4;
+    box-shadow: none;
+    transition: border-color 140ms ease;
+  }
+
+  [data-ui="v2"] .obs-search-input:where(:not(.af-flowai *, .af-overview *)) {
+    padding-inline-start: 34px;
+    padding-inline-end: 10px;
+  }
+
+  [data-ui="v2"] :has(> .obs-search-input) > svg:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-input:where(:not(.af-flowai *, .af-overview *))::placeholder,
+  [data-ui="v2"] .obs-search-input:where(:not(.af-flowai *, .af-overview *))::placeholder {
+    color: var(--af-v2-fg-faint);
+    opacity: 1;
+  }
+
+  [data-ui="v2"] .af-input:disabled:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-input[aria-disabled="true"]:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-v2-fg-faint);
+    border-color: transparent;
+    opacity: 1;
+    cursor: not-allowed;
+  }
+
+  /* Step inputs and segmented tracks up to surface-2 inside surface-1 modals (mirrors popover rule). */
+  [data-ui="v2"] dialog.af-modal .af-v2-input:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] dialog.af-modal .af-v2-input-wrap:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] dialog.af-modal .af-v2-seg:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] dialog.af-modal .af-tabs:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] dialog.af-modal .af-segmented:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+  }
+
+  /* Badge skins (.af-status-*, .af-tag, .af-tag-accent -> compact 24px chips). */
+  [data-ui="v2"] .af-status:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-tag:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-secondary);
+    font-family: var(--af-font-ui);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  [data-ui="v2"] .af-status:where(:not(.af-flowai *, .af-overview *))::before {
+    width: 7px;
+    height: 7px;
+  }
+
+  [data-ui="v2"] .af-status-ok:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-ok-soft);
+    color: var(--af-v2-ok-fg);
+  }
+
+  [data-ui="v2"] .af-status-ok:where(:not(.af-flowai *, .af-overview *))::before {
+    background-color: var(--af-status-ok);
+  }
+
+  [data-ui="v2"] .af-status-warn:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-warn-tint);
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"] .af-status-warn:where(:not(.af-flowai *, .af-overview *))::before {
+    background-color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] .af-status-bad:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"] .af-status-bad:where(:not(.af-flowai *, .af-overview *))::before {
+    background-color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-tag-accent:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-accent-soft);
+    color: var(--af-v2-accent-fg);
+  }
+
+  /* Modal & Drawer skins (dialog.af-modal is recognized as a v2 overlay). */
+  [data-ui="v2"] dialog.af-modal:where(:not(.af-flowai *, .af-overview *)) {
+    --af-modal-pad: 20px;
+    width: min(480px, calc(100vw - 32px));
+    max-height: calc(100dvh - 48px);
+    padding: 0 20px 18px;
+    background-color: var(--af-v2-surface-1);
+    color: var(--af-fg-secondary);
+    border: 1px solid var(--af-v2-border-default);
+    border-radius: var(--af-radius-lg);
+    box-shadow: var(--af-v2-shadow-popover);
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+
+  [data-ui="v2"] dialog.af-modal.af-modal--md:where(:not(.af-flowai *, .af-overview *)) {
+    width: min(680px, calc(100vw - 32px));
+  }
+
+  [data-ui="v2"] dialog.af-modal.af-modal--lg:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] dialog.af-modal:has(.af-svc-logs):where(:not(.af-flowai *, .af-overview *)) {
+    width: min(1040px, calc(100vw - 32px));
+    height: min(820px, calc(100dvh - 48px));
+  }
+
+  [data-ui="v2"] dialog.af-modal[open].af-modal--lg:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] dialog.af-modal[open]:has(.af-svc-logs):where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  [data-ui="v2"] dialog.af-modal:has(.af-plugin-frame):where(:not(.af-flowai *, .af-overview *)) {
+    width: min(920px, calc(100vw - 32px));
+  }
+
+  [data-ui="v2"] dialog.af-modal:where(:not(.af-flowai *, .af-overview *))::backdrop {
+    background: rgba(3, 5, 9, 0.6);
+  }
+
+  html[data-theme="light"] [data-ui="v2"] dialog.af-modal:where(:not(.af-flowai *, .af-overview *))::backdrop {
+    background: rgba(15, 23, 42, 0.28);
+  }
+
+  [data-ui="v2"] .af-modal-head:where(:not(.af-flowai *, .af-overview *)) {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0 -20px 14px;
+    padding: 18px 20px 14px;
+    border-bottom: 0;
+    background-color: var(--af-v2-surface-1);
+    flex-shrink: 0;
+  }
+
+  [data-ui="v2"] .af-modal-head .af-dialog-title:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-modal-head > .af-btn:where(:not(.af-flowai *, .af-overview *)) {
+    display: inline-grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    margin: -4px -4px -4px 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--af-radius-sm);
+    background-color: transparent;
+    color: var(--af-fg-muted);
+    font-size: 18px;
+    line-height: 1;
+  }
+
+  [data-ui="v2"] dialog.af-modal > .af-actions-end:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-modal-foot:where(:not(.af-flowai *, .af-overview *)) {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 16px -20px 0;
+    padding: 14px 20px 0;
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"] .af-v2-modal-foot-start:where(:not(.af-flowai *, .af-overview *)) {
+    margin-inline-end: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Dialog body text balances its last line, so a sentence never ends on a one-word orphan. */
+  [data-ui="v2"] dialog.af-modal > p:where(:not(.af-flowai *, .af-overview *)) {
+    text-wrap: pretty;
+  }
+
+  /* A disabled destructive confirm keeps its danger tone, dimmed, so it never reads as a second Cancel. */
+  [data-ui="v2"] dialog.af-modal .af-actions-end > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:is(:disabled, [aria-disabled="true"]):where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-fg);
+    opacity: 0.5;
+  }
+
+  /* Drawer right sheet skin (.af-drawer dialog.af-modal). */
+  [data-ui="v2"] .af-drawer dialog.af-modal:where(:not(.af-flowai *, .af-overview *)) {
+    margin: 0 0 0 auto;
+    width: min(480px, 100vw);
+    min-height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-left: 1px solid var(--af-v2-border-default);
+    border-radius: 0;
+    background-color: var(--af-v2-surface-1);
+    box-shadow: var(--af-v2-shadow-popover);
+  }
+
+  [data-ui="v2"] .af-drawer .af-modal-head:where(:not(.af-flowai *, .af-overview *)) {
+    border-bottom: 1px solid var(--af-v2-border-subtle);
+    margin-bottom: 18px;
+    padding-bottom: 16px;
+  }
+
+  /* Release notes link and non-link text skins (.af-release-link, .af-release-text). */
+  [data-ui="v2"] .af-release-link:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-release-text:where(:not(.af-flowai *, .af-overview *)) {
+    color: var(--af-v2-warn-fg);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  [data-ui="v2"] .af-release-link:where(:not(.af-flowai *, .af-overview *)) {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    text-decoration-color: var(--af-v2-warn-hairline);
+  }
+
+  /* Skeleton skin (.af-skeleton). */
+  [data-ui="v2"] .af-skeleton:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-surface-2);
+    border-radius: var(--af-radius-md);
+  }
+
+  /* Fine-pointer hover states for additions and skins. */
+  @media (hover: hover) and (pointer: fine) {
+    [data-ui="v2"] .af-v2-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-accent-soft-hover);
+      color: var(--af-v2-accent-fg);
+    }
+
+    [data-ui="v2"] .af-btn:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-btn[data-variant="ghost"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-surface-3);
+      color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"] :is(.af-v2-callout, .af-notice) :is(.af-v2-btn, .af-btn):not([data-tone]):not(.af-btn-primary):not(.af-menu-trigger):not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-callout-ghost-hover);
+      color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"] .af-modal-head > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-menu-trigger:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-surface-2);
+      color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"] .af-btn[data-tone="warn"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-warn-tint-hover);
+      color: var(--af-v2-warn-fg);
+    }
+
+    [data-ui="v2"] .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-modal .af-btn[data-tone="danger"][data-confirm="true"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-bad-tint-hover);
+      color: var(--af-v2-bad-fg);
+    }
+
+    [data-ui="v2"] .af-btn-primary:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-accent-strong-hover);
+      color: #ffffff;
+    }
+
+    [data-ui="v2"] .af-v2-seg > button:not([aria-pressed="true"]):not([aria-selected="true"]):hover:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-tabs > .af-tab:not([aria-selected="true"]):hover:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-segmented > .af-tab:not([aria-pressed="true"]):not([aria-selected="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button):not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-surface-3);
+      color: var(--af-fg-primary);
+    }
+
+    html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button):not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-surface-2);
+      color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-bad-tint);
+      color: var(--af-v2-bad-fg);
+    }
+
+    html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover:where(:not(.af-flowai *, .af-overview *)) {
+      background-color: var(--af-v2-bad-tint);
+      color: var(--af-v2-bad-rule);
+    }
+
+    [data-ui="v2"] .af-release-link:hover:where(:not(.af-flowai *, .af-overview *)) {
+      text-decoration-color: var(--af-v2-warn-rule);
+    }
+  }
+
+  /* Focus indicators: crisp 2px accent outline with 2px offset (never box-shadow, never double ring). */
+  [data-ui="v2"] :is(
+    .af-btn,
+    .af-btn-primary,
+    .af-menu-trigger,
+    .af-menu > .af-btn,
+    .af-menu > .af-btn-primary,
+    .af-menu > a,
+    .af-menu > button,
+    .af-v2-check input[type="checkbox"],
+    input[type="checkbox"].af-v2-check,
+    .af-release-link
+  ):focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    outline: 2px solid var(--af-v2-accent);
+    outline-offset: 2px;
+  }
+
+  /* Scrolling segmented/tab strips (padding 3px; overflow-x: auto) use an inset focus ring so the scroll container
+     never clips the outline (foundation doc: inset only where a scroll container would clip the outset ring).
+     `:not(:disabled)` lifts this rule to (0,5,0) so it always beats the outset list above, whose
+     `input[type="checkbox"].af-v2-check` branch makes it (0,4,1), even if a strip child also carries `.af-btn`. */
+  [data-ui="v2"] :is(.af-v2-seg, .af-tabs, .af-segmented) > :is(button, .af-tab, a):not(:disabled):focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    outline: 2px solid var(--af-v2-accent);
+    outline-offset: -2px;
+  }
+
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-fg);
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-release-link:focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    border-radius: 4px;
+  }
+
+  [data-ui="v2"] :is(
+    .af-v2-input,
+    .af-input,
+    .obs-search-input,
+    select.af-v2-input,
+    select.af-v2-select,
+    select.af-input
+  ):focus:where(:not(.af-flowai *, .af-overview *)) {
+    border-color: transparent;
+    outline: none;
+  }
+
+  [data-ui="v2"] :is(
+    .af-v2-input,
+    .af-input,
+    .obs-search-input,
+    select.af-v2-input,
+    select.af-v2-select,
+    select.af-input
+  ):focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    border-color: transparent;
+    outline: 2px solid var(--af-v2-accent);
+    outline-offset: 2px;
+  }
+
+  [data-ui="v2"] .af-v2-input-wrap:focus-within:where(:not(.af-flowai *, .af-overview *)) {
+    border-color: transparent;
+  }
+
+  [data-ui="v2"] .af-v2-input-wrap:has(> input:focus-visible):where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-select--inline:has(> select:focus-visible):where(:not(.af-flowai *, .af-overview *)) {
+    border-color: transparent;
+    outline: 2px solid var(--af-v2-accent);
+    outline-offset: 2px;
+  }
+
+  [data-ui="v2"] .af-v2-select--inline > select:focus:where(:not(.af-flowai *, .af-overview *)),
+  [data-ui="v2"] .af-v2-select--inline > select:focus-visible:where(:not(.af-flowai *, .af-overview *)) {
+    border-color: transparent;
+    outline: none;
+  }
+
+  /* Responsive phone rules (<= 640px). */
+  @media (max-width: 640px) {
+    [data-ui="v2"] .af-page-title:where(:not(.af-flowai *, .af-overview *)) {
+      font-size: 20px;
+    }
+
+    [data-ui="v2"] .af-v2-toolbar > .af-v2-input-wrap:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-v2-toolbar > :has(> .obs-search-input):where(:not(.af-flowai *, .af-overview *)) {
+      width: 100%;
+      flex: 1 1 100%;
+    }
+
+    [data-ui="v2"] .af-v2-toolbar-end:where(:not(.af-flowai *, .af-overview *)) {
+      margin-inline-start: 0;
+      width: 100%;
+    }
+
+    [data-ui="v2"] .af-v2-toolbar > .af-v2-select--inline:where(:not(.af-flowai *, .af-overview *)) {
+      flex: 1 1 auto;
+    }
+
+    [data-ui="v2"] .af-v2-toolbar > .af-v2-select--inline > select:where(:not(.af-flowai *, .af-overview *)) {
+      flex: 1 1 auto;
+    }
+
+    [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-tabs:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] .af-segmented:where(:not(.af-flowai *, .af-overview *)) {
+      display: flex;
+      width: 100%;
+    }
+
+    [data-ui="v2"] .af-v2-facts--3:where(:not(.af-flowai *, .af-overview *)) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    [data-ui="v2"] .af-v2-console-line:where(:not(.af-flowai *, .af-overview *)) {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+    }
+
+    [data-ui="v2"] .af-drawer dialog.af-modal:where(:not(.af-flowai *, .af-overview *)) {
+      width: 100vw;
+      border-left: 0;
+    }
+
+    [data-ui="v2"] dialog.af-modal.af-modal--lg:where(:not(.af-flowai *, .af-overview *)),
+    [data-ui="v2"] dialog.af-modal:has(.af-svc-logs):where(:not(.af-flowai *, .af-overview *)) {
+      width: 100vw;
+      height: 100dvh;
+      max-height: 100dvh;
+      border-radius: 0;
+      border: 0;
+    }
+  }
+}
+
+/* Unlayered utility overrides for shared Rust primitives that hardcode Tailwind utilities
+   (Modal close button min-w-10, EmptyState py-6/text-slate-*, ConfirmDialog remote banner). */
+[data-ui="v2"] .af-modal-head > .af-btn:where(:not(.af-flowai *, .af-overview *)) {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  min-height: 32px;
+}
+
+[data-ui="v2"] .af-empty:where(:not(.af-flowai *, .af-overview *)) {
+  padding: 48px 16px;
+}
+
+[data-ui="v2"] .af-empty > h3:where(:not(.af-flowai *, .af-overview *)) {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--af-fg-primary);
+}
+
+[data-ui="v2"] .af-empty > p:where(:not(.af-flowai *, .af-overview *)) {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--af-fg-muted);
+}
+
+/* Confirm target-server banner (the shared ConfirmDialog's <p>; Marketplace's own notice is a plain warn
+   callout): the v2 callout shape on a neutral fill. The left rule, the text and (in the dark theme) the glyph
+   keep the selected server's own accent (ConfirmDialog's bar/text/dot classes paint them), so a destructive
+   confirm stays tied to its server by colour. The 2px rule itself comes from the banner's own border classes. */
+[data-ui="v2"] dialog.af-modal p[data-testid="confirm-target-server"]:where(:not(.af-flowai *, .af-overview *)) {
+  padding: 10px 14px;
+  border-radius: 0;
+  background-color: var(--af-v2-surface-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* No server accent (and the amber accent, which carries the same classes): the warn rule and text on the same
+   neutral fill. */
+[data-ui="v2"] dialog.af-modal p[data-testid="confirm-target-server"].border-amber-400:where(:not(.af-flowai *, .af-overview *)) {
+  border-left-color: var(--af-v2-warn-rule);
+  color: var(--af-v2-warn-fg);
+}
+
+[data-ui="v2"] dialog.af-modal p[data-testid="confirm-target-server"]:where(:not(.af-flowai *, .af-overview *)) {
+  gap: 8px;
+  font-weight: 500;
+}
+
+[data-ui="v2"] dialog.af-modal p[data-testid="confirm-target-server"] > span[aria-hidden]:where(:not(.af-flowai *, .af-overview *)) {
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  border-radius: 0;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z'/%3E%3Cpath d='M4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z'/%3E%3Cpath d='M6 6h.01'/%3E%3Cpath d='M6 18h.01'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z'/%3E%3Cpath d='M4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z'/%3E%3Cpath d='M6 6h.01'/%3E%3Cpath d='M6 18h.01'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+[data-ui="v2"] dialog.af-modal p[data-testid="confirm-target-server"].border-amber-400 > span[aria-hidden]:where(:not(.af-flowai *, .af-overview *)) {
+  background-color: var(--af-v2-warn-rule);
+}
+
+/* Light theme: the glyph takes the banner's text colour, which is darkened for contrast, so it stays >= 3:1 on
+   the fill (the raw accent dot is not). */
+html[data-theme="light"] [data-ui="v2"] dialog.af-modal p[data-testid="confirm-target-server"] > span[aria-hidden]:where(:not(.af-flowai *, .af-overview *)) {
+  background-color: currentColor;
+}
+
+/* Touch mode & coarse pointer hit targets (>= 44px) for v2 additions & skins. */
+@media (pointer: coarse), (hover: none) {
+  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(
+    .af-v2-seg > button,
+    .af-tabs > .af-tab,
+    .af-segmented > .af-tab,
+    .af-btn,
+    .af-btn-primary,
+    .af-input,
+    .obs-search-input,
+    select.af-v2-input,
+    select.af-v2-select,
+    .af-v2-select--inline,
+    .af-v2-select--inline > select,
+    .af-v2-check,
+    .af-menu > .af-btn,
+    .af-menu > .af-btn-primary,
+    .af-menu > a,
+    .af-menu > button
+  ):where(:not(.af-flowai *, .af-overview *)) {
+    min-height: 44px;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(.af-menu-trigger, .af-modal-head > .af-btn):where(:not(.af-flowai *, .af-overview *)) {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"] .af-release-link:where(:not(.af-flowai *, .af-overview *)) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(
+    .af-v2-input,
+    .af-v2-input-wrap > input,
+    .af-input,
+    .obs-search-input,
+    select.af-v2-input,
+    select.af-v2-select,
+    .af-v2-select--inline,
+    .af-v2-select--inline > select
+  ):where(:not(.af-flowai *, .af-overview *)) {
+    font-size: 16px;
+  }
+}
+
+html[data-touch-mode="true"] [data-ui="v2"] :is(
+  .af-v2-seg > button,
+  .af-tabs > .af-tab,
+  .af-segmented > .af-tab,
+  .af-btn,
+  .af-btn-primary,
+  .af-input,
+  .obs-search-input,
+  select.af-v2-input,
+  select.af-v2-select,
+  .af-v2-select--inline,
+  .af-v2-select--inline > select,
+  .af-v2-check,
+  .af-menu > .af-btn,
+  .af-menu > .af-btn-primary,
+  .af-menu > a,
+  .af-menu > button
+):where(:not(.af-flowai *, .af-overview *)) {
+  min-height: 44px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"] :is(.af-menu-trigger, .af-modal-head > .af-btn):where(:not(.af-flowai *, .af-overview *)) {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"] .af-release-link:where(:not(.af-flowai *, .af-overview *)) {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"] :is(
+  .af-v2-input,
+  .af-v2-input-wrap > input,
+  .af-input,
+  .obs-search-input,
+  select.af-v2-input,
+  select.af-v2-select,
+  .af-v2-select--inline,
+  .af-v2-select--inline > select
+):where(:not(.af-flowai *, .af-overview *)) {
+  font-size: 16px;
+}
+/* === end UI v2 shared additions (Svc/Mkt B1) === */
+
+/* === Services v2: dialogs (B3) === */
+@layer components {
+  /* Keeps ServiceLogsModal v2-scoped even when mounted inside v1 Audit without adding a layout box. */
+  [data-ui="v2"].af-svc-logs-host {
+    display: contents;
+  }
+
+  [data-ui="v2"] dialog.af-modal[open]:has(.af-svc-outline) {
+    width: min(540px, calc(100vw - 32px));
+  }
+
+  /* Keep the service name + stream chip directly beneath the "Service logs" heading without clipping. */
+  [data-ui="v2"] dialog.af-modal:has(.af-svc-logs) > .af-modal-head {
+    align-items: flex-start;
+    margin-bottom: 2px;
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  /* Service logs body layout.
+     The root and the scrolling main both clip, so each carries padding offset by a matching negative margin: the
+     2px + 2px focus ring on flush controls (Unit select, search, severity, AI auto-debug, footer buttons) stays
+     inside the clip box without moving the content edge. Inside a v2 modal the root's inline offset is the whole
+     modal padding, so its clip box spans the dialog edge to edge and the footer divider can bleed full width like
+     the confirm, credentials and Outline footers. */
+  [data-ui="v2"].af-svc-logs {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0 -4px -4px;
+    padding: 0 4px 4px;
+    overflow: hidden;
+  }
+
+  [data-ui="v2"] dialog.af-modal [data-ui="v2"].af-svc-logs {
+    margin-inline: calc(-1 * var(--af-modal-pad, 20px));
+    padding-inline: var(--af-modal-pad, 20px);
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-main {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    margin-inline: -4px;
+    padding: 4px;
+    overflow-y: auto;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-sub {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"].af-svc-logs [data-testid="logs-stream-status"] .af-tag::before {
+    content: "";
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-name {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--af-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logbar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logbar .af-v2-btn,
+  [data-ui="v2"].af-svc-logs .af-svc-logbar .af-v2-btn-primary,
+  [data-ui="v2"].af-svc-logs .af-svc-dlg-foot .af-v2-btn,
+  [data-ui="v2"].af-svc-remediation .af-svc-dlg-foot .af-v2-btn-primary,
+  [data-ui="v2"].af-svc-creds .af-svc-dlg-foot .af-v2-btn,
+  [data-ui="v2"].af-svc-outline .af-svc-dlg-foot .af-v2-btn,
+  [data-ui="v2"].af-svc-outline .af-svc-dlg-foot .af-v2-btn-primary {
+    min-height: 32px;
+    font-size: 13px;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logbar-spacer {
+    flex: 1 1 auto;
+  }
+
+  /* FlowAI Diagnostic Result callout */
+  [data-ui="v2"].af-svc-logs .af-svc-ai {
+    flex: none;
+    gap: 8px;
+    padding: 12px 14px;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-ai-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-ai-reply,
+  [data-ui="v2"].af-svc-logs .af-svc-ai-rec {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-ai-reply {
+    white-space: pre-wrap;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-ai-rec-label {
+    color: var(--af-fg-primary);
+    font-weight: 500;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-ai-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-ai-actions .af-v2-btn--sm {
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  /* Log filter row: search + severity segmented control */
+  [data-ui="v2"].af-svc-logs .af-svc-logs-filterbar {
+    flex: none;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-search {
+    width: 320px;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-closed,
+  [data-ui="v2"].af-svc-logs .af-svc-logs-error {
+    flex: none;
+    margin: 0;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-alert {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-alert > .af-icon {
+    margin-top: 2px;
+  }
+
+  /* The stream-closed and read-error lines read as callout body text, like the page error callouts: the
+     callout's own text colour at regular weight, with the rose icon and rule. */
+  [data-ui="v2"].af-svc-logs :is(.af-svc-logs-closed, .af-svc-logs-error) > .af-v2-callout-title.af-svc-logs-alert {
+    color: inherit;
+    font-weight: 400;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-status {
+    flex: none;
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-console {
+    flex: 1 1 0%;
+    min-height: 220px;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-v2-console-msg {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"].af-svc-logs .af-svc-logs-empty {
+    margin: 0;
+    color: var(--af-v2-fg-faint);
+  }
+
+  /* Shared dialog footer bar (full-bleed inside v2 modals; Outline matches both v1 and v2 modal padding). */
+  [data-ui="v2"].af-svc-logs .af-svc-dlg-foot,
+  [data-ui="v2"].af-svc-remediation .af-svc-dlg-foot,
+  [data-ui="v2"].af-svc-creds .af-svc-dlg-foot,
+  [data-ui="v2"].af-svc-outline .af-svc-dlg-foot {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding-top: 14px;
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"] dialog.af-modal .af-svc-dlg-foot {
+    margin: 0 calc(-1 * var(--af-modal-pad, 20px)) 0;
+    padding: 14px var(--af-modal-pad, 20px) 0;
+  }
+
+  [data-ui="v2"].af-svc-creds .af-svc-dlg-foot--start {
+    justify-content: flex-start;
+  }
+
+  [data-ui="v2"].af-svc-remediation .af-svc-dlg-copy,
+  [data-ui="v2"].af-svc-outline .af-svc-dlg-copy {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--af-fg-secondary);
+  }
+
+  /* Remediation proposed dialog */
+  [data-ui="v2"].af-svc-remediation {
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-svc-remediation .af-svc-remediation-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--af-v2-warn-fg);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"].af-svc-remediation .af-svc-remediation-desc {
+    margin: 0;
+    padding: 12px 14px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* Credentials dialog */
+  [data-ui="v2"].af-svc-creds {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-svc-creds .af-svc-cred-list {
+    display: grid;
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-svc-creds .af-svc-cred {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr) auto;
+    gap: 10px;
+    align-items: center;
+    padding: 8px 0;
+  }
+
+  [data-ui="v2"].af-svc-creds .af-svc-cred + .af-svc-cred {
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"].af-svc-creds .af-svc-cred-label {
+    font-size: 12.5px;
+    color: var(--af-fg-muted);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"].af-svc-creds .af-svc-cred-val {
+    font-family: var(--obs-font-mono);
+    font-size: 12.5px;
+    color: var(--af-fg-primary);
+    background-color: var(--af-v2-surface-2);
+    padding: 5px 8px;
+    border-radius: var(--af-radius-sm);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  /* Only the mask stays on one line: a revealed value wraps and is always shown in full (touch and keyboard users
+     never see the hover title). */
+  [data-ui="v2"].af-svc-creds .af-svc-cred-val.af-svc-cred-val--revealed {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* Outline Manager access dialog (shared with v1 Network page).
+     Default fills step clearly above v1's dark --af-surface-overlay (#111624);
+     inside a v2 dialog (--af-v2-surface-1) or light theme (#ffffff), use surface-2/surface-3.
+     On the v1 Network host, --af-svc-outline-divider deliberately resolves to border-default on the dark v1
+     surface, where border-subtle disappears. It is the one sanctioned exception to v2_boxes_use_subtle_lines and is
+     allow-listed there. */
+  [data-ui="v2"].af-svc-outline {
+    --af-svc-outline-ctrl-bg: var(--af-v2-surface-3);
+    --af-svc-outline-ctrl-hover: var(--af-v2-border-default);
+    --af-svc-outline-divider: var(--af-v2-border-default);
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] dialog.af-modal [data-ui="v2"].af-svc-outline,
+  html[data-theme="light"] [data-ui="v2"].af-svc-outline {
+    --af-svc-outline-ctrl-bg: var(--af-v2-surface-2);
+    --af-svc-outline-ctrl-hover: var(--af-v2-surface-3);
+    --af-svc-outline-divider: var(--af-v2-border-subtle);
+  }
+
+  /* Readonly config: whole lines only. field-sizing grows the box to the config (2 lines on the wide Network host,
+     the full config on phones) up to 10 lines; heights are whole line boxes + 20px padding + 2px border. */
+  [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config {
+    box-sizing: border-box;
+    min-height: calc(2lh + 22px);
+    max-height: calc(10lh + 22px);
+    padding: 10px 12px;
+    border: 1px solid transparent;
+    font-size: 12px;
+    line-height: 1.55;
+    background-color: var(--af-svc-outline-ctrl-bg);
+    field-sizing: content;
+    overflow-y: auto;
+    resize: none;
+    word-break: break-all;
+  }
+
+  /* Without field-sizing (Firefox), keep the rows="3" height but snap it to whole lines. */
+  @supports not (field-sizing: content) {
+    [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config {
+      height: calc(3lh + 22px);
+    }
+  }
+
+  /* One treatment for all three footer controls on both hosts and in both themes: the ghost toggle stays filled,
+     and keeps the same fill while disabled during a read. */
+  [data-ui="v2"].af-svc-outline .af-svc-dlg-foot .af-v2-btn {
+    background-color: var(--af-svc-outline-ctrl-bg);
+  }
+
+  [data-ui="v2"].af-svc-outline .af-svc-outline-foot {
+    margin-inline: calc(-1 * var(--af-modal-pad, 24px));
+    padding-inline: var(--af-modal-pad, 24px);
+    border-top-color: var(--af-svc-outline-divider);
+  }
+
+  [data-ui="v2"].af-svc-outline .af-svc-outline-toggle {
+    margin-inline-end: auto;
+  }
+
+  [data-ui="v2"].af-svc-outline .af-svc-outline-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    [data-ui="v2"].af-svc-outline .af-svc-dlg-foot .af-v2-btn:not(:disabled):not([aria-disabled="true"]):hover {
+      background-color: var(--af-svc-outline-ctrl-hover);
+    }
+  }
+
+  @media (max-width: 640px) {
+    [data-ui="v2"] dialog.af-modal[open]:has(.af-svc-logs) {
+      margin: 0;
+      max-width: 100vw;
+    }
+
+    [data-ui="v2"].af-svc-logs .af-svc-logs-search {
+      width: 100%;
+    }
+
+    [data-ui="v2"].af-svc-logs .af-svc-logbar .af-v2-select--inline {
+      flex: 1 1 140px;
+    }
+
+    [data-ui="v2"].af-svc-logs .af-svc-logbar .af-v2-select--inline > select {
+      flex: 1 1 auto;
+    }
+
+    [data-ui="v2"].af-svc-logs .af-svc-logbar-spacer {
+      display: none;
+    }
+
+    /* Phones: a full-width column in DOM order (Show/Hide config, Get Outline Manager, then the primary
+       Copy Manager config last, nearest the thumb), so visual order matches focus order. */
+    [data-ui="v2"].af-svc-outline .af-svc-outline-foot,
+    [data-ui="v2"].af-svc-outline .af-svc-outline-actions {
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: stretch;
+    }
+
+    [data-ui="v2"].af-svc-outline .af-svc-outline-toggle {
+      margin-inline-end: 0;
+    }
+
+    [data-ui="v2"].af-svc-outline .af-svc-outline-foot :is(.af-v2-btn, .af-v2-btn-primary) {
+      width: 100%;
+      justify-content: center;
+    }
+  }
+
+  @media (max-width: 420px) {
+    [data-ui="v2"].af-svc-creds .af-svc-cred {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 6px 8px;
+    }
+
+    [data-ui="v2"].af-svc-creds .af-svc-cred-label {
+      grid-column: 1 / -1;
+    }
+  }
+}
+
+/* The read-only Outline config is never typed into, so the 16px touch anti-zoom size does not apply to it; it
+   stays a compact mono block (13px) in touch mode. Unlayered, because the 16px touch rules are unlayered. */
+@media (pointer: coarse), (hover: none) {
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config[readonly] {
+    font-size: 13px;
+  }
+}
+
+html[data-touch-mode="true"] [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config[readonly] {
+  font-size: 13px;
+}
+/* === end Services v2: dialogs (B3) === */
+
+/* === Marketplace v2 (B4) === */
+@layer components {
+  /* The page caps at the mockup's 1680px measure (as Dashboard v2), so wide
+     monitors keep the header actions near the title and a 4-column grid. */
+  [data-ui="v2"].af-marketplace {
+    display: grid;
+    gap: 20px;
+    align-content: start;
+    width: 100%;
+    max-width: 1680px;
+    padding-block: 16px 40px;
+  }
+
+  [data-ui="v2"].af-marketplace > * {
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-marketplace > * + * {
+    margin-top: 0;
+  }
+
+  [data-ui="v2"].af-marketplace > .af-tabs {
+    justify-self: start;
+  }
+
+  [data-ui="v2"] .af-mkt-intro {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-eyebrow {
+    margin: 0 0 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: normal;
+    text-transform: none;
+    color: var(--af-v2-accent-fg);
+  }
+
+  [data-ui="v2"] .af-mkt-intro-copy {
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    color: var(--af-fg-primary);
+    text-wrap: balance;
+  }
+
+  [data-ui="v2"] .af-mkt-lede {
+    max-width: 76ch;
+    margin: 4px 0 0;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--af-fg-muted);
+    text-wrap: pretty;
+  }
+
+  [data-ui="v2"] .af-mkt-intro-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-inline: 0;
+  }
+
+  [data-ui="v2"].af-marketplace .af-v2-btn {
+    min-height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+    gap: 7px;
+  }
+
+  [data-ui="v2"].af-marketplace .af-v2-btn--sm {
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  [data-ui="v2"].af-marketplace .af-v2-btn--sm .af-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  [data-ui="v2"] .af-mkt-body {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-callout-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-callout-icon {
+    width: 15px;
+    height: 15px;
+    margin-top: 2px;
+    flex: none;
+    color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"] .af-mkt-callout-icon {
+    color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"] .af-mkt-callout-icon {
+    color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-mkt-error-callout {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  [data-ui="v2"] .af-mkt-error-text {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-loading-panel > .af-mkt-loading {
+    margin: 0;
+    font-size: 13px;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-mkt-summary {
+    margin-block: 0;
+  }
+
+  /* The toolbar is a fieldset so its disabled state reaches the search box and
+     the select at once; drop the UA fieldset chrome. */
+  [data-ui="v2"] fieldset.af-mkt-toolbar {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-inline-size: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-toolbar:disabled .af-v2-select--inline,
+  [data-ui="v2"] .af-mkt-toolbar:disabled .af-v2-select--inline > select {
+    color: var(--af-v2-fg-faint);
+    cursor: not-allowed;
+  }
+
+  [data-ui="v2"] .af-mkt-toolbar:disabled .af-v2-select--inline > select {
+    opacity: 1;
+  }
+
+  /* The select is as wide as its chosen option, not its longest one. */
+  [data-ui="v2"] .af-mkt-category > select {
+    field-sizing: content;
+  }
+
+  [data-ui="v2"] .af-mkt-empty-action {
+    margin: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+    gap: 12px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-card {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-icon {
+    display: inline-grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    flex: none;
+    overflow: hidden;
+  }
+
+  [data-ui="v2"] .af-mkt-card-head {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+  }
+
+  [data-ui="v2"] .af-mkt-plugin-head {
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+  }
+
+  [data-ui="v2"] .af-mkt-card-title-group {
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+
+  [data-ui="v2"] .af-mkt-card-title {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--af-fg-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-ui="v2"] .af-mkt-card-cat {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.3;
+    color: var(--af-v2-fg-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* "{id} · {version}" is never cut: it wraps instead of the category's ellipsis. */
+  [data-ui="v2"] .af-mkt-plugin-meta {
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
+  /* The full description always shows; rows equalise through the grid's
+     stretch and the footer's margin-top: auto. */
+  [data-ui="v2"] .af-mkt-desc {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--af-fg-muted);
+    overflow-wrap: anywhere;
+    min-height: 39px;
+  }
+
+  [data-ui="v2"] .af-mkt-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--af-v2-fg-faint);
+    min-height: 24px;
+  }
+
+  [data-ui="v2"] .af-mkt-status-chip {
+    display: inline-flex;
+    flex: none;
+  }
+
+  /* Lifecycle chips lead with a 7px tone dot; "Installed {version}" (--meta) is
+     static metadata and stays dotless, like "Retained data". */
+  [data-ui="v2"] .af-mkt-status-chip:not(.af-mkt-status-chip--meta) .af-tag::before,
+  [data-ui="v2"] .af-mkt-plugin-status .af-tag::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: var(--af-v2-fg-faint);
+    flex: none;
+  }
+
+  [data-ui="v2"] .af-mkt-status-chip:not(.af-mkt-status-chip--meta) .af-tag-accent::before {
+    background-color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"] .af-mkt-plain-state {
+    color: var(--af-v2-fg-faint);
+    font-size: 12.5px;
+    line-height: 24px;
+  }
+
+  [data-ui="v2"] .af-mkt-ver {
+    color: var(--af-v2-fg-faint);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-ui="v2"] .af-mkt-note-bad {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--af-v2-bad-fg);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-mkt-note-warn {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--af-v2-warn-fg);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-mkt-busy {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-busy-ln {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--af-fg-muted);
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-busy-log {
+    font-family: var(--obs-font-mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-busy-pct {
+    flex: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-ui="v2"] .af-mkt-progress {
+    width: 100%;
+    display: block;
+  }
+
+  /* A card's progress bar keeps the chip row's clearance above the footer divider. */
+  [data-ui="v2"] .af-mkt-card > .af-mkt-busy {
+    margin-bottom: 8px;
+  }
+
+  [data-ui="v2"] .af-mkt-card-foot {
+    margin-top: auto;
+    margin-inline: 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--af-v2-border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  [data-ui="v2"] .af-mkt-card-foot > :first-child {
+    margin-inline-start: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-card-foot > .af-menu-anchor {
+    margin-inline-start: auto;
+  }
+
+  [data-ui="v2"] .af-mkt-card-foot > .af-v2-btn:disabled {
+    white-space: normal;
+    text-align: left;
+  }
+
+  [data-ui="v2"] .af-mkt-confirm-body {
+    display: grid;
+    gap: 14px;
+    align-content: start;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-confirm-msg {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-mkt-field-cap {
+    font-size: 12.5px;
+    color: var(--af-fg-secondary);
+    line-height: 1.45;
+  }
+
+  [data-ui="v2"] .af-mkt-field-cap code {
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    background-color: var(--af-v2-surface-2);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-mkt-confirm-body .af-v2-input {
+    background-color: var(--af-v2-surface-2);
+  }
+
+  [data-ui="v2"] dialog.af-modal .af-mkt-confirm-body .af-v2-modal-foot {
+    margin-top: 2px;
+    margin-bottom: 0;
+    margin-inline: calc(-1 * var(--af-modal-pad, 20px));
+    padding: 14px var(--af-modal-pad, 20px) 0;
+  }
+
+  /* The install confirm's solid primary matches its Cancel and every other
+     confirm on both pages: 32px, 13px (the foundation primary is 36px/13.5px). */
+  [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-foot > :is(.af-v2-btn, .af-v2-btn-primary) {
+    min-height: 32px;
+    font-size: 13px;
+  }
+
+  [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-foot > .af-v2-btn-primary {
+    gap: 7px;
+    padding: 0 14px;
+    font-weight: 500;
+  }
+
+  [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-foot > :first-child,
+  [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-foot > :last-child {
+    margin-inline: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-dep {
+    display: grid;
+    gap: 14px;
+    align-content: start;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-dep-id {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+  }
+
+  [data-ui="v2"] .af-mkt-dep-meta {
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+
+  [data-ui="v2"] .af-mkt-dep-pkg {
+    margin: 0;
+    font-family: var(--obs-font-mono);
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--af-fg-primary);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-mkt-dep-status {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"] .af-mkt-dep-console {
+    min-height: 360px;
+    max-height: 55vh;
+    overflow: auto;
+  }
+
+  [data-ui="v2"] .af-mkt-dep-line {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-mkt-plugins {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-plugins-head {
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  [data-ui="v2"] .af-mkt-plugins-actions {
+    margin-inline: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-plugins-actions > :first-child,
+  [data-ui="v2"] .af-mkt-plugins-actions > :last-child {
+    margin-inline: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-plugin-status {
+    flex: none;
+  }
+
+  [data-ui="v2"] .af-mkt-scopes-block {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-mkt-scopes-lbl {
+    margin: 0;
+    font-size: 12px;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-mkt-scopes {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  /* One rounded fill per scope. A short scope hugs its text; a long route wraps
+     inside its own box at the <wbr> after each "/", so it breaks only between
+     path segments (break-word is the fallback for one overlong segment). */
+  [data-ui="v2"] .af-mkt-scope {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+    padding: 3px 7px;
+    border-radius: 4px;
+    background-color: var(--af-v2-surface-2);
+    font-family: var(--obs-font-mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 18px;
+    color: var(--af-fg-secondary);
+    overflow-wrap: break-word;
+  }
+
+  [data-ui="v2"] .af-mkt-scope-method {
+    color: var(--af-v2-accent-fg);
+    font-weight: 600;
+  }
+
+  [data-ui="v2"] .af-mkt-empty-plugins-text {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--af-fg-muted);
+  }
+
+  /* Plugin sandbox iframe reads --canvas: light-dark(#fff, #111624); match dialog surface. */
+  [data-ui="v2"] dialog.af-modal:has(.af-plugin-frame),
+  [data-ui="v2"] dialog.af-modal:has(.af-plugin-frame) .af-modal-head {
+    background-color: var(--af-surface-overlay);
+  }
+
+  /* The bundled plugin pages inset their content 2px inside the frame; the title
+     takes the same inset so the header and the plugin share one left edge. */
+  [data-ui="v2"] dialog.af-modal:has(.af-plugin-frame) .af-modal-head .af-dialog-title {
+    padding-inline-start: 2px;
+  }
+
+  @media (max-width: 640px) {
+    [data-ui="v2"].af-marketplace {
+      padding-block: 12px 32px;
+      gap: 16px;
+    }
+
+    [data-ui="v2"] .af-mkt-title {
+      font-size: 20px;
+    }
+
+    [data-ui="v2"] .af-mkt-intro {
+      align-items: flex-start;
+    }
+
+    [data-ui="v2"].af-marketplace > .af-tabs {
+      justify-self: stretch;
+      width: 100%;
+    }
+
+    [data-ui="v2"] .af-mkt-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+}
+
+@media (pointer: coarse), (hover: none) {
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-marketplace .af-v2-btn,
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-marketplace .af-v2-btn--sm,
+  html:not([data-touch-mode="false"]) [data-ui="v2"] .af-mkt-card-foot > :is(.af-v2-btn, a, button),
+  html:not([data-touch-mode="false"]) [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-foot > :is(.af-v2-btn, .af-v2-btn-primary) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+html[data-touch-mode="true"] [data-ui="v2"].af-marketplace .af-v2-btn,
+html[data-touch-mode="true"] [data-ui="v2"].af-marketplace .af-v2-btn--sm,
+html[data-touch-mode="true"] [data-ui="v2"] .af-mkt-card-foot > :is(.af-v2-btn, a, button),
+html[data-touch-mode="true"] [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-foot > :is(.af-v2-btn, .af-v2-btn-primary) {
+  min-height: 44px;
+  min-width: 44px;
+}
+/* === end Marketplace v2 (B4) === */
+
+/* === Services v2: page and cards (B2) === */
+@layer components {
+  /* Cap at the mockup's 1680px measure (as Marketplace, Streaming and Dashboard v2),
+     so the header actions stay near the title on wide monitors. */
+  [data-ui="v2"].af-services {
+    display: grid;
+    gap: 20px;
+    align-content: start;
+    width: 100%;
+    max-width: 1680px;
+    padding-block: 16px 40px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-services > * {
+    min-width: 0;
+    margin-top: 0;
+  }
+
+  [data-ui="v2"] .af-svc-intro {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-intro-copy {
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-svc-lede {
+    margin: 4px 0 0;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--af-fg-muted);
+    max-width: 76ch;
+  }
+
+  [data-ui="v2"] .af-svc-intro-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  [data-ui="v2"] .af-svc-intro-btn {
+    min-height: 32px;
+    padding: 0 12px;
+    gap: 7px;
+    font-size: 13px;
+  }
+
+  /* Same compact scale as Marketplace (error-callout Retry is 28px on both pages). */
+  [data-ui="v2"].af-services .af-v2-btn--sm {
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  [data-ui="v2"].af-services .af-v2-btn--sm .af-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  [data-ui="v2"] .af-svc-callout-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  [data-ui="v2"] .af-svc-callout-icon {
+    width: 15px;
+    height: 15px;
+    margin-top: 2px;
+    flex: none;
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="warn"] .af-svc-callout-icon {
+    color: var(--af-v2-warn-rule);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="bad"] .af-svc-callout-icon {
+    color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-v2-callout[data-tone="accent"] .af-svc-callout-icon {
+    color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"] .af-svc-callout-text {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-error-callout {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  [data-ui="v2"] .af-svc-error-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 16rem;
+  }
+
+  [data-ui="v2"] .af-svc-loading .af-svc-loading-text {
+    margin: 0;
+    font-size: 13px;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-svc-restarts {
+    display: grid;
+    gap: 4px;
+  }
+
+  [data-ui="v2"] .af-svc-restart-title {
+    flex-wrap: nowrap;
+  }
+
+  [data-ui="v2"] .af-svc-restart-notice {
+    margin: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-restart-notice--bad {
+    color: var(--af-v2-bad-fg);
+  }
+
+  /* (0,5,0): beats the accent callout icon rule (0,4,0) when a failure notice
+     shares the callout with active receipts, so the CircleAlert is always rose. */
+  [data-ui="v2"] .af-v2-callout[data-tone] .af-svc-restart-notice--bad .af-svc-callout-icon {
+    color: var(--af-v2-bad-rule);
+  }
+
+  [data-ui="v2"] .af-svc-restart-notice--accent {
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-svc-restart-notice--detail {
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-svc-restart-rows {
+    display: grid;
+    gap: 2px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--af-fg-secondary);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-restart-line {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-mono {
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    color: var(--af-fg-primary);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-search {
+    width: 320px;
+    max-width: 100%;
+    flex: 0 1 320px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-filters {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  [data-ui="v2"] .af-svc-filters > .af-tab {
+    box-shadow: none;
+  }
+
+  [data-ui="v2"] .af-svc-sections {
+    display: grid;
+    gap: 28px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-section {
+    display: grid;
+    gap: 12px;
+    padding-top: 0;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+    gap: 12px;
+    min-width: 0;
+  }
+
+  /* Under the hint (whose 8px bottom margin plus the panel's 6px gap spaces it), as on
+     Marketplace's no-match panel and the mockup's state=empty. */
+  [data-ui="v2"] .af-svc-empty-action {
+    margin: 0;
+    min-height: 32px;
+    font-size: 13px;
+  }
+
+  [data-ui="v2"] .af-svc-card {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-card-head {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+    min-width: 0;
+  }
+
+  /* Title and chips share one wrapping row. The title's flex basis is the whole
+     name (or subtitle, if longer), so when they and the chips do not fit, the chip
+     cluster drops under the title instead of truncating the name. */
+  [data-ui="v2"] .af-svc-card-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px 12px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-logo {
+    width: 32px;
+    height: 32px;
+    object-fit: contain;
+    display: block;
+  }
+
+  [data-ui="v2"] .af-svc-logo-fallback {
+    width: 32px;
+    height: 32px;
+  }
+
+  [data-ui="v2"] .af-svc-logo-fallback .af-icon {
+    width: 17px;
+    height: 17px;
+  }
+
+  [data-ui="v2"] .af-svc-card-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+
+  [data-ui="v2"] .af-svc-card-title h3 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--af-fg-primary);
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-card-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  /* Only the name is a one-line ellipsis. The subtitle (slug, or "managed_by · process")
+     wraps in full, so touch users can read all of it. It counts toward the title's flex
+     basis, so a subtitle too long to sit beside the chips moves them under the title and
+     wraps across the card's full width instead of in a narrow column next to them. */
+  [data-ui="v2"] .af-svc-card-sub {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.35;
+    color: var(--af-v2-fg-faint);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-status {
+    flex: 0 1 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-status .af-tag:not(.af-svc-tag-static)::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: var(--af-v2-fg-faint);
+    flex: none;
+  }
+
+  [data-ui="v2"] .af-svc-status .af-tag-accent:not(.af-svc-tag-static)::before {
+    background-color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"] .af-svc-facts {
+    margin: 0;
+  }
+
+  /* The release line sits inside the Version cell, under the value.
+     It is capped at the cell and wraps there, so it never runs under (or over)
+     the neighbouring Uptime or reassigned-Port cell. */
+  [data-ui="v2"] .af-svc-facts dd.af-svc-version-dd {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    white-space: normal;
+    overflow: visible;
+  }
+
+  [data-ui="v2"] .af-svc-version-value {
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* In the facts cell the release line is secondary to the version above it:
+     12px at regular weight, with the release colour and underline kept. */
+  [data-ui="v2"] .af-svc-version-dd > :is(.af-release-link, .af-release-text) {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* The default-port tag stays on the value's line where the reassigned Port can
+     span two columns (below). In a one-column cell, or any cell narrower than the
+     pair, the tag drops under the value rather than leave its cell. */
+  [data-ui="v2"] .af-svc-facts dd.af-svc-port-dd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  [data-ui="v2"] .af-svc-port-dd > .af-svc-fact-value {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-ui="v2"] .af-svc-def-port {
+    font-family: var(--obs-font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--af-fg-muted);
+    background-color: var(--af-v2-surface-2);
+    padding: 1px 5px;
+    border-radius: 4px;
+    white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* "13004 def :3004" needs about 115px, more than one 3-column cell on a 340px
+     card, so a reassigned Port spans two columns when it starts before the last
+     one. When it starts in the last column (Port as the third fact, with no CPU or
+     memory), it stays one column, so the facts fill the row with no hole and the
+     tag wraps under the value. The grid has 3 columns above 640px and 2 below. */
+  [data-ui="v2"] .af-svc-facts > .af-svc-port-reassigned {
+    grid-column: span 2;
+  }
+
+  @media (min-width: 641px) {
+    [data-ui="v2"] .af-svc-facts > .af-svc-port-reassigned:nth-child(3n) {
+      grid-column: auto;
+    }
+  }
+
+  @media (max-width: 640px) {
+    [data-ui="v2"] .af-svc-facts > .af-svc-port-reassigned:nth-child(2n) {
+      grid-column: auto;
+    }
+  }
+
+  [data-ui="v2"] .af-svc-card .af-release-text {
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"] .af-svc-note-bad {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--af-v2-bad-fg);
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-failed-install {
+    font-size: 12.5px;
+    gap: 4px;
+  }
+
+  [data-ui="v2"] .af-svc-failed-install .af-v2-callout-title {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.4;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+
+  /* The title wraps beside the icon instead of dropping below it in a narrow card. The icon keeps the
+     centred offset it had on a single line ((17.5px line - 15px icon) / 2). */
+  [data-ui="v2"] .af-svc-failed-install .af-v2-callout-title > strong {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-failed-install .af-v2-callout-title > .af-icon {
+    margin-top: 1.25px;
+  }
+
+  [data-ui="v2"] .af-svc-failed-install strong {
+    font-weight: 600;
+  }
+
+  [data-ui="v2"] .af-svc-failed-detail {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-comps-block {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-comps-label {
+    font-size: 12px;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-svc-comps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 0;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-comp {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 0;
+    font-size: 12.5px;
+    color: var(--af-fg-secondary);
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-svc-comp-unit {
+    font-family: var(--obs-font-mono);
+    font-size: 12px;
+    color: var(--af-fg-primary);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  [data-ui="v2"] .af-svc-comp-meta {
+    margin-left: auto;
+    font-size: 12.5px;
+    color: var(--af-v2-fg-faint);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  [data-ui="v2"] .af-svc-card-foot {
+    margin-top: auto;
+    margin-inline-start: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"] .af-svc-card-foot > :first-child {
+    margin-inline-start: 0;
+  }
+
+  [data-ui="v2"] .af-svc-lead {
+    min-height: 28px;
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+
+  [data-ui="v2"] .af-svc-lead .af-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  [data-ui="v2"] .af-svc-foot-spacer {
+    margin-left: auto;
+  }
+
+  [data-ui="v2"] .af-svc-boot {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--af-v2-fg-faint);
+    white-space: nowrap;
+  }
+
+  [data-ui="v2"] .af-svc-boot .af-icon {
+    width: 13px;
+    height: 13px;
+  }
+
+  @media (max-width: 640px) {
+    [data-ui="v2"].af-services {
+      gap: 16px;
+      padding-block: 12px 32px;
+    }
+
+    [data-ui="v2"] .af-svc-intro {
+      align-items: flex-start;
+    }
+
+    [data-ui="v2"] .af-svc-title {
+      font-size: 20px;
+    }
+
+    [data-ui="v2"] .af-svc-search {
+      width: 100%;
+      flex: 1 1 100%;
+    }
+
+    [data-ui="v2"] .af-svc-sections {
+      gap: 22px;
+    }
+
+    [data-ui="v2"] .af-svc-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  /* Narrow phones: a long localised meta ("fehlgeschlagen · erforderlich") would
+     squeeze the unit name, so the meta drops under the name, aligned with it. */
+  @media (max-width: 380px) {
+    [data-ui="v2"] .af-svc-comp {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      column-gap: 8px;
+      row-gap: 1px;
+    }
+
+    [data-ui="v2"] .af-svc-comp-meta {
+      grid-column: 2;
+      margin-left: 0;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+}
+
+/* Touch target in the Version cell. The cell's text lines put the link at a fractional offset
+   (Firefox: 1/60px units), and Firefox then reports an exact 44px box as 43.99998px. The box is
+   45px instead, with -0.5px block margins, so it can never measure under 44px while its layout
+   footprint, text position and look at rest stay exactly those of the 44px box. */
+html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-link {
+  min-block-size: 45px;
+  margin-block: -0.5px;
+}
+
+@media (pointer: coarse) {
+  html:not([data-touch-mode="false"]) [data-ui="v2"] .af-svc-version-dd > .af-release-link {
+    min-block-size: 45px;
+    margin-block: -0.5px;
+  }
+}
+/* === end Services v2: page and cards (B2) === */

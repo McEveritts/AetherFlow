@@ -175,6 +175,10 @@ pub fn ConfirmDialog(
                 <button
                     type="button"
                     class="af-btn"
+                    // Unstyled on v1 pages (no v1 rule reads `data-variant`); inside
+                    // `[data-ui="v2"]` it selects the one filled-ghost skin shared with
+                    // every other v2 Cancel.
+                    data-variant="ghost"
                     data-af-autofocus="true"
                     disabled=move || busy.get()
                     on:click=move |_| open.set(false)

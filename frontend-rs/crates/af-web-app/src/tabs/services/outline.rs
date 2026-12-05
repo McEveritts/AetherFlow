@@ -7,6 +7,7 @@ use super::helpers::copy_text;
 use crate::state::app;
 use crate::tabs::l10n::tt;
 use af_web_core::api::ApiClient;
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
@@ -114,19 +115,16 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
     };
     view! {
         <Show when=move || context.is_admin() && !context.is_remote()>
-            <div class="space-y-3">
-                <p class="text-sm text-slate-400">
+            <div data-ui="v2" class="af-svc-outline">
+                <p class="af-svc-dlg-copy">
                     {move || tt(
                         context,
                         "Copy the connection config, then open the Outline Manager desktop app, choose Set up Outline anywhere, and paste it. It grants full control of this VPN server, so keep it private.",
                     )}
                 </p>
                 <Show when=move || shown.get() && config.with(Option::is_some)>
-                    <div class="space-y-1.5">
-                        <label
-                            for="outline-manager-config"
-                            class="block text-xs font-medium text-slate-400"
-                        >
+                    <div class="af-v2-field">
+                        <label for="outline-manager-config">
                             {move || tt(context, "Outline Manager config")}
                         </label>
                         <textarea
@@ -136,7 +134,7 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
                             rows="3"
                             spellcheck="false"
                             autocomplete="off"
-                            class="af-input w-full font-mono text-xs break-all"
+                            class="af-v2-input af-v2-input--mono af-svc-outline-config"
                             prop:value=move || config.get().unwrap_or_default()
                             on:focus=move |_| {
                                 if let Some(element) = textarea.get_untracked() {
@@ -146,53 +144,66 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
                         ></textarea>
                     </div>
                 </Show>
-                <div class="flex flex-wrap justify-between items-center gap-3 pt-1">
-                    <div class="af-actions">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            disabled=move || loading.get()
-                            aria-pressed=move || shown.get().to_string()
-                            on:click=move |_| {
-                                if shown.get_untracked() {
-                                    shown.set(false);
-                                } else {
-                                    request(false);
-                                }
+                <div class="af-svc-dlg-foot af-svc-outline-foot">
+                    <button
+                        type="button"
+                        class="af-v2-btn af-svc-outline-toggle"
+                        data-variant="ghost"
+                        disabled=move || loading.get()
+                        aria-pressed=move || shown.get().to_string()
+                        on:click=move |_| {
+                            if shown.get_untracked() {
+                                shown.set(false);
+                            } else {
+                                request(false);
                             }
-                        >
-                            {move || {
-                                if shown.get() {
-                                    tt(context, "Hide config")
-                                } else {
-                                    tt(context, "Show config")
+                        }
+                    >
+                        {move || {
+                            if shown.get() {
+                                view! {
+                                    <Icon name=IconName::EyeOff />
+                                    <span>{tt(context, "Hide config")}</span>
                                 }
-                            }}
-                        </button>
+                                .into_any()
+                            } else {
+                                view! {
+                                    <Icon name=IconName::Eye />
+                                    <span>{tt(context, "Show config")}</span>
+                                }
+                                .into_any()
+                            }
+                        }}
+                    </button>
+                    <div class="af-svc-outline-actions">
                         <a
-                            class="af-btn"
+                            class="af-v2-btn"
                             href=OUTLINE_MANAGER_DOWNLOAD_URL
                             target="_blank"
                             rel="noopener noreferrer"
                         >
-                            {move || tt(context, "Get Outline Manager")}
+                            <Icon name=IconName::ExternalLink />
+                            <span>{move || tt(context, "Get Outline Manager")}</span>
                         </a>
+                        <button
+                            type="button"
+                            data-af-autofocus="true"
+                            class="af-v2-btn-primary"
+                            disabled=move || loading.get()
+                            on:click=move |_| request(true)
+                        >
+                            <Icon name=IconName::Copy />
+                            <span>
+                                {move || {
+                                    if loading.get() {
+                                        tt(context, "Reading config…")
+                                    } else {
+                                        tt(context, "Copy Manager config")
+                                    }
+                                }}
+                            </span>
+                        </button>
                     </div>
-                    <button
-                        type="button"
-                        data-af-autofocus="true"
-                        class="af-btn-primary"
-                        disabled=move || loading.get()
-                        on:click=move |_| request(true)
-                    >
-                        {move || {
-                            if loading.get() {
-                                tt(context, "Reading config…")
-                            } else {
-                                tt(context, "Copy Manager config")
-                            }
-                        }}
-                    </button>
                 </div>
             </div>
         </Show>

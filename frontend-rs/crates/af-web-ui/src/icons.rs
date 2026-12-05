@@ -49,11 +49,29 @@ pub enum IconName {
     Trash,
     Upload,
     X,
+    // Svc/Mkt v2 additions
+    Play,
+    Pause,
+    Square,
+    RotateCw,
+    ExternalLink,
+    FileText,
+    Key,
+    Globe,
+    Power,
+    Wrench,
+    Settings,
+    Package,
+    Puzzle,
+    CircleArrowUp,
+    Store,
+    Eye,
+    EyeOff,
 }
 
 impl IconName {
     /// Every icon, for tests and catalogs.
-    pub const ALL: [IconName; 40] = [
+    pub const ALL: [IconName; 57] = [
         IconName::Activity,
         IconName::ArrowDownUp,
         IconName::ArrowRight,
@@ -94,6 +112,24 @@ impl IconName {
         IconName::Trash,
         IconName::Upload,
         IconName::X,
+        // Svc/Mkt v2 additions
+        IconName::Play,
+        IconName::Pause,
+        IconName::Square,
+        IconName::RotateCw,
+        IconName::ExternalLink,
+        IconName::FileText,
+        IconName::Key,
+        IconName::Globe,
+        IconName::Power,
+        IconName::Wrench,
+        IconName::Settings,
+        IconName::Package,
+        IconName::Puzzle,
+        IconName::CircleArrowUp,
+        IconName::Store,
+        IconName::Eye,
+        IconName::EyeOff,
     ];
 
     /// The icon's outline as SVG path data on a 24×24 grid. Circles and
@@ -262,6 +298,75 @@ impl IconName {
                 "M12 3v12",
             ],
             IconName::X => &["M18 6 6 18", "m6 6 12 12"],
+            // Svc/Mkt v2 additions
+            IconName::Play => &["M6 3l14 9-14 9V3z"],
+            IconName::Pause => &["M8 4h3v16H8z", "M14 4h3v16h-3z"],
+            IconName::Square => &[
+                "M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+            ],
+            IconName::RotateCw => &[
+                "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8",
+                "M21 3v5h-5",
+            ],
+            IconName::ExternalLink => &[
+                "M15 3h6v6",
+                "M10 14 21 3",
+                "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
+            ],
+            IconName::FileText => &[
+                "M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z",
+                "M14 2v6h6",
+                "M16 13H8",
+                "M16 17H8",
+                "M10 9H8",
+            ],
+            IconName::Key => &[
+                "M2 15.5a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0",
+                "m21 2-9.6 9.6",
+                "M15.5 7.5l3 3L22 7l-3-3",
+            ],
+            IconName::Globe => &[
+                "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0",
+                "M2 12h20",
+                "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+            ],
+            IconName::Power => &["M18.36 6.64a9 9 0 1 1-12.73 0", "M12 2v10"],
+            IconName::Wrench => &[
+                "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+            ],
+            IconName::Settings => &[
+                "M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+                "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+            ],
+            IconName::Package => &[
+                "m7.5 4.27 9 5.15",
+                "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z",
+                "m3.3 7 8.7 5 8.7-5",
+                "M12 22V12",
+            ],
+            IconName::Puzzle => &[
+                "M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z",
+            ],
+            IconName::CircleArrowUp => &[
+                "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0",
+                "m16 12-4-4-4 4",
+                "M12 16V8",
+            ],
+            IconName::Store => &[
+                "m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7",
+                "M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8",
+                "M2 7h20v3a2 2 0 0 1-2 2 2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12a2 2 0 0 1-2-2V7",
+            ],
+            IconName::Eye => &[
+                "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
+                "M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+            ],
+            IconName::EyeOff => &[
+                "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49",
+                "M14.084 14.158a3 3 0 0 1-4.242-4.242",
+                "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143",
+                "m2 2 20 20",
+            ],
         }
     }
 }

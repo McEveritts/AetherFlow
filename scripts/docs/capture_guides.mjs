@@ -42,7 +42,7 @@ const __filename = fileURLToPath(import.meta.url);
 const hasClass = (name) => `contains(concat(" ",normalize-space(@class)," ")," ${name} ")`;
 const SECTION_ANCESTOR = `xpath=ancestor-or-self::*[${hasClass('af-section')}][1]`;
 const ROW_ANCESTOR = `xpath=ancestor::*[${hasClass('af-row')}][1]`;
-const SURFACE_ANCESTOR = `xpath=ancestor::*[${hasClass('af-section')} or ${hasClass('af-tile')} or ${hasClass('af-row')}][1]`;
+const SURFACE_ANCESTOR = `xpath=ancestor::*[${hasClass('af-section')} or ${hasClass('af-tile')} or ${hasClass('af-row')} or ${hasClass('af-svc-card')} or ${hasClass('af-mkt-card')} or ${hasClass('af-v2-panel')}][1]`;
 
 // Rows and tiles show one action; the rest are in the "More actions" menu.
 // Opens that menu so a guide step can point at an item inside it.
@@ -218,6 +218,10 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     // Optional: the crop never starts above this element's top edge (keeps a partial
     // header line from peeking into the frame).
     cropTopLocator = null,
+    // Optional: the page content's left edge (the sidebar's right border). A crop whose
+    // left edge would fall inside the sidebar cuts its labels mid-word, so it snaps to the
+    // content edge when nothing annotated lies left of it, or else takes the whole sidebar.
+    contentEdgeLocator = null,
   } = spec;
 
   if (!keepPointer) {
@@ -421,6 +425,17 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
       const topBox = await cropTopLocator.boundingBox().catch(() => null);
       if (topBox && topBox.y > y1) {
         y1 = Math.min(topBox.y, y2 - 200);
+      }
+    }
+
+    if (contentEdgeLocator) {
+      const edgeBox = await contentEdgeLocator.boundingBox().catch(() => null);
+      const edge = edgeBox ? edgeBox.x : 0;
+      if (edge > 0 && x1 > 0 && x1 < edge) {
+        const annotatedLeft = Math.min(
+          ...resolved.flatMap((r) => [r.rect.x, r.bx - badgeRadius - 6]),
+        );
+        x1 = annotatedLeft >= edge ? edge : 0;
       }
     }
 
@@ -776,16 +791,27 @@ const GUIDE_STEPS = [
 
         const searchInput = page.locator('#main-content input[type="search"], #main-content input[placeholder*="Search" i]').first();
         const category = page.getByRole('combobox', { name: 'Category' });
+        const categoryWrap = page.locator('#main-content label.af-v2-select--inline').filter({ has: category }).first();
         const autobrrCard = page.locator('#main-content article', { hasText: 'Autobrr' }).first();
         const installBtn = autobrrCard.getByRole('button', { name: 'Install', exact: true });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: searchInput, placement: 'top-left' },
-            { num: 2, locator: category, placement: 'bottom' },
+            { num: 2, locator: categoryWrap, placement: 'right' },
             { num: 3, locator: installBtn, placement: 'right' },
           ],
-          contextLocators: [searchInput, autobrrCard, page.locator('#main-content article', { hasText: 'AdGuard Home' }).first()],
+          // The header actions and the "{n} matching · {total}" summary end at the content's
+          // right edge, so framing them keeps "Refresh" and the whole summary in the shot.
+          contextLocators: [
+            searchInput,
+            categoryWrap,
+            autobrrCard,
+            page.locator('#main-content article', { hasText: 'AdGuard Home' }).first(),
+            page.locator('#main-content .af-mkt-intro-actions').first(),
+            page.locator('#main-content .af-mkt-summary').first(),
+          ],
+          contentEdgeLocator: page.locator('#main-content'),
           minWidth: 1860,
           padX: 60,
           padY: 70,
@@ -812,14 +838,36 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const searchInput = page.locator('#main-content input[type="search"], #main-content input[placeholder*="Search" i]').first();
+        const categoryWrap = page.locator('#main-content label.af-v2-select--inline').filter({ has: category }).first();
         const firstCard = page.locator('#main-content article').first();
+
+        // Badge 2 sits in the free space right of the sub-tab strip, level with it, so it
+        // never covers a tab label; its connector runs down to the Category control.
+        const tabsBox = await page.locator('#main-content [role="tablist"]').first().boundingBox();
+        const categoryBox = await categoryWrap.boundingBox();
+        let badge2 = { dx: 18, dy: -6 };
+        if (tabsBox && categoryBox) {
+          const ringRight = categoryBox.x + categoryBox.width + 6;
+          const ringTop = categoryBox.y - 6;
+          badge2 = {
+            dx: Math.max(18, tabsBox.x + tabsBox.width + 18 + 12 - (ringRight + 14)),
+            dy: tabsBox.y + tabsBox.height / 2 - (ringTop - 14),
+          };
+        }
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: searchInput, placement: 'top-left' },
-            { num: 2, locator: category, placement: 'bottom-left' },
+            { num: 2, locator: categoryWrap, placement: 'top-right', ...badge2 },
           ],
-          contextLocators: [searchInput, category, firstCard],
+          contextLocators: [
+            searchInput,
+            categoryWrap,
+            firstCard,
+            page.locator('#main-content .af-mkt-intro-actions').first(),
+            page.locator('#main-content .af-mkt-summary').first(),
+          ],
+          contentEdgeLocator: page.locator('#main-content'),
           minWidth: 1860,
           minHeight: 740,
           padX: 60,
@@ -905,12 +953,18 @@ const GUIDE_STEPS = [
         await prog.waitFor({ state: 'visible', timeout: 20_000 });
         await waitForSettle(page);
 
+        // Highlight the whole busy block (step text + percentage + bar), not just the
+        // <progress> element. Fail loudly if the block is missing instead of silently
+        // falling back to a ring that cuts through the step text.
+        const busyBlock = autobrrCard.locator('.af-mkt-busy').first();
+        await busyBlock.waitFor({ state: 'visible', timeout: 10_000 });
+        const progressTarget = busyBlock;
         const logBtn = autobrrCard.getByRole('button', { name: 'Deployment logs' });
         const neighbor = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locators: [prog, logBtn], placement: 'top-right' },
+            { num: 1, locators: [progressTarget, logBtn], placement: 'top-right' },
           ],
           contextLocators: [autobrrCard, neighbor],
           minWidth: 1360,
@@ -941,10 +995,11 @@ const GUIDE_STEPS = [
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: releaseNotes, placement: 'top' },
+            { num: 1, locator: releaseNotes, placement: 'right' },
             { num: 2, locator: updateBtn, placement: 'bottom-left' },
           ],
           contextLocators: [leftNeighbor, absCard, rightNeighbor],
+          contentEdgeLocator: page.locator('#main-content'),
           minWidth: 1600,
           minHeight: 540,
           padX: 60,
@@ -972,7 +1027,7 @@ const GUIDE_STEPS = [
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: extBtn, placement: 'bottom' },
+            { num: 1, locator: extBtn, placement: 'right' },
           ],
           contextLocators: [adguardCard, neighbor],
           minWidth: 1360,

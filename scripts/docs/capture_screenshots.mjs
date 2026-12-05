@@ -845,6 +845,31 @@ function buildFixtures(options = {}) {
       health: 'healthy',
       components: [{ unit: 'af-librespeed.service', status: 'running', role: 'required' }],
     },
+    // Opt-in (includeUptimeKuma), so the default fixture keeps the Overview's 16 services.
+    // Production backend DTO shape: omits cpu_pct/memory_mb so Port lands in fact cell 3,
+    // with a 5-digit reassigned port + "def :3004" tag to verify wrapping and containment.
+    ...(options.includeUptimeKuma
+      ? {
+          uptimekuma: {
+            id: 'uptimekuma',
+            name: 'Uptime Kuma',
+            slug: 'uptimekuma',
+            status: 'running',
+            version: '1.23.16',
+            installed_version: '1.23.16',
+            latest_version: '1.23.16',
+            uptime: '19d 07h 45m',
+            default_port: 3004,
+            active_port: 13004,
+            wired: true,
+            auto_configured: true,
+            managed_by: 'systemd',
+            process: 'uptime-kuma',
+            health: 'healthy',
+            components: [{ unit: 'uptime-kuma.service', status: 'running', role: 'required' }],
+          },
+        }
+      : {}),
   };
 
   // Peer Cluster (3 remote peers connected to local atlas.example.com)

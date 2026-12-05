@@ -1,14 +1,14 @@
 use super::contracts::{grid_resource, use_api_typed_when, Records, SharedRecord};
-use crate::state::{app, json_rows, use_api_when, ApiResource, AppContext, PeerArea};
-use crate::tabs::l10n::{fmt_label, tt, tt_with};
-use crate::tabs::l10n::{
-    ActionMenu, Badge, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar,
+use crate::state::{
+    app, json_rows, json_rows_ref, use_api_when, ApiResource, AppContext, PeerArea,
 };
+use crate::tabs::l10n::{fmt_label, tt, tt_with};
+use crate::tabs::l10n::{ActionMenu, Badge, Drawer, Modal, SearchInput, TabPanel, TabsBar};
 use af_web_core::{
     api::ApiClient,
     models::{MarketplaceApp, MarketplaceJobOutcome, PackageLifecycleRecord},
 };
-use af_web_ui::use_worker_rows;
+use af_web_ui::{use_worker_rows, Icon, IconName};
 use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -235,25 +235,94 @@ pub fn MarketplaceTab() -> impl IntoView {
             purge_confirmation.set(String::new());
         }
     });
+    let tab_counts = Memo::new(move |_| {
+        let include_catalog = catalog_counts_available(
+            can_read_marketplace.get(),
+            catalog.loading.get(),
+            catalog.error.with(Option::is_some),
+            catalog.data.with(Value::is_null),
+            rows.with(Vec::is_empty),
+        );
+        let include_plugins = can_read_services.get() && plugins.error.with(Option::is_none);
+        rows.with(|rows| {
+            plugins.data.with(|plugins_data| {
+                marketplace_tab_counts(rows, plugins_data, include_catalog, include_plugins)
+            })
+        })
+    });
+    // The toolbar always renders; its controls are live, and its "{n} matching"
+    // summary shows, only while the counts are real.
+    let toolbar_live = move || {
+        catalog_counts_available(
+            can_read_marketplace.get(),
+            catalog.loading.get(),
+            catalog.error.with(Option::is_some),
+            catalog.data.with(Value::is_null),
+            rows.with(Vec::is_empty),
+        )
+    };
+    let filters_active = move || !query.with(String::is_empty) || category.get() != "All";
+    // Once rows are present, the panel depends only on the filtered list, so a
+    // background refetch (a job, a catalog update, package progress) never
+    // swaps the focused "Clear filters" for the toolbar copy.
+    let show_no_match = move || {
+        no_match_visible(
+            can_read_marketplace.get(),
+            catalog.loading.get(),
+            catalog.error.with(Option::is_some),
+            rows.with(Vec::is_empty),
+            filtered.with(Vec::is_empty),
+        )
+    };
+    let clear_filters = move |_| {
+        query.set(String::new());
+        category.set("All".into());
+    };
     view! {
-        <section class="af-page">
-            <header class="af-page-intro af-page-intro-plain">
-                <div class="min-w-0">
-                    <p class="af-page-eyebrow">
+        <section class="af-page af-marketplace" data-ui="v2">
+            <header class="af-mkt-intro">
+                <div class="af-mkt-intro-copy">
+                    <p class="af-mkt-eyebrow">
                         {move || tt(context, "Marketplace.discover")}
                     </p>
-                    <h2 class="af-page-title">
+                    <h2 class="af-mkt-title">
                         {move || tt(context, "AetherMarketplace")}
                     </h2>
-                    <p class="af-page-lede">
+                    <p class="af-mkt-lede">
                         {move || tt(context, "Tabs.marketplaceSubtitle")}
                     </p>
                 </div>
                 <Show when=move || active.get() != "plugins">
-                    <div class="af-actions">
+                    <div class="af-mkt-intro-actions">
+                        <Show when=move || context.is_admin()>
+                            <button
+                                type="button"
+                                class="af-v2-btn"
+                                disabled=move || {
+                                    ops.checking.with(|set| set.contains(""))
+                                        || !context.can_write_area(crate::state::PeerArea::Marketplace)
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(crate::state::PeerArea::Marketplace, true)
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| ops.check_updates(None)
+                            >
+                                <Icon name=IconName::CircleArrowUp />
+                                {move || {
+                                    if ops.checking.with(|set| set.contains("")) {
+                                        tt(context, "Marketplace.checkingUpdates")
+                                    } else {
+                                        tt(context, "Marketplace.checkUpdates")
+                                    }
+                                }}
+                            </button>
+                        </Show>
                         <button
                             type="button"
-                            class="af-btn"
+                            class="af-v2-btn"
+                            data-variant="ghost"
                             disabled=move || {
                                 catalog.loading.get() || !can_read_marketplace.get()
                             }
@@ -273,32 +342,9 @@ pub fn MarketplaceTab() -> impl IntoView {
                             }
                             aria-label=move || tt(context, "Refresh catalog")
                         >
+                            <Icon name=IconName::RefreshCw />
                             {move || tt(context, "Common.refresh")}
                         </button>
-                        <Show when=move || context.is_admin()>
-                            <button
-                                type="button"
-                                class="af-btn"
-                                disabled=move || {
-                                    ops.checking.with(|set| set.contains(""))
-                                        || !context.can_write_area(crate::state::PeerArea::Marketplace)
-                                }
-                                title=move || {
-                                    context
-                                        .area_block_reason(crate::state::PeerArea::Marketplace, true)
-                                        .unwrap_or_default()
-                                }
-                                on:click=move |_| ops.check_updates(None)
-                            >
-                                {move || {
-                                    if ops.checking.with(|set| set.contains("")) {
-                                        tt(context, "Marketplace.checkingUpdates")
-                                    } else {
-                                        tt(context, "Marketplace.checkUpdates")
-                                    }
-                                }}
-                            </button>
-                        </Show>
                     </div>
                 </Show>
             </header>
@@ -311,24 +357,31 @@ pub fn MarketplaceTab() -> impl IntoView {
                     ("updates".into(), tt(context, "Marketplace.updatesAvailable")),
                     ("plugins".into(), tt(context, "Marketplace.installedPlugins")),
                 ])
+                counts=tab_counts
             />
             <TabPanel id_prefix="marketplace" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "plugins">
                     <PluginCatalog resource=plugins />
                 </Show>
                 <Show when=move || active.get() != "plugins">
-                    <div class="space-y-4">
+                    <div class="af-mkt-body">
                         <Show when=move || !can_read_marketplace.get()>
-                            <p
+                            <div
                                 role="status"
-                                class="af-notice af-notice-warn text-sm"
+                                class="af-v2-callout"
+                                data-tone="warn"
                             >
-                                {move || {
-                                    context
-                                        .area_block_reason(PeerArea::Marketplace, false)
-                                        .unwrap_or_default()
-                                }}
-                            </p>
+                                <div class="af-mkt-callout-row">
+                                    <Icon name=IconName::ShieldAlert class="af-mkt-callout-icon" />
+                                    <span>
+                                        {move || {
+                                            context
+                                                .area_block_reason(PeerArea::Marketplace, false)
+                                                .unwrap_or_default()
+                                        }}
+                                    </span>
+                                </div>
+                            </div>
                         </Show>
                         <Show when=move || {
                             !context.is_admin()
@@ -336,20 +389,55 @@ pub fn MarketplaceTab() -> impl IntoView {
                         }>
                             <div
                                 role="status"
-                                class="af-notice af-notice-info text-sm"
+                                class="af-v2-callout"
+                                data-tone="accent"
                             >
-                                {move || tt(
-                                    context,
-                                    "Application inventory is read-only unless authenticated administrator inventory is available. Install and remove controls are hidden for public inventory or accounts without administrator access.",
-                                )}
+                                <div class="af-mkt-callout-row">
+                                    <Icon name=IconName::Info class="af-mkt-callout-icon" />
+                                    <span>
+                                        {move || tt(
+                                            context,
+                                            "Application inventory is read-only unless authenticated administrator inventory is available. Install and remove controls are hidden for public inventory or accounts without administrator access.",
+                                        )}
+                                    </span>
+                                </div>
                             </div>
                         </Show>
-                        <div class="af-marketplace-filters">
+                        // Every blocked or notice state explains itself above the
+                        // toolbar it disables; only the loading panel sits below.
+                        <Show when=move || catalog.error.get().is_some()>
+                            <div
+                                role="alert"
+                                class="af-v2-callout af-mkt-error-callout"
+                                data-tone="bad"
+                            >
+                                <span class="af-mkt-error-text">
+                                    <Icon name=IconName::CircleAlert class="af-mkt-callout-icon" />
+                                    <span>{move || catalog.error.get().map(|e| tt(context, &e.message))}</span>
+                                </span>
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    on:click=move |_| catalog.refresh()
+                                >
+                                    {move || tt(context, "Retry")}
+                                </button>
+                            </div>
+                        </Show>
+                        // A disabled fieldset disables the search box and the select
+                        // together, without a prop on the shared SearchInput.
+                        <fieldset
+                            class="af-v2-toolbar af-mkt-toolbar"
+                            aria-label=move || tt(context, "Catalog filters")
+                            disabled=move || !toolbar_live()
+                        >
                             <SearchInput value=query placeholder="Search applications" />
-                            <label>
-                                <span class="sr-only">{move || tt(context, "Category")}</span>
-                                <select class="af-input w-full" prop:value=move || category.get()
-                                    on:change=move |event| category.set(event_target_value(&event))>
+                            <label class="af-v2-select--inline af-mkt-category">
+                                <span class="af-v2-select-label">{move || tt(context, "Category")}</span>
+                                <select
+                                    prop:value=move || category.get()
+                                    on:change=move |event| category.set(event_target_value(&event))
+                                >
                                     {[
                                         ("All", "All categories"),
                                         ("Media & IPTV", "Marketplace.categoryMedia"),
@@ -364,45 +452,39 @@ pub fn MarketplaceTab() -> impl IntoView {
                                     }).collect_view()}
                                 </select>
                             </label>
-                            <Show when=move || !query.with(String::is_empty) || category.get() != "All">
-                                <button type="button" class="af-btn" on:click=move |_| {
-                                    query.set(String::new());
-                                    category.set("All".into());
-                                }>{move || tt(context, "Clear filters")}</button>
-                            </Show>
-                        </div>
-                        <p class="text-xs text-slate-400 tabular-nums">
-                            {move || {
-                                tt_with(
-                                    context,
-                                    "Marketplace.matchingSummary",
-                                    &[("matching", &filtered.with(Vec::len).to_string()), ("total", &rows.with(Vec::len).to_string())],
-                                )
-                            }}
-                        </p>
-                        <Show when=move || catalog.error.get().is_some()>
-                            <div
-                                role="alert"
-                                class="af-notice af-notice-danger text-sm flex flex-wrap items-center gap-x-3 gap-y-1"
-                            >
-                                <span>{move || catalog.error.get().map(|e| tt(context, &e.message))}</span>
+                            // While nothing matches, "Clear filters" moves into the
+                            // no-match panel, so the page never shows two.
+                            <Show when=move || toolbar_live() && filters_active() && !show_no_match()>
                                 <button
                                     type="button"
-                                    class="af-btn"
-                                    on:click=move |_| catalog.refresh()
+                                    class="af-v2-btn"
+                                    data-variant="ghost"
+                                    on:click=clear_filters
                                 >
-                                    {move || tt(context, "Retry")}
+                                    {move || tt(context, "Clear filters")}
                                 </button>
+                            </Show>
+                            <Show when=toolbar_live>
+                                <p class="af-v2-toolbar-end af-mkt-summary">
+                                    {move || {
+                                        tt_with(
+                                            context,
+                                            "Marketplace.matchingSummary",
+                                            &[("matching", &filtered.with(Vec::len).to_string()), ("total", &rows.with(Vec::len).to_string())],
+                                        )
+                                    }}
+                                </p>
+                            </Show>
+                        </fieldset>
+                        <Show when=move || catalog.loading.get() && rows.with(Vec::is_empty)>
+                            <div role="status" class="af-v2-panel af-v2-empty af-mkt-loading-panel">
+                                <p class="af-mkt-loading">
+                                    {move || tt(context, "Loading application catalog…")}
+                                </p>
                             </div>
                         </Show>
-                        <Show when=move || catalog.loading.get() && rows.with(Vec::is_empty)>
-                            <p role="status" class="text-sm text-slate-400">
-                                {move || tt(context, "Loading application catalog…")}
-                            </p>
-                        </Show>
-                        // An empty catalog draws no rules: the empty state below stands alone.
                         <div
-                            class="af-hairline-grid sm:grid-cols-2 xl:grid-cols-3 border-t border-[var(--af-border-hairline)]"
+                            class="af-mkt-grid"
                             class=("hidden", move || filtered.with(Vec::is_empty))
                         >
                             <For
@@ -414,11 +496,23 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 }
                             />
                         </div>
-                        <Show when=move || can_read_marketplace.get() && !catalog.loading.get() && catalog.error.with(Option::is_none) && filtered.with(Vec::is_empty)>
-                            <EmptyState
-                                title="No matching applications"
-                                description="Try another category or a shorter search."
-                            />
+                        <Show when=show_no_match>
+                            <div role="status" class="af-v2-panel af-v2-empty af-mkt-empty-panel">
+                                <span class="af-v2-empty-icon" aria-hidden="true">
+                                    <Icon name=IconName::Search />
+                                </span>
+                                <h3>{move || tt(context, "No matching applications")}</h3>
+                                <p>{move || tt(context, "Try another category or a shorter search.")}</p>
+                                <Show when=filters_active>
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-mkt-empty-action"
+                                        on:click=clear_filters
+                                    >
+                                        {move || tt(context, "Clear filters")}
+                                    </button>
+                                </Show>
+                            </div>
                         </Show>
                     </div>
                 </Show>
@@ -516,126 +610,157 @@ pub fn MarketplaceTab() -> impl IntoView {
                             });
                             view! {
                                 <Modal open=confirm title=modal_title>
-                                    {move || {
-                                        confirm_captured
-                                            .get()
-                                            .and_then(|c| c.server_name)
-                                            .or_else(|| context.active_server_name())
-                                            .map(|server_name| {
-                                                view! {
-                                                    <p
-                                                        data-testid="confirm-target-server"
-                                                        class="af-notice af-notice-warn mb-4 text-xs font-medium"
-                                                    >
-                                                        {tt_with(
-                                                            context,
-                                                            "PeerSwitch.confirmTargetServer",
-                                                            &[("server", &server_name)],
-                                                        )}
-                                                    </p>
-                                                }
-                                            })
-                                    }}
-                                    <p class="text-sm text-slate-300 mb-5">
+                                    <div class="af-mkt-confirm-body">
                                         {move || {
-                                            if action == "uninstall" && purge_data.get() {
-                                                tt(context, "Remove the application and permanently delete its data, configuration, secrets, and allocated port. This cannot be undone.")
-                                            } else {
-                                                message.clone()
-                                            }
+                                            confirm_captured
+                                                .get()
+                                                .and_then(|c| c.server_name)
+                                                .or_else(|| context.active_server_name())
+                                                .map(|server_name| {
+                                                    view! {
+                                                        <div
+                                                            data-testid="confirm-target-server"
+                                                            class="af-v2-callout"
+                                                            data-tone="warn"
+                                                        >
+                                                            <div class="af-v2-callout-title">
+                                                                <Icon name=IconName::Server />
+                                                                <span>
+                                                                    {tt_with(
+                                                                        context,
+                                                                        "PeerSwitch.confirmTargetServer",
+                                                                        &[("server", &server_name)],
+                                                                    )}
+                                                                </span>
+                                                            </div>
+                                                        </div>
+                                                    }
+                                                })
                                         }}
-                                    </p>
-                                    <Show when=move || action == "uninstall">
-                                        <label class="flex gap-2 items-start text-sm mb-5">
-                                            <input
-                                                type="checkbox"
-                                                prop:checked=move || purge_data.get()
-                                                on:change=move |event| {
-                                                    purge_data.set(event_target_checked(&event));
-                                                    purge_confirmation.set(String::new());
-                                                }
-                                            />
-                                            <span>
-                                                {move || tt(context, "Permanently purge application data (?purge=true)")}
-                                            </span>
-                                        </label>
-                                    </Show>
-                                    <Show when=move || requires_purge_confirmation(action, purge_data.get())>
-                                        <label class="block mb-5">
-                                            <span class="block text-xs text-slate-400 mb-1.5">
-                                                {move || tt_with(context, "Type {id} to confirm permanent deletion", &[("id", &(package_id.get_value()).to_string())])}
-                                            </span>
-                                            <input
-                                                type="text"
-                                                class="af-input w-full font-mono"
-                                                autocomplete="off"
-                                                spellcheck="false"
-                                                aria-label=move || tt(
-                                                    context,
-                                                    "Package ID to confirm data purge",
-                                                )
-                                                prop:value=move || purge_confirmation.get()
-                                                on:input=move |event| {
-                                                    purge_confirmation.set(event_target_value(&event))
-                                                }
-                                            />
-                                        </label>
-                                    </Show>
-                                    <div class="af-actions af-actions-end">
-                                        <button
-                                            type="button"
-                                            class="af-btn"
-                                            on:click=move |_| confirm.set(false)
-                                        >
-                                            {move || tt(context, "Cancel")}
-                                        </button>
-                                        // The danger fill has no disabled style of its own, so it
-                                        // is only applied once the confirmation can be sent.
-                                        <button
-                                            type="button"
-                                            class=if destructive { "af-btn mr-3" } else { "af-btn-primary" }
-                                            data-tone=destructive.then_some("danger")
-                                            data-confirm=move || {
-                                                (destructive && !confirm_blocked()).then_some("true")
-                                            }
-                                            disabled=confirm_blocked
-                                            on:click=move |_| {
-                                                let valid = confirm_captured
-                                                    .get_untracked()
-                                                    .is_some_and(|saved| saved.still_matches(context));
-                                                if !valid {
-                                                    confirm.set(false);
-                                                    context.toast("PeerSwitch.staleConfirmBlocked", true);
-                                                    return;
-                                                }
-                                                let id = package_id.get_value();
-                                                let purge = requires_purge_confirmation(
-                                                    action,
-                                                    purge_data.get_untracked(),
-                                                );
-                                                let current = live_package_untracked();
-                                                if (action == "purge" && !can_purge_retained_data(&current))
-                                                    || !purge_confirmed(
-                                                        &id,
-                                                        purge,
-                                                        &purge_confirmation.get_untracked(),
-                                                    )
-                                                {
-                                                    return;
-                                                }
-                                                let api_action = if action == "purge" {
-                                                    "uninstall"
+                                        <p class="af-mkt-confirm-msg">
+                                            {move || {
+                                                if action == "uninstall" && purge_data.get() {
+                                                    tt(context, "Remove the application and permanently delete its data, configuration, secrets, and allocated port. This cannot be undone.")
                                                 } else {
-                                                    action
-                                                };
-                                                confirm.set(false);
-                                                purge_data.set(false);
-                                                purge_confirmation.set(String::new());
-                                                ops.start_with_purge(current, api_action, purge);
-                                            }
-                                        >
-                                            {move || tt(context, "Confirm")}
-                                        </button>
+                                                    message.clone()
+                                                }
+                                            }}
+                                        </p>
+                                        <Show when=move || action == "uninstall">
+                                            <label class="af-v2-check">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || purge_data.get()
+                                                    on:change=move |event| {
+                                                        purge_data.set(event_target_checked(&event));
+                                                        purge_confirmation.set(String::new());
+                                                    }
+                                                />
+                                                <span>
+                                                    {move || tt(context, "Permanently purge application data (?purge=true)")}
+                                                </span>
+                                            </label>
+                                        </Show>
+                                        <Show when=move || requires_purge_confirmation(action, purge_data.get())>
+                                            <label class="af-v2-field">
+                                                <span class="af-mkt-field-cap">
+                                                    {move || {
+                                                        let id = package_id.get_value();
+                                                        let template = tt(context, "Type {id} to confirm permanent deletion");
+                                                        if let Some((before, after)) = split_template_placeholder(&template, "{id}") {
+                                                            view! {
+                                                                <>
+                                                                    {before.to_string()}
+                                                                    <code>{id}</code>
+                                                                    {after.to_string()}
+                                                                </>
+                                                            }
+                                                            .into_any()
+                                                        } else {
+                                                            tt_with(
+                                                                context,
+                                                                "Type {id} to confirm permanent deletion",
+                                                                &[("id", &id)],
+                                                            )
+                                                            .into_any()
+                                                        }
+                                                    }}
+                                                </span>
+                                                <input
+                                                    type="text"
+                                                    class="af-v2-input af-v2-input--mono"
+                                                    autocomplete="off"
+                                                    spellcheck="false"
+                                                    aria-label=move || tt(
+                                                        context,
+                                                        "Package ID to confirm data purge",
+                                                    )
+                                                    prop:value=move || purge_confirmation.get()
+                                                    on:input=move |event| {
+                                                        purge_confirmation.set(event_target_value(&event))
+                                                    }
+                                                />
+                                            </label>
+                                        </Show>
+                                        <div class="af-actions af-actions-end af-v2-modal-foot">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn"
+                                                data-variant="ghost"
+                                                on:click=move |_| confirm.set(false)
+                                            >
+                                                {move || tt(context, "Cancel")}
+                                            </button>
+                                            // A destructive confirm keeps its danger tone while it is
+                                            // disabled: the shared dialog skin dims it, so it never reads
+                                            // as a second Cancel. data-confirm marks it once the
+                                            // confirmation can be sent.
+                                            <button
+                                                type="button"
+                                                class=if destructive { "af-v2-btn" } else { "af-v2-btn-primary" }
+                                                data-tone=destructive.then_some("danger")
+                                                data-confirm=move || {
+                                                    (destructive && !confirm_blocked()).then_some("true")
+                                                }
+                                                disabled=confirm_blocked
+                                                on:click=move |_| {
+                                                    let valid = confirm_captured
+                                                        .get_untracked()
+                                                        .is_some_and(|saved| saved.still_matches(context));
+                                                    if !valid {
+                                                        confirm.set(false);
+                                                        context.toast("PeerSwitch.staleConfirmBlocked", true);
+                                                        return;
+                                                    }
+                                                    let id = package_id.get_value();
+                                                    let purge = requires_purge_confirmation(
+                                                        action,
+                                                        purge_data.get_untracked(),
+                                                    );
+                                                    let current = live_package_untracked();
+                                                    if (action == "purge" && !can_purge_retained_data(&current))
+                                                        || !purge_confirmed(
+                                                            &id,
+                                                            purge,
+                                                            &purge_confirmation.get_untracked(),
+                                                        )
+                                                    {
+                                                        return;
+                                                    }
+                                                    let api_action = if action == "purge" {
+                                                        "uninstall"
+                                                    } else {
+                                                        action
+                                                    };
+                                                    confirm.set(false);
+                                                    purge_data.set(false);
+                                                    purge_confirmation.set(String::new());
+                                                    ops.start_with_purge(current, api_action, purge);
+                                                }
+                                            >
+                                                {move || tt(context, "Confirm")}
+                                            </button>
+                                        </div>
                                     </div>
                                 </Modal>
                             }
@@ -647,6 +772,68 @@ pub fn MarketplaceTab() -> impl IntoView {
             </Drawer>
         </section>
     }
+}
+
+fn split_template_placeholder<'a>(
+    template: &'a str,
+    placeholder: &str,
+) -> Option<(&'a str, &'a str)> {
+    template.split_once(placeholder)
+}
+
+/// The catalog counts are real once the reader may see the catalog and it has
+/// rows, or it has settled without error. Stale rows kept through a failed or
+/// in-flight refetch still count, so one failed 2s poll does not shift the tab
+/// strip, empty the summary or disable the toolbar.
+fn catalog_counts_available(
+    can_read: bool,
+    loading: bool,
+    has_error: bool,
+    data_is_null: bool,
+    rows_empty: bool,
+) -> bool {
+    can_read && (!rows_empty || (!has_error && !loading && !data_is_null))
+}
+
+/// The no-match panel shows when nothing matches. With rows present that is the
+/// only condition: an in-flight or failed refetch keeps the panel (and its
+/// focused "Clear filters") mounted. With no rows it waits for a settled catalog.
+fn no_match_visible(
+    can_read: bool,
+    loading: bool,
+    has_error: bool,
+    rows_empty: bool,
+    filtered_empty: bool,
+) -> bool {
+    can_read && filtered_empty && (!rows_empty || (!loading && !has_error))
+}
+
+fn marketplace_tab_counts(
+    rows: &[Value],
+    plugins_data: &Value,
+    include_catalog: bool,
+    include_plugins: bool,
+) -> Vec<(String, String, Option<&'static str>)> {
+    let mut counts = Vec::with_capacity(4);
+    if include_catalog {
+        let installed_count = rows.iter().filter(|row| installed(row)).count();
+        let updates_count = rows
+            .iter()
+            .filter(|row| row["update_available"] == true)
+            .count();
+        counts.push(("catalog".into(), rows.len().to_string(), None));
+        counts.push(("installed".into(), installed_count.to_string(), None));
+        counts.push((
+            "updates".into(),
+            updates_count.to_string(),
+            (updates_count > 0).then_some("warn"),
+        ));
+    }
+    if include_plugins && !plugins_data.is_null() {
+        let plugin_count = plugin_rows_ref(plugins_data).len();
+        counts.push(("plugins".into(), plugin_count.to_string(), None));
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -804,5 +991,98 @@ mod tests {
             .as_deref(),
             Some("http://localhost:8989")
         );
+    }
+
+    #[test]
+    fn split_template_placeholder_extracts_prefix_and_suffix() {
+        assert_eq!(
+            split_template_placeholder("Type {id} to confirm permanent deletion", "{id}"),
+            Some(("Type ", " to confirm permanent deletion"))
+        );
+        assert_eq!(
+            split_template_placeholder("输入 {id} 确认永久删除", "{id}"),
+            Some(("输入 ", " 确认永久删除"))
+        );
+        assert_eq!(split_template_placeholder("No placeholder", "{id}"), None);
+    }
+
+    #[test]
+    fn marketplace_tab_counts_reflect_catalog_updates_and_loaded_plugins() {
+        let rows = vec![
+            json!({"id": "sonarr", "status": "installed", "update_available": true}),
+            json!({"id": "bazarr", "status": "stopped", "update_available": false}),
+            json!({"id": "deluge", "status": "uninstalled", "update_available": false}),
+        ];
+        // Plugins unknown (Value::Null) -> omit plugins count; updates > 0 -> warn tone.
+        assert_eq!(
+            marketplace_tab_counts(&rows, &Value::Null, true, true),
+            vec![
+                ("catalog".into(), "3".into(), None),
+                ("installed".into(), "2".into(), None),
+                ("updates".into(), "1".into(), Some("warn")),
+            ]
+        );
+        // Plugins loaded + 0 updates -> neutral tone on updates, plugins count present.
+        let no_updates = vec![json!({"id": "deluge", "status": "uninstalled"})];
+        let plugins = json!({"plugins": [{"id": "telemetry-inspector"}]});
+        assert_eq!(
+            marketplace_tab_counts(&no_updates, &plugins, true, true),
+            vec![
+                ("catalog".into(), "1".into(), None),
+                ("installed".into(), "0".into(), None),
+                ("updates".into(), "0".into(), None),
+                ("plugins".into(), "1".into(), None),
+            ]
+        );
+        // Forbidden catalog -> omit catalog counts, keep plugins when allowed.
+        assert_eq!(
+            marketplace_tab_counts(&rows, &plugins, false, true),
+            vec![("plugins".into(), "1".into(), None)]
+        );
+    }
+
+    #[test]
+    fn catalog_counts_are_real_only_with_rows_or_a_settled_catalog() {
+        // Loaded catalog with rows -> counts, summary and live toolbar.
+        assert!(catalog_counts_available(true, false, false, false, false));
+
+        // Loaded but empty catalog -> real zero counts.
+        assert!(catalog_counts_available(true, false, false, false, true));
+
+        // Initial load (loading=true, data=Null, no rows) -> not real; toolbar disabled.
+        assert!(!catalog_counts_available(true, true, false, true, true));
+
+        // Error on initial load (error=Some, default empty array, no rows) -> not real.
+        assert!(!catalog_counts_available(true, false, true, false, true));
+
+        // Forbidden (can_read=false) -> not real, even if stale rows exist.
+        assert!(!catalog_counts_available(false, false, false, false, false));
+
+        // Refreshing with cached rows -> still real.
+        assert!(catalog_counts_available(true, true, false, false, false));
+
+        // One failed poll while cached rows remain -> the counts stay.
+        assert!(catalog_counts_available(true, false, true, false, false));
+    }
+
+    #[test]
+    fn no_match_panel_survives_a_refetch_once_rows_are_present() {
+        // Rows present, nothing matches: the panel shows whatever the fetch is doing.
+        assert!(no_match_visible(true, false, false, false, true));
+        assert!(no_match_visible(true, true, false, false, true));
+        assert!(no_match_visible(true, false, true, false, true));
+        assert!(no_match_visible(true, true, true, false, true));
+
+        // Something matches: no panel.
+        assert!(!no_match_visible(true, false, false, false, false));
+        assert!(!no_match_visible(true, true, false, false, false));
+
+        // No rows: only a settled, error-free catalog shows the panel.
+        assert!(no_match_visible(true, false, false, true, true));
+        assert!(!no_match_visible(true, true, false, true, true));
+        assert!(!no_match_visible(true, false, true, true, true));
+
+        // Forbidden: never.
+        assert!(!no_match_visible(false, false, false, false, true));
     }
 }

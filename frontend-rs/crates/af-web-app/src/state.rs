@@ -29,8 +29,8 @@ use preferences::{
 #[allow(unused_imports)]
 pub(crate) use resources::ResourceReadJob;
 pub use resources::{
-    json_rows, use_api, use_api_typed, use_api_typed_when, use_api_when, use_typed_api,
-    ApiResource, TypedApiResource,
+    json_rows, json_rows_ref, use_api, use_api_typed, use_api_typed_when, use_api_when,
+    use_typed_api, ApiResource, TypedApiResource,
 };
 pub(crate) use resources::{owned_resource_reads, run_resource_read, ResourceReads};
 #[cfg(any(test, target_arch = "wasm32"))]

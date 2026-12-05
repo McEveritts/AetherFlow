@@ -1700,6 +1700,35 @@ fn is_v2_left_rule_border_property(property: &str) -> bool {
         || property.starts_with("border-inline-start")
 }
 
+// Svc/Mkt exception, to upstream to FlowAI at merge: the Outline dialog footer divider
+// resolves to `border-default` on the dark v1 Network host, where `border-subtle` disappears
+// (`--af-svc-outline-divider`). It is accepted only as
+// `border-top-color: var(--af-svc-outline-divider)`, and only when every selector in the list
+// targets `.af-svc-outline-foot`; nowhere else, and never on a full box outline.
+const SVCMKT_V2_OUTLINE_DIVIDER_COLOR: &str = "var(--af-svc-outline-divider)";
+const SVCMKT_V2_OUTLINE_DIVIDER_CLASS: &str = ".af-svc-outline-foot";
+
+fn is_svcmkt_v2_outline_divider(selector_list: &str, property: &str, tokens: &[&str]) -> bool {
+    if property != "border-top-color" || tokens != [SVCMKT_V2_OUTLINE_DIVIDER_COLOR] {
+        return false;
+    }
+    let parts: Vec<&str> = split_top_level_commas(selector_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|sel| {
+            let subject = selector_subject(sel);
+            subject
+                .match_indices(SVCMKT_V2_OUTLINE_DIVIDER_CLASS)
+                .any(|(at, class)| {
+                    !subject[at + class.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+        })
+}
+
 fn split_css_value_tokens(value: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start: Option<usize> = None;
@@ -2074,6 +2103,10 @@ fn is_allowed_v2_box_border(selector_list: &str, property: &str, value: &str) ->
         return true;
     }
 
+    if is_svcmkt_v2_outline_divider(selector_list, property, &tokens) {
+        return true;
+    }
+
     let allow_focus_accent = rule_is_v2_focus(selector_list);
 
     if property == "border-color" || property.ends_with("-color") {
@@ -2156,7 +2189,7 @@ fn css_box_line_violations(css: &str) -> Vec<String> {
         for (line_no, property, value) in &rule.declarations {
             if !is_allowed_v2_box_border(&rule.selector, property, value) {
                 violations.push(format!(
-                    "[v2-subtle-box-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 non-overlay borders may only use `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, `var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`), a `<= 1.5px` `var(--af-fg-muted)` ring on `.af-v2-dot`, or (Dashboard shared addition) `var(--af-v2-ok-rule)`/`var(--af-v2-accent-rule)` on left-rule declarations only (`border-left`, `border-left-color`, `border-inline-start*`) (see {DESIGN_DOC_REF})",
+                    "[v2-subtle-box-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 non-overlay borders may only use `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, `var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`), a `<= 1.5px` `var(--af-fg-muted)` ring on `.af-v2-dot`, or (Dashboard shared addition) `var(--af-v2-ok-rule)`/`var(--af-v2-accent-rule)` on left-rule declarations only (`border-left`, `border-left-color`, `border-inline-start*`), or (Svc/Mkt, the Outline divider on the dark v1 Network host) `border-top-color: var(--af-svc-outline-divider)` on `.af-svc-outline-foot` only (see {DESIGN_DOC_REF})",
                     rule.selector
                 ));
             }
@@ -2481,6 +2514,42 @@ fn v2_contract_helpers_enforce_boundaries() {
         r#"[data-ui="v2"] .af-v2-panel"#,
         "border-top",
         "2px solid var(--af-v2-ok-rule)"
+    ));
+    // Svc/Mkt: the Outline footer divider, on `border-top-color` of `.af-svc-outline-foot` only.
+    assert!(is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-foot"#,
+        "border-top-color",
+        "var(--af-svc-outline-divider)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-foot, [data-ui="v2"] .af-v2-panel"#,
+        "border-top-color",
+        "var(--af-svc-outline-divider)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-foot .af-v2-btn"#,
+        "border-top-color",
+        "var(--af-svc-outline-divider)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-footer"#,
+        "border-top-color",
+        "var(--af-svc-outline-divider)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-foot"#,
+        "border-top",
+        "1px solid var(--af-svc-outline-divider)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-foot"#,
+        "border-color",
+        "var(--af-svc-outline-divider)"
+    ));
+    assert!(!is_allowed_v2_box_border(
+        r#"[data-ui="v2"].af-svc-outline .af-svc-outline-foot"#,
+        "border-left-color",
+        "var(--af-svc-outline-divider)"
     ));
     assert!(is_allowed_v2_box_border(
         r#"[data-ui="v2"] .af-v2-input:not(:disabled):focus-visible"#,
@@ -2815,5 +2884,1500 @@ fn rust_templates_have_no_cards_wells_or_pills() {
         "One-surface template contract violations ({}):\n{}",
         violations.len(),
         violations.join("\n")
+    );
+}
+
+// === Svc/Mkt v2 shared contract tests (B1) ===
+
+#[test]
+fn v2_shared_additions_define_required_primitives_and_skins() {
+    let css = strip_css_comments(&read_input_css());
+    let rules = parse_css_rules(&css);
+    let mut violations = Vec::new();
+
+    let required_shared_primitives = [
+        ".af-v2-panel--pad",
+        ".af-v2-section-head",
+        ".af-v2-toolbar",
+        ".af-v2-seg",
+        ".af-v2-count",
+        ".af-v2-facts",
+        ".af-v2-rows",
+        ".af-v2-row",
+        ".af-v2-callout",
+        ".af-v2-field",
+        ".af-v2-select--inline",
+        ".af-v2-check",
+        ".af-v2-meter",
+        ".af-v2-console",
+        ".af-v2-empty",
+        ".af-v2-logo",
+        ".af-v2-logo-fallback",
+        ".af-v2-code",
+    ];
+    let required_v2_skins = [
+        ".af-tabs",
+        ".af-menu",
+        "dialog.af-modal",
+        ".af-release-link",
+        "progress",
+    ];
+    let mut found_primitives: BTreeSet<&str> = BTreeSet::new();
+    let mut found_skins: BTreeSet<&str> = BTreeSet::new();
+
+    for rule in &rules {
+        let in_components = rule.at_rules.iter().any(|at| at == "@layer components");
+        if !in_components {
+            continue;
+        }
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_v2_scoped_selector(sel) {
+                continue;
+            }
+            for &prim in &required_shared_primitives {
+                if line_has_token_boundary(sel, prim) {
+                    found_primitives.insert(prim);
+                }
+            }
+            for &skin in &required_v2_skins {
+                if sel.contains(skin) {
+                    found_skins.insert(skin);
+                }
+            }
+        }
+    }
+
+    for &prim in &required_shared_primitives {
+        if !found_primitives.contains(prim) {
+            violations.push(format!(
+                "[missing-v2-shared-primitive] frontend-rs/styles/input.css is missing `{prim}` under `[data-ui=\"v2\"]` inside `@layer components` (see {DESIGN_DOC_REF})"
+            ));
+        }
+    }
+    for &skin in &required_v2_skins {
+        if !found_skins.contains(skin) {
+            violations.push(format!(
+                "[missing-v2-shared-skin] frontend-rs/styles/input.css is missing a `[data-ui=\"v2\"]` skin for `{skin}` inside `@layer components` (see {DESIGN_DOC_REF})"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 shared additions contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+/// Extracts the full opening HTML tag (`<tag ...>`) containing `match_offset`
+/// in a Rust Leptos `view!` source file, ignoring `=>` / `->` operators and
+/// strings inside Rust attribute expressions.
+fn extract_opening_tag_at(src: &str, match_offset: usize) -> Option<&str> {
+    let before = &src[..match_offset];
+    let tag_start = before.rfind('<')?;
+    let bytes = src.as_bytes();
+    let mut i = tag_start + 1;
+    let mut brace_depth: usize = 0;
+    let mut in_string: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = Some(b'"'),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'>' if brace_depth == 0 => {
+                let prev = bytes[i - 1];
+                if prev != b'=' && prev != b'-' {
+                    return Some(&src[tag_start..=i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[test]
+fn v2_count_badges_in_templates_are_aria_hidden() {
+    let mut violations = Vec::new();
+
+    for (rel, path) in all_template_rs_files() {
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let mut search_from = 0;
+        while let Some(offset) = src[search_from..].find("af-v2-count") {
+            let abs = search_from + offset;
+            search_from = abs + "af-v2-count".len();
+            let line_start = src[..abs].rfind('\n').map_or(0, |i| i + 1);
+            let line_prefix = src[line_start..abs].trim_start();
+            if line_prefix.starts_with("//") {
+                continue;
+            }
+            let Some(tag) = extract_opening_tag_at(&src, abs) else {
+                continue;
+            };
+            if !tag.contains("class=") {
+                continue;
+            }
+            if !tag.contains(r#"aria-hidden="true""#) {
+                let line_no = src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                violations.push(format!(
+                    "[v2-count-aria-hidden] frontend-rs/{rel}:{line_no} renders `.af-v2-count` without `aria-hidden=\"true\"` — decorative counts inside tabs and filter buttons must be aria-hidden so accessible names stay stable (see {DESIGN_DOC_REF})"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 count accessibility contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+const SVCMKT_V2_SECTION_MARKERS: &[(&str, &str, &str)] = &[
+    (
+        "UI v2 shared additions (Svc/Mkt B1)",
+        "/* === UI v2 shared additions (Svc/Mkt B1) === */",
+        "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+    ),
+    (
+        "Services v2: dialogs (B3)",
+        "/* === Services v2: dialogs (B3) === */",
+        "/* === end Services v2: dialogs (B3) === */",
+    ),
+    (
+        "Marketplace v2 (B4)",
+        "/* === Marketplace v2 (B4) === */",
+        "/* === end Marketplace v2 (B4) === */",
+    ),
+    (
+        "Services v2: page and cards (B2)",
+        "/* === Services v2: page and cards (B2) === */",
+        "/* === end Services v2: page and cards (B2) === */",
+    ),
+];
+
+fn check_svcmkt_v2_selector_scoping(raw_css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut section_ranges: Vec<(&str, usize, usize)> = Vec::new();
+
+    for &(name, start_marker, end_marker) in SVCMKT_V2_SECTION_MARKERS {
+        let start_line = raw_css
+            .lines()
+            .enumerate()
+            .find_map(|(idx, line)| (line.trim() == start_marker).then_some(idx + 1));
+        let end_line = raw_css
+            .lines()
+            .enumerate()
+            .find_map(|(idx, line)| (line.trim() == end_marker).then_some(idx + 1));
+        match (start_line, end_line) {
+            (Some(start), Some(end)) if start < end => section_ranges.push((name, start, end)),
+            _ => violations.push(format!(
+                "[v2-section-marker-missing] missing or malformed marker pair `{start_marker}` .. `{end_marker}` for `{name}`"
+            )),
+        }
+    }
+
+    let stripped = strip_css_comments(raw_css);
+    for rule in parse_css_rules(&stripped) {
+        let section_name = section_ranges.iter().find_map(|&(name, start, end)| {
+            (rule.selector_line >= start && rule.selector_line <= end).then_some(name)
+        });
+
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let is_svcmkt_selector = sel.contains(".af-svc-") || sel.contains(".af-mkt-");
+            if is_svcmkt_selector && !is_v2_scoped_selector(sel) {
+                violations.push(format!(
+                    "[v2-page-scope-leak] frontend-rs/styles/input.css:{} styles `{sel}` outside `[data-ui=\"v2\"]` — every `.af-svc-*` and `.af-mkt-*` selector must pass `is_v2_scoped_selector` (see {DESIGN_DOC_REF})",
+                    rule.selector_line
+                ));
+            } else if let Some(name) = section_name {
+                if !is_v2_scoped_selector(sel) {
+                    violations.push(format!(
+                        "[v2-section-scope-leak] frontend-rs/styles/input.css:{} inside `{name}` styles `{sel}` outside `[data-ui=\"v2\"]` — every selector between Svc/Mkt v2 markers must pass `is_v2_scoped_selector` (see {DESIGN_DOC_REF})",
+                        rule.selector_line
+                    ));
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn svcmkt_v2_selectors_and_sections_are_scoped_to_data_ui_v2() {
+    let violations = check_svcmkt_v2_selector_scoping(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "Services & Marketplace UI v2 scoping contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn svcmkt_v2_scoping_guard_rejects_unscoped_rules_and_handles_nested_commas() {
+    let valid_css = r#"
+/* === UI v2 shared additions (Svc/Mkt B1) === */
+@layer components {
+  [data-ui="v2"] :is(.af-btn, .af-v2-btn):not(:disabled, [aria-disabled="true"]) {
+    cursor: pointer;
+  }
+  html[data-theme="light"] [data-ui="v2"] .af-menu {
+    background-color: var(--af-v2-surface-1);
+  }
+}
+html[data-touch-mode="true"] [data-ui="v2"] .af-input {
+  font-size: 16px;
+}
+/* === end UI v2 shared additions (Svc/Mkt B1) === */
+/* === Services v2: dialogs (B3) === */
+[data-ui="v2"].af-svc-logs { display: flex; }
+/* === end Services v2: dialogs (B3) === */
+/* === Marketplace v2 (B4) === */
+[data-ui="v2"] .af-mkt-grid { display: grid; }
+/* === end Marketplace v2 (B4) === */
+/* === Services v2: page and cards (B2) === */
+[data-ui="v2"] .af-svc-card { display: flex; }
+/* === end Services v2: page and cards (B2) === */
+"#;
+    assert!(
+        check_svcmkt_v2_selector_scoping(valid_css).is_empty(),
+        "valid scoped CSS with nested :is()/:not() commas must pass"
+    );
+
+    let unscoped_css =
+        format!("{valid_css}\n.af-svc-card {{ border: 0; }}\n.af-mkt-grid {{ gap: 12px; }}\n");
+    let page_leaks = check_svcmkt_v2_selector_scoping(&unscoped_css);
+    assert_eq!(page_leaks.len(), 2, "expected 2 page leaks: {page_leaks:?}");
+    assert!(page_leaks.iter().any(|v| v.contains(".af-svc-card")));
+    assert!(page_leaks.iter().any(|v| v.contains(".af-mkt-grid")));
+
+    let section_leak_css = valid_css.replace(
+        "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+        "[data-ui=\"v2\"] .af-v2-btn, dialog.af-modal { border: 0; }\n/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+    );
+    let section_leaks = check_svcmkt_v2_selector_scoping(&section_leak_css);
+    assert_eq!(
+        section_leaks.len(),
+        1,
+        "expected 1 section leak for dialog.af-modal: {section_leaks:?}"
+    );
+    assert!(section_leaks[0].contains("[v2-section-scope-leak]"));
+    assert!(section_leaks[0].contains("dialog.af-modal"));
+
+    // Confirm the guard catches a deliberately unscoped rule injected into a copy of the real input.css.
+    let real_with_leak = read_input_css().replace(
+        "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+        ".af-modal-leak-sentinel { border: 0; }\n/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+    );
+    let real_leaks = check_svcmkt_v2_selector_scoping(&real_with_leak);
+    assert!(
+        real_leaks
+            .iter()
+            .any(|v| v.contains("[v2-section-scope-leak]") && v.contains(".af-modal-leak-sentinel")),
+        "guard must fail when an unscoped rule is injected into input.css: {real_leaks:?}"
+    );
+}
+
+// --- Menu danger cascade and disabled ghost fill ---
+
+fn css_matching_close(chars: &[char], open_idx: usize, open: char, close: char) -> usize {
+    let mut depth: usize = 0;
+    let mut in_string: Option<char> = None;
+    let mut idx = open_idx;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if let Some(quote) = in_string {
+            if ch == '\\' {
+                idx += 1;
+            } else if ch == quote {
+                in_string = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_string = Some(ch);
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return idx;
+            }
+        }
+        idx += 1;
+    }
+    chars.len().saturating_sub(1)
+}
+
+fn css_ident_end(chars: &[char], start: usize) -> usize {
+    let mut idx = start;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ch == '\\' {
+            idx += 2;
+        } else if ch.is_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx.min(chars.len())
+}
+
+/// Selectors Level 4 specificity `(ids, classes|attributes|pseudo-classes, types|pseudo-elements)`
+/// of one complex selector. `:is()`, `:not()` and `:has()` take their most specific argument
+/// (whether or not it matches), `:where()` counts zero, and the legacy one-colon pseudo-elements
+/// count as types. Comparing the tuples orders rules the way the cascade does inside one layer.
+fn css_selector_specificity(sel: &str) -> (u32, u32, u32) {
+    let chars: Vec<char> = sel.trim().chars().collect();
+    let mut spec = (0u32, 0u32, 0u32);
+    let mut idx = 0;
+    while idx < chars.len() {
+        match chars[idx] {
+            '#' => {
+                spec.0 += 1;
+                idx = css_ident_end(&chars, idx + 1);
+            }
+            '.' => {
+                spec.1 += 1;
+                idx = css_ident_end(&chars, idx + 1);
+            }
+            '[' => {
+                spec.1 += 1;
+                idx = css_matching_close(&chars, idx, '[', ']') + 1;
+            }
+            ':' => {
+                let pseudo_element = chars.get(idx + 1) == Some(&':');
+                let name_start = if pseudo_element { idx + 2 } else { idx + 1 };
+                let name_end = css_ident_end(&chars, name_start);
+                let name = chars[name_start..name_end]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let mut next = name_end;
+                let mut args: Option<String> = None;
+                if chars.get(name_end) == Some(&'(') {
+                    let close = css_matching_close(&chars, name_end, '(', ')');
+                    args = Some(chars[name_end + 1..close].iter().collect());
+                    next = close + 1;
+                }
+                if pseudo_element
+                    || matches!(
+                        name.as_str(),
+                        "before" | "after" | "first-line" | "first-letter"
+                    )
+                {
+                    spec.2 += 1;
+                } else if matches!(name.as_str(), "is" | "not" | "has" | "matches") {
+                    let inner = args
+                        .as_deref()
+                        .map(|list| {
+                            split_top_level_commas(list)
+                                .into_iter()
+                                .map(css_selector_specificity)
+                                .max()
+                                .unwrap_or((0, 0, 0))
+                        })
+                        .unwrap_or((0, 0, 0));
+                    spec.0 += inner.0;
+                    spec.1 += inner.1;
+                    spec.2 += inner.2;
+                } else if name != "where" {
+                    spec.1 += 1;
+                }
+                idx = next;
+            }
+            ch if ch.is_alphabetic() || ch == '_' || ch == '-' => {
+                spec.2 += 1;
+                idx = css_ident_end(&chars, idx);
+            }
+            _ => idx += 1,
+        }
+    }
+    spec
+}
+
+/// Returns the arguments of every top-level `:not(...)` in a selector, and the selector with those
+/// groups removed (so state checks ignore negated states such as `:not(:disabled)`).
+fn css_split_not_groups(sel: &str) -> (Vec<String>, String) {
+    let chars: Vec<char> = sel.chars().collect();
+    let mut groups = Vec::new();
+    let mut rest = String::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if chars[idx..].starts_with(&[':', 'n', 'o', 't', '(']) {
+            let open = idx + 4;
+            let close = css_matching_close(&chars, open, '(', ')');
+            groups.push(chars[open + 1..close].iter().collect::<String>());
+            idx = close + 1;
+        } else {
+            rest.push(chars[idx]);
+            idx += 1;
+        }
+    }
+    (groups, rest)
+}
+
+fn css_selector_is_disabled_state(sel: &str) -> bool {
+    let (_, positive) = css_split_not_groups(sel);
+    positive.contains(":disabled") || positive.contains(r#"[aria-disabled="true"]"#)
+}
+
+fn css_selector_has_enabled_guard(sel: &str) -> bool {
+    let (groups, _) = css_split_not_groups(sel);
+    groups.iter().any(|g| g.contains(":disabled"))
+        && groups
+            .iter()
+            .any(|g| g.contains(r#"[aria-disabled="true"]"#))
+}
+
+fn css_selector_interaction_state(sel: &str) -> &'static str {
+    let (_, positive) = css_split_not_groups(sel);
+    if positive.contains(":hover") {
+        "hover"
+    } else if positive.contains(":focus-visible") {
+        "focus-visible"
+    } else {
+        "rest"
+    }
+}
+
+fn css_selector_applies_in_theme(sel: &str, theme: &str) -> bool {
+    let sel = sel.trim();
+    if sel.starts_with(r#"html[data-theme="light"]"#) {
+        theme == "light"
+    } else if sel.starts_with(r#"html[data-theme="dark"]"#) {
+        theme == "dark"
+    } else {
+        true
+    }
+}
+
+fn css_rule_layer(rule: &CssRule) -> Option<String> {
+    rule.at_rules
+        .iter()
+        .find(|at| at.starts_with("@layer"))
+        .cloned()
+}
+
+fn css_rule_background(rule: &CssRule) -> Option<&str> {
+    rule.declarations
+        .iter()
+        .rev()
+        .find(|(_, prop, _)| prop == "background-color" || prop == "background")
+        .map(|(_, _, value)| value.as_str())
+}
+
+/// One danger-tone selector hit: (specificity, selector, rule index, background value).
+type DangerHit<'a> = ((u32, u32, u32), &'a str, usize, Option<&'a str>);
+
+fn filter_danger_hits<'a>(hits: &[DangerHit<'a>], theme: &str, state: &str) -> Vec<DangerHit<'a>> {
+    hits.iter()
+        .filter(|(_, sel, _, _)| {
+            css_selector_applies_in_theme(sel, theme)
+                && css_selector_interaction_state(sel) == state
+        })
+        .copied()
+        .collect()
+}
+
+/// Inside `[data-ui="v2"] .af-menu`, a danger item is a rose label on a transparent row;
+/// the tint shows only on hover and focus-visible, and a disabled danger item looks like any other
+/// disabled item. An earlier revision broke this twice through specificity: the generic tonal
+/// `.af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"])` fill (0,5,0) beat the
+/// (0,4,0) menu reset, and an unguarded light-theme danger colour (0,5,1) beat the (0,4,0)
+/// `:disabled` rule. This check fails on either shape.
+fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let rules = parse_css_rules(&stripped);
+    let mut violations = Vec::new();
+
+    let mut generic: Vec<DangerHit> = Vec::new();
+    let mut menu: Vec<DangerHit> = Vec::new();
+
+    for (rule_idx, rule) in rules.iter().enumerate() {
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+        {
+            if !sel.contains(r#"[data-tone="danger"]"#) {
+                continue;
+            }
+            let is_menu = sel.contains(".af-menu >") || sel.contains(".af-menu>");
+            if is_menu
+                && !css_selector_is_disabled_state(sel)
+                && !css_selector_has_enabled_guard(sel)
+            {
+                violations.push(format!(
+                    "[v2-menu-danger-unguarded] frontend-rs/styles/input.css:{} `{sel}` styles a menu danger item without `:not(:disabled)` and `:not([aria-disabled=\"true\"])`, so it can outrank the disabled menu-item rule",
+                    rule.selector_line
+                ));
+            }
+            let subject = selector_subject(sel);
+            if !subject.contains(r#"[data-tone="danger"]"#) || css_selector_is_disabled_state(sel) {
+                continue;
+            }
+            let Some(background) = css_rule_background(rule) else {
+                continue;
+            };
+            let hit = (
+                css_selector_specificity(sel),
+                sel,
+                rule_idx,
+                Some(background),
+            );
+            if is_menu {
+                if css_selector_interaction_state(sel) == "rest" && background != "transparent" {
+                    violations.push(format!(
+                        "[v2-menu-danger-filled-at-rest] frontend-rs/styles/input.css:{} `{sel}` paints `{background}` on a menu danger item at rest; it must be `transparent`",
+                        rule.selector_line
+                    ));
+                }
+                menu.push(hit);
+            } else if subject.contains(".af-btn") && !sel.contains("[data-confirm") {
+                generic.push(hit);
+            }
+        }
+    }
+
+    for theme in ["dark", "light"] {
+        for state in ["rest", "hover", "focus-visible"] {
+            let generic_hits = filter_danger_hits(&generic, theme, state);
+            let menu_hits = filter_danger_hits(&menu, theme, state);
+            for (g_spec, g_sel, g_idx, _) in &generic_hits {
+                let g_layer = css_rule_layer(&rules[*g_idx]);
+                let winner = menu_hits.iter().find(|(m_spec, _, m_idx, _)| {
+                    let m_layer = css_rule_layer(&rules[*m_idx]);
+                    let layer_ok = m_layer.is_none() || m_layer == g_layer;
+                    layer_ok && (*m_spec > *g_spec || (m_spec == g_spec && m_idx > g_idx))
+                });
+                if winner.is_none() {
+                    violations.push(format!(
+                        "[v2-menu-danger-loses] ({theme}, {state}) frontend-rs/styles/input.css:{} generic `{g_sel}` {g_spec:?} outranks every `.af-menu` danger background rule for that state ({:?}); a menu danger item would take the generic tonal fill",
+                        rules[*g_idx].selector_line,
+                        menu_hits
+                            .iter()
+                            .map(|(spec, sel, _, _)| format!("{sel} {spec:?}"))
+                            .collect::<Vec<_>>()
+                    ));
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn v2_menu_danger_items_are_transparent_at_rest_and_outrank_the_generic_danger_fill() {
+    // The specificity calculator itself.
+    assert_eq!(
+        css_selector_specificity(r#"[data-ui="v2"] .af-menu"#),
+        (0, 2, 0)
+    );
+    assert_eq!(
+        css_selector_specificity(
+            r#"[data-ui="v2"] .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"])"#
+        ),
+        (0, 5, 0)
+    );
+    assert_eq!(
+        css_selector_specificity(
+            r#"html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, .af-btn-primary, a, button)[data-tone="danger"]"#
+        ),
+        (0, 5, 1)
+    );
+    assert_eq!(
+        css_selector_specificity(
+            r#"[data-ui="v2"] :is(.af-v2-check input[type="checkbox"], .af-btn):focus-visible"#
+        ),
+        (0, 4, 1)
+    );
+    assert_eq!(
+        css_selector_specificity(":where(.a, #b) p::before"),
+        (0, 0, 2)
+    );
+    assert_eq!(css_selector_specificity("#x .y:has(> a:hover)"), (1, 2, 1));
+
+    let violations = check_v2_menu_danger_cascade(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "UI v2 menu danger cascade violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    // The earlier regression shape must fail: an unguarded (0,4,0) menu reset against the guarded
+    // (0,5,0) tonal fill, plus an unguarded light-theme danger colour.
+    let earlier_shape = r#"
+@layer components {
+  [data-ui="v2"] .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--af-v2-bad-tint);
+  }
+  [data-ui="v2"] .af-menu > :is(.af-btn, a, button)[data-tone="danger"] {
+    background-color: transparent;
+  }
+  html[data-theme="light"] [data-ui="v2"] .af-menu > :is(.af-btn, a, button)[data-tone="danger"] {
+    color: var(--af-status-bad);
+  }
+}
+"#;
+    let caught = check_v2_menu_danger_cascade(earlier_shape);
+    assert!(
+        caught.iter().any(|v| v.contains("[v2-menu-danger-loses]")),
+        "guard must catch the earlier specificity inversion: {caught:?}"
+    );
+    assert!(
+        caught
+            .iter()
+            .any(|v| v.contains("[v2-menu-danger-unguarded]")),
+        "guard must catch unguarded menu danger rules: {caught:?}"
+    );
+
+    // A menu rule that wins but paints a tint at rest also fails.
+    let tinted_at_rest = earlier_shape.replace(
+        r#"[data-ui="v2"] .af-menu > :is(.af-btn, a, button)[data-tone="danger"] {
+    background-color: transparent;"#,
+        r#"[data-ui="v2"] .af-menu > :is(.af-btn, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--af-v2-bad-tint);"#,
+    );
+    let caught = check_v2_menu_danger_cascade(&tinted_at_rest);
+    assert!(
+        caught
+            .iter()
+            .any(|v| v.contains("[v2-menu-danger-filled-at-rest]")),
+        "guard must catch a menu danger tint at rest: {caught:?}"
+    );
+
+    // An unlayered generic fill beats any layered menu reset regardless of specificity.
+    let unlayered_generic = r#"
+[data-ui="v2"] .af-btn[data-tone="danger"] { background-color: var(--af-v2-bad-tint); }
+@layer components {
+  [data-ui="v2"] .af-menu > :is(.af-btn, a, button)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
+    background-color: transparent;
+  }
+}
+"#;
+    let caught = check_v2_menu_danger_cascade(unlayered_generic);
+    assert!(
+        caught.iter().any(|v| v.contains("[v2-menu-danger-loses]")),
+        "guard must treat an unlayered generic fill as winning: {caught:?}"
+    );
+}
+
+/// Ghost buttons are filled app-wide, and a disabled ghost keeps
+/// a faint fill like the disabled secondary, so a button never jumps between filled and empty as its
+/// state changes. Flags any v2 disabled-state button rule (outside menus, whose rows are transparent
+/// by design) that drops the fill to `transparent`/`none`.
+fn check_v2_disabled_buttons_keep_fill(css: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let mut violations = Vec::new();
+    for rule in parse_css_rules(&stripped) {
+        let Some(background) = css_rule_background(&rule) else {
+            continue;
+        };
+        if !(background == "transparent" || background == "none") {
+            continue;
+        }
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+        {
+            let subject = selector_subject(sel);
+            let is_button = subject.contains(".af-btn") || subject.contains(".af-v2-btn");
+            if is_button && !sel.contains(".af-menu") && css_selector_is_disabled_state(sel) {
+                violations.push(format!(
+                    "[v2-disabled-button-unfilled] frontend-rs/styles/input.css:{} `{sel}` drops a disabled button to `{background}`; a disabled ghost/secondary keeps the surface-2 fill",
+                    rule.selector_line
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_disabled_ghost_buttons_keep_a_faint_fill() {
+    let violations = check_v2_disabled_buttons_keep_fill(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "UI v2 disabled-button fill violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let earlier_shape = r#"
+@layer components {
+  [data-ui="v2"] .af-v2-btn[data-variant="ghost"]:disabled,
+  [data-ui="v2"] .af-v2-btn[data-variant="ghost"][aria-disabled="true"] {
+    background-color: transparent;
+  }
+  [data-ui="v2"] .af-menu > :is(.af-btn, a, button):disabled {
+    background-color: transparent;
+  }
+  [data-ui="v2"] .af-btn[data-variant="ghost"]:not(:disabled) {
+    background-color: transparent;
+  }
+}
+"#;
+    let caught = check_v2_disabled_buttons_keep_fill(earlier_shape);
+    assert_eq!(
+        caught.len(),
+        2,
+        "only the two disabled ghost selectors may be flagged (menu rows and enabled states are exempt): {caught:?}"
+    );
+}
+
+/// v2-scoped custom properties that may hold a disallowed border token, as exact
+/// (selector, property, value) declarations, each with the reason that sanctions it.
+/// `v2_boxes_use_subtle_lines` only sees literal `border*` values, so a heavy token routed through a
+/// custom property would otherwise pass silently.
+const SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST: &[(&str, &str, &str, &str)] = &[
+    (
+        r#"[data-ui="v2"].af-svc-outline"#,
+        "--af-svc-outline-divider",
+        "var(--af-v2-border-default)",
+        "OutlineManagerAccess footer divider on the dark v1 Network host (--af-surface-overlay #111624), where border-subtle vanishes; v2 dialog and light hosts reset it to border-subtle",
+    ),
+    (
+        r#"[data-ui="v2"].af-svc-outline"#,
+        "--af-svc-outline-ctrl-hover",
+        "var(--af-v2-border-default)",
+        "hover fill (background-color, not a border) one step above --af-svc-outline-ctrl-bg on the dark v1 Network host; v2 dialog and light hosts reset it to surface-3",
+    ),
+    (
+        r#"[data-ui="v2"]"#,
+        "--af-chart-hover-stroke",
+        "var(--af-v2-border-strong)",
+        "Dashboard chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
+    ),
+];
+
+/// The heavy border tokens a v2 custom property may not carry unless it is
+/// allow-listed. FlowAI's `v2_boxes_use_subtle_lines` now uses a colour
+/// allow-list (`ALLOWED_V2_BOX_BORDER_COLORS`) and no longer defines the old
+/// `DISALLOWED_V2_BOX_BORDER_TOKENS`, so this guard keeps its own copy of it.
+const SVCMKT_V2_HEAVY_BORDER_TOKENS: &[&str] = &[
+    "var(--af-v2-border-strong)",
+    "var(--af-v2-border-default)",
+    "var(--af-border-control)",
+    "var(--af-border-overlay)",
+];
+
+fn check_v2_heavy_custom_properties(css: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let mut violations = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    for rule in parse_css_rules(&stripped) {
+        if !rule_touches_v2(&rule.selector) {
+            continue;
+        }
+        let selectors: Vec<&str> = split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .collect();
+        for (line_no, property, value) in &rule.declarations {
+            if !property.starts_with("--")
+                || !SVCMKT_V2_HEAVY_BORDER_TOKENS
+                    .iter()
+                    .any(|token| value.contains(token))
+            {
+                continue;
+            }
+            let allowed = SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST.iter().position(
+                |(sel, prop, val, _)| {
+                    selectors.len() == 1 && selectors[0] == *sel && property == prop && value == val
+                },
+            );
+            match allowed {
+                Some(idx) => used.push(idx),
+                None => violations.push(format!(
+                    "[v2-heavy-custom-property] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — a v2 custom property may not carry --af-v2-border-strong/-default, --af-border-control or --af-border-overlay unless it is listed with its reason in SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST (see {DESIGN_DOC_REF})",
+                    rule.selector
+                )),
+            }
+        }
+    }
+    for (idx, (sel, prop, val, reason)) in SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST
+        .iter()
+        .enumerate()
+    {
+        if !used.contains(&idx) {
+            violations.push(format!(
+                "[v2-heavy-custom-property-stale] allow-list entry `{sel} {{ {prop}: {val} }}` ({reason}) no longer matches input.css; remove or update it"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn svcmkt_v2_heavy_custom_properties_are_allow_listed() {
+    let violations = check_v2_heavy_custom_properties(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "UI v2 heavy custom-property violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let fixture = r#"
+[data-ui="v2"].af-svc-outline {
+  --af-svc-outline-ctrl-hover: var(--af-v2-border-default);
+  --af-svc-outline-divider: var(--af-v2-border-default);
+}
+[data-ui="v2"] .af-mkt-card { --af-mkt-edge: var(--af-v2-border-strong); }
+[data-ui="v2"] { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+:root { --af-v2-border-default: #1f2937; }
+"#;
+    let caught = check_v2_heavy_custom_properties(fixture);
+    assert_eq!(
+        caught.len(),
+        1,
+        "only the unlisted v2 property fails: {caught:?}"
+    );
+    assert!(caught[0].contains("--af-mkt-edge"));
+
+    // Same property, different selector or value: not covered by the allow-list.
+    let moved = fixture.replace(
+        r#"[data-ui="v2"].af-svc-outline {"#,
+        r#"[data-ui="v2"] .af-svc-card {"#,
+    );
+    let caught = check_v2_heavy_custom_properties(&moved);
+    assert!(
+        caught
+            .iter()
+            .filter(|v| v.contains("[v2-heavy-custom-property]"))
+            .count()
+            == 3
+            && caught
+                .iter()
+                .filter(|v| v.contains("[v2-heavy-custom-property-stale]"))
+                .count()
+                == 2,
+        "moved declarations must fail and leave both entries stale: {caught:?}"
+    );
+}
+
+// --- Open "⋯" trigger, ghosts in callouts, one Cancel skin ---
+
+/// True when a rule sits directly in `@layer components` with no `@media`/`@supports` gate, so it
+/// applies for every pointer and theme.
+fn css_rule_is_unconditional_component(rule: &CssRule) -> bool {
+    rule.at_rules.iter().any(|at| at == "@layer components")
+        && !rule
+            .at_rules
+            .iter()
+            .any(|at| at.starts_with("@media") || at.starts_with("@supports"))
+}
+
+fn css_is_unfilled_background(value: &str) -> bool {
+    matches!(value.trim(), "transparent" | "none" | "initial" | "unset")
+}
+
+/// While its popover is open, the `ActionMenu` trigger keeps the hover fill. The
+/// markup states nothing (no `aria-expanded`), so the hook is the native popover state on the
+/// trigger's next sibling, `:has(+ .af-menu:popover-open)`. The open rule must apply on every
+/// pointer (not only inside the fine-pointer hover block), paint a real fill, and outrank the
+/// transparent resting trigger.
+fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let mut violations = Vec::new();
+    let mut rest: Vec<((u32, u32, u32), String)> = Vec::new();
+    let mut open: Vec<((u32, u32, u32), String, usize)> = Vec::new();
+    for rule in parse_css_rules(&stripped) {
+        if !css_rule_is_unconditional_component(&rule) {
+            continue;
+        }
+        let Some(background) = css_rule_background(&rule) else {
+            continue;
+        };
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+        {
+            let subject = selector_subject(sel);
+            // Only a positive `.af-menu-trigger` makes the trigger the subject; `:not(.af-menu-trigger)` does not.
+            if !line_has_token_boundary(&css_split_not_groups(subject).1, ".af-menu-trigger") {
+                continue;
+            }
+            let is_open = subject.contains(":popover-open");
+            if is_open {
+                if !subject.contains(":has(+ .af-menu") {
+                    violations.push(format!(
+                        "[v2-menu-trigger-open-hook] frontend-rs/styles/input.css:{} `{sel}` must reach the menu as the trigger's next sibling (`:has(+ .af-menu:popover-open)`), as ActionMenu renders it",
+                        rule.selector_line
+                    ));
+                } else if css_is_unfilled_background(background) {
+                    violations.push(format!(
+                        "[v2-menu-trigger-open-unfilled] frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; the open trigger keeps the hover fill",
+                        rule.selector_line
+                    ));
+                } else {
+                    open.push((
+                        css_selector_specificity(sel),
+                        sel.to_string(),
+                        rule.selector_line,
+                    ));
+                }
+            } else if css_selector_interaction_state(sel) == "rest"
+                && !subject.contains("aria-expanded")
+                && !css_selector_is_disabled_state(sel)
+            {
+                rest.push((css_selector_specificity(sel), sel.to_string()));
+            }
+        }
+    }
+    if open.is_empty() && violations.is_empty() {
+        violations.push(
+            "[v2-menu-trigger-open-missing] no unconditional `[data-ui=\"v2\"] .af-menu-trigger:has(+ .af-menu:popover-open)` rule paints a fill: the \"⋯\" trigger stays bare while its menu is open".to_string(),
+        );
+    }
+    if let Some((best, best_sel, line)) = open.iter().max_by_key(|(spec, _, _)| *spec) {
+        for (spec, sel) in &rest {
+            if spec >= best {
+                violations.push(format!(
+                    "[v2-menu-trigger-open-loses] frontend-rs/styles/input.css:{line} `{best_sel}` {best:?} does not outrank the resting trigger `{sel}` {spec:?}"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// The `:has(+ .af-menu…)` hook only works while `ActionMenu` renders the popover as the element
+/// immediately after the trigger button.
+fn check_action_menu_popover_follows_trigger(src: &str) -> Option<String> {
+    let body = &src[src.find("pub fn ActionMenu(")?..];
+    let trigger = body.find("af-menu-trigger")?;
+    let after_trigger = &body[trigger..];
+    let close = after_trigger.find("</button>")? + "</button>".len();
+    let next = after_trigger[close..].trim_start();
+    if !next.starts_with("<div") {
+        return Some(format!(
+            "ActionMenu: the element after the trigger button is `{}`, not the popover `<div …class=\"af-popover af-menu\">`",
+            next.chars().take(40).collect::<String>()
+        ));
+    }
+    let tag_end = next.find('>').unwrap_or(next.len());
+    let tag = &next[..tag_end];
+    if !(tag.contains("popover=") && tag.contains("af-menu")) {
+        return Some(format!(
+            "ActionMenu: the trigger's next sibling `{}` is not the `[popover].af-menu`",
+            tag.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    None
+}
+
+#[test]
+fn v2_menu_trigger_shows_its_open_state() {
+    let violations = check_v2_menu_trigger_open_state(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "UI v2 menu-trigger open-state violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let primitives = frontend_rs_root().join("crates/af-web-ui/src/primitives.rs");
+    let src = fs::read_to_string(&primitives)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", primitives.display()));
+    assert_eq!(
+        check_action_menu_popover_follows_trigger(&src),
+        None,
+        "{}",
+        primitives.display()
+    );
+
+    // Earlier shape: the only open hook is `[aria-expanded]`, which ActionMenu never emits.
+    let aria_expanded_only = r#"
+@layer components {
+  [data-ui="v2"] .af-menu-trigger { background-color: transparent; }
+  [data-ui="v2"] .af-menu-trigger[aria-expanded="true"] { background-color: var(--af-v2-surface-2); }
+}
+"#;
+    let caught = check_v2_menu_trigger_open_state(aria_expanded_only);
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-missing]"),
+        "{caught:?}"
+    );
+    // Open state only on fine pointers: still missing on touch.
+    let hover_only = r#"
+@layer components {
+  [data-ui="v2"] .af-menu-trigger { background-color: transparent; }
+  @media (hover: hover) and (pointer: fine) {
+    [data-ui="v2"] .af-menu-trigger:has(+ .af-menu:popover-open) { background-color: var(--af-v2-surface-2); }
+  }
+}
+"#;
+    let caught = check_v2_menu_trigger_open_state(hover_only);
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-missing]"),
+        "{caught:?}"
+    );
+    // Outranked by a later, more specific resting rule.
+    let loses = r#"
+@layer components {
+  [data-ui="v2"] .af-menu-trigger:has(+ .af-menu:popover-open) { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"] .af-svc-card-foot .af-menu-anchor > .af-menu-trigger.af-btn { background-color: transparent; }
+}
+"#;
+    let caught = check_v2_menu_trigger_open_state(loses);
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-loses]"),
+        "{caught:?}"
+    );
+
+    let moved = "pub fn ActionMenu(\n  <button class=\"af-btn af-menu-trigger\"></button>\n  <span class=\"sep\"></span>\n  <div popover=\"auto\" class=\"af-popover af-menu\"></div>";
+    assert!(check_action_menu_popover_follows_trigger(moved).is_some());
+}
+
+/// Inside a tone callout a neutral (ghost/secondary) button gets a fill that
+/// steps off the tone-soft callout instead of the page's surface-2 patch. It must not turn tonal,
+/// must keep its fill when disabled, and must outrank every page-level neutral button fill.
+fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let mut violations = Vec::new();
+    let mut ours: Vec<((u32, u32, u32), String, usize)> = Vec::new();
+    let mut competitors: Vec<((u32, u32, u32), String, usize)> = Vec::new();
+    let page_fills = [
+        "var(--af-v2-surface-1)",
+        "var(--af-v2-surface-2)",
+        "var(--af-v2-surface-3)",
+    ];
+    for rule in parse_css_rules(&stripped) {
+        if !css_rule_is_unconditional_component(&rule) {
+            continue;
+        }
+        let Some(background) = css_rule_background(&rule) else {
+            continue;
+        };
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+        {
+            let subject = selector_subject(sel);
+            // Judge the subject by its positive part, so `:not(.af-btn-primary)` and
+            // `:not(.af-menu-trigger)` exclusions do not read as primary or trigger buttons.
+            let positive = css_split_not_groups(subject).1;
+            let neutral_button = (line_has_token_boundary(&positive, ".af-v2-btn")
+                || line_has_token_boundary(&positive, ".af-btn"))
+                && !positive.contains("[data-tone")
+                && !positive.contains("aria-pressed")
+                && !positive.contains("-primary")
+                && !positive.contains(".af-menu-trigger");
+            if !neutral_button || css_selector_interaction_state(sel) != "rest" {
+                continue;
+            }
+            let in_callout = sel.contains(".af-v2-callout");
+            if in_callout {
+                if !subject.contains(":not([data-tone])") {
+                    violations.push(format!(
+                        "[v2-callout-ghost-tonal] frontend-rs/styles/input.css:{} `{sel}` must exclude tonal buttons with `:not([data-tone])`",
+                        rule.selector_line
+                    ));
+                } else if css_is_unfilled_background(background)
+                    || page_fills.contains(&background.trim())
+                    || background.contains("-tint")
+                {
+                    violations.push(format!(
+                        "[v2-callout-ghost-fill] frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; a ghost inside a callout needs a fill that steps off the callout, neither a page surface nor a tonal tint",
+                        rule.selector_line
+                    ));
+                } else if css_selector_has_enabled_guard(sel) {
+                    violations.push(format!(
+                        "[v2-callout-ghost-disabled] frontend-rs/styles/input.css:{} `{sel}` is guarded to enabled buttons; the disabled ghost must keep the same fill",
+                        rule.selector_line
+                    ));
+                } else {
+                    ours.push((
+                        css_selector_specificity(sel),
+                        sel.to_string(),
+                        rule.selector_line,
+                    ));
+                }
+            } else if !(sel.contains(".af-notice")
+                || sel.contains(".af-menu")
+                || sel.contains("dialog")
+                || sel.contains(".af-modal")
+                || sel.contains(".af-drawer"))
+            {
+                competitors.push((
+                    css_selector_specificity(sel),
+                    sel.to_string(),
+                    rule.selector_line,
+                ));
+            }
+        }
+    }
+    let Some((best, best_sel, best_line)) = ours.iter().max_by_key(|(spec, _, _)| *spec) else {
+        if violations.is_empty() {
+            violations.push("[v2-callout-ghost-missing] no `[data-ui=\"v2\"] .af-v2-callout … .af-v2-btn:not([data-tone])` rule gives neutral buttons in a callout their own fill".to_string());
+        }
+        return violations;
+    };
+    for (spec, sel, line) in &competitors {
+        if spec >= best {
+            violations.push(format!(
+                "[v2-callout-ghost-loses] frontend-rs/styles/input.css:{line} `{sel}` {spec:?} outranks or ties the callout ghost fill `{best_sel}` (line {best_line}) {best:?}"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_ghost_buttons_inside_callouts_step_off_the_callout() {
+    let violations = check_v2_callout_neutral_buttons(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "UI v2 callout ghost violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let base = r#"
+@layer components {
+  [data-ui="v2"] .af-v2-btn { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"] .af-v2-btn:disabled { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"] .af-v2-btn-primary { background-color: var(--af-v2-accent-strong); }
+  CALLOUT
+}
+"#;
+    let good = base.replace(
+        "CALLOUT",
+        r#"[data-ui="v2"] :is(.af-v2-callout, .af-notice) :is(.af-v2-btn, .af-btn):not([data-tone]):not(.af-btn-primary) { background-color: var(--af-v2-callout-ghost); }"#,
+    );
+    assert!(check_v2_callout_neutral_buttons(&good).is_empty());
+    // Earlier shape: no callout rule at all.
+    let caught = check_v2_callout_neutral_buttons(&base.replace("CALLOUT", ""));
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-callout-ghost-missing]"),
+        "{caught:?}"
+    );
+    // The callout ghost turned into a danger button.
+    let tonal = good.replace("var(--af-v2-callout-ghost)", "var(--af-v2-bad-tint)");
+    assert!(check_v2_callout_neutral_buttons(&tonal)
+        .iter()
+        .any(|v| v.contains("[v2-callout-ghost-fill]")));
+    // Enabled-only: a disabled Retry would fall back to the surface-2 patch.
+    let guarded = good.replace(
+        ":not(.af-btn-primary) {",
+        r#":not(.af-btn-primary):not(:disabled):not([aria-disabled="true"]) {"#,
+    );
+    assert!(check_v2_callout_neutral_buttons(&guarded)
+        .iter()
+        .any(|v| v.contains("[v2-callout-ghost-disabled]")));
+    // A page rule that outranks it.
+    let outranked = base.replace(
+        "CALLOUT",
+        r#"[data-ui="v2"] .af-v2-callout .af-v2-btn:not([data-tone]) { background-color: var(--af-v2-callout-ghost); }
+  [data-ui="v2"].af-services .af-page-body .af-v2-btn.af-v2-btn--sm { background-color: var(--af-v2-surface-2); }"#,
+    );
+    assert!(
+        check_v2_callout_neutral_buttons(&outranked)
+            .iter()
+            .any(|v| v.contains("[v2-callout-ghost-loses]")),
+        "{:?}",
+        check_v2_callout_neutral_buttons(&outranked)
+    );
+}
+
+/// The shared `l10n::ConfirmDialog` Cancel carries `data-variant="ghost"`, so the one
+/// `.af-btn[data-variant="ghost"]` skin serves it and the Marketplace confirm alike, and the old
+/// positional `.af-actions-end > .af-btn:first-child` override is gone. No v1 rule reads
+/// `data-variant`, so the attribute is invisible on v1 pages.
+fn check_confirm_cancel_single_skin(css: &str, confirm_src: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let mut violations = Vec::new();
+    let mut ghost_skin = false;
+    for rule in parse_css_rules(&stripped) {
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if sel.contains("data-variant") && !is_v2_scoped_selector(sel) {
+                violations.push(format!(
+                    "[confirm-cancel-v1-leak] frontend-rs/styles/input.css:{} `{sel}` reads `data-variant` outside `[data-ui=\"v2\"]`; v1 confirms would change",
+                    rule.selector_line
+                ));
+            }
+            if !is_v2_scoped_selector(sel) || css_rule_background(&rule).is_none() {
+                continue;
+            }
+            if sel.contains(".af-actions-end > .af-btn:first-child") {
+                violations.push(format!(
+                    "[confirm-cancel-duplicate-skin] frontend-rs/styles/input.css:{} `{sel}` re-skins the ConfirmDialog Cancel by position; use the shared ghost skin",
+                    rule.selector_line
+                ));
+            }
+            if css_selector_interaction_state(sel) == "rest"
+                && selector_subject(sel).replace(SVCMKT_V2_FLOWAI_GUARD, "")
+                    == r#".af-btn[data-variant="ghost"]"#
+            {
+                ghost_skin = true;
+            }
+        }
+    }
+    if !ghost_skin {
+        violations.push(
+            "[confirm-cancel-ghost-skin-missing] no `[data-ui=\"v2\"] .af-btn[data-variant=\"ghost\"]` rest fill".to_string(),
+        );
+    }
+    let cancel = confirm_src
+        .find("pub fn ConfirmDialog(")
+        .map(|start| &confirm_src[start..])
+        .and_then(|body| {
+            let label = body.find(r#"tt(context, "Cancel")"#)?;
+            let open = body[..label].rfind("<button")?;
+            Some(&body[open..label])
+        });
+    match cancel {
+        Some(tag) if tag.contains(r#"data-variant="ghost""#) => {}
+        Some(_) => violations.push(
+            "[confirm-cancel-not-ghost] l10n::ConfirmDialog's Cancel button lacks `data-variant=\"ghost\"`".to_string(),
+        ),
+        None => violations.push(
+            "[confirm-cancel-not-found] could not find the Cancel button in l10n::ConfirmDialog".to_string(),
+        ),
+    }
+    violations
+}
+
+#[test]
+fn confirm_dialog_cancel_uses_the_shared_ghost_skin() {
+    let l10n = frontend_rs_root().join("crates/af-web-app/src/tabs/l10n.rs");
+    let src = fs::read_to_string(&l10n)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", l10n.display()));
+    let violations = check_confirm_cancel_single_skin(&read_input_css(), &src);
+    assert!(
+        violations.is_empty(),
+        "ConfirmDialog Cancel skin violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let earlier_css = r#"
+@layer components {
+  [data-ui="v2"] .af-btn[data-variant="ghost"] { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"] dialog.af-modal > .af-actions-end > .af-btn:first-child:not([data-tone]) { background-color: var(--af-v2-surface-2); }
+  .af-modal .af-btn[data-variant="ghost"] { background-color: transparent; }
+}
+"#;
+    let earlier_src = "pub fn ConfirmDialog(\n <button type=\"button\" class=\"af-btn\" data-af-autofocus=\"true\">\n {move || tt(context, \"Cancel\")}";
+    let caught = check_confirm_cancel_single_skin(earlier_css, earlier_src);
+    for tag in [
+        "[confirm-cancel-duplicate-skin]",
+        "[confirm-cancel-v1-leak]",
+        "[confirm-cancel-not-ghost]",
+    ] {
+        assert!(caught.iter().any(|v| v.contains(tag)), "{tag}: {caught:?}");
+    }
+    assert_eq!(caught.len(), 3, "{caught:?}");
+}
+
+// --- FlowAI guard: generic skins in the shared section never reach FlowAI ---
+
+/// The zero-specificity guard every rule in the Svc/Mkt shared section carries on its subject
+/// compound. `:where` keeps cascade outcomes against the page sections unchanged, and a complex
+/// `:not(.af-flowai *, .af-overview *)` on the subject cannot be satisfied by some other
+/// `[data-ui="v2"]` ancestor. It keeps the generic skins off both signed-off v2 pages, FlowAI and
+/// the Dashboard (Overview).
+const SVCMKT_V2_FLOWAI_GUARD: &str = ":where(:not(.af-flowai *, .af-overview *))";
+const FLOWAI_PAGE_CSS_END_MARKER: &str = "/* === end FlowAI v2 (B3) === */";
+
+fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
+    raw_css
+        .lines()
+        .enumerate()
+        .find_map(|(idx, line)| (line.trim() == marker).then_some(idx + 1))
+}
+
+/// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must carry `SVCMKT_V2_FLOWAI_GUARD` on its
+/// subject compound (before any pseudo-element), may not mention `.af-flowai` or `.af-overview` any
+/// other way, and the
+/// section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
+/// specificity, and Services' fact grid relies on ours coming later.
+fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let (name, start_marker, end_marker) = SVCMKT_V2_SECTION_MARKERS[0];
+    let (Some(start), Some(end)) = (
+        css_marker_line(raw_css, start_marker),
+        css_marker_line(raw_css, end_marker),
+    ) else {
+        return vec![format!(
+            "[v2-flowai-guard-section-missing] missing marker pair `{start_marker}` .. `{end_marker}`"
+        )];
+    };
+    if let Some(flowai_end) = css_marker_line(raw_css, FLOWAI_PAGE_CSS_END_MARKER) {
+        if start < flowai_end {
+            violations.push(format!(
+                "[v2-flowai-guard-section-order] `{name}` (line {start}) must come after FlowAI's page CSS (line {flowai_end}); FlowAI's unscoped `.af-v2-facts` would otherwise collapse the Services fact grid"
+            ));
+        }
+    }
+
+    let stripped = strip_css_comments(raw_css);
+    let mut checked = 0usize;
+    for rule in parse_css_rules(&stripped) {
+        if rule.selector_line < start || rule.selector_line > end {
+            continue;
+        }
+        if rule.at_rules.iter().any(|at| at.contains("keyframes")) {
+            continue;
+        }
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with(":root"))
+        {
+            checked += 1;
+            let line = rule.selector_line;
+            let unguarded = sel.replace(SVCMKT_V2_FLOWAI_GUARD, "");
+            if unguarded.contains("af-flowai") || unguarded.contains("af-overview") {
+                violations.push(format!(
+                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai` or `.af-overview` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
+                ));
+                continue;
+            }
+            let subject = selector_subject(sel);
+            match subject.find(SVCMKT_V2_FLOWAI_GUARD) {
+                None => violations.push(format!(
+                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai` or `.af-overview`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
+                )),
+                Some(at) => {
+                    if subject.find("::").is_some_and(|pe| pe < at) {
+                        violations.push(format!(
+                            "[v2-flowai-guard-after-pseudo-element] frontend-rs/styles/input.css:{line} `{sel}` puts the guard after a pseudo-element, which invalidates the rule"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if checked == 0 {
+        violations.push(format!(
+            "[v2-flowai-guard-section-empty] no selectors found in `{name}`"
+        ));
+    }
+    violations
+}
+
+#[test]
+fn svcmkt_shared_section_skins_never_reach_flowai() {
+    let violations = check_svcmkt_shared_section_flowai_guard(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "FlowAI guard violations in the Svc/Mkt shared section ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
+    let wrap = |body: &str| {
+        format!(
+            "/* === end FlowAI v2 (B3) === */\n/* === UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {{\n{body}\n}}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n"
+        )
+    };
+    let good = wrap(
+        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) { gap: 7px; }
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *))::-webkit-scrollbar { display: none; }
+  html[data-touch-mode="true"] [data-ui="v2"] :is(
+    .af-btn,
+    .af-menu > button
+  ):where(:not(.af-flowai *, .af-overview *)) { min-height: 44px; }
+  @media (hover: hover) and (pointer: fine) {
+    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *)) { color: red; }
+  }"#,
+    );
+    let ok = check_svcmkt_shared_section_flowai_guard(&good);
+    assert!(ok.is_empty(), "guarded fixture must pass: {ok:?}");
+
+    let cases = [
+        (
+            r#"  [data-ui="v2"] .af-menu { min-width: 224px; }"#,
+            "[v2-flowai-guard-missing]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            "[v2-flowai-guard-missing]",
+        ),
+        (
+            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *)) .af-v2-facts { display: grid; }"#,
+            "[v2-flowai-guard-missing]",
+        ),
+        (
+            r#"  [data-ui="v2"]:not(.af-flowai) .af-empty { padding: 48px 16px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:not(.af-flowai *) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *)) { display: none; }"#,
+            "[v2-flowai-guard-after-pseudo-element]",
+        ),
+        // The FlowAI-only guard no longer suffices: the skin would still reach the Overview.
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *)) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *)):not(.af-overview *) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *)) { display: grid; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+    ];
+    for (body, tag) in cases {
+        let caught = check_svcmkt_shared_section_flowai_guard(&wrap(body));
+        assert!(
+            caught.len() == 1 && caught[0].contains(tag),
+            "{tag} expected for `{body}`: {caught:?}"
+        );
+    }
+
+    let moved_before_flowai = good.replace("/* === end FlowAI v2 (B3) === */\n", "")
+        + "/* === end FlowAI v2 (B3) === */\n";
+    let caught = check_svcmkt_shared_section_flowai_guard(&moved_before_flowai);
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-flowai-guard-section-order]"),
+        "{caught:?}"
     );
 }

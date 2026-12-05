@@ -310,3 +310,122 @@ Shared v1 components (`AreaChart`, `TimeSparkline`, `Section`, `DataGrid`, `Sear
    - `rust_templates_never_emit_a_style_attribute` rejects inline HTML `style="..."` attributes in Rust UI templates under strict `style-src 'self'` CSP.
 2. **Playwright suites** (`e2e/tests/e2e/`): `wasm.one-surface.spec.ts` opens every tab in both themes and fails if the browser paints a box, a pill, or an off-scale radius in one-surface content, while verifying that `[data-ui="v2"]` subtrees stick strictly to the `{0, 4px, 6px, 8px, 12px, 50%}` radius set, have no page shadows or gradients, and pass the runtime subtle box-line audit (`checkV2BoxLines`: non-overlay v2 borders only paint `--af-v2-border-subtle`, v2 tone rule/hairline tokens, `transparent`, or `--af-v2-accent` when focused; the only `.af-v2-dot` exemption is the off-state ring, with every visible side at most 1.5px in `--af-fg-muted`); `wasm.display.spec.ts` checks computed tokens, touch targets, and the mobile header budget; `wasm.parity.spec.ts` and `wasm.mcbrowser-parity.spec.ts` check overlays, sidebar fit, and editor contrast; `wasm.a11y.spec.ts` runs axe WCAG AA scans in both themes. Specs reach actions inside a menu through `support/menus.ts` (`clickAction`, `revealAction`), which opens the owning menu first.
 3. **Python contract suite** (`python3 -m tests.e2e.runner --mode contract`; see [Testing AetherFlow](./testing.md)): F13–F18 feature contracts and B13–B18 boundaries, including the boxless section, tile, and row rules.
+
+---
+
+## UI v2 shared additions (Services & Marketplace)
+
+Added in `frontend-rs/styles/input.css` under `/* === UI v2 shared additions (Svc/Mkt B1) === */` and `/* === Svc/Mkt v2 tokens (B1) === */` (scoped strictly under `[data-ui="v2"]` and `html[data-theme="light"] [data-ui="v2"]`, with Touch Mode `>= 44px` hit targets, reduced-motion suppression, and `2px solid var(--af-v2-accent)` focus outlines with `2px` offset). Children of horizontally scrolling strips (`.af-v2-seg`, `.af-tabs`, `.af-segmented`) use an inset ring (`outline-offset: -2px`) instead, so the strip's `overflow-x: auto` cannot clip it.
+
+The shared section sits after FlowAI's page CSS in `input.css`. Keep that order: FlowAI's page CSS also styles `.af-v2-facts` at the same specificity, so the Services fact grid depends on coming later.
+
+### The FlowAI guard
+
+FlowAI and the Dashboard (Overview) are signed-off v2 pages, and their markup uses several of the generic classes these skins target (`.af-v2-facts`, `.af-v2-btn--sm`, `.af-menu`, `.af-menu-trigger`, `.af-btn`, `select.af-v2-input`, `.af-code`, `.af-v2-meter`). So every rule in the shared section carries a zero-specificity guard that excludes both pages on its subject compound, before any pseudo-element:
+
+```css
+[data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) { … }
+[data-ui="v2"] .af-menu > .af-btn:where(:not(.af-flowai *, .af-overview *))::before { … }
+```
+
+- **Zero specificity (`:where`).** The guard changes no cascade outcome between the shared section and the page sections, which often override a shared skin at equal specificity by source order.
+- **On the subject, as `:not(.af-flowai *, .af-overview *)`.** The guard holds wherever the `[data-ui="v2"]` ancestor sits. The older `[data-ui="v2"]:not(.af-flowai) X` form does not: the descendant combinator lets any other v2 ancestor match, so the `.af-empty` rules use the subject form too.
+- **Tokens and `:root` blocks need no guard.**
+- **Other v2 pages still inherit the skins.** Streaming, Network and later pages get them unchanged; only `.af-flowai` and `.af-overview` are excluded.
+- **Use this pattern for every new generic skin in the shared section.** The contract tests below reject an unguarded or misplaced guard.
+
+The other direction is still open: FlowAI's unscoped `[data-ui="v2"] .af-v2-facts` rule and its narrow-viewport fact rules apply to the Services facts for the properties the shared section does not set. Today that is pixel-neutral. FlowAI should scope that rule to `.af-flowai`.
+
+### Additional tokens
+
+| Token | Dark | Light | Role |
+| :--- | :--- | :--- | :--- |
+| `--af-v2-accent-soft-hover` | `rgba(99, 102, 241, 0.22)` | `rgba(79, 70, 229, 0.15)` | Fine-pointer hover fill for tonal accent buttons (`.af-v2-btn[data-tone="accent"]`, `.af-btn[data-tone="accent"]`). |
+| `--af-v2-surface-console` | `#05070b` | `#f7f8fb` | Recessed background for `.af-v2-console` log streams (darker than canvas in dark mode; sunken light gray in light mode). |
+| `--af-v2-callout-ghost` | `rgba(241, 245, 249, 0.10)` | `rgba(15, 23, 42, 0.07)` | Fill of a neutral button inside a callout. |
+| `--af-v2-callout-ghost-hover` | `rgba(241, 245, 249, 0.16)` | `rgba(15, 23, 42, 0.11)` | Fine-pointer hover of that button. |
+
+These four tokens sit in `/* === Svc/Mkt v2 tokens (B1) === */`. The callout left rules (the default and `accent` `.af-v2-callout` / `.af-notice`, and the `ok` callout) use the Dashboard's `--af-v2-accent-rule` and `--af-v2-ok-rule` from the UI v2 tokens table above.
+
+### Additional shared primitives
+
+| Class | Modifiers / children | Role |
+| :--- | :--- | :--- |
+| `.af-v2-panel` | `.af-v2-panel--pad` | `surface-1` fill + 1px `--af-v2-border-subtle` outline, `radius-lg` container (`--pad` applies `16px` padding). |
+| `.af-v2-btn` | `data-tone="accent"` | Tonal indigo action button (`--af-v2-accent-soft` fill, `--af-v2-accent-fg` text). |
+| `.af-v2-section-head` | `h2`/`h3`, `.af-v2-meta`, `.af-v2-tools` | Baseline section header (`15px/600` heading, `12.5px` faint tabular meta, right-aligned wrapping tools). |
+| `.af-v2-toolbar` | `.af-v2-toolbar-end` | Wrapping filter bar (`10px` gap); search wrappers size to `320px` (`100%` on phones) and `.af-v2-toolbar-end` right-aligns faint summary text. A `<fieldset>` toolbar carries an accessible name (Marketplace: "Catalog filters"), as Services' "Service status filters" group does. |
+| `.af-v2-seg` | `button` (`[aria-pressed="true"]` / `[aria-selected="true"]`) | Filled segmented control (`surface-1` dark / `surface-2` light track, `surface-3` dark / `surface-1` light active button; horizontal scroll without scrollbar on phones). |
+| `.af-v2-count` | `data-tone="warn\|bad\|accent"` | `18px` min-square `4px`-radius `11px/500` tabular count chip; must carry `aria-hidden="true"` inside labelled controls. |
+| `.af-v2-facts` | `--3`, `.af-v2-facts-wide` | 2-column (`--3`: 3-column, 2 under `640px`) `<dl>` fact grid (`12px` faint `dt`, `13px` primary tabular `dd` with single-line ellipsis; `.af-v2-facts-wide` on a fact or its `dd` spans 2 columns and wraps). |
+| `.af-v2-rows` | `.af-v2-row` | Stacked flex rows with `1px solid var(--af-v2-border-subtle)` interior dividers only. |
+| `.af-v2-callout` | `data-tone="accent\|warn\|bad\|ok"`, `.af-v2-callout-title` | Radius `0`, `2px` tone left rule, tone-soft fill, `10px 14px` padding, `overflow-wrap: anywhere`. The body text is primary; only the title, icon and rule take the tone. |
+| `.af-v2-field` | `label` / `.af-v2-field-label`, `.af-v2-hint` | Stacked form field (`6px` gap, `12.5px/500` secondary label, `12px` faint hint, styled inline `<code>`). |
+| `.af-v2-select` / `select.af-v2-input` | `.af-v2-select--inline`, `.af-v2-select-label` | Filled `32px` borderless `<select>` with SVG data-URI chevron (no gradient); `--inline` embeds a faint label inside the control. |
+| `.af-v2-check` | `<input type="checkbox">` | `13px` primary label paired with a `16px` `4px`-radius borderless checkbox (`accent-strong` when checked). |
+| `.af-v2-meter` / `progress` | `.af-v2-meter-fill`, `data-tone="ok\|warn\|bad\|muted"` | `4px` progress track (`--af-v2-surface-3`, `4px` radius clamped to `2px`) with accent or semantic tone fill, mirrored onto native `<progress>`. |
+| `.af-v2-console` | `.af-v2-console-line`, `.af-v2-console-ts`, `.af-v2-console-level[data-level="error\|warn\|info"]` | Monospace `12px/1.7` log stream container (`--af-v2-surface-console`, `radius-md`) with responsive 3-column line grid. |
+| `.af-v2-empty` | `.af-v2-empty-icon`, `h3`, `p` | Centred empty state (`48px` vertical padding, `40px` `surface-2` icon tile, `14.5px/600` heading, `13px` muted description). |
+| `.af-v2-logo` / `.af-v2-logo-fallback` | `--lg` / `.af-v2-logo-fallback--lg` | `32px` (`--lg`: `40px`) `object-fit: contain` logo image, rounded to `radius-md` so opaque square logos lose their hard corners, or a matching `surface-2` `radius-md` fallback tile for an icon or initials. |
+| `.af-v2-code` | `.af-v2-code--inline` | Borderless `12px` monospace block (`surface-sunken` dark / `surface-2` light, `radius-md`; inline variant uses `4px` radius `surface-2`). |
+| `.af-v2-modal-foot` | `.af-v2-modal-foot-start` | Full-bleed subtle-bordered modal footer row with optional start-aligned actions. |
+
+### Shared-component skins & `TabsBar` counts
+
+Inside `[data-ui="v2"]`, shared v1 components (`.af-tabs`/`.af-segmented`/`.af-tab`, `.af-page-intro`/`.af-page-eyebrow`/`.af-page-title`/`.af-page-lede`, `.af-section`/`.af-section-title`, `.af-actions`, `.af-btn`/`.af-btn-primary`, `.af-menu-trigger`/`.af-menu`, `.af-input`/`.obs-search-input`, `.af-notice*`, `.af-status*`/`.af-tag*`, `dialog.af-modal`/`.af-drawer dialog.af-modal`/`.af-modal-head`, `.af-empty`, `.af-code`, `.af-skeleton`, `.af-release-link`/`.af-release-text`) are skinned to match Softened A without changing their behavior on one-surface tabs. `af_web_ui::TabsBar` accepts an optional `counts: Option<Signal<Vec<TabCountEntry>>>` prop (`pub type TabCountEntry = (String, String, Option<&'static str>)`) that renders `<span class="af-v2-count" aria-hidden="true">` badges when provided and leaves DOM output unchanged when omitted.
+
+Inside v2, ghost buttons (`.af-v2-btn[data-variant="ghost"]` and `.af-btn[data-variant="ghost"]`) are filled: `surface-2` at rest, `surface-3` on hover. A disabled ghost keeps the same `surface-2` fill with a faint label, matching a disabled secondary button, so buttons never jump between filled and transparent as their state changes. Danger items in an `.af-menu` show a rose label and icon on a transparent row. The danger tint appears only on hover and `:focus-visible`, and a disabled danger item looks like any other disabled menu item.
+
+More skin details:
+- **Open "⋯" trigger.** While its menu is open, the trigger keeps its hover fill (`surface-2`) and a brighter glyph, on both pages. The hook is `[data-ui="v2"] .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open))`, because `ActionMenu` emits no `aria-expanded` and the popover is the trigger's next sibling.
+- **Neutral buttons inside a callout** get a translucent neutral lift over the tone-soft fill: `fg-primary` at 10% in dark and 7% in light, or 16% and 11% on hover (`--af-v2-callout-ghost`, `--af-v2-callout-ghost-hover`). It takes on the callout's hue and steps off it without reading as a tonal button. It applies to `.af-v2-btn` and `.af-btn` without `data-tone` (not primary, not the menu trigger) inside `.af-v2-callout` or `.af-notice`, in any tone. A disabled one keeps the same fill with a faint label. Retry on the rose error callout is the common case.
+- **`ConfirmDialog` Cancel** carries `data-variant="ghost"`, so the one `.af-btn[data-variant="ghost"]` skin serves it. No v1 rule reads `data-variant`, so v1 confirms look the same.
+- **A disabled destructive Confirm keeps its danger tone.** The tonal-danger Confirm keeps the danger-soft fill at about half opacity while it is disabled (for example, until the package ID is typed), so it never looks like Cancel.
+- **Dialog body text** uses `text-wrap: pretty`, so a sentence does not end on a one-word line.
+- **The confirm target-server banner** keeps the v2 callout shape (2px left rule, no radius, 13px text, a masked server glyph) on a neutral `surface-2` fill. Its rule, text and glyph take the selected server's own accent, through `ConfirmDialog`'s accent classes. In the light theme the glyph takes the banner's text colour, which is darkened for contrast, so it stays at least 3:1 on the fill. Amber is only the fallback for a server with no accent, on the same neutral fill.
+- **`.af-count`** has no v2 skin. Nothing inside `[data-ui="v2"]` renders it.
+
+### Services and Marketplace design decisions
+
+- **Descriptions are never clamped.** This replaces the earlier 4-line clamp. A Marketplace card shows its whole description, as the old page did. Retirement notices such as Readarr's and Autoscan's end with the sentence that says the data stays available, and a clamp cut exactly that sentence. Cards in a row still match heights, and their footers still align at the bottom.
+- **The toolbar stays in loading, error and forbidden.** Search and Category render disabled and keep their fill, like every disabled ghost control. The "{matching} matching · {total} applications in your catalog" summary shows only when the count is real. Services keeps its old behaviour, because its old page had no toolbar in those states.
+- **Busy chips.** A unit that is starting or stopping shows a "Starting…" or "Stopping…" chip, as a restarting one shows "Restarting…".
+- **"Installed {version}" is always the filled neutral chip,** whether it stands alone or next to a status chip.
+- **The confirm banner keeps the server's accent.** On a destructive confirm, the target-server banner's rule, text and glyph take the selected server's accent colour, as the old page coloured the banner. This ties the confirm to its server. Amber is only the fallback for a server with no accent. The Marketplace install and purge notice is a separate element and stays amber.
+- **Callouts come before the toolbar.** Every blocked or notice state (Marketplace error, forbidden and member) puts its callout above the toolbar, because the callout explains why the toolbar is disabled. The loading panel stays below the toolbar.
+
+Layout details these decisions rely on:
+- **Facts.** A Services card with no CPU or memory reading has three facts (Version, Uptime, Port), and they fill one row of the 3-column grid. A reassigned port's `def :N` tag stays on the value's line.
+- **Card subtitles wrap.** Only a card's name is a single line with an ellipsis. The Services subtitle (slug or "managed_by · process") and the plugin "{id} · {version}" line wrap in full, so they need no hover `title`.
+- **Member cards.** A Marketplace card with no permitted action renders no footer and no divider. Its state stays in the body, under the description, as in the admin catalog.
+- **Plugin scopes** break only between path segments: the route carries a `<wbr>` after each "/", which adds no characters to the text or the accessible name. Each scope stays one box, one per line.
+
+### Upstream items for FlowAI
+
+Two contract changes in `design_contract.rs` belong in FlowAI's foundation copy. Keep one copy of each at merge:
+- The Dashboard v2 left-rule allow-list (`DASHBOARD_V2_LEFT_RULE_BORDER_COLORS` and `is_v2_left_rule_border_property`). It lets callout left rules use the `--af-v2-{accent,ok,warn,bad}-rule` tokens. It is ported verbatim from the Dashboard v2 branch. The runtime `v2BoxLines` audit in `wasm.one-surface.spec.ts` accepts the same two left-rule tokens, on the left edge only.
+- The Outline footer divider exception (`SVCMKT_V2_OUTLINE_DIVIDER_COLOR`, `is_svcmkt_v2_outline_divider`). It allows `border-top-color: var(--af-svc-outline-divider)` only when every selector's subject is `.af-svc-outline-foot`, so the Outline dialog footer stays visible on the v1 Network host.
+
+Twelve contract tests in `design_contract.rs` enforce these additions:
+- `v2_shared_additions_define_required_primitives_and_skins` verifies that every shared primitive class and v2 skin exists under `[data-ui="v2"]` inside `@layer components`.
+- `v2_count_badges_in_templates_are_aria_hidden` verifies that every `.af-v2-count` badge rendered in Rust templates carries `aria-hidden="true"`.
+- `svcmkt_v2_selectors_and_sections_are_scoped_to_data_ui_v2` verifies that every Services and Marketplace selector and CSS section is scoped to `[data-ui="v2"]`.
+- `svcmkt_v2_scoping_guard_rejects_unscoped_rules_and_handles_nested_commas` runs negative fixtures that prove the scoping guard rejects unscoped rules and splits nested selector lists correctly.
+- `v2_menu_danger_items_are_transparent_at_rest_and_outrank_the_generic_danger_fill` parses selector specificity. It fails if a generic `.af-btn[data-tone="danger"]` fill outranks the `.af-menu` danger rules in any theme or state, if a menu danger rule paints a tint at rest, or if it lacks the `:not(:disabled)` / `:not([aria-disabled="true"])` guards.
+- `v2_disabled_ghost_buttons_keep_a_faint_fill` rejects any v2 disabled-state `.af-btn` or `.af-v2-btn` rule outside `.af-menu` that sets a `transparent` or `none` background.
+- `svcmkt_v2_heavy_custom_properties_are_allow_listed` lets a v2 custom property carry a heavy border token only when its exact selector, property and value are allow-listed with a reason. Today the list holds the two `.af-svc-outline` properties (`--af-svc-outline-divider`, `--af-svc-outline-ctrl-hover`), which the Outline dialog needs because it keeps the v1 dialog frame on the Network host and must stay visible there.
+- `v2_menu_trigger_shows_its_open_state` requires the open-state rule on `.af-menu-trigger`.
+- `v2_ghost_buttons_inside_callouts_step_off_the_callout` requires the callout-ghost fill for neutral buttons in every callout tone.
+- `confirm_dialog_cancel_uses_the_shared_ghost_skin` requires the `ConfirmDialog` Cancel to carry `data-variant="ghost"` and rejects the old positional override.
+- `svcmkt_shared_section_skins_never_reach_flowai` requires the FlowAI and Overview guard on every rule of the shared section.
+- `svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards` runs negative fixtures that prove that check rejects a missing guard, the older ancestor form, a FlowAI-only guard, and a guard placed off the subject.
+
+`wasm.one-surface.spec.ts` checks the same rules in the browser, in both themes where colour matters:
+- **Port tags.** A reassigned port tag (`def :8989`) stays inside its fact cell and its card at 1280px and 1024px, even when the service reports no CPU or memory. The port value and its tag stay on one line at 1920, 1280 and 1024px, and the release link stays inside its Version cell without overlapping another fact or the tag.
+- **Three facts, one row.** With no metrics, Uptime Kuma's and Sonarr UHD's Version, Uptime and Port share one row at 1920 and 1280px, with no empty track before Port.
+- **Menus and ghosts.** Danger menu rows compute a transparent background at rest and gain their tint on hover. A disabled ghost computes the same background as an enabled one. While a menu is open, its "⋯" trigger has a non-transparent fill that differs from its rest state.
+- **Dialogs.** The logs dialog footer divider runs the dialog's full inner width. A revealed credential is not truncated at 1440px or at 390px in Touch Mode. On a server with an accent, the confirm target-server banner's text, rule and glyph take that accent's hue and differ from the warn tone, on the `surface-2` fill. The Marketplace remote confirm notice computes exactly like a plain warn callout.
+- **Marketplace cards.** Descriptions have no `-webkit-line-clamp`, are not cut off, and paint their last glyph inside their box, at 1920, 1280, 1024 and 390px and on the plugins tab. A member card with no action has no footer and no divider, and its state sits under the description. The plugin "{id} · {version}" line is not truncated at 1024 or 390px.
+- **Plugin scopes.** Each `.af-mkt-scope` has exactly one filled element with one client rect, and a long route wraps only after a "/", with its text unchanged.
+- **Toolbar.** Search and Category stay present, disabled and filled in loading, error and forbidden. The toolbar fieldset is named "Catalog filters". "Clear filters" in the no-match panel keeps focus while a `MARKETPLACE_UPDATE` refetches the catalog.
+- **FlowAI is untouched.** On the FlowAI page, the approval facts, the "Review in Approval Inbox" icon, the approval JSON, the conversation row "⋯" and its menu, the model select and the busy "New conversation" button compute exactly the values measured on FlowAI's landed bundle, in both themes.

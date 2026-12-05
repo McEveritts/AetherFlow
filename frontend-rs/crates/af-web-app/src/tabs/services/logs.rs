@@ -6,7 +6,7 @@ use af_web_core::{
     api::ApiClient,
     ws::{LogStreamConnection, LogStreamEvent, LogStreamFilter, LogStreamState},
 };
-use af_web_ui::use_worker_rows;
+use af_web_ui::{use_worker_rows, Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
@@ -73,6 +73,56 @@ fn log_level(row: &Value) -> String {
         "INFO"
     }
     .into()
+}
+
+fn console_level_attr(level: &str) -> &'static str {
+    match level {
+        "ERROR" => "error",
+        "WARN" => "warn",
+        _ => "info",
+    }
+}
+
+/// One rendered journal line with a key that is stable across refetches, appends and front trims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConsoleLine {
+    key: String,
+    ts: String,
+    level: String,
+    msg: String,
+}
+
+/// Keys each line by its content plus its occurrence among identical lines, so a keyed `<For>` only creates
+/// rows for new lines (live follow appends one; the line cap trims the oldest) instead of rebuilding the list.
+fn keyed_console_lines(rows: &[Value]) -> Vec<ConsoleLine> {
+    let mut seen = std::collections::HashMap::<(String, String, String), usize>::new();
+    rows.iter()
+        .map(|row| {
+            let ts = field(row, &["timestamp", "time"]);
+            let level = field(row, &["level"]);
+            let msg = field(row, &["message"]);
+            let nth = seen
+                .entry((ts.clone(), level.clone(), msg.clone()))
+                .and_modify(|n| *n += 1)
+                .or_insert(0);
+            let key = format!("{ts}\u{1f}{level}\u{1f}{msg}\u{1f}{nth}");
+            ConsoleLine {
+                key,
+                ts,
+                level,
+                msg,
+            }
+        })
+        .collect()
+}
+
+fn split_remediation_prefix<'a>(formatted: &'a str, recommendation: &str) -> (&'a str, &'a str) {
+    if !recommendation.is_empty() {
+        if let Some(prefix) = formatted.strip_suffix(recommendation) {
+            return (prefix, &formatted[prefix.len()..]);
+        }
+    }
+    ("", formatted)
 }
 #[component]
 pub(crate) fn ServiceLogsModal(
@@ -333,417 +383,492 @@ pub(crate) fn ServiceLogsModal(
         })
     };
     view! {
-        <Modal open title="Service Logs">
-            <div class="space-y-4 min-w-0">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h3 class="font-semibold break-words">
-                        {move || {
-                            service.with(|v| v.as_ref().map(|v| field(v, &["name", "id", "slug"])))
-                        }}
-                    </h3>
-                    <span data-testid="logs-stream-status">
-                        {move || {
-                            let (key, tone) = match stream_state.get() {
-                                LogStreamState::Connected => ("PeerSwitch.liveLogsConnected", "success"),
-                                LogStreamState::Connecting | LogStreamState::Reconnecting => {
-                                    ("PeerSwitch.liveLogsConnecting", "muted")
-                                }
-                                LogStreamState::Closed => ("PeerSwitch.liveLogsClosed", "danger"),
-                                LogStreamState::Fallback => ("PeerSwitch.liveLogsFallback", "muted"),
-                            };
-                            view! { <Badge label=tt(context, key) tone=tone /> }
-                        }}
-                    </span>
-                </div>
-                <Show when=move || stream_closed_notice.with(Option::is_some)>
-                    <p
-                        role="alert"
-                        data-testid="logs-stream-closed"
-                        class="af-notice af-notice-danger text-xs"
-                    >
-                        {move || stream_closed_notice.get().unwrap_or_default()}
-                    </p>
-                </Show>
-                <div
-                    class="flex flex-wrap gap-x-5 gap-y-2 items-center"
-                    role="group"
-                    aria-label=move || tt(context, "Log controls")
-                >
-                    <label class="text-xs text-slate-400">
-                        {move || tt(context, "Unit ")}
-                        <select
-                            class="af-input max-w-full"
-                            aria-label=move || tt(context, "Journal unit")
-                            prop:value=move || unit.get()
-                            on:change=move |ev| unit.set(event_target_value(&ev))
-                        >
+        <div data-ui="v2" class="af-svc-logs-host">
+            <Modal open title="Service Logs">
+                <div data-ui="v2" class="af-svc-logs">
+                    <div class="af-svc-logs-sub">
+                        <h3 class="af-svc-logs-name">
                             {move || {
-                                units
-                                    .get()
-                                    .into_iter()
-                                    .map(|unit| {
-                                        view! { <option value=unit.clone()>{unit.clone()}</option> }
-                                    })
-                                    .collect_view()
+                                service
+                                    .with(|v| v.as_ref().map(|v| field(v, &["name", "id", "slug"])))
                             }}
-                        </select>
-                    </label>
-                    <label class="text-xs text-slate-400">
-                        {move || tt(context, "Lines ")}
-                        <select
-                            class="af-input"
-                            aria-label=move || tt(context, "Log line count")
-                            prop:value=move || lines.get()
-                            on:change=move |ev| lines.set(event_target_value(&ev))
-                        >
-                            {["100", "500", "1000"]
-                                .into_iter()
-                                .map(|n| view! { <option value=n>{n}</option> })
-                                .collect_view()}
-                        </select>
-                    </label>
-                    <div class="af-actions">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            aria-pressed=move || following.get().to_string()
-                            on:click=move |_| following.update(|v| *v = !*v)
-                        >
+                        </h3>
+                        <span data-testid="logs-stream-status">
                             {move || {
-                                if following.get() {
-                                    tt(context, "Services.pauseAutoRefresh")
-                                } else {
-                                    tt(context, "Services.resumeAutoRefresh")
-                                }
+                                let (key, tone) = match stream_state.get() {
+                                    LogStreamState::Connected => {
+                                        ("PeerSwitch.liveLogsConnected", "success")
+                                    }
+                                    LogStreamState::Connecting
+                                    | LogStreamState::Reconnecting => {
+                                        ("PeerSwitch.liveLogsConnecting", "muted")
+                                    }
+                                    LogStreamState::Closed => {
+                                        ("PeerSwitch.liveLogsClosed", "danger")
+                                    }
+                                    LogStreamState::Fallback => {
+                                        ("PeerSwitch.liveLogsFallback", "muted")
+                                    }
+                                };
+                                view! { <Badge label=tt(context, key) tone=tone /> }
                             }}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            disabled=move || logs.loading.get()
-                            on:click=move |_| logs.refresh()
-                            aria-label=move || tt(context, "Refresh logs")
-                        >
-                            {move || tt(context, "Common.refresh")}
-                        </button>
+                        </span>
                     </div>
-                    // The filled button stands beside the text actions, not inside
-                    // their run, so when the row wraps it starts on the content edge.
-                    <Show when=move || context.is_admin()>
-                        <button
-                            type="button"
-                            class="af-btn-primary"
-                            disabled=move || {
-                                analyzing.get()
-                                    || visible.with(Vec::is_empty)
-                                    || !context.can_write_area(PeerArea::Settings)
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(PeerArea::Settings, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| {
-                                if !context.is_admin()
-                                    || !context.can_write_area(PeerArea::Settings)
-                                    || analyzing.get_untracked()
-                                {
-                                    return;
-                                }
-                                let captured = visible.with_untracked(|rows| {
-                                    rows.iter()
-                                        .map(|v| {
-                                            format!(
-                                                "{} [{}] {}",
-                                                field(v, &["timestamp", "time"]),
-                                                field(v, &["level"]),
-                                                field(v, &["message"])
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                });
-                                if captured.is_empty() {
-                                    return;
-                                }
-                                let active_unit = unit.get_untracked();
-                                let prompt = build_ai_debug_prompt(&active_unit, &captured);
-                                let session_epoch = context.session_epoch.get_untracked();
-                                let server_epoch = context.server_epoch.get_untracked();
-                                let services_grant =
-                                    context.area_revocation_epoch_untracked(PeerArea::Services);
-                                let settings_grant =
-                                    context.area_revocation_epoch_untracked(PeerArea::Settings);
-                                ai_ticket.update(|n| *n = n.wrapping_add(1));
-                                let ticket = ai_ticket.get_untracked();
-                                analyzing.set(true);
-                                ai_analysis.set(None);
-                                let mut analyzing_guard =
-                                    crate::tabs::busy::BusyGuard::for_generation(
-                                        analyzing,
-                                        ai_ticket,
-                                        ticket,
-                                    );
-                                spawn_local(async move {
-                                    let body = json!({
-                                        "message": prompt,
-                                        "context_mode": "logs",
-                                    });
-                                    let result = ApiClient
-                                        .post("/api/v1/auth/ai/support", Some(&body))
-                                        .await;
-                                    if ai_ticket.try_get_untracked() != Some(ticket)
-                                        || context.session_epoch.try_get_untracked()
-                                            != Some(session_epoch)
-                                        || context.server_epoch.try_get_untracked()
-                                            != Some(server_epoch)
-                                        || context.area_revocation_epoch_untracked(PeerArea::Services)
-                                            != services_grant
-                                        || context.area_revocation_epoch_untracked(PeerArea::Settings)
-                                            != settings_grant
-                                        || !context.is_admin_untracked()
-                                        || !context.can_read_area_untracked(PeerArea::Services)
-                                        || !context.can_write_area_untracked(PeerArea::Settings)
-                                    {
-                                        return;
-                                    }
-                                    analyzing_guard.release();
-                                    match result {
-                                        Ok(data) => ai_analysis.set(Some(data)),
-                                        Err(e) => context.toast(tt(context, &e.message), true),
-                                    }
-                                });
-                            }
+                    <div class="af-svc-logs-main af-v2-scroll">
+                        <Show when=move || stream_closed_notice.with(Option::is_some)>
+                            <div
+                                role="alert"
+                                data-testid="logs-stream-closed"
+                                class="af-v2-callout af-svc-logs-closed"
+                                data-tone="bad"
+                            >
+                                <div class="af-v2-callout-title af-svc-logs-alert">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>
+                                        {move || stream_closed_notice.get().unwrap_or_default()}
+                                    </span>
+                                </div>
+                            </div>
+                        </Show>
+                        <div
+                            class="af-svc-logbar"
+                            role="group"
+                            aria-label=move || tt(context, "Log controls")
                         >
-                            {move || {
-                                if analyzing.get() {
-                                    tt(context, "Analyzing logs…")
-                                } else {
-                                    tt(context, "AI Auto-Debug")
-                                }
-                            }}
-                        </button>
-                    </Show>
-                </div>
-                <Show when=move || ai_analysis.with(Option::is_some)>
-                    {move || {
-                        ai_analysis.get().map(|data| {
-                            let reply = field(&data, &["reply"]);
-                            let proposed = data.get("proposed_action").filter(|v| v.is_object()).cloned();
-                            let has_proposed = proposed.is_some();
-                            let healthy = reply.contains("No critical");
-                            let recommendation = proposed
-                                .as_ref()
-                                .map(|p| field(p, &["description", "title"]))
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| tt(context, "No immediate remediation required."));
-                            view! {
-                                <section
-                                    aria-label=move || tt(context, "FlowAI Diagnostic Result")
-                                    class="af-subsection space-y-2"
+                            <label class="af-v2-select--inline">
+                                <span class="af-v2-select-label" aria-hidden="true">
+                                    {move || tt(context, "Unit ").trim().to_string()}
+                                </span>
+                                <select
+                                    aria-label=move || tt(context, "Journal unit")
+                                    prop:value=move || unit.get()
+                                    on:change=move |ev| unit.set(event_target_value(&ev))
                                 >
-                                    <div class="flex flex-wrap items-center justify-between gap-2">
-                                        <h4 class="af-caps">
-                                            {move || tt(context, "FlowAI Diagnostic Result")}
-                                        </h4>
-                                        <Badge
-                                            label=Signal::derive(move || {
-                                                if healthy {
-                                                    tt(context, "HEALTHY")
-                                                } else {
-                                                    tt(context, "ERROR DETECTED")
-                                                }
+                                    {move || {
+                                        units
+                                            .get()
+                                            .into_iter()
+                                            .map(|unit| {
+                                                view! { <option value=unit.clone()>{unit.clone()}</option> }
                                             })
-                                            tone=if healthy { "success" } else { "warning" }
-                                        />
-                                    </div>
-                                    <p class="text-xs text-slate-300 whitespace-pre-wrap break-words">
-                                        {reply}
-                                    </p>
-                                    <p class="text-xs text-slate-300 break-words">
-                                        {tt_with(
-                                            context,
-                                            "Suggested remediation: {recommendation}",
-                                            &[("recommendation", &recommendation)],
-                                        )}
-                                    </p>
-                                    <Show when=move || has_proposed>
-                                        <div class="af-actions">
-                                            <button
-                                                type="button"
-                                                class="af-btn"
-                                                data-tone="accent"
-                                                on:click=move |_| remediation_open.set(true)
-                                            >
-                                                {move || tt(context, "Review Proposed Remediation")}
-                                            </button>
-                                        </div>
-                                    </Show>
-                                </section>
-                            }
-                        })
-                    }}
-                </Show>
-                <SearchInput value=query placeholder="Search journal logs" />
-                <div
-                    class="af-segmented"
-                    role="group"
-                    aria-label=move || tt(context, "Log severity")
-                >
-                    {["ALL", "ERROR", "WARN", "INFO"]
-                        .into_iter()
-                        .map(|level| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-tab"
-                                    class:af-tab-active=move || severity.get() == level
-                                    aria-pressed=move || (severity.get() == level).to_string()
-                                    on:click=move |_| severity.set(level.into())
+                                            .collect_view()
+                                    }}
+                                </select>
+                            </label>
+                            <label class="af-v2-select--inline">
+                                <span class="af-v2-select-label" aria-hidden="true">
+                                    {move || tt(context, "Lines ").trim().to_string()}
+                                </span>
+                                <select
+                                    aria-label=move || tt(context, "Log line count")
+                                    prop:value=move || lines.get()
+                                    on:change=move |ev| lines.set(event_target_value(&ev))
                                 >
-                                    {move || tt(
-                                        context,
-                                        match level {
-                                            "ALL" => "All",
-                                            "ERROR" => "Error",
-                                            "WARN" => "Warning",
-                                            _ => "Info",
-                                        },
-                                    )}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
-                </div>
-                <Show when=move || logs.error.get().is_some()>
-                    <p role="alert" class="text-rose-300 text-sm">
-                        {move || logs.error.get().map(|e| tt(context, &e.message))}
-                    </p>
-                </Show>
-                <Show when=move || logs.loading.get()>
-                    <p role="status" class="text-xs text-slate-500">
-                        {move || tt(context, "Reading journal…")}
-                    </p>
-                </Show>
-                <div
-                    class="af-code max-h-[50vh] min-h-48 overflow-auto obs-scroller p-4 font-mono text-xs space-y-2"
-                    role="log"
-                    aria-label=move || tt(context, "Systemd journal logs")
-                    aria-live="off"
-                >
-                    {move || {
-                        visible
-                            .get()
-                            .into_iter()
-                            .map(|row| {
-                                view! {
-                                    <p class=match row["level"].as_str() {
-                                        Some("ERROR") => {
-                                            "text-rose-300 whitespace-pre-wrap break-all"
-                                        }
-                                        Some("WARN") => {
-                                            "text-amber-300 whitespace-pre-wrap break-all"
-                                        }
-                                        _ => "text-slate-300 whitespace-pre-wrap break-all",
-                                    }>
-                                        {format!(
-                                            "{} [{}] {}",
-                                            field(&row, &["timestamp", "time"]),
-                                            field(&row, &["level"]),
-                                            field(&row, &["message"]),
-                                        )}
-                                    </p>
-                                }
-                            })
-                            .collect_view()
-                    }}
-                    <Show when=move || !logs.loading.get() && visible.with(Vec::is_empty)>
-                        <p class="text-slate-500">
-                            {move || tt(context, "No journal lines match these filters.")}
-                        </p>
-                    </Show>
-                </div>
-                <div class="af-actions af-actions-end">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || visible.with(Vec::is_empty)
-                        on:click=move |_| {
-                            if !context.is_admin() {
-                                return;
-                            }
-                            let output = output();
-                            spawn_local(async move {
-                                match copy_text(&output).await {
-                                    Ok(()) => context.toast(tt(context, "Logs copied"), false),
-                                    Err(e) => context.toast(tt(context, &e), true),
-                                }
-                            });
-                        }
-                    >
-                        {move || tt(context, "Copy logs")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || visible.with(Vec::is_empty)
-                        on:click=move |_| {
-                            if context.is_admin() {
-                                if let Err(e) = download_logs(&unit.get_untracked(), &output()) {
-                                    context.toast(tt(context, &e), true);
-                                }
-                            }
-                        }
-                    >
-                        {move || tt(context, "Download logs")}
-                    </button>
-                </div>
-            </div>
-        </Modal>
-        <Modal open=remediation_open title="Remediation proposed">
-            {move || {
-                let proposed = ai_analysis
-                    .get()
-                    .and_then(|d| d.get("proposed_action").cloned())
-                    .unwrap_or(Value::Null);
-                let title = field(&proposed, &["title", "action"]);
-                let desc = field(&proposed, &["description"]);
-                view! {
-                    <div class="space-y-4 min-w-0">
-                        <p class="text-sm text-slate-300">
-                            {move || tt(
-                                context,
-                                "FlowAI forwarded this proposed remediation to your Approval Inbox. No autonomous action has occurred.",
-                            )}
-                        </p>
-                        {(!title.is_empty()).then(|| view! {
-                            <p class="text-sm font-semibold text-amber-300 break-words">{title}</p>
-                        })}
-                        <p class="af-code text-xs font-mono text-emerald-300 p-3 break-words">
-                            {if desc.is_empty() {
-                                tt(context, "Run orchestrated restart sequence.")
-                            } else {
-                                desc
-                            }}
-                        </p>
-                        <div class="flex justify-end">
+                                    {["100", "500", "1000"]
+                                        .into_iter()
+                                        .map(|n| view! { <option value=n>{n}</option> })
+                                        .collect_view()}
+                                </select>
+                            </label>
                             <button
                                 type="button"
-                                class="af-btn-primary"
-                                on:click=move |_| {
-                                    remediation_open.set(false);
-                                    context.toast(
-                                        tt(context, "Remediation was forwarded to your Approval Inbox."),
-                                        false,
-                                    );
-                                }
+                                class="af-v2-btn"
+                                data-variant="ghost"
+                                aria-pressed=move || following.get().to_string()
+                                on:click=move |_| following.update(|v| *v = !*v)
                             >
-                                {move || tt(context, "Acknowledge")}
+                                {move || {
+                                    let icon = if following.get() {
+                                        IconName::Pause
+                                    } else {
+                                        IconName::Play
+                                    };
+                                    let label = if following.get() {
+                                        tt(context, "Services.pauseAutoRefresh")
+                                    } else {
+                                        tt(context, "Services.resumeAutoRefresh")
+                                    };
+                                    view! {
+                                        <Icon name=icon />
+                                        <span>{label}</span>
+                                    }
+                                }}
                             </button>
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn"
+                                disabled=move || logs.loading.get()
+                                on:click=move |_| logs.refresh()
+                                aria-label=move || tt(context, "Refresh logs")
+                                title=move || tt(context, "Refresh logs")
+                            >
+                                <Icon name=IconName::RefreshCw />
+                            </button>
+                            <span class="af-svc-logbar-spacer" aria-hidden="true"></span>
+                            <Show when=move || context.is_admin()>
+                                <button
+                                    type="button"
+                                    class="af-v2-btn-primary"
+                                    disabled=move || {
+                                        analyzing.get()
+                                            || visible.with(Vec::is_empty)
+                                            || !context.can_write_area(PeerArea::Settings)
+                                    }
+                                    title=move || {
+                                        context
+                                            .area_block_reason(PeerArea::Settings, true)
+                                            .unwrap_or_default()
+                                    }
+                                    on:click=move |_| {
+                                        if !context.is_admin()
+                                            || !context.can_write_area(PeerArea::Settings)
+                                            || analyzing.get_untracked()
+                                        {
+                                            return;
+                                        }
+                                        let captured = visible.with_untracked(|rows| {
+                                            rows.iter()
+                                                .map(|v| {
+                                                    format!(
+                                                        "{} [{}] {}",
+                                                        field(v, &["timestamp", "time"]),
+                                                        field(v, &["level"]),
+                                                        field(v, &["message"])
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        });
+                                        if captured.is_empty() {
+                                            return;
+                                        }
+                                        let active_unit = unit.get_untracked();
+                                        let prompt = build_ai_debug_prompt(&active_unit, &captured);
+                                        let session_epoch = context.session_epoch.get_untracked();
+                                        let server_epoch = context.server_epoch.get_untracked();
+                                        let services_grant =
+                                            context.area_revocation_epoch_untracked(PeerArea::Services);
+                                        let settings_grant =
+                                            context.area_revocation_epoch_untracked(PeerArea::Settings);
+                                        ai_ticket.update(|n| *n = n.wrapping_add(1));
+                                        let ticket = ai_ticket.get_untracked();
+                                        analyzing.set(true);
+                                        ai_analysis.set(None);
+                                        let mut analyzing_guard =
+                                            crate::tabs::busy::BusyGuard::for_generation(
+                                                analyzing,
+                                                ai_ticket,
+                                                ticket,
+                                            );
+                                        spawn_local(async move {
+                                            let body = json!({
+                                                "message": prompt,
+                                                "context_mode": "logs",
+                                            });
+                                            let result = ApiClient
+                                                .post("/api/v1/auth/ai/support", Some(&body))
+                                                .await;
+                                            if ai_ticket.try_get_untracked() != Some(ticket)
+                                                || context.session_epoch.try_get_untracked()
+                                                    != Some(session_epoch)
+                                                || context.server_epoch.try_get_untracked()
+                                                    != Some(server_epoch)
+                                                || context.area_revocation_epoch_untracked(PeerArea::Services)
+                                                    != services_grant
+                                                || context.area_revocation_epoch_untracked(PeerArea::Settings)
+                                                    != settings_grant
+                                                || !context.is_admin_untracked()
+                                                || !context.can_read_area_untracked(PeerArea::Services)
+                                                || !context.can_write_area_untracked(PeerArea::Settings)
+                                            {
+                                                return;
+                                            }
+                                            analyzing_guard.release();
+                                            match result {
+                                                Ok(data) => ai_analysis.set(Some(data)),
+                                                Err(e) => {
+                                                    context.toast(tt(context, &e.message), true)
+                                                }
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon name=IconName::Sparkles />
+                                    <span>
+                                        {move || {
+                                            if analyzing.get() {
+                                                tt(context, "Analyzing logs…")
+                                            } else {
+                                                tt(context, "AI Auto-Debug")
+                                            }
+                                        }}
+                                    </span>
+                                </button>
+                            </Show>
+                        </div>
+                        <Show when=move || ai_analysis.with(Option::is_some)>
+                            {move || {
+                                ai_analysis.get().map(|data| {
+                                    let reply = field(&data, &["reply"]);
+                                    let proposed = data
+                                        .get("proposed_action")
+                                        .filter(|v| v.is_object())
+                                        .cloned();
+                                    let has_proposed = proposed.is_some();
+                                    let healthy = reply.contains("No critical");
+                                    let recommendation = proposed
+                                        .as_ref()
+                                        .map(|p| field(p, &["description", "title"]))
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| {
+                                            tt(context, "No immediate remediation required.")
+                                        });
+                                    let formatted_rec = tt_with(
+                                        context,
+                                        "Suggested remediation: {recommendation}",
+                                        &[("recommendation", &recommendation)],
+                                    );
+                                    let (rec_prefix, rec_body) =
+                                        split_remediation_prefix(&formatted_rec, &recommendation);
+                                    let rec_prefix = rec_prefix.to_owned();
+                                    let rec_body = rec_body.to_owned();
+                                    view! {
+                                        <section
+                                            aria-label=move || {
+                                                tt(context, "FlowAI Diagnostic Result")
+                                            }
+                                            class="af-v2-callout af-svc-ai"
+                                            data-tone="accent"
+                                        >
+                                            <div class="af-v2-callout-title">
+                                                <Icon name=IconName::Sparkles />
+                                                <h4 class="af-svc-ai-title">
+                                                    {move || {
+                                                        tt(context, "FlowAI Diagnostic Result")
+                                                    }}
+                                                </h4>
+                                                <Badge
+                                                    label=Signal::derive(move || {
+                                                        if healthy {
+                                                            tt(context, "Healthy")
+                                                        } else {
+                                                            tt(context, "Error detected")
+                                                        }
+                                                    })
+                                                    tone=if healthy { "success" } else { "warning" }
+                                                />
+                                            </div>
+                                            <p class="af-svc-ai-reply">{reply}</p>
+                                            <p class="af-svc-ai-rec">
+                                                {(!rec_prefix.is_empty()).then(|| view! {
+                                                    <strong class="af-svc-ai-rec-label">
+                                                        {rec_prefix}
+                                                    </strong>
+                                                })}
+                                                {rec_body}
+                                            </p>
+                                            <Show when=move || has_proposed>
+                                                <div class="af-svc-ai-actions">
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-btn af-v2-btn--sm"
+                                                        data-tone="accent"
+                                                        on:click=move |_| remediation_open.set(true)
+                                                    >
+                                                        <span>
+                                                            {move || {
+                                                                tt(
+                                                                    context,
+                                                                    "Review Proposed Remediation",
+                                                                )
+                                                            }}
+                                                        </span>
+                                                        <Icon name=IconName::ChevronRight />
+                                                    </button>
+                                                </div>
+                                            </Show>
+                                        </section>
+                                    }
+                                })
+                            }}
+                        </Show>
+                        <div class="af-v2-toolbar af-svc-logs-filterbar">
+                            <div class="af-svc-logs-search">
+                                <SearchInput value=query placeholder="Search journal logs" />
+                            </div>
+                            <div
+                                class="af-v2-seg"
+                                role="group"
+                                aria-label=move || tt(context, "Log severity")
+                            >
+                                {["ALL", "ERROR", "WARN", "INFO"]
+                                    .into_iter()
+                                    .map(|level| {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                aria-pressed=move || {
+                                                    (severity.get() == level).to_string()
+                                                }
+                                                on:click=move |_| severity.set(level.into())
+                                            >
+                                                {move || tt(
+                                                    context,
+                                                    match level {
+                                                        "ALL" => "All",
+                                                        "ERROR" => "Error",
+                                                        "WARN" => "Warning",
+                                                        _ => "Info",
+                                                    },
+                                                )}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                        </div>
+                        <Show when=move || logs.error.get().is_some()>
+                            <div
+                                role="alert"
+                                class="af-v2-callout af-svc-logs-error"
+                                data-tone="bad"
+                            >
+                                <div class="af-v2-callout-title af-svc-logs-alert">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>
+                                        {move || {
+                                            logs.error.get().map(|e| tt(context, &e.message))
+                                        }}
+                                    </span>
+                                </div>
+                            </div>
+                        </Show>
+                        <Show when=move || logs.loading.get()>
+                            <p role="status" class="af-svc-logs-status">
+                                {move || tt(context, "Reading journal…")}
+                            </p>
+                        </Show>
+                        <div
+                            class="af-v2-console af-v2-scroll af-svc-logs-console"
+                            role="log"
+                            aria-label=move || tt(context, "Systemd journal logs")
+                            aria-live="off"
+                        >
+                            // Keyed, so a live-follow append creates one row instead of rebuilding them all.
+                            <For
+                                each=move || visible.with(|rows| keyed_console_lines(rows))
+                                key=|line| line.key.clone()
+                                children=move |line| {
+                                    let level_attr = console_level_attr(&line.level);
+                                    view! {
+                                        <div class="af-v2-console-line">
+                                            // The spaces separate fields for copied text and
+                                            // screen readers; the grid drops whitespace-only runs.
+                                            <span class="af-v2-console-ts">{line.ts}</span>
+                                            {" "}
+                                            <span class="af-v2-console-level" data-level=level_attr>
+                                                {line.level}
+                                            </span>
+                                            {" "}
+                                            <span class="af-v2-console-msg">{line.msg}</span>
+                                        </div>
+                                    }
+                                }
+                            />
+                            <Show when=move || !logs.loading.get() && visible.with(Vec::is_empty)>
+                                <p class="af-svc-logs-empty">
+                                    {move || tt(context, "No journal lines match these filters.")}
+                                </p>
+                            </Show>
                         </div>
                     </div>
-                }
-            }}
-        </Modal>
+                    <div class="af-svc-dlg-foot">
+                        <button
+                            type="button"
+                            class="af-v2-btn"
+                            disabled=move || visible.with(Vec::is_empty)
+                            on:click=move |_| {
+                                if !context.is_admin() {
+                                    return;
+                                }
+                                let output = output();
+                                spawn_local(async move {
+                                    match copy_text(&output).await {
+                                        Ok(()) => context.toast(tt(context, "Logs copied"), false),
+                                        Err(e) => context.toast(tt(context, &e), true),
+                                    }
+                                });
+                            }
+                        >
+                            <Icon name=IconName::Copy />
+                            <span>{move || tt(context, "Copy logs")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="af-v2-btn"
+                            disabled=move || visible.with(Vec::is_empty)
+                            on:click=move |_| {
+                                if context.is_admin() {
+                                    if let Err(e) = download_logs(&unit.get_untracked(), &output()) {
+                                        context.toast(tt(context, &e), true);
+                                    }
+                                }
+                            }
+                        >
+                            <Icon name=IconName::Download />
+                            <span>{move || tt(context, "Download logs")}</span>
+                        </button>
+                    </div>
+                </div>
+            </Modal>
+            <Modal open=remediation_open title="Remediation proposed">
+                {move || {
+                    let proposed = ai_analysis
+                        .get()
+                        .and_then(|d| d.get("proposed_action").cloned())
+                        .unwrap_or(Value::Null);
+                    let title = field(&proposed, &["title", "action"]);
+                    let desc = field(&proposed, &["description"]);
+                    view! {
+                        <div data-ui="v2" class="af-svc-remediation">
+                            <p class="af-svc-dlg-copy">
+                                {move || tt(
+                                    context,
+                                    "FlowAI forwarded this proposed remediation to your Approval Inbox. No autonomous action has occurred.",
+                                )}
+                            </p>
+                            {(!title.is_empty()).then(|| view! {
+                                <p class="af-svc-remediation-title">{title}</p>
+                            })}
+                            <p class="af-v2-code af-svc-remediation-desc">
+                                {if desc.is_empty() {
+                                    tt(context, "Run orchestrated restart sequence.")
+                                } else {
+                                    desc
+                                }}
+                            </p>
+                            <div class="af-svc-dlg-foot">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn-primary"
+                                    on:click=move |_| {
+                                        remediation_open.set(false);
+                                        context.toast(
+                                            tt(
+                                                context,
+                                                "Remediation was forwarded to your Approval Inbox.",
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                >
+                                    {move || tt(context, "Acknowledge")}
+                                </button>
+                            </div>
+                        </div>
+                    }
+                }}
+            </Modal>
+        </div>
     }
 }
 
@@ -759,5 +884,65 @@ mod tests {
         assert!(!prompt.contains("line-15\n"));
         assert!(prompt.contains("line-16"));
         assert!(prompt.contains("line-45"));
+    }
+
+    #[test]
+    fn console_level_attr_maps_known_levels() {
+        assert_eq!(console_level_attr("ERROR"), "error");
+        assert_eq!(console_level_attr("WARN"), "warn");
+        assert_eq!(console_level_attr("INFO"), "info");
+        assert_eq!(console_level_attr("DEBUG"), "info");
+    }
+
+    #[test]
+    fn keyed_console_lines_are_unique_and_stable_across_appends_and_trims() {
+        let row = |ts: &str, msg: &str| json!({"timestamp": ts, "level": "INFO", "message": msg});
+        let first = vec![row("t1", "a"), row("t1", "a"), row("t2", "b")];
+        let keys = |rows: &[Value]| {
+            keyed_console_lines(rows)
+                .into_iter()
+                .map(|line| line.key)
+                .collect::<Vec<_>>()
+        };
+        let before = keys(&first);
+        let unique = before.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), 3, "identical lines still get distinct keys");
+
+        let mut appended = first.clone();
+        appended.push(row("t3", "c"));
+        assert_eq!(
+            keys(&appended)[..3],
+            before[..],
+            "an append keeps every existing key"
+        );
+
+        let trimmed = appended[2..].to_vec();
+        assert_eq!(
+            keys(&trimmed)[0],
+            before[2],
+            "a front trim keeps the surviving keys"
+        );
+
+        let line = &keyed_console_lines(&first)[2];
+        assert_eq!(
+            (line.ts.as_str(), line.level.as_str(), line.msg.as_str()),
+            ("t2", "INFO", "b")
+        );
+    }
+
+    #[test]
+    fn split_remediation_prefix_separates_translated_label_from_body() {
+        assert_eq!(
+            split_remediation_prefix("Suggested remediation: Restart Sonarr.", "Restart Sonarr."),
+            ("Suggested remediation: ", "Restart Sonarr.")
+        );
+        assert_eq!(
+            split_remediation_prefix("建议修复：重启 Sonarr", "重启 Sonarr"),
+            ("建议修复：", "重启 Sonarr")
+        );
+        assert_eq!(
+            split_remediation_prefix("Restart Sonarr now (recommended)", "Restart Sonarr"),
+            ("", "Restart Sonarr now (recommended)")
+        );
     }
 }

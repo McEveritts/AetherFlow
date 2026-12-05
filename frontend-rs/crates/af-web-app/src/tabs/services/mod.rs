@@ -1,31 +1,127 @@
 //! Service inventory and guarded administrator controls.
+mod card;
 mod helpers;
 mod launch;
 mod logs;
 mod outline;
 mod restart;
+mod service_credentials;
 
+pub(in crate::tabs) use self::card::ReleaseVersion;
+use self::card::ServiceCard;
 #[cfg(test)]
 pub(crate) use self::helpers::launch_url_with_host;
 use self::helpers::*;
 pub(crate) use self::helpers::{
     external_access_target, launch_url_for_server, mediaflow_launch_url_for_server,
-    safe_release_url,
 };
 pub(crate) use self::launch::launch_app;
 pub(crate) use self::logs::ServiceLogsModal;
-use self::outline::is_outline_service;
 pub(crate) use self::outline::OutlineManagerAccess;
-use self::restart::{CoreRestartPhase, CoreRestartTracker};
+use self::restart::{CoreRestartNotice, CoreRestartPhase, CoreRestartTracker};
 use crate::state::{app, run_resource_read, ApiResource, PeerArea, ResourceReads, TabId};
-use crate::tabs::l10n::{
-    tt, tt_with, ActionMenu, Badge, ConfirmDialog, EmptyState, Modal, SearchInput, Section,
-};
+use crate::tabs::l10n::{tt, tt_with, SearchInput};
 use af_web_core::api::ApiClient;
-use af_web_ui::use_worker_rows;
+use af_web_ui::{use_worker_rows, Icon, IconName};
 use leptos::prelude::*;
-use serde_json::{json, Value};
+use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FilterCounts {
+    all: usize,
+    running: usize,
+    stopped: usize,
+    attention: usize,
+    core: usize,
+    updates: usize,
+}
+
+/// The status filter buttons, in display order: `(filter key, label key)`.
+const STATUS_FILTERS: [(&str, &str); 6] = [
+    ("all", "Common.all"),
+    ("running", "Common.running"),
+    ("stopped", "Common.stopped"),
+    ("attention", "Services.attentionFailed"),
+    ("core", "Services.core"),
+    ("updates", "Services.updates"),
+];
+
+/// Whether `row` belongs under the status filter `key`. The one predicate behind both
+/// the filtered list and the count on each filter button; unknown keys match every row.
+fn status_filter_matches(key: &str, row: &Value) -> bool {
+    match key {
+        "core" => core_service(row),
+        "attention" => attention(row),
+        "running" => running(row),
+        "stopped" => !running(row) && !attention(row),
+        "updates" => has_available_update(row),
+        _ => true,
+    }
+}
+
+impl FilterCounts {
+    fn from_rows(rows: &[Value]) -> Self {
+        let count = |key: &str| {
+            rows.iter()
+                .filter(|row| status_filter_matches(key, row))
+                .count()
+        };
+        Self {
+            all: count("all"),
+            running: count("running"),
+            stopped: count("stopped"),
+            attention: count("attention"),
+            core: count("core"),
+            updates: count("updates"),
+        }
+    }
+
+    fn count_for(&self, key: &str) -> usize {
+        match key {
+            "running" => self.running,
+            "stopped" => self.stopped,
+            "attention" => self.attention,
+            "core" => self.core,
+            "updates" => self.updates,
+            _ => self.all,
+        }
+    }
+}
+
+fn filter_count_tone(key: &str, count: usize) -> Option<&'static str> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        "updates" => Some("warn"),
+        "attention" => Some("bad"),
+        _ => None,
+    }
+}
+
+fn restart_callout_is_error_only(has_receipts: bool, notice: Option<&CoreRestartNotice>) -> bool {
+    !has_receipts && notice.is_some_and(|notice| notice.is_error)
+}
+
+/// Stands in for `{receipt}` while the receipt line is formatted, so the job unit is
+/// found by position in the template, whatever the locale's word order or the label.
+const RECEIPT_SENTINEL: char = '\u{1}';
+
+/// Splits a receipt line formatted with [`RECEIPT_SENTINEL`] in place of `{receipt}`
+/// into `(before, job_unit, after)`, so the unit can render in monospace. The three
+/// parts concatenate to the line formatted with the real unit. A template without
+/// `{receipt}` yields the whole line and two empty parts.
+fn split_receipt_line(formatted: &str, job_unit: &str) -> (String, String, String) {
+    match formatted.split_once(RECEIPT_SENTINEL) {
+        Some((before, after)) => (
+            before.to_string(),
+            job_unit.to_string(),
+            after.replace(RECEIPT_SENTINEL, job_unit),
+        ),
+        None => (formatted.to_string(), String::new(), String::new()),
+    }
+}
 
 fn use_services_inventory() -> ApiResource {
     let context = app();
@@ -144,14 +240,7 @@ pub fn ServicesTab() -> impl IntoView {
         searched
             .get()
             .into_iter()
-            .filter(|v| match status.as_str() {
-                "core" => core_service(v),
-                "attention" => attention(v),
-                "running" => running(v),
-                "stopped" => !running(v) && !attention(v),
-                "updates" => has_available_update(v),
-                _ => true,
-            })
+            .filter(|v| status_filter_matches(&status, v))
             .collect::<Vec<_>>()
     });
     let inventory_available = move || {
@@ -159,9 +248,7 @@ pub fn ServicesTab() -> impl IntoView {
             && inventory.error.with(Option::is_none)
             && !context.services.with(Value::is_null)
     };
-    let updates_count = Signal::derive(move || {
-        rows.with(|list| list.iter().filter(|v| has_available_update(v)).count())
-    });
+    let counts = Memo::new(move |_| rows.with(|list| FilterCounts::from_rows(list)));
     let checking_updates = RwSignal::new(false);
     let check_all_ticket = RwSignal::new(0u64);
     let checking_units = RwSignal::new(std::collections::BTreeSet::<String>::new());
@@ -256,21 +343,25 @@ pub fn ServicesTab() -> impl IntoView {
         });
     };
     view! {
-        <section class="af-page" aria-busy=move || inventory.loading.get().to_string()>
-            <header class="af-page-intro">
-                <div>
-                    <h2 class="af-page-title">
+        <section
+            class="af-page af-services"
+            data-ui="v2"
+            aria-busy=move || inventory.loading.get().to_string()
+        >
+            <header class="af-svc-intro">
+                <div class="af-svc-intro-copy">
+                    <h2 class="af-svc-title">
                         {move || tt(context, "Tabs.servicesHeading")}
                     </h2>
-                    <p class="af-page-lede">
+                    <p class="af-svc-lede">
                         {move || tt(context, "Services.subtitle")}
                     </p>
                 </div>
-                <div class="af-actions">
+                <div class="af-svc-intro-actions">
                     <Show when=move || context.is_admin() && inventory_available() && !rows.with(Vec::is_empty)>
                         <button
                             type="button"
-                            class="af-btn"
+                            class="af-v2-btn af-svc-intro-btn"
                             disabled=move || {
                                 checking_updates.get()
                                     || !context.can_write_area(PeerArea::Marketplace)
@@ -282,19 +373,23 @@ pub fn ServicesTab() -> impl IntoView {
                             }
                             on:click=check_all_updates
                         >
-                            {move || {
-                                if checking_updates.get() {
-                                    tt(context, "Marketplace.checkingUpdates")
-                                } else {
-                                    tt(context, "Marketplace.checkUpdates")
-                                }
-                            }}
+                            <Icon name=IconName::CircleArrowUp />
+                            <span>
+                                {move || {
+                                    if checking_updates.get() {
+                                        tt(context, "Marketplace.checkingUpdates")
+                                    } else {
+                                        tt(context, "Marketplace.checkUpdates")
+                                    }
+                                }}
+                            </span>
                         </button>
                     </Show>
                     <Show when=move || inventory.error.with(Option::is_none)>
                         <button
                             type="button"
-                            class="af-btn"
+                            class="af-v2-btn af-svc-intro-btn"
+                            data-variant="ghost"
                             disabled=move || {
                                 inventory.loading.get() || !context.can_read_area(PeerArea::Services)
                             }
@@ -310,197 +405,294 @@ pub fn ServicesTab() -> impl IntoView {
                             }
                             aria-label=move || tt(context, "Refresh services")
                         >
-                            {move || tt(context, "Common.refresh")}
+                            <Icon name=IconName::RefreshCw />
+                            <span>{move || tt(context, "Common.refresh")}</span>
                         </button>
                     </Show>
                 </div>
             </header>
             <Show when=move || !context.can_read_area(PeerArea::Services)>
-                <p
-                    role="status"
-                    class="af-notice af-notice-warn text-sm"
-                >
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Services, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
-            </Show>
-            <Show when=move || inventory_available() && !rows.with(Vec::is_empty)>
-                <SearchInput value=query placeholder="Search services" />
                 <div
-                    role="group"
-                    aria-label=move || tt(context, "Service status filters")
-                    class="af-segmented"
+                    role="status"
+                    class="af-v2-callout af-svc-callout-row"
+                    data-tone="warn"
                 >
-                    {[
-                        ("all", "Common.all"),
-                        ("running", "Common.running"),
-                        ("stopped", "Common.stopped"),
-                        ("attention", "Services.attentionFailed"),
-                        ("core", "Services.core"),
-                        ("updates", "Services.updates"),
-                    ]
-                        .into_iter()
-                        .map(|(key, label)| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-tab"
-                                    class:af-tab-active=move || status.get() == key
-                                    aria-pressed=move || (status.get() == key).to_string()
-                                    on:click=move |_| status.set(key.into())
-                                >
-                                    {move || tt(context, label)}
-                                    {if key == "updates" {
-                                        Some(view! {
-                                            <Show when=move || { updates_count.get() > 0 }>
-                                                <span class="af-count text-amber-300">
-                                                    {move || updates_count.get().to_string()}
-                                                </span>
-                                            </Show>
-                                        })
-                                    } else {
-                                        None
-                                    }}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
+                    <Icon name=IconName::ShieldAlert class="af-svc-callout-icon" />
+                    <p class="af-svc-callout-text">
+                        {move || {
+                            context
+                                .area_block_reason(PeerArea::Services, false)
+                                .unwrap_or_default()
+                        }}
+                    </p>
                 </div>
             </Show>
             <Show when=move || inventory.error.get().is_some()>
-                <p role="alert" class="af-notice af-notice-danger">
-                    {move || inventory.error.get().map(|e| tt(context, &e.message))}
+                <div role="alert" class="af-v2-callout af-svc-error-callout" data-tone="bad">
+                    <div class="af-svc-error-body">
+                        <Icon name=IconName::CircleAlert class="af-svc-callout-icon" />
+                        <span class="af-svc-callout-text">
+                            {move || inventory.error.get().map(|e| tt(context, &e.message))}
+                        </span>
+                    </div>
                     <button
                         type="button"
-                        class="af-btn"
+                        class="af-v2-btn af-v2-btn--sm"
                         on:click=move |_| inventory.refresh()
                     >
                         {move || tt(context, "Retry")}
                     </button>
-                </p>
+                </div>
             </Show>
             <Show when=move || inventory.loading.get() && rows.with(Vec::is_empty)>
-                <p role="status" class="text-slate-400">
-                    {move || tt(context, "Services.loading")}
-                </p>
+                <div role="status" class="af-v2-panel af-v2-empty af-svc-loading">
+                    <p class="af-svc-loading-text">
+                        {move || tt(context, "Services.loading")}
+                    </p>
+                </div>
             </Show>
             <Show when=move || {
                 context.is_admin()
                     && (!restarts.receipts.with(std::collections::BTreeMap::is_empty)
                         || restarts.notice.get().is_some())
             }>
-                <div class="af-notice af-notice-info space-y-2 text-sm">
-                    {move || {
-                        restarts
+                <div
+                    class="af-v2-callout af-svc-restarts"
+                    data-tone=move || {
+                        let has_receipts =
+                            !restarts.receipts.with(std::collections::BTreeMap::is_empty);
+                        if restarts
                             .notice
-                            .get()
-                            .map(|notice| {
-                                if notice.is_error {
-                                    view! {
-                                        <p role="alert" class="text-rose-300">
-                                            {notice.message}
-                                        </p>
-                                    }
-                                    .into_any()
-                                } else {
-                                    view! {
-                                        <p role="status" class="text-cyan-300">
-                                            {notice.message}
-                                        </p>
-                                    }
-                                    .into_any()
-                                }
-                            })
-                    }}
+                            .with(|notice| restart_callout_is_error_only(has_receipts, notice.as_ref()))
+                        {
+                            "bad"
+                        } else {
+                            "accent"
+                        }
+                    }
+                >
+                    <Show when=move || !restarts.receipts.with(std::collections::BTreeMap::is_empty)>
+                        <div class="af-v2-callout-title af-svc-restart-title">
+                            <Icon name=IconName::RotateCw />
+                            <span>{move || tt(context, "Restart in progress")}</span>
+                        </div>
+                    </Show>
                     {move || {
-                        restarts
-                            .receipts
-                            .get()
-                            .into_values()
-                            .map(|entry| {
-                                let phase_key = match entry.phase {
-                                    CoreRestartPhase::WaitingForJob => {
-                                        "Waiting for systemd restart job completion"
-                                    }
-                                    CoreRestartPhase::WaitingForReadiness => {
-                                        "Confirming API and database readiness"
-                                    }
-                                };
+                        let has_receipts =
+                            !restarts.receipts.with(std::collections::BTreeMap::is_empty);
+                        restarts.notice.get().map(|notice| {
+                            if notice.is_error {
                                 view! {
-                                    <p class="text-xs text-slate-300 break-all">
-                                        {tt_with(
+                                    <p
+                                        role="alert"
+                                        class="af-svc-restart-notice af-svc-restart-notice--bad"
+                                    >
+                                        <Icon name=IconName::CircleAlert class="af-svc-callout-icon" />
+                                        <span>{notice.message}</span>
+                                    </p>
+                                }
+                                .into_any()
+                            } else if has_receipts {
+                                view! {
+                                    <p
+                                        role="status"
+                                        class="af-svc-restart-notice af-svc-restart-notice--detail"
+                                    >
+                                        <span>{notice.message}</span>
+                                    </p>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <p
+                                        role="status"
+                                        class="af-svc-restart-notice af-svc-restart-notice--accent"
+                                    >
+                                        <Icon name=IconName::RotateCw class="af-svc-callout-icon" />
+                                        <span>{notice.message}</span>
+                                    </p>
+                                }
+                                .into_any()
+                            }
+                        })
+                    }}
+                    <Show when=move || !restarts.receipts.with(std::collections::BTreeMap::is_empty)>
+                        <div class="af-svc-restart-rows">
+                            {move || {
+                                restarts
+                                    .receipts
+                                    .get()
+                                    .into_values()
+                                    .map(|entry| {
+                                        let phase_key = match entry.phase {
+                                            CoreRestartPhase::WaitingForJob => {
+                                                "Waiting for systemd restart job completion"
+                                            }
+                                            CoreRestartPhase::WaitingForReadiness => {
+                                                "Confirming API and database readiness"
+                                            }
+                                        };
+                                        let formatted = tt_with(
                                             context,
                                             "{service} · Receipt: {receipt} · {phase}",
                                             &[
                                                 ("service", &entry.label),
-                                                ("receipt", &entry.job_unit),
+                                                ("receipt", &RECEIPT_SENTINEL.to_string()),
                                                 ("phase", &tt(context, phase_key)),
                                             ],
-                                        )}
-                                    </p>
-                                }
-                            })
-                            .collect_view()
-                    }}
+                                        );
+                                        let (before, code, after) =
+                                            split_receipt_line(&formatted, &entry.job_unit);
+                                        view! {
+                                            <p class="af-svc-restart-line">
+                                                {before}
+                                                {(!code.is_empty()).then(|| {
+                                                    view! { <span class="af-svc-mono">{code}</span> }
+                                                })}
+                                                {after}
+                                            </p>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </div>
+                    </Show>
                 </div>
             </Show>
-            {[
-                ("core", "Services.corePlatform"),
-                ("running", "Services.managedApplications"),
-                ("attention", "Services.needsAttention"),
-                ("stopped", "Services.inactiveUnits"),
-            ]
-                .into_iter()
-                .map(|(key, title)| {
-                    view! {
-                        <Show when=move || inventory_available() && !rows.with(Vec::is_empty)
-                            && filtered.with(|matches| matches.iter().any(|v| group(v) == key))>
-                            <Section title=Signal::derive(move || tt(context, title))>
-                                <div class="af-hairline-grid md:grid-cols-2 xl:grid-cols-3">
-                                    <For
-                                        each=move || {
-                                            filtered
-                                                .get()
-                                                .into_iter()
-                                                .filter(|v| group(v) == key)
-                                                .collect::<Vec<_>>()
-                                        }
-                                        key=|v| field(v, &["slug", "id", "name"])
-                                        children=move |row| {
-                                            let id = field(&row, &["slug", "id", "name"]);
-                                            view! {
-                                                <ServiceCard
-                                                    id
-                                                    rows
-                                                    refresh
-                                                    selected
-                                                    logs_open
-                                                    restarts
-                                                    checking_units
-                                                    updating_units
-                                                    marketplace_write_epoch
-                                                />
+            <Show when=move || inventory_available() && !rows.with(Vec::is_empty)>
+                <div class="af-v2-toolbar">
+                    <div class="af-svc-search">
+                        <SearchInput value=query placeholder="Search services" />
+                    </div>
+                    <div
+                        role="group"
+                        aria-label=move || tt(context, "Service status filters")
+                        class="af-v2-seg af-svc-filters"
+                    >
+                        {STATUS_FILTERS
+                            .into_iter()
+                            .map(|(key, label)| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-tab"
+                                        class:af-tab-active=move || status.get() == key
+                                        aria-pressed=move || (status.get() == key).to_string()
+                                        on:click=move |_| status.set(key.into())
+                                    >
+                                        <span>{move || tt(context, label)}</span>
+                                        <span
+                                            class="af-v2-count"
+                                            aria-hidden="true"
+                                            data-tone=move || {
+                                                let count = counts.with(|c| c.count_for(key));
+                                                filter_count_tone(key, count)
                                             }
-                                        }
-                                    />
-                                </div>
-                            </Section>
-                        </Show>
-                    }
-                })
-                .collect_view()}
+                                        >
+                                            {move || counts.with(|c| c.count_for(key)).to_string()}
+                                        </span>
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || {
+                inventory_available()
+                    && !rows.with(Vec::is_empty)
+                    && !filtered.with(Vec::is_empty)
+            }>
+                <div class="af-svc-sections">
+                    {[
+                        ("core", "Services.corePlatform"),
+                        ("running", "Services.managedApplications"),
+                        ("attention", "Services.needsAttention"),
+                        ("stopped", "Services.inactiveUnits"),
+                    ]
+                        .into_iter()
+                        .map(|(key, title)| {
+                            // Only the ids: each card looks its own row up from `rows`, so the
+                            // section neither deep-clones the rows nor re-diffs when only data changes.
+                            let group_ids = Memo::new(move |_| {
+                                filtered.with(|rows| {
+                                    rows.iter()
+                                        .filter(|v| group(v) == key)
+                                        .map(|v| field(v, &["slug", "id", "name"]))
+                                        .collect::<Vec<String>>()
+                                })
+                            });
+                            view! {
+                                <Show when=move || !group_ids.with(Vec::is_empty)>
+                                    <section class="af-section af-svc-section">
+                                        <div class="af-v2-section-head">
+                                            <h2>{move || tt(context, title)}</h2>
+                                            <span class="af-v2-meta">
+                                                {move || {
+                                                    let count = group_ids.with(Vec::len);
+                                                    let count_str = count.to_string();
+                                                    if count == 1 {
+                                                        tt_with(
+                                                            context,
+                                                            "{count} unit",
+                                                            &[("count", &count_str)],
+                                                        )
+                                                    } else {
+                                                        tt_with(
+                                                            context,
+                                                            "{count} units",
+                                                            &[("count", &count_str)],
+                                                        )
+                                                    }
+                                                }}
+                                            </span>
+                                        </div>
+                                        <div class="af-svc-grid">
+                                            <For
+                                                each=move || group_ids.get()
+                                                key=|id| id.clone()
+                                                children=move |id| {
+                                                    view! {
+                                                        <ServiceCard
+                                                            id
+                                                            rows
+                                                            refresh
+                                                            selected
+                                                            logs_open
+                                                            restarts
+                                                            checking_units
+                                                            updating_units
+                                                            marketplace_write_epoch
+                                                        />
+                                                    }
+                                                }
+                                            />
+                                        </div>
+                                    </section>
+                                </Show>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+            </Show>
             <Show when=move || inventory_available() && !inventory.loading.get() && rows.with(Vec::is_empty)>
-                <EmptyState title="No services reported by this server" />
+                <div class="af-v2-panel af-v2-empty af-empty af-svc-empty">
+                    <span class="af-v2-empty-icon" aria-hidden="true">
+                        <Icon name=IconName::Server />
+                    </span>
+                    <h3>{move || tt(context, "No services reported by this server")}</h3>
+                </div>
             </Show>
             <Show when=move || inventory_available() && !rows.with(Vec::is_empty) && filtered.with(Vec::is_empty)>
-                <div role="status">
-                    <EmptyState title="No matching services" />
+                <div role="status" class="af-v2-panel af-v2-empty af-empty af-svc-empty">
+                    <span class="af-v2-empty-icon" aria-hidden="true">
+                        <Icon name=IconName::Search />
+                    </span>
+                    <h3>{move || tt(context, "No matching services")}</h3>
+                    <p>{move || tt(context, "Try another filter or a shorter search.")}</p>
                     <button
                         type="button"
-                        class="af-btn af-flush-start"
+                        class="af-v2-btn af-svc-empty-action"
                         on:click=move |_| {
                             query.set(String::new());
                             status.set("all".into());
@@ -522,933 +714,169 @@ pub fn ServicesTab() -> impl IntoView {
     }
 }
 
-#[component]
-pub(super) fn ReleaseVersion(info: Signal<Value>) -> impl IntoView {
-    let context = app();
-    move || {
-        info.with(|row| {
-            let version = field(row, &["latest_version"]);
-            let version = version.trim_start_matches(['v', 'V']);
-            let url = safe_release_url(row);
-            let label = match (url.is_some(), version.is_empty()) {
-                (true, true) => tt(context, "View release notes"),
-                (false, true) => tt(context, "Update available"),
-                (link, false) => tt_with(
-                    context,
-                    if link {
-                        "Release notes for {version}"
-                    } else {
-                        "Available version {version}"
-                    },
-                    &[("version", &format!("v{version}"))],
-                ),
-            };
-            match url {
-                Some(href) => view! {
-                    <a class="af-release-link text-xs text-amber-300 underline underline-offset-2"
-                        href=href target="_blank" rel="noopener noreferrer">{label}</a>
-                }
-                .into_any(),
-                None => view! { <span class="text-xs text-amber-300">{label}</span> }.into_any(),
-            }
-        })
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-#[component]
-fn ServiceCard(
-    id: String,
-    rows: Signal<Vec<Value>>,
-    refresh: Callback<()>,
-    selected: RwSignal<Option<Value>>,
-    logs_open: RwSignal<bool>,
-    restarts: CoreRestartTracker,
-    checking_units: RwSignal<std::collections::BTreeSet<String>>,
-    updating_units: RwSignal<std::collections::BTreeSet<String>>,
-    marketplace_write_epoch: RwSignal<u64>,
-) -> impl IntoView {
-    let context = app();
-    let id = StoredValue::new(id);
-    let is_restarting = Signal::derive(move || restarts.is_restarting(&id.get_value()));
-    let info: Signal<Value> = Memo::new(move |_| {
-        rows.with(|rows| {
-            id.with_value(|id| {
+    #[test]
+    fn filter_counts_match_filter_predicates() {
+        let rows = vec![
+            json!({"id": "aetherflow-api", "status": "running"}),
+            json!({"id": "sonarr", "status": "running", "needs_attention": true}),
+            json!({"id": "bazarr", "status": "failed"}),
+            json!({"id": "grafana", "status": "running", "update_available": true}),
+            json!({"id": "prowlarr", "status": "stopped"}),
+            json!({"id": "radarr", "status": "running", "update_available": true, "update_error": "timeout"}),
+        ];
+        let counts = FilterCounts::from_rows(&rows);
+        assert_eq!(counts.all, 6);
+        assert_eq!(counts.running, 4);
+        assert_eq!(counts.stopped, 1);
+        assert_eq!(counts.attention, 2);
+        assert_eq!(counts.core, 1);
+        assert_eq!(counts.updates, 1);
+        assert_eq!(counts.count_for("all"), 6);
+        assert_eq!(counts.count_for("running"), 4);
+        assert_eq!(counts.count_for("stopped"), 1);
+        assert_eq!(counts.count_for("attention"), 2);
+        assert_eq!(counts.count_for("core"), 1);
+        assert_eq!(counts.count_for("updates"), 1);
+        assert_eq!(counts.count_for("unknown"), 6);
+        // The counts and the filtered list share one predicate, for every button.
+        for (key, _) in STATUS_FILTERS {
+            assert_eq!(
+                counts.count_for(key),
                 rows.iter()
-                    .find(|v| field(v, &["slug", "id", "name"]) == *id)
-                    .cloned()
-            })
-            .unwrap_or_default()
-        })
-    })
-    .into();
-    let busy = RwSignal::new(String::new());
-    let action_ticket = RwSignal::new(0u64);
-    let img_failed = RwSignal::new(false);
-    let confirm_action = RwSignal::new(None::<&'static str>);
-    let credentials_open = RwSignal::new(false);
-    let outline_open = RwSignal::new(false);
-    let credentials = Signal::derive(move || {
-        if !context.is_admin() {
-            return Vec::new();
+                    .filter(|row| status_filter_matches(key, row))
+                    .count(),
+                "count for {key} must equal the rows its filter shows"
+            );
         }
-        info.with(|v| {
-            [
-                (
-                    "API key",
-                    v.get("api_key").or_else(|| v["credentials"].get("api_key")),
-                ),
-                (
-                    "Username",
-                    v.get("username")
-                        .or_else(|| v["credentials"].get("username")),
-                ),
-                (
-                    "Password",
-                    v.get("password")
-                        .or_else(|| v["credentials"].get("password")),
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(label, value)| {
-                value
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (label.to_string(), s.to_string()))
-            })
-            .collect::<Vec<_>>()
-        })
-    });
-    let confirm_open = RwSignal::new(false);
-    Effect::new(move |_| {
-        context.session_epoch.track();
-        context.server_epoch.track();
-        context.area_revocation_epoch(PeerArea::Services);
-        action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        busy.set(String::new());
-        confirm_open.set(false);
-        confirm_action.set(None);
-        credentials_open.set(false);
-        outline_open.set(false);
-    });
-    Effect::new(move |_| {
-        if !context.can_write_area(PeerArea::Services) {
-            action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-            busy.set(String::new());
-            confirm_open.set(false);
-            confirm_action.set(None);
-        }
-    });
-    Effect::new(move |_| {
-        if !confirm_open.get() {
-            confirm_action.set(None);
-        }
-    });
-    Effect::new(move |_| {
-        info.with(|v| field(v, &["id"]));
-        img_failed.set(false);
-    });
-    let operation_pending = Signal::derive(move || {
-        !busy.with(String::is_empty)
-            || is_restarting.get()
-            || info.with(|row| {
-                package_operation(row).is_some()
-                    || updating_units.with(|units| units.contains(&field(row, &["id"])))
-            })
-    });
-    let action = move |action: &'static str| {
-        if !context.is_admin_untracked()
-            || !context.can_write_area_untracked(PeerArea::Services)
-            || operation_pending.get_untracked()
-        {
-            return;
-        }
-        let row = info.get_untracked();
-        if !can_control_runtime(&row, action) {
-            return;
-        }
-        action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
-        let ticket = action_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
-            context,
-            PeerArea::Services,
-            true,
-            true,
-            action_ticket,
-            ticket,
-        );
-        let target = field(&row, &["id", "process", "slug"]);
-        let label = field(&row, &["name", "slug", "id"]);
-        let process = field(&row, &["id", "process", "slug"]);
-        let manager = field(&row, &["managed_by"]);
-        let manager = if manager.is_empty() {
-            "systemd".into()
-        } else {
-            manager
-        };
-        busy.set(action.into());
-        let mut busy_guard =
-            crate::tabs::busy::ValueBusyGuard::for_generation(busy, action_ticket, ticket);
-        spawn_local(async move {
-            let result = ApiClient
-                .post(
-                    &format!(
-                        "/api/v1/admin/services/{}/control",
-                        js_sys::encode_uri_component(&target)
-                    ),
-                    Some(&json!({"action":action,"managed_by":manager,"process":process})),
-                )
-                .await;
-            if busy.is_disposed() || !fence.is_valid() {
-                return;
-            }
-            busy_guard.release();
-            match result {
-                Ok(receipt) => {
-                    if receipt["status"] == "accepted" {
-                        restarts.track_accepted(
-                            context,
-                            id.get_value(),
-                            target,
-                            label,
-                            &receipt,
-                            refresh,
-                        );
-                    } else {
-                        context.toast(
-                            tt_with(
-                                context,
-                                "{action} completed for {target}",
-                                &[
-                                    ("action", &(tt(context, action)).to_string()),
-                                    ("target", &(target).to_string()),
-                                ],
-                            ),
-                            false,
-                        );
-                        refresh.run(());
-                    }
-                }
-                Err(e) => {
-                    context.toast(tt(context, &e.message), true);
-                    refresh.run(());
-                }
-            }
-        });
-    };
-    let launch = Signal::derive(move || {
-        let is_remote = context.is_remote();
-        let can_read_settings = !is_remote || context.can_read_area(PeerArea::Settings);
-        info.with(|v| {
-            if can_read_settings {
-                context
-                    .settings
-                    .with(|settings| launch_url_for_server(v, settings, is_remote))
-            } else {
-                launch_url_for_server(v, &Value::Null, is_remote)
-            }
-        })
-    });
-    let status_label = Signal::derive(move || {
-        if is_restarting.get() {
-            format!("{}…", tt(context, "Restart"))
-        } else if info.with(|row| updating_units.with(|units| units.contains(&field(row, &["id"]))))
-        {
-            tt(context, "Updating…")
-        } else if busy.get().is_empty() {
-            info.with(|value| {
-                let status = package_operation(value)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| field(value, &["status"]));
-                tt(
-                    context,
-                    match status.as_str() {
-                        "running" => "Services.statusRunning",
-                        "stopped" => "Services.statusStopped",
-                        "failed" | "install_failed" => "Services.statusFailed",
-                        "Integrated" | "integrated" => "Services.badgeIntegrated",
-                        "installing" | "reinstalling" => "Installing",
-                        "updating" => "Updating",
-                        "uninstalling" | "removing" => "Uninstalling",
-                        "queued" => "Queued",
-                        _ => &status,
-                    },
-                )
-            })
-        } else {
-            let label = match busy.get().as_str() {
-                "start" => "Start",
-                "stop" => "Stop",
-                _ => "Restart",
-            };
-            format!("{}…", tt(context, label))
-        }
-    });
-    let trigger_check_update = move |_| {
-        let pkg_id = info.with_untracked(|v| field(v, &["id"]));
-        if !context.is_admin_untracked()
-            || !context.can_write_area_untracked(PeerArea::Marketplace)
-            || pkg_id.is_empty()
-            || info.with_untracked(core_service)
-            || operation_pending.get_untracked()
-            || checking_units.with_untracked(|set| set.contains(&pkg_id))
-        {
-            return;
-        }
-        let write_epoch = marketplace_write_epoch.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
-            context,
-            PeerArea::Marketplace,
-            true,
-            true,
-            marketplace_write_epoch,
-            write_epoch,
-        );
-        checking_units.update(|set| {
-            set.insert(pkg_id.clone());
-        });
-        let mut busy_guard = crate::tabs::busy::SetBusyGuard::for_generation(
-            checking_units,
-            pkg_id.clone(),
-            marketplace_write_epoch,
-            write_epoch,
-        );
-        spawn_local(async move {
-            let result = ApiClient
-                .post(
-                    &format!(
-                        "/api/v1/admin/packages/{}/check-update",
-                        js_sys::encode_uri_component(&pkg_id)
-                    ),
-                    None,
-                )
-                .await;
-            if checking_units.is_disposed() || !fence.is_valid() {
-                return;
-            }
-            busy_guard.release();
-            match result {
-                Ok(data) => {
-                    if !field(&data, &["error", "last_error"]).is_empty() {
-                        context.toast(tt(context, &field(&data, &["error", "last_error"])), true);
-                    } else if data["update_available"] == true {
-                        let latest = field(&data, &["latest_version"]);
-                        context.toast(
-                            tt_with(
-                                context,
-                                "Update available for {id}: {version}",
-                                &[
-                                    ("id", &pkg_id),
-                                    (
-                                        "version",
-                                        &format!("v{}", latest.trim_start_matches(['v', 'V'])),
-                                    ),
-                                ],
-                            ),
-                            false,
-                        );
-                    } else {
-                        context.toast(
-                            tt_with(context, "{id} is up to date.", &[("id", &pkg_id)]),
-                            false,
-                        );
-                    }
-                    if context.can_read_area_untracked(PeerArea::Services) {
-                        refresh.run(());
-                    }
-                }
-                Err(error) => context.toast(tt(context, &error.message), true),
-            }
-        });
-    };
-    let trigger_update = move |_| {
-        let pkg_id = info.with_untracked(|v| field(v, &["id"]));
-        if !context.is_admin_untracked()
-            || !context.can_write_area_untracked(PeerArea::Marketplace)
-            || pkg_id.is_empty()
-            || info.with_untracked(core_service)
-            || !info.with_untracked(has_available_update)
-            || operation_pending.get_untracked()
-        {
-            return;
-        }
-        let write_epoch = marketplace_write_epoch.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
-            context,
-            PeerArea::Marketplace,
-            true,
-            true,
-            marketplace_write_epoch,
-            write_epoch,
-        );
-        let target_version = info.with_untracked(|v| field(v, &["latest_version"]));
-        updating_units.update(|set| {
-            set.insert(pkg_id.clone());
-        });
-        let mut busy_guard = crate::tabs::busy::SetBusyGuard::for_generation(
-            updating_units,
-            pkg_id.clone(),
-            marketplace_write_epoch,
-            write_epoch,
-        );
-        spawn_local(async move {
-            let body = if target_version.is_empty() {
-                Value::Null
-            } else {
-                json!({ "expected_target_version": target_version })
-            };
-            let result = ApiClient
-                .post(
-                    &format!(
-                        "/api/v1/admin/packages/{}/update",
-                        js_sys::encode_uri_component(&pkg_id)
-                    ),
-                    (!body.is_null()).then_some(&body),
-                )
-                .await;
-            if updating_units.is_disposed() || !fence.is_valid() {
-                return;
-            }
-            busy_guard.release();
-            match result {
-                Ok(_) => {
-                    context.toast(
-                        tt_with(context, "Update started for {id}", &[("id", &pkg_id)]),
-                        false,
-                    );
-                    if context.can_read_area_untracked(PeerArea::Services) {
-                        refresh.run(());
-                    }
-                }
-                Err(error) => context.toast(tt(context, &error.message), true),
-            }
-        });
-    };
-    let on_confirm_control = Callback::new(move |(): ()| {
-        if let Some(op) = confirm_action.get_untracked() {
-            confirm_open.set(false);
-            confirm_action.set(None);
-            action(op);
-        }
-    });
-    let open_logs = move |_| {
-        if context.is_admin() && context.can_read_area(PeerArea::Services) {
-            selected.set(Some(info.get_untracked()));
-            logs_open.set(true);
-        }
-    };
-    let lead = Memo::new(move |_| {
-        if !context.is_admin() {
-            return launch.with(|url| url.is_some().then_some("open"));
-        }
-        Some(info.with(|row| {
-            if operation_pending.get() || attention(row) {
-                "logs"
-            } else if stopped(row)
-                && can_control_runtime(row, "start")
-                && context.can_write_area(PeerArea::Services)
-            {
-                "start"
-            } else if has_available_update(row) && context.can_write_area(PeerArea::Marketplace) {
-                "update"
-            } else if launch.with(Option::is_some) {
-                "open"
-            } else {
-                "logs"
-            }
-        }))
-    });
-    let row_action = move |key: &'static str, primary: bool| {
-        let tone = if primary {
-            "accent"
-        } else if key == "stop" {
-            "danger"
-        } else {
-            ""
-        };
-        match key {
-            "open" => view! {
-                <a class="af-btn inline-flex items-center" data-tone=tone
-                    href=move || launch.get() target="_blank" rel="noopener noreferrer"
-                    on:click=move |event| {
-                        if let Some(destination) = launch.get_untracked() {
-                            info.with_untracked(|row| launch_app(context, event, row, &destination));
-                        }
-                    }>
-                    {move || tt(context, "Open App")}
-                </a>
-            }.into_any(),
-            "logs" => view! {
-                <button type="button" class="af-btn" data-tone=tone
-                    disabled=move || !context.can_read_area(PeerArea::Services)
-                    title=move || context.area_block_reason(PeerArea::Services, false).unwrap_or_default()
-                    on:click=open_logs>
-                    {move || tt(context, "Logs")}
-                </button>
-            }.into_any(),
-            "update" => view! {
-                <button type="button" class="af-btn" data-tone=tone
-                    disabled=move || operation_pending.get() || !context.can_write_area(PeerArea::Marketplace)
-                    title=move || context.area_block_reason(PeerArea::Marketplace, true).unwrap_or_default()
-                    on:click=trigger_update>
-                    {move || info.with(|row| tt_with(context, "Update {name}", &[("name", &field(row, &["name", "slug", "id"]))]))}
-                </button>
-            }.into_any(),
-            _ => view! {
-                <button type="button" class="af-btn" data-tone=tone
-                    disabled=move || operation_pending.get() || !context.can_write_area(PeerArea::Services)
-                        || !info.with(|row| can_control_runtime(row, key))
-                    title=move || context.area_block_reason(PeerArea::Services, true).unwrap_or_else(|| {
-                        tt(context, if info.with(shared_vhost) {
-                            "Shared gateway: use the Apache service controls"
-                        } else if info.with(|v| v["managed_by"] == "embedded") {
-                            "Runs inside the API process"
-                        } else { "Control service" })
-                    })
-                    on:click=move |_| {
-                        if !context.can_write_area_untracked(PeerArea::Services)
-                            || operation_pending.get_untracked()
-                            || !info.with_untracked(|row| can_control_runtime(row, key))
-                        {
-                            return;
-                        }
-                        if key == "stop" || info.with_untracked(is_failed_install) {
-                            confirm_action.set(Some(key));
-                            confirm_open.set(true);
-                        } else {
-                            action(key);
-                        }
-                    }>
-                    {move || tt(context, match key { "start" => "Start", "stop" => "Stop", _ => "Restart" })}
-                </button>
-            }.into_any(),
-        }
-    };
-    view! {
-        <article class="af-tile af-service-tile flex flex-col gap-4">
-            <div class="flex gap-3 justify-between items-start">
-                <div class="flex items-start gap-3 min-w-0">
-                    {move || {
-                        info.with(safe_service_icon).filter(|_| !img_failed.get()).map(|src| {
-                            let alt = info.with(|v| field(v, &["name", "slug", "id"]));
-                            view! {
-                                <img
-                                    src=src
-                                    alt=alt
-                                    class="h-8 w-8 object-contain shrink-0"
-                                    on:error=move |_| img_failed.set(true)
-                                />
-                            }
-                        })
-                    }}
-                    <div class="min-w-0">
-                        <h3 class="font-semibold break-words">
-                            {move || info.with(|v| field(v, &["name", "slug", "id"]))}
-                        </h3>
-                        <p class="text-xs text-slate-500 break-all mt-1">
-                            {move || info.with(|value| {
-                                service_subtitle(value).split(" · ")
-                                    .map(|label| tt(context, label))
-                                    .collect::<Vec<_>>().join(" · ")
-                            })}
-                        </p>
-                        <Show when=move || info.with(|value| value["managed_by"] == "embedded")>
-                            <Badge
-                                label=Signal::derive(move || tt(context, "Services.badgeIntegrated"))
-                                tone="indigo"
-                            />
-                        </Show>
-                    </div>
-                </div>
-                <span class="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 shrink-0">
-                    <Show when=move || !operation_pending.get() && info.with(|value| attention(value) && !running(value))>
-                        <Badge label=status_label tone="danger" />
-                    </Show>
-                    <Show when=move || !operation_pending.get() && info.with(running)>
-                        <Badge label=status_label tone="success" />
-                    </Show>
-                    <Show when=move || !operation_pending.get() && info.with(|value| running(value) && attention(value))>
-                        <Badge label=Signal::derive(move || tt(context, "Needs attention")) tone="warning" />
-                    </Show>
-                    <Show when=move || !operation_pending.get() && info.with(|value| !attention(value) && !running(value))>
-                        <Badge label=status_label tone="muted" />
-                    </Show>
-                    <Show when=move || operation_pending.get()>
-                        <Badge label=status_label tone="muted" />
-                    </Show>
-                </span>
-            </div>
-            <dl class="grid grid-cols-2 gap-3 text-xs">
-                <div>
-                    <dt class="text-slate-500">{move || tt(context, "Version")}</dt>
-                    <dd class="text-slate-300 mt-1 break-all flex flex-wrap items-center gap-1.5">
-                        <span>
-                            {move || {
-                                info.with(|v| {
-                                    let version = field(v, &["installed_version", "version"]);
-                                    if version.is_empty() { tt(context, "Unreported") } else { tt(context, &version) }
-                                })
-                            }}
-                        </span>
-                        <Show when=move || info.with(has_available_update)>
-                            <ReleaseVersion info />
-                        </Show>
-                    </dd>
-                </div>
-                <div>
-                    <dt class="text-slate-500">{move || tt(context, "Uptime")}</dt>
-                    <dd class="text-slate-300 mt-1">{move || info.with(|info| uptime_text(&crate::tabs::l10n::locale(context), info))}</dd>
-                </div>
-                {move || {
-                    info.with(|v| {
-                        let reassigned = reassigned_default_port(v);
-                        resource_metrics(v)
-                            .into_iter()
-                            .map(|(label, value)| {
-                                let default_badge = if label == "Port" {
-                                    reassigned.map(|(_, def)| format!("def :{def}"))
-                                } else {
-                                    None
-                                };
-                                view! {
-                                    <div>
-                                        <dt class="text-slate-500">{move || tt(context, label)}</dt>
-                                        <dd class="text-slate-300 mt-1 flex flex-wrap items-center gap-1.5">
-                                            <span>{move || tt(context, &value)}</span>
-                                            {default_badge.map(|badge| view! {
-                                                <span
-                                                    class="af-tag font-mono"
-                                                    title=move || tt(context, "Dynamically reassigned from default port")
-                                                >
-                                                    {badge}
-                                                </span>
-                                            })}
-                                        </dd>
-                                    </div>
-                                }
-                            })
-                            .collect_view()
-                    })
-                }}
-            </dl>
-            <Show when=move || info.with(|v| !core_service(v) && !field(v, &["update_error"]).is_empty())>
-                <p role="note" class="text-xs text-rose-300 break-words">
-                    {move || info.with(|v| {
-                        tt_with(
-                            context,
-                            "Update check failed: {error}",
-                            &[("error", &field(v, &["update_error"]))],
-                        )
-                    })}
-                </p>
-            </Show>
-            <Show when=move || info.with(is_failed_install)>
-                <div role="status" class="af-notice af-notice-danger text-xs space-y-1">
-                    <p class="font-semibold">
-                        {move || tt(context, "Install failed — rollback or recovery is unconfirmed.")}
-                    </p>
-                    <p class="break-words">
-                        {move || info.with(|v| {
-                            let msg = field(&v["last_job"], &["sanitized_summary", "message"]);
-                            if msg.is_empty() {
-                                tt(context, "Inspect installation failure logs before starting or restarting.")
-                            } else {
-                                msg
-                            }
-                        })}
-                    </p>
-                </div>
-            </Show>
-            <Show when=move || info.with(|v| {
-                !is_failed_install(v)
-                    && !field(&v["last_job"], &["status"]).is_empty()
-                    && field(&v["last_job"], &["status"]) != "completed"
-            })>
-                <p role="status" class="text-xs text-rose-300 break-words">
-                    {move || info.with(|v| {
-                        let last = &v["last_job"];
-                        let act = field(last, &["action"]);
-                        let st = field(last, &["status"]);
-                        let msg = field(last, &["sanitized_summary", "message"]);
-                        if msg.is_empty() {
-                            tt_with(context, "Last {action}: {status}", &[("action", &tt(context, &act)), ("status", &tt(context, &st))])
-                        } else {
-                            tt_with(context, "Last {action}: {status} — {message}", &[("action", &tt(context, &act)), ("status", &tt(context, &st)), ("message", &msg)])
-                        }
-                    })}
-                </p>
-            </Show>
-            <Show when=move || info.with(|v| v["components"].as_array().is_some_and(|c| c.len() > 1))>
-                <ul
-                    aria-label=move || tt(context, "Service components")
-                    class="divide-y divide-[var(--af-rule-soft)] text-xs text-slate-400"
-                >
-                    {move || {
-                        info.with(|v| {
-                            v["components"]
-                                .as_array()
-                                .cloned()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|component| {
-                                    let comp_unit = field(&component, &["unit"]);
-                                    let comp_status = field(&component, &["status"]);
-                                    let comp_role = field(&component, &["role"]);
-                                    view! {
-                                        <li class="flex items-center justify-between gap-2 py-1.5 min-w-0">
-                                            <span class="break-all">
-                                                {format!(
-                                                    "{}: {} ({})",
-                                                    comp_unit,
-                                                    if comp_status.is_empty() { "unknown" } else { &comp_status },
-                                                    if comp_role.is_empty() { "required" } else { &comp_role },
-                                                )}
-                                            </span>
-                                        </li>
-                                    }
-                                })
-                                .collect_view()
-                        })
-                    }}
-                </ul>
-            </Show>
-            <div class="af-actions mt-auto">
-                {move || lead.get().map(|key| row_action(key, true))}
-                <Show when=move || context.is_admin()>
-                    <ActionMenu label=Signal::derive(move || {
-                        let name = info.with(|v| field(v, &["name", "slug", "id"]));
-                        tt_with(context, "More actions for {name}", &[("name", &name)])
-                    })>
-                        {["open", "logs", "update", "start", "restart"].into_iter().map(|key| {
-                            view! {
-                                <Show when=move || lead.get() != Some(key) && match key {
-                                    "open" => launch.with(Option::is_some),
-                                    "update" => info.with(has_available_update),
-                                    _ => true,
-                                }>
-                                    {row_action(key, false)}
-                                </Show>
-                            }
-                        }).collect_view()}
-                        <Show when=move || !credentials.with(Vec::is_empty)>
-                            <button type="button" class="af-btn" on:click=move |_| {
-                                if context.is_admin_untracked() && context.can_read_area_untracked(PeerArea::Services) {
-                                    credentials_open.set(true);
-                                }
-                            }>{move || tt(context, "Service credentials")}</button>
-                        </Show>
-                        <Show when=move || !context.is_remote() && info.with(is_outline_service)>
-                            <button type="button" class="af-btn" on:click=move |_| {
-                                if context.is_admin_untracked() && !context.is_remote_untracked() {
-                                    outline_open.set(true);
-                                }
-                            }>{move || tt(context, "Outline Manager access")}</button>
-                        </Show>
-                        <Show when=move || info.with(external_access_target).is_some()>
-                            <button
-                                type="button"
-                                class="af-btn"
-                                disabled=move || !context.can_read_area(PeerArea::Network)
-                                title=move || {
-                                    context
-                                        .area_block_reason(PeerArea::Network, false)
-                                        .unwrap_or_else(|| {
-                                            let name = info.with(|v| field(v, &["name", "slug", "id"]));
-                                            tt_with(context, "Configure external access for {name}", &[("name", &name)])
-                                        })
-                                }
-                                on:click=move |_| {
-                                    if !context.can_read_area(PeerArea::Network) {
-                                        return;
-                                    }
-                                    if let Some(target) = info.with_untracked(external_access_target) {
-                                        context.navigate_to_subtab(TabId::Network, target);
-                                    }
-                                }
-                            >
-                                {move || tt(context, "External access")}
-                            </button>
-                        </Show>
-                        <Show when=move || info.with(|v| !core_service(v) && !field(v, &["id"]).is_empty())>
-                            <button
-                                type="button"
-                                class="af-btn"
-                                disabled=move || {
-                                    operation_pending.get() || !context.can_write_area(PeerArea::Marketplace)
-                                        || checking_units.with(|set| set.contains(&info.with(|v| field(v, &["id"]))))
-                                }
-                                title=move || {
-                                    context
-                                        .area_block_reason(PeerArea::Marketplace, true)
-                                        .unwrap_or_default()
-                                }
-                                on:click=trigger_check_update
-                            >
-                                {move || {
-                                    let pid = info.with(|v| field(v, &["id"]));
-                                    if checking_units.with(|set| set.contains(&pid)) {
-                                        tt(context, "Checking…")
-                                    } else {
-                                        tt(context, "Check update")
-                                    }
-                                }}
-                            </button>
-                        </Show>
-                        {row_action("stop", false)}
-                    </ActionMenu>
-                </Show>
-            </div>
-            <Show when=move || context.is_admin()>
-                <ConfirmDialog
-                    open=confirm_open
-                    title=Signal::derive(move || {
-                        let name = info.with(|v| field(v, &["name", "slug", "id"]));
-                        match confirm_action.get() {
-                            Some("stop") => tt_with(context, "Stop {name}?", &[("name", &name)]),
-                            Some("start") => tt_with(
-                                context,
-                                "Start {name} after failed install?",
-                                &[("name", &name)],
-                            ),
-                            _ => tt_with(
-                                context,
-                                "Restart {name} after failed install?",
-                                &[("name", &name)],
-                            ),
-                        }
-                    })
-                    message=Signal::derive(move || match confirm_action.get() {
-                        Some("stop") => tt(
-                            context,
-                            "Stopping this service interrupts active connections until started again.",
-                        ),
-                        _ => tt(
-                            context,
-                            "The previous install failed and recovery state is unconfirmed. Review installation logs before continuing.",
-                        ),
-                    })
-                    confirm_label=Signal::derive(move || {
-                        let name = info.with(|row| field(row, &["name", "slug", "id"]));
-                        let key = match confirm_action.get() {
-                            Some("stop") => "Stop {name}",
-                            Some("start") => "Start {name}",
-                            _ => "Restart {name}",
-                        };
-                        tt_with(context, key, &[("name", &name)])
-                    })
-                    on_confirm=on_confirm_control
-                />
-                <Show when=move || info.with(|v| v["enabled"].is_boolean())>
-                    <p
-                        class="text-xs text-slate-500"
-                        title=move || tt(
-                            context,
-                            "The service API supports start, stop, and restart. Boot policy is managed on the host.",
-                        )
-                    >
-                        {move || {
-                            info.with(|v| tt(context,
-                                if v["enabled"] == true {
-                                    "Enabled at boot"
-                                } else {
-                                    "Disabled at boot"
-                                }
-                            ))
-                        }}
-                    </p>
-                </Show>
-                <Show when=move || credentials_open.get() && context.can_read_area(PeerArea::Services)>
-                    <Modal open=credentials_open title=Signal::derive(move || info.with(|row| {
-                        tt_with(context, "Credentials for {name}", &[("name", &field(row, &["name", "slug", "id"]))])
-                    }))>
-                        <ServiceCredentials credentials />
-                    </Modal>
-                </Show>
-                <Show when=move || outline_open.get() && !context.is_remote()>
-                    <Modal
-                        open=outline_open
-                        title=Signal::derive(move || tt(context, "Outline Manager access"))
-                    >
-                        <OutlineManagerAccess />
-                    </Modal>
-                </Show>
-            </Show>
-        </article>
     }
-}
 
-#[component]
-fn ServiceCredentials(credentials: Signal<Vec<(String, String)>>) -> impl IntoView {
-    let context = app();
-    let reveal = RwSignal::new(false);
-    Effect::new(move |_| {
-        if !context.is_admin() {
-            reveal.set(false);
+    #[test]
+    fn status_filter_matches_partitions_running_stopped_and_attention() {
+        let rows = [
+            json!({"id": "a", "status": "running"}),
+            json!({"id": "b", "status": "running", "needs_attention": true}),
+            json!({"id": "c", "status": "failed"}),
+            json!({"id": "d", "status": "stopped"}),
+        ];
+        for row in &rows {
+            assert!(status_filter_matches("all", row));
+            let stopped = status_filter_matches("stopped", row);
+            assert!(
+                !(stopped && status_filter_matches("running", row)),
+                "running and stopped are disjoint"
+            );
+            assert!(
+                !(stopped && status_filter_matches("attention", row)),
+                "attention and stopped are disjoint"
+            );
+            assert!(
+                stopped
+                    || status_filter_matches("running", row)
+                    || status_filter_matches("attention", row),
+                "every row is running, stopped or needs attention"
+            );
         }
-    });
-    view! {
-        <Show when=move || context.is_admin() && !credentials.with(Vec::is_empty)>
-            <div class="space-y-2">
-                <button
-                    type="button"
-                    class="af-btn -ml-px"
-                    aria-pressed=move || reveal.get().to_string()
-                    on:click=move |_| {
-                        if context.is_admin() {
-                            reveal.update(|v| *v = !*v);
-                        }
-                    }
-                >
-                    {move || tt(
-                        context,
-                        if reveal.get() { "Hide credentials" } else { "Reveal credentials" },
-                    )}
-                </button>
-                {move || {
-                    credentials
-                        .get()
-                        .into_iter()
-                        .map(|(label, value)| {
-                            let shown = value.clone();
-                            view! {
-                                <div class="flex flex-wrap gap-2 items-center min-w-0">
-                                    <span class="text-xs text-slate-500">
-                                        {move || tt(context, &label)}
-                                    </span>
-                                    <code class="text-xs text-slate-300 break-all">
-                                        {move || {
-                                            if context.is_admin() && reveal.get() {
-                                                shown.clone()
-                                            } else {
-                                                "••••••••".into()
-                                            }
-                                        }}
-                                    </code>
-                                    <button
-                                        type="button"
-                                        class="af-btn"
-                                        on:click=move |_| {
-                                            if !context.is_admin() {
-                                                return;
-                                            }
-                                            let value = value.clone();
-                                            spawn_local(async move {
-                                                match copy_text(&value).await {
-                                                    Ok(()) => {
-                                                        context.toast(tt(context, "Credential copied"), false)
-                                                    }
-                                                    Err(e) => context.toast(tt(context, &e), true),
-                                                }
-                                            });
-                                        }
-                                    >
-                                        {move || tt(context, "Copy")}
-                                    </button>
-                                </div>
-                            }
-                        })
-                        .collect_view()
-                }}
-            </div>
-        </Show>
+    }
+
+    #[test]
+    fn filter_count_tone_highlights_updates_and_attention_when_nonzero() {
+        assert_eq!(filter_count_tone("updates", 0), None);
+        assert_eq!(filter_count_tone("updates", 2), Some("warn"));
+        assert_eq!(filter_count_tone("attention", 0), None);
+        assert_eq!(filter_count_tone("attention", 1), Some("bad"));
+        assert_eq!(filter_count_tone("all", 10), None);
+        assert_eq!(filter_count_tone("running", 5), None);
+        assert_eq!(filter_count_tone("stopped", 1), None);
+        assert_eq!(filter_count_tone("core", 3), None);
+    }
+
+    #[test]
+    fn split_receipt_line_isolates_job_unit_for_monospace() {
+        // Formats a template the way the view does: the receipt is the sentinel.
+        let fill = |template: &str, service: &str, receipt: &str, phase: &str| {
+            template
+                .replace("{service}", service)
+                .replace("{receipt}", receipt)
+                .replace("{phase}", phase)
+        };
+        let unit = "aetherflow-self-update-restart-7f3a";
+        let sentinel = RECEIPT_SENTINEL.to_string();
+        let english = "{service} · Receipt: {receipt} · {phase}";
+
+        let formatted = fill(english, "AetherFlow API", &sentinel, "Confirming API");
+        let (before, code, after) = split_receipt_line(&formatted, unit);
+        assert_eq!(before, "AetherFlow API · Receipt: ");
+        assert_eq!(code, unit);
+        assert_eq!(after, " · Confirming API");
+        assert_eq!(
+            format!("{before}{code}{after}"),
+            fill(english, "AetherFlow API", unit, "Confirming API")
+        );
+
+        // The label equals the unit: the monospace part is still the receipt.
+        let phase = "Waiting for systemd restart job completion";
+        let formatted = fill(english, unit, &sentinel, phase);
+        let (b2, c2, a2) = split_receipt_line(&formatted, unit);
+        assert_eq!(b2, format!("{unit} · Receipt: "));
+        assert_eq!(c2, unit);
+        assert_eq!(a2, format!(" · {phase}"));
+
+        // A locale that puts the receipt before a label containing the unit
+        // (the case `rfind` got wrong): the split follows the template position.
+        let receipt_first = "Beleg {receipt} für {service}: {phase}";
+        let label = format!("Dienst {unit}");
+        let formatted = fill(receipt_first, &label, &sentinel, "läuft");
+        let (b3, c3, a3) = split_receipt_line(&formatted, unit);
+        assert_eq!(b3, "Beleg ");
+        assert_eq!(c3, unit);
+        assert_eq!(a3, format!(" für {label}: läuft"));
+        assert_eq!(
+            format!("{b3}{c3}{a3}"),
+            fill(receipt_first, &label, unit, "läuft")
+        );
+
+        // The real formatter passes the sentinel through untouched in every locale.
+        for locale in af_web_core::i18n::LOCALES {
+            let formatted = af_web_core::i18n::translate_with(
+                locale,
+                english,
+                &[
+                    ("service", "Sonarr"),
+                    ("receipt", &sentinel),
+                    ("phase", "x"),
+                ],
+            );
+            let (_, code, after) = split_receipt_line(&formatted, unit);
+            assert_eq!(code, unit, "{locale}: {formatted:?}");
+            assert!(!after.contains(RECEIPT_SENTINEL));
+        }
+
+        // A template without {receipt}: the whole line, nothing in monospace.
+        let (b4, c4, a4) = split_receipt_line("fallback text", unit);
+        assert_eq!(b4, "fallback text");
+        assert!(c4.is_empty());
+        assert!(a4.is_empty());
+    }
+
+    #[test]
+    fn restart_callout_uses_bad_tone_only_for_error_without_active_receipts() {
+        let err = CoreRestartNotice {
+            message: "Restart failed".into(),
+            is_error: true,
+        };
+        let ok = CoreRestartNotice {
+            message: "Restart completed".into(),
+            is_error: false,
+        };
+        assert!(restart_callout_is_error_only(false, Some(&err)));
+        assert!(!restart_callout_is_error_only(true, Some(&err)));
+        assert!(!restart_callout_is_error_only(false, Some(&ok)));
+        assert!(!restart_callout_is_error_only(true, None));
+        assert!(!restart_callout_is_error_only(false, None));
     }
 }

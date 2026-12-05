@@ -536,11 +536,90 @@ pub fn ConfirmDialog(
     }
 }
 
+/// `(tab_key, count_text, optional_tone)` entry for [`TabsBar`]'s optional `counts` prop.
+pub type TabCountEntry = (String, String, Option<&'static str>);
+
+fn normalize_count_tone(tone: Option<&'static str>) -> Option<&'static str> {
+    match tone.map(str::trim) {
+        Some("warn") => Some("warn"),
+        Some("bad") => Some("bad"),
+        Some("accent") => Some("accent"),
+        _ => None,
+    }
+}
+
+fn tab_count_for_key(
+    counts: &[TabCountEntry],
+    key: &str,
+) -> Option<(String, Option<&'static str>)> {
+    counts.iter().find_map(|(tab_key, text, tone)| {
+        if tab_key == key && !text.trim().is_empty() {
+            Some((text.clone(), normalize_count_tone(*tone)))
+        } else {
+            None
+        }
+    })
+}
+
+fn resolve_tab_count(
+    counts: Signal<Vec<TabCountEntry>>,
+    key: &str,
+) -> Option<(String, Option<&'static str>)> {
+    counts.with(|entries| tab_count_for_key(entries, key))
+}
+
+fn render_tab_button(
+    id: String,
+    label: String,
+    active: RwSignal<String>,
+    prefix: StoredValue<String>,
+    counts: Option<Signal<Vec<TabCountEntry>>>,
+) -> impl IntoView {
+    let selected = id.clone();
+    let tab_index = id.clone();
+    let ctrl_id = id.clone();
+    let target = id.clone();
+    let count_key = id.clone();
+    let tab_id = prefix.with_value(|prefix| tab_dom_id(prefix, "tab", &id));
+    let count_view = counts.map(|counts| {
+        move || {
+            resolve_tab_count(counts, &count_key).map(|(text, tone)| {
+                view! {
+                    <span class="af-v2-count" aria-hidden="true" data-tone=tone>
+                        {text}
+                    </span>
+                }
+            })
+        }
+    });
+    view! {
+        <button
+            type="button"
+            id=tab_id
+            aria-controls=move || {
+                (active.get() == ctrl_id).then(|| {
+                    prefix.with_value(|prefix| tab_dom_id(prefix, "tabpanel", &ctrl_id))
+                })
+            }
+            role="tab"
+            class="af-tab"
+            class:af-tab-active=move || active.get() == selected
+            aria-selected=move || (active.get() == tab_index).to_string()
+            tabindex=move || if active.get() == id { 0 } else { -1 }
+            on:click=move |_| active.set(target.clone())
+        >
+            {move || ui_t(&label)}
+            {count_view}
+        </button>
+    }
+}
+
 #[component]
 pub fn TabsBar(
     #[prop(into)] tabs: Signal<Vec<(String, String)>>,
     active: RwSignal<String>,
     #[prop(optional, into)] id_prefix: String,
+    #[prop(optional, into)] counts: Option<Signal<Vec<TabCountEntry>>>,
 ) -> impl IntoView {
     let prefix = StoredValue::new(id_prefix);
     Effect::new(move |_| {
@@ -591,29 +670,7 @@ pub fn TabsBar(
             }
         >
             {move || tabs.get().into_iter().map(|(id, label)| {
-                let selected = id.clone();
-                let tab_index = id.clone();
-                let ctrl_id = id.clone();
-                let target = id.clone();
-                view! {
-                    <button
-                        type="button"
-                        id=prefix.with_value(|prefix| tab_dom_id(prefix, "tab", &id))
-                        aria-controls=move || {
-                            (active.get() == ctrl_id).then(|| {
-                                prefix.with_value(|prefix| tab_dom_id(prefix, "tabpanel", &ctrl_id))
-                            })
-                        }
-                        role="tab"
-                        class="af-tab"
-                        class:af-tab-active=move || active.get() == selected
-                        aria-selected=move || (active.get() == tab_index).to_string()
-                        tabindex=move || if active.get() == id { 0 } else { -1 }
-                        on:click=move |_| active.set(target.clone())
-                    >
-                        {move || ui_t(&label)}
-                    </button>
-                }
+                render_tab_button(id, label, active, prefix, counts)
             }).collect_view()}
         </div>
     }
@@ -834,6 +891,129 @@ mod tests {
             tab_dom_id("topology", "tabpanel", "list"),
             "topology-tabpanel-list"
         );
+    }
+
+    #[test]
+    fn tabs_bar_counts_prop_is_optional_and_filters_tones_and_empty_values() {
+        Owner::new().with(|| {
+            let active = RwSignal::new("catalog".to_string());
+            let tabs = vec![
+                ("catalog".to_string(), "Application catalog".to_string()),
+                ("updates".to_string(), "Updates available".to_string()),
+                ("plugins".to_string(), "Installed plugins".to_string()),
+            ];
+
+            // Backward-compatible omission leaves `counts` as None.
+            let without_counts = TabsBarProps::builder()
+                .tabs(tabs.clone())
+                .active(active)
+                .id_prefix("marketplace")
+                .build();
+            assert!(without_counts.counts.is_none());
+
+            // Passing a Signal or Memo populates `counts` cleanly.
+            let count_signal = Signal::derive(|| {
+                vec![
+                    ("catalog".to_string(), "77".to_string(), None),
+                    ("updates".to_string(), "2".to_string(), Some("warn")),
+                    ("bad-tab".to_string(), "1".to_string(), Some("bad")),
+                    ("accent-tab".to_string(), "3".to_string(), Some("accent")),
+                    ("weird-tone".to_string(), "4".to_string(), Some("rainbow")),
+                    ("plugins".to_string(), "   ".to_string(), None),
+                ]
+            });
+            let with_counts = TabsBarProps::builder()
+                .tabs(tabs.clone())
+                .active(active)
+                .id_prefix("marketplace")
+                .counts(count_signal)
+                .build();
+            let resolved = with_counts
+                .counts
+                .expect("counts signal should be present")
+                .get_untracked();
+            assert_eq!(
+                tab_count_for_key(&resolved, "catalog"),
+                Some(("77".to_string(), None))
+            );
+            assert_eq!(
+                tab_count_for_key(&resolved, "updates"),
+                Some(("2".to_string(), Some("warn")))
+            );
+            assert_eq!(
+                tab_count_for_key(&resolved, "bad-tab"),
+                Some(("1".to_string(), Some("bad")))
+            );
+            assert_eq!(
+                tab_count_for_key(&resolved, "accent-tab"),
+                Some(("3".to_string(), Some("accent")))
+            );
+            assert_eq!(
+                tab_count_for_key(&resolved, "weird-tone"),
+                Some(("4".to_string(), None))
+            );
+            assert_eq!(tab_count_for_key(&resolved, "plugins"), None);
+            assert_eq!(tab_count_for_key(&resolved, "missing"), None);
+
+            let live_counts = RwSignal::new(vec![
+                ("catalog".to_string(), "12".to_string(), None),
+                ("updates".to_string(), "1".to_string(), Some("warn")),
+            ]);
+            let memo_counts = Memo::new(move |_| live_counts.get());
+            let with_memo = TabsBarProps::builder()
+                .tabs(tabs)
+                .active(active)
+                .counts(memo_counts)
+                .build();
+            let memo_signal = with_memo.counts.expect("memo counts");
+            assert_eq!(memo_signal.get_untracked().len(), 2);
+
+            // `resolve_tab_count` reads reactively via `counts.with(...)` without cloning the Vec.
+            let catalog_badge = Memo::new(move |_| resolve_tab_count(memo_signal, "catalog"));
+            let updates_badge = Memo::new(move |_| resolve_tab_count(memo_signal, "updates"));
+            let plugins_badge = Memo::new(move |_| resolve_tab_count(memo_signal, "plugins"));
+            assert_eq!(
+                catalog_badge.get_untracked(),
+                Some(("12".to_string(), None))
+            );
+            assert_eq!(
+                updates_badge.get_untracked(),
+                Some(("1".to_string(), Some("warn")))
+            );
+            assert_eq!(plugins_badge.get_untracked(), None);
+
+            live_counts.set(vec![
+                ("catalog".to_string(), "15".to_string(), None),
+                ("updates".to_string(), "0".to_string(), None),
+                ("plugins".to_string(), "3".to_string(), Some("accent")),
+            ]);
+            assert_eq!(
+                catalog_badge.get_untracked(),
+                Some(("15".to_string(), None))
+            );
+            assert_eq!(updates_badge.get_untracked(), Some(("0".to_string(), None)));
+            assert_eq!(
+                plugins_badge.get_untracked(),
+                Some(("3".to_string(), Some("accent")))
+            );
+
+            // Constructing the single-button view with `counts = None` or `Some` succeeds cleanly.
+            let prefix = StoredValue::new("marketplace".to_string());
+            let _plain_btn = render_tab_button(
+                "catalog".to_string(),
+                "Application catalog".to_string(),
+                active,
+                prefix,
+                None,
+            );
+            let _counted_btn = render_tab_button(
+                "catalog".to_string(),
+                "Application catalog".to_string(),
+                active,
+                prefix,
+                Some(memo_signal),
+            );
+        });
     }
 
     #[test]

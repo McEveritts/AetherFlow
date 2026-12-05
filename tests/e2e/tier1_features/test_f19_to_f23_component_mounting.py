@@ -24,7 +24,7 @@ OVERVIEW_TELEMETRY = "frontend-rs/crates/af-web-app/src/tabs/overview/telemetry.
 METADATA_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/metadata.rs"
 LOCAL_STORAGE_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/local_storage.rs"
 MEDIAFLOW_RS = "frontend-rs/crates/af-web-app/src/tabs/mediaflow.rs"
-SERVICES_MOD = "frontend-rs/crates/af-web-app/src/tabs/services/mod.rs"
+SERVICES_CARD = "frontend-rs/crates/af-web-app/src/tabs/services/card.rs"
 MARKETPLACE_MOD = "frontend-rs/crates/af-web-app/src/tabs/marketplace/mod.rs"
 MARKETPLACE_CATALOG = "frontend-rs/crates/af-web-app/src/tabs/marketplace/catalog.rs"
 TAILSCALE_INGRESS_RS = "frontend-rs/crates/af-web-app/src/tabs/network/tailscale_ingress.rs"
@@ -161,7 +161,8 @@ class TestF21ExternalAccessCardMounted(TestCase):
         super().__init__("T1_F21_01", "F21", 1, "External access navigation and ingress settings are wired in services/marketplace/network")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        services = inspector.read_file(SERVICES_MOD)
+        # ServiceCard (and its "External access" menu item) lives in services/card.rs.
+        services = inspector.read_file(SERVICES_CARD)
         marketplace = inspector.read_file(MARKETPLACE_CATALOG)
         ingress = inspector.read_file(TAILSCALE_INGRESS_RS)
         mounted = bool(
