@@ -429,14 +429,14 @@ test.describe('Network control plane', () => {
     await expect(wgTile).toContainText('wg0');
     await expect(wgTile).toContainText('51820/UDP');
 
-    await expect(wgPeersTile).toContainText('3 / 5 connected');
+    await expect(wgPeersTile).toContainText('3 of 5 connected');
     await expect(wgPeersTile).toContainText('1 never connected');
 
     await expect(tsTile).toContainText('Running');
     await expect(tsTile).toContainText('atlas');
     await expect(tsTile).toContainText('100.64.0.10');
 
-    await expect(tailnetTile).toContainText('2 / 4 online');
+    await expect(tailnetTile).toContainText('2 of 4 online');
     await expect(tailnetTile).toContainText('Direct routing');
     await expect(tailnetTile).toContainText('Offers exit node');
 
@@ -466,7 +466,7 @@ test.describe('Network control plane', () => {
       await expect(currentTab).toBeFocused();
       await expect(currentTab).toHaveAttribute('aria-selected', 'true');
       const primaryCount = await page.locator('#main-content .af-btn-primary').filter({ visible: true }).count();
-      const tabText = (await currentTab.textContent())?.trim() ?? '';
+      const tabText = (await currentTab.locator('> span').first().textContent())?.trim() ?? '';
       if (tabText === 'Tailscale' || tabText === 'External access' || tabText === 'Diagnostics') {
         expect(primaryCount, `${tabText} must have 0 visible .af-btn-primary`).toBe(0);
       } else {
@@ -515,12 +515,15 @@ test.describe('Network control plane', () => {
     await page.goto('/?tab=network');
 
     // D3: exactly ONE visible runner notice above the strip; no duplicates inside tabs.
-    const notices = page.locator('.af-network .af-notice').filter({ visible: true });
+    const notices = page.locator('.af-network :is(.af-notice, .af-v2-callout)').filter({ visible: true });
     await expect(notices).toHaveCount(1);
     const warnNotice = notices.first();
     await expect(warnNotice).toBeVisible();
-    await expect(warnNotice).toHaveClass(/af-notice-warn/);
+    await expect(warnNotice).toHaveAttribute('data-tone', 'warn');
     await expect(warnNotice).toContainText('Privileged VPN runner is unavailable');
+    // WO-r5 2.4: the callout has a title row, then the error as body text.
+    await expect(warnNotice.locator('.af-v2-callout-title')).toHaveText('VPN runner unavailable');
+    await expect(warnNotice.locator('.af-v2-callout-body')).toContainText('Privileged VPN runner is unavailable');
 
     // D3: all 5 VPN summary tiles (including Outline) show "—"; External access still shows ingress data.
     for (const testId of [
@@ -534,10 +537,10 @@ test.describe('Network control plane', () => {
     }
     await expect(page.getByTestId('net-summary-access')).toContainText('3 public');
 
-    // D3 on WireGuard tab: head shows "Unavailable" (.af-tag, never "Not installed"), facts show "—",
+    // D3 on WireGuard tab: head shows "Unavailable" (.af-v2-chip, never "Not installed"), facts show "—",
     // daemon buttons are disabled with explanatory title, and peer grid shows runner-down empty text.
     const wgPanel = page.getByRole('tabpanel', { name: 'WireGuard', exact: true });
-    await expect(wgPanel.locator('.af-section-head .af-tag')).toHaveText('Unavailable');
+    await expect(wgPanel.locator('.af-v2-section-head .af-v2-chip')).toHaveText('Unavailable');
     await expect(wgPanel).not.toContainText('Not installed');
     const wgFactValues = await wgPanel.locator('dl dd').allTextContents();
     expect(wgFactValues.length).toBeGreaterThanOrEqual(4);
@@ -559,8 +562,8 @@ test.describe('Network control plane', () => {
     await page.getByRole('tab', { name: 'Tailscale', exact: true }).click();
     const tsPanel = page.getByRole('tabpanel', { name: 'Tailscale', exact: true });
     await expect(tsPanel).toBeVisible();
-    await expect(page.locator('.af-network .af-notice').filter({ visible: true })).toHaveCount(1);
-    await expect(tsPanel.locator('.af-section-head .af-tag')).toHaveText('Unavailable');
+    await expect(page.locator('.af-network :is(.af-notice, .af-v2-callout)').filter({ visible: true })).toHaveCount(1);
+    await expect(tsPanel.locator(':is(.af-section-head, .af-v2-section-head) :is(.af-tag, .af-v2-chip)')).toHaveText('Unavailable');
     await expect(tsPanel).not.toContainText('Not installed');
     const tsFactValues = await tsPanel.locator('dl dd').allTextContents();
     expect(tsFactValues.some((t) => t.includes('—'))).toBe(true);
@@ -580,8 +583,8 @@ test.describe('Network control plane', () => {
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
     const outlinePanel = page.getByRole('tabpanel', { name: 'Outline', exact: true });
     await expect(outlinePanel).toBeVisible();
-    await expect(page.locator('.af-network .af-notice').filter({ visible: true })).toHaveCount(1);
-    await expect(outlinePanel.locator('.af-section-head .af-tag')).toHaveText('Unavailable');
+    await expect(page.locator('.af-network :is(.af-notice, .af-v2-callout)').filter({ visible: true })).toHaveCount(1);
+    await expect(outlinePanel.locator(':is(.af-section-head, .af-v2-section-head) :is(.af-tag, .af-v2-chip)')).toHaveText('Unavailable');
     const outlineFactValues = await outlinePanel.locator('dl dd').allTextContents();
     expect(outlineFactValues.length).toBeGreaterThanOrEqual(4);
     expect(outlineFactValues.every((t) => t.includes('—'))).toBe(true);
@@ -593,10 +596,10 @@ test.describe('Network control plane', () => {
     await expect(managerAccessBtn).toHaveAttribute('title', 'Privileged VPN runner is unavailable.');
     await expect(outlinePanel.getByText('Unavailable while the runner is down')).toBeVisible();
 
-    // D3 on Diagnostics tab (R3-B2-8): no inner runner-down .af-notice-info duplicating the page notice.
+    // D3 on Diagnostics tab (R3-B2-8): no inner runner-down notice duplicating the page notice.
     await page.getByRole('tab', { name: 'Diagnostics', exact: true }).click();
     await expect(page.getByRole('tabpanel', { name: 'Diagnostics', exact: true })).toBeVisible();
-    await expect(page.locator('.af-network .af-notice').filter({ visible: true })).toHaveCount(1);
+    await expect(page.locator('.af-network :is(.af-notice, .af-v2-callout)').filter({ visible: true })).toHaveCount(1);
   });
 
   test('renders WireGuard status words, Unnamed peer, Never connected, live only, and contextual daemon actions', async ({ page }) => {
@@ -611,21 +614,21 @@ test.describe('Network control plane', () => {
 
     const alexRow = rows.filter({ hasText: 'alex-workstation' });
     await expect(alexRow).toContainText('Connected');
-    await expect(alexRow.locator('.af-status-ok')).toContainText('Connected');
+    await expect(alexRow.locator('.af-v2-status[data-tone="ok"]')).toContainText('Connected');
 
     const liveOnlyRow = rows.filter({ hasText: 'ephemeral-debug' });
     await expect(liveOnlyRow).toContainText('Connected');
-    await expect(liveOnlyRow).toContainText('live only');
-    await expect(liveOnlyRow.locator('.af-status-ok')).toContainText('Connected');
+    await expect(liveOnlyRow).toContainText('Live only');
+    await expect(liveOnlyRow.locator('.af-v2-status[data-tone="ok"]')).toContainText('Connected');
 
     const idleRow = rows.filter({ hasText: 'studio-gateway' });
     await expect(idleRow).toContainText('Idle');
-    await expect(idleRow.locator('.af-status-ok, .af-status-bad')).toHaveCount(0);
+    await expect(idleRow.locator('.af-v2-status[data-tone="ok"], .af-v2-status[data-tone="bad"]')).toHaveCount(0);
 
     const unnamedRow = rows.filter({ hasText: 'Unnamed peer' });
     await expect(unnamedRow).toHaveCount(1);
     await expect(unnamedRow).toContainText('Never connected');
-    await expect(unnamedRow.locator('.af-status-ok, .af-status-bad')).toHaveCount(0);
+    await expect(unnamedRow.locator('.af-v2-status[data-tone="ok"], .af-v2-status[data-tone="bad"]')).toHaveCount(0);
 
     // Verify sort order: Connected rows first, then Idle, then Never connected.
     const rowTexts = await rows.allTextContents();
@@ -650,7 +653,10 @@ test.describe('Network control plane', () => {
     await expect(editDialog.locator('.af-caps').filter({ hasText: 'Public key' })).toBeVisible();
     const rightActions = editDialog.locator('.af-actions.af-actions-end');
     const rightChildren = await rightActions.locator('> *').allTextContents();
-    expect(rightChildren.map((t) => t.trim())).toEqual(['Up to date', 'Cancel', 'Update peer']);
+    // WO-r4 2.6: a clean dialog keeps the disabled primary and shows no status text.
+    expect(rightChildren.map((t) => t.trim())).toEqual(['', 'Cancel', 'Update peer']);
+    await expect(editDialog.getByRole('button', { name: 'Update peer', exact: true })).toBeDisabled();
+    await expect(editDialog).not.toContainText('Up to date');
     await expect(editDialog.locator('.border-t')).toHaveCount(0);
     await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(editDialog).toBeHidden();
@@ -739,9 +745,10 @@ test.describe('Network control plane', () => {
     // R3-B3-4 (R3-B4-4): invalid exit-node IP shows a client-side error and sends NO POST.
     await exitSelect.selectOption({ label: otherLabel });
     await expect(freeEntryInput).toBeVisible();
-    // From a clean draft, choosing "Other…" alone changes nothing: Discard stays disabled
-    // beside "Up to date".
-    await expect(exitSection.getByRole('button', { name: 'Discard changes', exact: true })).toBeDisabled();
+    // From a clean draft, choosing "Other…" alone changes nothing: Save/Discard remain hidden
+    // beside "Up to date" (WO 3.5).
+    await expect(exitSection.getByRole('button', { name: 'Discard changes', exact: true })).toHaveCount(0);
+    await expect(exitSection.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
     await expect(exitSection.locator('[role="status"]').filter({ hasText: /\S/ })).toHaveText('Up to date');
     await freeEntryInput.fill('not-a-valid-ip');
     await exitSection.getByRole('button', { name: 'Save changes', exact: true }).click();
@@ -755,7 +762,7 @@ test.describe('Network control plane', () => {
     await expect.poll(() => settingsPayloads.length).toBe(1);
     expect(settingsPayloads[0]).toMatchObject({ exit_node: '100.64.0.123' });
 
-    // Tailscale mesh peers grid (C9 + R3-B3-6 status tones).
+    // Tailscale mesh peers grid (DataGrid v2 mode + .af-v2-status tones, WO 3.3).
     const grid = page.getByRole('grid', { name: 'Tailscale mesh peers', exact: true });
     await expect(grid).toBeVisible();
     const rows = grid.locator('tbody tr:not([aria-hidden="true"])');
@@ -763,25 +770,27 @@ test.describe('Network control plane', () => {
 
     const novaRow = rows.filter({ hasText: 'nova' });
     await expect(novaRow).toContainText('Online');
-    await expect(novaRow.locator('.af-status-ok')).toContainText('Online');
+    await expect(novaRow.locator('.af-v2-status[data-tone="ok"]')).toContainText('Online');
     await expect(novaRow).toContainText('Direct');
     await expect(novaRow).toContainText('Available');
 
     const vegaRow = rows.filter({ hasText: 'vega' });
     await expect(vegaRow).toContainText('Online');
-    await expect(vegaRow.locator('.af-status-ok')).toContainText('Online');
+    await expect(vegaRow.locator('.af-v2-status[data-tone="ok"]')).toContainText('Online');
     await expect(vegaRow).toContainText('Relay (nyc)');
     await expect(vegaRow).toContainText('Available');
 
     const offlineRow = rows.filter({ hasText: 'alex-laptop' });
     await expect(offlineRow).toContainText(/Offline · \d+h ago/);
-    await expect(offlineRow.locator('.af-status-ok, .af-status-bad')).toHaveCount(0);
-    // Offline uses the same muted tag as WireGuard's Idle / Never connected.
-    await expect(offlineRow.locator('.af-tag')).toContainText('Offline');
+    await expect(offlineRow.locator('.af-v2-status[data-tone="ok"], .af-v2-status[data-tone="bad"]')).toHaveCount(0);
+    await expect(offlineRow.locator('.af-tag')).toHaveCount(0);
+    // Offline uses muted .af-v2-status[data-tone="idle"] with a muted dot (WO 3.3).
+    await expect(offlineRow.locator('.af-v2-status[data-tone="idle"]')).toContainText('Offline');
+    await expect(offlineRow.locator('.af-v2-status[data-tone="idle"] .af-v2-dot[data-tone="idle"]')).toHaveCount(1);
 
     const expiredRow = rows.filter({ hasText: 'orion-archive' });
     await expect(expiredRow).toContainText('Key expired');
-    await expect(expiredRow.locator('.af-status-bad')).toContainText('Key expired');
+    await expect(expiredRow.locator('.af-v2-status[data-tone="bad"]')).toContainText('Key expired');
 
     // Contextual Tailscale daemon actions (active -> Restart/Stop only).
     await expect(page.getByRole('button', { name: 'Restart daemon', exact: true })).toBeVisible();
@@ -843,6 +852,17 @@ test.describe('Network control plane', () => {
 
   test('renders Diagnostics segmented provider picker, status rows, adapters grid, and Daemon log disclosure', async ({ page }) => {
     await installRichNetworkFixtures(page);
+    // The v2 grid renders its toolbar (and filter) only when it has rows.
+    await page.route('**/api/v1/auth/system/hardware', (route) =>
+      json(route, {
+        cpu: { model: 'AMD EPYC 7543' },
+        memory: { total_gb: 64 },
+        storage: [],
+        network: [
+          { name: 'enp5s0', mac: '02:42:ac:11:00:10', vendor: 'Mellanox Technologies', product: 'ConnectX-5 25GbE SFP28' },
+        ],
+      }),
+    );
     await page.goto('/?tab=network');
     await page.getByRole('tab', { name: 'Diagnostics', exact: true }).click();
 
@@ -854,9 +874,11 @@ test.describe('Network control plane', () => {
 
     await expect(page.locator('.af-net-check-row').filter({ hasText: 'WireGuard kernel module' })).toContainText('Passed');
     await expect(page.locator('.af-net-check-row').filter({ hasText: 'IP forwarding' })).toContainText('Failed');
-    await expect(page.locator('.af-net-check-row').filter({ hasText: 'Subnet route approval' }).locator('.af-status-warn')).toContainText('Pending');
+    await expect(page.locator('.af-net-check-row').filter({ hasText: 'Subnet route approval' }).locator('.af-v2-status[data-tone="warn"]')).toContainText('Pending');
     await expect(page.locator('.af-net-check-row').filter({ hasText: 'Interface address' })).toContainText('Info');
     await expect(page.getByRole('grid', { name: 'Host network adapters', exact: true })).toBeVisible();
+    await expect(page.getByRole('grid', { name: 'Host network adapters', exact: true })).toContainText('enp5s0');
+    await expect(page.getByPlaceholder('Filter adapters', { exact: true })).toBeVisible();
 
     await expect(page.getByText('[atlas] wg0: listening on UDP 51820')).toBeHidden();
     await page.getByText('Daemon log', { exact: true }).click();
@@ -1002,7 +1024,7 @@ test.describe('Outline VPN key management', () => {
     await page.goto('/?tab=network');
 
     const tabList = page.getByRole('tablist').first();
-    await expect(tabList.getByRole('tab')).toHaveText([
+    await expect(tabList.getByRole('tab').locator('> span:first-child')).toHaveText([
       'WireGuard',
       'Tailscale',
       'Outline',
@@ -1014,7 +1036,7 @@ test.describe('Outline VPN key management', () => {
     await expect(outlineTile).toBeVisible();
     await expect(outlineTile).toContainText('Running');
     await expect(outlineTile).toContainText('4 access keys');
-    await expect(outlineTile).toContainText('in 30 days');
+    await expect(outlineTile).toContainText('/ 30 d');
     await expect(outlineTile).toContainText('GB');
     await expect(outlineTile).not.toContainText('GiB');
     await expect(outlineTile).not.toContainText('57770000000');
@@ -1032,9 +1054,9 @@ test.describe('Outline VPN key management', () => {
     await expect(outlinePanel.getByText('Atlas Outline')).toBeVisible();
     await expect(outlinePanel.getByText('1.12.3')).toBeVisible();
     await expect(outlinePanel.getByText('vpn.atlas.example.com:28442')).toBeVisible();
-    await expect(outlinePanel.locator('dl')).toContainText('50.0 GB');
-    await expect(outlinePanel.locator('dl')).toContainText('Jan 15, 2026');
-    await expect(outlinePanel.locator('dl')).not.toContainText('2026-01-15');
+    await expect(outlinePanel.locator('dl dd').filter({ hasText: '50.0 GB' })).toBeVisible();
+    await expect(outlinePanel.locator('dl dd').filter({ hasText: 'Jan 15, 2026' })).toBeVisible();
+    await expect(outlinePanel.locator('dl dd').filter({ hasText: '2026-01-15' })).toHaveCount(0);
     await expect(outlinePanel).not.toContainText('GiB');
 
     const grid = page.getByRole('grid', { name: 'Outline access keys', exact: true });
@@ -1061,6 +1083,10 @@ test.describe('Outline VPN key management', () => {
       expect(gridText).not.toContain(rawBytes);
     }
 
+    // WO-r5 3.4: data meters are accent by default and warn near the limit; never the ok tone.
+    await expect(rows.filter({ hasText: 'alex-laptop' }).locator('.af-v2-meter')).toHaveAttribute('data-tone', 'warn');
+    await expect(grid.locator('.af-v2-meter[data-tone="ok"]')).toHaveCount(0);
+
     // D1 round-trip + D7 footer order check: status -> Discard changes -> Save changes LAST, Revoke key left, no border-t.
     await rows.filter({ hasText: 'alex-laptop' }).click();
     const editDialog = page.getByRole('dialog', { name: 'Edit Outline access key' });
@@ -1069,7 +1095,9 @@ test.describe('Outline VPN key management', () => {
     await expect(editDialog.getByLabel('Data limit (GB)', { exact: true })).toHaveValue('50');
     const rightFooter = editDialog.locator('.af-actions.af-actions-end');
     const rightFooterItems = await rightFooter.locator('> *').allTextContents();
-    expect(rightFooterItems.map((t) => t.trim())).toEqual(['Up to date', 'Discard changes', 'Save changes']);
+    expect(rightFooterItems.map((t) => t.trim())).toEqual(['', 'Discard changes', 'Save changes']);
+    await expect(editDialog).not.toContainText('Up to date');
+    await expect(editDialog.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled();
     await expect(editDialog.locator('.border-t')).toHaveCount(0);
   });
 
@@ -1081,12 +1109,13 @@ test.describe('Outline VPN key management', () => {
     await expect(outlineTile).toContainText('Running');
     await expect(outlineTile).toContainText('1 access key');
     await expect(outlineTile).not.toContainText('1 access keys');
-    await expect(outlineTile).toContainText('in 30 days');
+    await expect(outlineTile).toContainText('/ 30 d');
 
     // 2. Not installed
     await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'not_installed');
     await page.goto('/?tab=network');
     await expect(page.getByTestId('net-summary-outline')).toContainText('Not installed');
+    await expect(page.getByTestId('net-summary-outline').locator('.af-v2-tile-meta')).toHaveText('Available in Marketplace');
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
     await expect(page.getByRole('heading', { name: "Outline VPN isn't installed", exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Install from Marketplace', exact: true })).toBeVisible();
@@ -1097,7 +1126,7 @@ test.describe('Outline VPN key management', () => {
     await page.goto('/?tab=network');
     await expect(page.getByTestId('net-summary-outline')).toContainText('Stopped');
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
-    const inactiveWarn = page.locator('.af-network .af-notice.af-notice-warn').first();
+    const inactiveWarn = page.locator('.af-network .af-v2-callout[data-tone="warn"]').first();
     await expect(inactiveWarn).toBeVisible();
     await expect(inactiveWarn).toContainText(
       'The Outline VPN service is stopped. Start it in Services to manage access keys.',
@@ -1111,7 +1140,7 @@ test.describe('Outline VPN key management', () => {
     await page.goto('/?tab=network');
     await expect(page.getByTestId('net-summary-outline')).toContainText('Not configured');
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
-    const unconfigWarn = page.locator('.af-network .af-notice.af-notice-warn').first();
+    const unconfigWarn = page.locator('.af-network .af-v2-callout[data-tone="warn"]').first();
     await expect(unconfigWarn).toBeVisible();
     await expect(unconfigWarn).toContainText('Manager configuration is missing or invalid');
     await expect(page.getByRole('button', { name: 'Open in Services', exact: true })).toBeVisible();
@@ -1122,7 +1151,7 @@ test.describe('Outline VPN key management', () => {
     await page.goto('/?tab=network');
     await expect(page.getByTestId('net-summary-outline')).toContainText('Error');
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
-    const errorAlert = page.locator('.af-network .af-notice.af-notice-danger[role="alert"]').first();
+    const errorAlert = page.locator('.af-network .af-v2-callout[data-tone="bad"][role="alert"]').first();
     await expect(errorAlert).toBeVisible();
     await expect(errorAlert).toContainText('Outline management API is unreachable');
     await expect(page.locator('#main-content .af-btn-primary').filter({ visible: true })).toHaveCount(0);
@@ -1147,7 +1176,9 @@ test.describe('Outline VPN key management', () => {
 
     await expect(page.getByTestId('net-summary-outline')).toHaveCount(0);
     await expect(page.getByRole('tab', { name: 'Outline', exact: true })).toHaveCount(0);
-    const remoteTabLabels = (await page.getByRole('tablist').first().getByRole('tab').allTextContents()).map((t) => t.trim());
+    const remoteTabLabels = (
+      await page.getByRole('tablist').first().getByRole('tab').locator('> span:first-child').allTextContents()
+    ).map((t) => t.trim());
     expect(remoteTabLabels).toEqual(['WireGuard', 'Tailscale', 'External access', 'Diagnostics']);
     await expect(page.getByRole('tab', { name: 'WireGuard', exact: true })).toHaveAttribute('aria-selected', 'true');
     expect(remoteOutlineRequests).toEqual([]);
@@ -1237,6 +1268,79 @@ test.describe('Outline VPN key management', () => {
     await expect(page.locator('#outline-manager-config')).toBeVisible();
   });
 
+  for (const [theme, accent] of [
+    ['dark', 'rgb(129, 140, 248)'],
+    ['light', 'rgb(79, 70, 229)'],
+  ] as const) {
+    test(`shows an accent border on the focused Outline Manager config field (${theme})`, async ({ page }) => {
+      await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+      await page.goto('/?tab=network');
+      await expect(page.getByRole('tab', { name: 'Outline', exact: true })).toBeVisible();
+      if (await page.locator('html').getAttribute('data-theme') !== theme) {
+        await page.locator('header button[aria-pressed]').click();
+      }
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await page.getByRole('tab', { name: 'Outline', exact: true }).click();
+      await page.getByRole('button', { name: 'Outline Manager access', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Outline Manager access' });
+      await dialog.getByRole('button', { name: 'Show config', exact: true }).click();
+
+      const config = page.locator('#outline-manager-config');
+      await expect(config).toBeVisible();
+      await expect(config).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+
+      // Reach the field from the keyboard: it sits just before the footer toggle.
+      await dialog.getByRole('button', { name: 'Hide config', exact: true }).focus();
+      await page.keyboard.press('Shift+Tab');
+      await expect(config).toBeFocused();
+      await expect(config).toHaveCSS('border-top-width', '1px');
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        await expect(config).toHaveCSS(`border-${side}-color`, accent);
+      }
+    });
+  }
+
+  test('keeps the Outline Manager dialog 650px wide with a full-bleed one-row footer', async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+    await page.getByRole('tab', { name: 'Outline', exact: true }).click();
+    await page.getByRole('button', { name: 'Outline Manager access', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Outline Manager access' });
+    await dialog.getByRole('button', { name: 'Show config', exact: true }).click();
+    await expect(page.locator('#outline-manager-config')).toBeVisible();
+
+    await expect.poll(() => dialog.evaluate((node) => Math.round(node.getBoundingClientRect().width))).toBe(650);
+    await expect(dialog).toHaveCSS('padding-left', '24px');
+    await expect(dialog).toHaveCSS('padding-right', '24px');
+    const footer = dialog.locator('.af-svc-dlg-foot');
+    await expect(footer).toHaveCSS('margin-left', '-24px');
+    await expect(footer).toHaveCSS('margin-right', '-24px');
+
+    const controls = footer.locator('button, a');
+    await expect(controls).toHaveCount(3);
+    const boxes = await controls.evaluateAll((nodes) =>
+      nodes.map((node) => {
+        const box = node.getBoundingClientRect();
+        return { top: Math.round(box.top), height: box.height };
+      }),
+    );
+    expect(new Set(boxes.map((box) => box.top)).size, 'the footer buttons wrapped').toBe(1);
+    expect(boxes.map((box) => box.height)).toEqual([34, 34, 34]);
+
+    // Space around the buttons, as in the page's other divided dialog footers: 14px above, 16px below.
+    const space = await footer.evaluate((node) => {
+      const control = node.querySelector('button')!.getBoundingClientRect();
+      const frame = node.closest('dialog')!;
+      return {
+        above: control.top - node.getBoundingClientRect().top - parseFloat(getComputedStyle(node).borderTopWidth),
+        below: frame.getBoundingClientRect().bottom - parseFloat(getComputedStyle(frame).borderBottomWidth) - control.bottom,
+      };
+    });
+    expect(Math.round(space.above)).toBe(14);
+    expect(Math.round(space.below)).toBe(16);
+  });
+
   test('creates an Outline access key, shows one-time URL and QR, and wipes URL from DOM on close', async ({ page }) => {
     const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
     await page.goto('/?tab=network');
@@ -1260,7 +1364,7 @@ test.describe('Outline VPN key management', () => {
     const qr = dialog.getByRole('img', { name: 'Outline access key QR code', exact: true });
     await expect(qr).toBeVisible();
     await expect(qr.locator('svg')).toBeVisible();
-    await expect(dialog.locator('.af-notice.af-notice-warn')).toContainText('Anyone with this access URL');
+    await expect(dialog.locator('.af-v2-callout[data-tone="warn"]')).toContainText('Anyone with this access URL');
 
     await dialog.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(dialog).toBeHidden();
@@ -1293,7 +1397,7 @@ test.describe('Outline VPN key management', () => {
     expect(await urlInput.inputValue()).toMatch(/^ss:\/\/.+@vpn\.atlas\.example\.com:28442\/\?outline=1/);
 
     // Expect a warning notice about the rename failure alongside the one-time URL notice.
-    const warnNotices = dialog.locator('.af-notice.af-notice-warn');
+    const warnNotices = dialog.locator('.af-v2-callout[data-tone="warn"]');
     await expect(warnNotices.filter({ hasText: /name|rename/i })).toBeVisible();
   });
 
@@ -1316,9 +1420,10 @@ test.describe('Outline VPN key management', () => {
 
     await expect(nameInput).toHaveValue('alex-laptop');
     await expect(limitInput).toHaveValue('50');
-    // Unchanged draft keeps Save disabled ("Up to date") and sends no request.
+    // Unchanged draft keeps Save disabled, with an empty status region and no "Up to date", and sends no request.
     await expect(saveBtn).toBeDisabled();
-    await expect(editDialog).toContainText('Up to date');
+    await expect(editDialog).not.toContainText('Up to date');
+    await expect(editDialog.getByTestId('outline-edit-status')).toHaveText('');
     expect(recorder.updatedRequests).toHaveLength(0);
 
     // Invalid negative limit -> client-side error toast, no PUT request.
@@ -1672,7 +1777,7 @@ test.describe('Outline VPN key management', () => {
     await expect.poll(() => recorder.updatedRequests.length).toBe(1);
     await expect(editDialog.getByLabel('Key name', { exact: true })).toHaveValue('alex-renamed');
     await expect(editDialog.getByLabel('Data limit (GB)', { exact: true })).toHaveValue('50');
-    await expect(editDialog.locator('.af-notice.af-notice-warn')).toContainText(
+    await expect(editDialog.locator('.af-v2-callout[data-tone="warn"]')).toContainText(
       'Outline access key updated, but refreshing its details failed.',
     );
 
@@ -1711,11 +1816,11 @@ test.describe('Outline VPN key management', () => {
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
     const outlinePanel = page.getByRole('tabpanel', { name: 'Outline', exact: true });
     await expect(outlinePanel).toBeVisible();
-    await expect(outlinePanel.locator('.af-section-head .af-tag')).toHaveText('Unavailable');
+    await expect(outlinePanel.locator(':is(.af-section-head, .af-v2-section-head) :is(.af-tag, .af-v2-chip)')).toHaveText('Unavailable');
     await expect(outlinePanel).toContainText(
       'Outline management is not available on this server. Update AetherFlow to manage access keys.',
     );
-    await expect(outlinePanel.locator('.af-notice-danger')).toHaveCount(0);
+    await expect(outlinePanel.locator('.af-v2-callout[data-tone="bad"]')).toHaveCount(0);
     await expect(page.locator('#main-content .af-btn-primary').filter({ visible: true })).toHaveCount(0);
     expect(recorder.keysGetCalls).toBe(0);
 
@@ -1723,5 +1828,1371 @@ test.describe('Outline VPN key management', () => {
     await page.clock.runFor(35_000);
     expect(recorder.statusCalls).toBe(1);
     expect(recorder.keysGetCalls).toBe(0);
+  });
+});
+
+test.describe('Network UI v2 interactions', () => {
+  test('summary tiles switch tabs with aria-current and named Network tablist', async ({ page }) => {
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+
+    const tablist = page.getByRole('tablist', { name: 'Network sections', exact: true });
+    await expect(tablist).toBeVisible();
+
+    const wgTile = page.getByTestId('net-summary-wireguard');
+    const wgPeersTile = page.getByTestId('net-summary-wg-peers');
+    const tsTile = page.getByTestId('net-summary-tailscale');
+    const tailnetTile = page.getByTestId('net-summary-tailnet');
+    const outlineTile = page.getByTestId('net-summary-outline');
+    const accessTile = page.getByTestId('net-summary-access');
+    const allTiles = [wgTile, wgPeersTile, tsTile, tailnetTile, outlineTile, accessTile];
+
+    const wgTab = page.getByRole('tab', { name: 'WireGuard', exact: true });
+    const tsTab = page.getByRole('tab', { name: 'Tailscale', exact: true });
+    const outlineTab = page.getByRole('tab', { name: 'Outline', exact: true });
+    const accessTab = page.getByRole('tab', { name: 'External access', exact: true });
+
+    const expectOnlyTileCurrent = async (activeTile: ReturnType<Page['getByTestId']>) => {
+      for (const tile of allTiles) {
+        await expect(tile).not.toHaveAttribute('aria-pressed');
+        if (tile === activeTile) {
+          await expect(tile).toHaveAttribute('aria-current', 'true');
+        } else {
+          await expect(tile).not.toHaveAttribute('aria-current');
+        }
+      }
+    };
+
+    await expect(wgTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(wgTile);
+
+    await tsTile.click();
+    await expect(tsTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(tsTile);
+
+    await outlineTile.click();
+    await expect(outlineTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(outlineTile);
+
+    await accessTile.click();
+    await expect(accessTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(accessTile);
+
+    await tailnetTile.click();
+    await expect(tsTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(tsTile);
+
+    await wgPeersTile.click();
+    await expect(wgTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(wgTile);
+  });
+
+  test('WireGuard row menu revoke confirm names the selected peer', async ({ page }) => {
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+
+    const wgGrid = page.getByRole('grid', { name: 'WireGuard peers', exact: true });
+    await expect(wgGrid.getByText('alex-workstation')).toBeVisible();
+
+    const alexRow = wgGrid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first();
+    const revokeBtn = alexRow.getByRole('button', { name: /^Revoke peer$/i, includeHidden: true });
+    await clickAction(revokeBtn);
+
+    const confirmDialog = page.getByRole('dialog', { name: /Revoke WireGuard peer alex-workstation\?/i });
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toContainText(
+      'alex-workstation will immediately lose VPN access and its persistent configuration will be removed.',
+    );
+
+    await confirmDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(confirmDialog).toBeHidden();
+  });
+
+  test('External access hides Save/Discard when clean, reveals on dirty toggle without dropping switch focus, and saves/discards cleanly', async ({ page }) => {
+    let ingressState = structuredClone(RICH_INGRESS.configs);
+    const putPayloads: Array<{ app: string; body: Record<string, unknown> }> = [];
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), { configs: ingressState }, 'running');
+    await page.route(/\/api\/v1\/admin\/ingress\/configs(?:\?.*)?$/, (route) =>
+      json(route, { configs: ingressState }),
+    );
+    await page.route(/\/api\/v1\/admin\/ingress\/apps\/([^/?]+)(?:\?.*)?$/, async (route) => {
+      expect(route.request().method()).toBe('PUT');
+      const match = new URL(route.request().url()).pathname.match(/\/apps\/([^/]+)$/);
+      const app = match ? decodeURIComponent(match[1]) : '';
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+      putPayloads.push({ app, body });
+      ingressState = ingressState.map((cfg) =>
+        cfg.appName === app
+          ? {
+              ...cfg,
+              externalAccessEnabled: Boolean(body.externalAccessEnabled),
+              tlsEnabled: Boolean(body.tlsEnabled),
+              publicDomain: typeof body.publicDomain === 'string' ? body.publicDomain : cfg.publicDomain,
+            }
+          : cfg,
+      );
+      const updated = ingressState.find((cfg) => cfg.appName === app) ?? body;
+      return json(route, { config: updated });
+    });
+
+    await page.goto('/?tab=network');
+    await page.getByRole('tab', { name: 'External access', exact: true }).click();
+
+    const table = page.getByRole('table', { name: 'Application external access', exact: true });
+    await expect(table).toBeVisible();
+
+    const jellyfinRow = table.getByRole('row').filter({ hasText: 'jellyfin' }).first();
+    await expect(jellyfinRow).toBeVisible();
+
+    // Clean state: Save/Discard are omitted from the DOM, status says "Up to date", switches carry reactive aria-checked.
+    await expect(jellyfinRow.getByRole('button', { name: 'Save external access', exact: true })).toHaveCount(0);
+    await expect(jellyfinRow.getByRole('button', { name: 'Discard changes', exact: true })).toHaveCount(0);
+    await expect(jellyfinRow.getByRole('status')).toHaveText('Up to date');
+
+    const tlsSwitch = jellyfinRow.getByRole('switch', { name: 'Enable automatic TLS', exact: true });
+    const accessSwitch = jellyfinRow.getByRole('switch', { name: 'Enable external access', exact: true });
+    await expect(accessSwitch).toHaveAttribute('aria-checked', 'true');
+    await expect(tlsSwitch).toHaveAttribute('aria-checked', 'true');
+
+    // Toggle TLS switch via keyboard/click: focus stays on switch, aria-checked flips, Save/Discard appear.
+    await tlsSwitch.focus();
+    await tlsSwitch.click();
+    await expect(tlsSwitch).toBeFocused();
+    await expect(tlsSwitch).toHaveAttribute('aria-checked', 'false');
+    await expect(jellyfinRow.getByRole('status')).toHaveText('Unsaved changes');
+    const saveBtn = jellyfinRow.getByRole('button', { name: 'Save external access', exact: true });
+    const discardBtn = jellyfinRow.getByRole('button', { name: 'Discard changes', exact: true });
+    await expect(saveBtn).toBeVisible();
+    await expect(discardBtn).toBeVisible();
+
+    // Discard via keyboard restores clean state, unmounts Save/Discard, and moves focus to Enable external access switch (3.2 / 6.1g).
+    await discardBtn.focus();
+    await expect(discardBtn).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(tlsSwitch).toHaveAttribute('aria-checked', 'true');
+    await expect(jellyfinRow.getByRole('status')).toHaveText('Up to date');
+    await expect(saveBtn).toHaveCount(0);
+    await expect(discardBtn).toHaveCount(0);
+    await expect(accessSwitch, '6.1g: Discard must move focus to Enable external access switch instead of <body>').toBeFocused();
+
+    // Dirty again and Save via keyboard: sends PUT, unmounts Save/Discard, and moves focus to Enable external access switch (3.2 / 6.1g).
+    await tlsSwitch.focus();
+    await tlsSwitch.click();
+    await expect(tlsSwitch).toBeFocused();
+    await expect(saveBtn).toBeVisible();
+    await saveBtn.focus();
+    await expect(saveBtn).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => putPayloads.length).toBe(1);
+    expect(putPayloads[0]).toMatchObject({
+      app: 'jellyfin',
+      body: { externalAccessEnabled: true, tlsEnabled: false },
+    });
+    await expect(jellyfinRow.getByRole('status')).toHaveText('Up to date');
+    await expect(saveBtn).toHaveCount(0);
+    await expect(discardBtn).toHaveCount(0);
+    await expect(accessSwitch, '6.1g: Save must move focus to Enable external access switch instead of <body>').toBeFocused();
+  });
+
+  test('wide scrollable tables expose a single keyboard focus stop and accessible names without page overflow', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+
+    const checkScrollableTables = async (tabLabel: string) => {
+      const results = await page.evaluate(() => {
+        const main = document.querySelector('main[data-dashboard-main]');
+        const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+        const mainOverflow = main ? main.scrollWidth - main.clientWidth : 0;
+        const tables = Array.from(document.querySelectorAll('#main-content table')).filter((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        });
+        const issues: string[] = [];
+        for (const table of tables) {
+          let scrollHost: HTMLElement | null = null;
+          let cur: HTMLElement | null = table.parentElement;
+          while (cur && cur !== main) {
+            const overflowX = getComputedStyle(cur).overflowX;
+            if ((overflowX === 'auto' || overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth + 1) {
+              scrollHost = cur;
+              break;
+            }
+            cur = cur.parentElement;
+          }
+          const tableEl = table as HTMLElement;
+          const wrapFocusable = Boolean(scrollHost && scrollHost.tabIndex >= 0);
+          const tableFocusable = tableEl.tabIndex >= 0;
+          if (wrapFocusable && tableFocusable) {
+            issues.push(`doubled focus stop: both wrapper (${scrollHost?.className}) and <table> have tabindex>=0`);
+          }
+          if (tableFocusable && scrollHost && scrollHost.getAttribute('role') === 'region') {
+            issues.push(`redundant role="region" on scroll wrapper around focusable <table>`);
+          }
+          if (!scrollHost) continue;
+          const focusable = wrapFocusable
+            ? scrollHost
+            : scrollHost.querySelector<HTMLElement>('[role="grid"][tabindex="0"], [tabindex="0"]');
+          if (!focusable) {
+            issues.push(`scrollable table wrapper lacks tabindex="0": ${(scrollHost.className || scrollHost.tagName)}`);
+            continue;
+          }
+          const hasName = Boolean(
+            (focusable.getAttribute('aria-label') || '').trim()
+            || (focusable.getAttribute('aria-labelledby') || '').trim()
+            || (table.getAttribute('aria-label') || '').trim()
+            || (table.getAttribute('aria-labelledby') || '').trim(),
+          );
+          if (!hasName) {
+            issues.push(`scrollable table focusable container lacks accessible name: ${focusable.tagName}`);
+          }
+          focusable.focus();
+          if (document.activeElement !== focusable) {
+            issues.push(`scrollable table container could not receive keyboard focus: ${focusable.tagName}`);
+          }
+        }
+        return { docOverflow, mainOverflow, issues };
+      });
+
+      expect(results.docOverflow, `${tabLabel} doc overflow at 390px`).toBeLessThanOrEqual(1);
+      expect(results.mainOverflow, `${tabLabel} main overflow at 390px`).toBeLessThanOrEqual(1);
+      expect(results.issues, `${tabLabel} scrollable table focusability`).toEqual([]);
+    };
+
+    for (const tabName of ['WireGuard', 'Tailscale', 'Outline', 'External access', 'Diagnostics']) {
+      await page.getByRole('tab', { name: tabName, exact: true }).click();
+      await expect(page.getByRole('tab', { name: tabName, exact: true })).toHaveAttribute('aria-selected', 'true');
+      await page.waitForLoadState('networkidle');
+      await checkScrollableTables(tabName);
+    }
+  });
+});
+
+test.describe('Network UI v2 poll stability', () => {
+  async function installChangingNetworkPollMocks(page: Page, baseTimeMs: number) {
+    let statusPolls = 0;
+    let outlinePolls = 0;
+    let ingressPolls = 0;
+
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+
+    await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) => {
+      statusPolls += 1;
+      const poll = statusPolls;
+      const nowMs = baseTimeMs + poll * 10_000;
+      const payload = buildRichNetworkStatus(nowMs);
+      const wgPeers = (payload.wireguard as { peers: Array<Record<string, unknown>> }).peers;
+      for (const peer of wgPeers) {
+        if (peer.active) {
+          // Default WireGuard sort ranks by (link_state, unnamed, name, public_key), so these
+          // Connected peers stay in order while their handshake ages and transfer counters mutate in place.
+          const ageMs = peer.name === 'maya-mobile' && poll >= 2
+            ? 2_000
+            : 10_000 + poll * 17_000;
+          peer.latest_handshake = Math.floor((nowMs - ageMs) / 1000);
+          peer.transfer_rx = String(Number(peer.transfer_rx) + poll * 5_368_709_120);
+          peer.transfer_tx = String(Number(peer.transfer_tx) + poll * 5_368_709_120);
+        }
+      }
+      return json(route, payload);
+    });
+
+    await page.route(/\/api\/v1\/admin\/network\/outline\/status(?:\?.*)?$/, (route) => {
+      outlinePolls += 1;
+      return json(route, {
+        installed: true,
+        configured: true,
+        service_state: 'active',
+        key_count: 4 + outlinePolls,
+        server: {
+          name: 'Atlas Outline',
+          server_id: 'srv-atlas-01',
+          version: '1.11.0',
+          hostname_for_access_keys: 'vpn.atlas.example.com',
+          port_for_new_access_keys: 28442,
+          metrics_enabled: true,
+        },
+      });
+    });
+
+    await page.route(/\/api\/v1\/admin\/ingress\/configs(?:\?.*)?$/, (route) => {
+      ingressPolls += 1;
+      const configs = RICH_INGRESS.configs.map((cfg) =>
+        cfg.appName === 'sonarr'
+          ? {
+              ...cfg,
+              externalAccessEnabled: ingressPolls % 2 === 0,
+              publicDomain: ingressPolls % 2 === 0 ? 'sonarr.atlas.example.com' : '',
+            }
+          : { ...cfg },
+      );
+      return json(route, { configs });
+    });
+
+    return {
+      get statusPolls() { return statusPolls; },
+      get outlinePolls() { return outlinePolls; },
+      get ingressPolls() { return ingressPolls; },
+    };
+  }
+
+  test('WireGuard row menu stays open with focus on the same node across two changing polls', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+    const counters = await installChangingNetworkPollMocks(page, baseTimeMs);
+
+    await page.goto('/?tab=network');
+    // Wait for WASM hydration and the first network status poll cleanly (cold boot under --workers=2).
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => counters.statusPolls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    const wgGrid = page.getByRole('grid', { name: 'WireGuard peers', exact: true });
+    await expect(wgGrid.getByText('alex-workstation')).toBeVisible({ timeout: 15_000 });
+
+    const alexRow = wgGrid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first();
+    const menuTrigger = alexRow.locator('button[popovertarget], .af-menu-trigger').first();
+    await expect(menuTrigger).toBeVisible();
+    await menuTrigger.click();
+
+    const openMenu = page.locator('.af-menu:popover-open').first();
+    await expect(openMenu).toBeVisible();
+    const firstMenuItem = openMenu.locator('button, [role="menuitem"]').first();
+    await firstMenuItem.focus();
+    await expect(firstMenuItem).toBeFocused();
+
+    const captured = await page.evaluate(() => {
+      const menu = document.querySelector<HTMLElement>('.af-menu:popover-open');
+      const active = document.activeElement;
+      const row = menu?.closest('tr') ?? null;
+      (window as unknown as Record<string, unknown>).__afWgPollNodes = {
+        menu,
+        menuId: menu?.id ?? null,
+        active,
+        row,
+      };
+      return { hasMenu: Boolean(menu), hasActive: Boolean(active), hasRow: Boolean(row) };
+    });
+    expect(captured).toEqual({ hasMenu: true, hasActive: true, hasRow: true });
+
+    const beforeStatus = counters.statusPolls;
+    const rowText0 = (await alexRow.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => counters.statusPolls).toBeGreaterThanOrEqual(beforeStatus + 1);
+    await expect.poll(async () => (await alexRow.textContent()) ?? '').not.toBe(rowText0);
+    const rowText1 = (await alexRow.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => counters.statusPolls).toBeGreaterThanOrEqual(beforeStatus + 2);
+    await expect.poll(async () => (await alexRow.textContent()) ?? '').not.toBe(rowText1);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, {
+        menu: HTMLElement | null;
+        menuId: string | null;
+        active: Element | null;
+        row: Element | null;
+      }>).__afWgPollNodes;
+      return {
+        menuConnected: Boolean(saved.menu?.isConnected),
+        menuOpen: Boolean(saved.menu?.matches(':popover-open')),
+        menuIdBefore: saved.menuId,
+        menuIdAfter: saved.menu?.id ?? null,
+        rowConnected: Boolean(saved.row?.isConnected),
+        rowStillAlex: Boolean(saved.row?.textContent?.includes('alex-workstation')),
+        activeConnected: Boolean(saved.active?.isConnected),
+        sameFocusNode: document.activeElement === saved.active,
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+
+    expect(after.rowConnected, 'WireGuard <tr> must stay mounted across changing polls').toBe(true);
+    expect(after.rowStillAlex, 'Keyed WireGuard <tr> must remain bound to alex-workstation across polls').toBe(true);
+    expect(after.menuConnected, 'WireGuard row menu must stay mounted across changing polls').toBe(true);
+    expect(after.menuOpen, 'WireGuard row menu must stay open across changing polls').toBe(true);
+    expect(after.menuIdAfter, 'WireGuard row ActionMenu must not be recreated on poll').toBe(after.menuIdBefore);
+    expect(after.activeConnected, 'Focused node inside row menu must stay connected').toBe(true);
+    expect(after.sameFocusNode, `Focus dropped to <${after.activeTag}> across polls`).toBe(true);
+  });
+
+  test('focused Network tab keeps focus on the same node across two changing polls', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+    const counters = await installChangingNetworkPollMocks(page, baseTimeMs);
+
+    await page.goto('/?tab=network');
+    const outlineTab = page.getByRole('tab', { name: 'Outline', exact: true });
+    await expect(outlineTab).toBeVisible();
+    await expect.poll(() => counters.statusPolls).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => counters.outlinePolls).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => counters.ingressPolls).toBeGreaterThanOrEqual(1);
+
+    await outlineTab.focus();
+    await expect(outlineTab).toBeFocused();
+    await page.evaluate(() => {
+      (window as unknown as Record<string, unknown>).__afNetTabBefore = document.activeElement;
+    });
+
+    const outlineText0 = (await outlineTab.textContent()) ?? '';
+    const statusBefore = counters.statusPolls;
+    const outlineBefore = counters.outlinePolls;
+    const ingressBefore = counters.ingressPolls;
+
+    await page.clock.runFor(16_000);
+    await expect.poll(() => counters.statusPolls).toBeGreaterThanOrEqual(statusBefore + 1);
+    await expect.poll(() => counters.outlinePolls).toBeGreaterThanOrEqual(outlineBefore + 1);
+    await expect.poll(() => counters.ingressPolls).toBeGreaterThanOrEqual(ingressBefore + 1);
+    await expect.poll(async () => (await outlineTab.textContent()) ?? '').not.toBe(outlineText0);
+    const outlineText1 = (await outlineTab.textContent()) ?? '';
+
+    await page.clock.runFor(16_000);
+    await expect.poll(() => counters.statusPolls).toBeGreaterThanOrEqual(statusBefore + 2);
+    await expect.poll(() => counters.outlinePolls).toBeGreaterThanOrEqual(outlineBefore + 2);
+    await expect.poll(() => counters.ingressPolls).toBeGreaterThanOrEqual(ingressBefore + 2);
+    await expect.poll(async () => (await outlineTab.textContent()) ?? '').not.toBe(outlineText1);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, Element | null>).__afNetTabBefore;
+      return {
+        connected: Boolean(saved?.isConnected),
+        sameFocusNode: document.activeElement === saved,
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+
+    expect(after.connected, 'Network tab button must stay mounted across polls').toBe(true);
+    expect(after.sameFocusNode, `Focused Network tab dropped to <${after.activeTag}> across polls`).toBe(true);
+  });
+
+  async function readVisibleRowOrder(grid: ReturnType<Page['getByRole']>): Promise<string[]> {
+    return grid.locator('tbody tr:not([aria-hidden="true"])').evaluateAll((rows) =>
+      rows.map((tr) => (tr.textContent ?? '').replace(/\s+/g, ' ').trim()),
+    );
+  }
+
+  test('6.1a: WireGuard Received sort holds row order and open menu focus across two reordering polls, then re-sorts on disengage', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    let statusPolls = 0;
+    let triggerReorder = false;
+    let reorderStep = 0;
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) => {
+      statusPolls += 1;
+      const nowMs = baseTimeMs + statusPolls * 10_000;
+      const payload = buildRichNetworkStatus(nowMs);
+      const wgPeers = (payload.wireguard as { peers: Array<Record<string, unknown>> }).peers;
+      if (triggerReorder) {
+        reorderStep += 1;
+        for (const peer of wgPeers) {
+          if (peer.name === 'maya-mobile') {
+            // Overtakes alex-workstation (and studio-gateway) on Received.
+            peer.transfer_rx = String(500_000_000_000 + reorderStep * 50_000_000_000);
+          } else if (peer.name === 'alex-workstation') {
+            peer.transfer_rx = String(48_318_382_080 + reorderStep * 2_147_483_648);
+          }
+        }
+      }
+      return json(route, payload);
+    });
+
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => statusPolls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    const wgGrid = page.getByRole('grid', { name: 'WireGuard peers', exact: true });
+    await expect(wgGrid.getByText('alex-workstation')).toBeVisible({ timeout: 15_000 });
+
+    // Sort by Received descending so alex-workstation (48 GB) starts ahead of maya-mobile (12 GB).
+    const rxHeader = wgGrid.getByRole('columnheader', { name: /Received/i });
+    const rxSortBtn = rxHeader.getByRole('button');
+    await rxSortBtn.click();
+    await expect(rxHeader).toHaveAttribute('aria-sort', 'ascending');
+    await rxSortBtn.click();
+    await expect(rxHeader).toHaveAttribute('aria-sort', 'descending');
+
+    const initialOrder = await readVisibleRowOrder(wgGrid);
+    const initialAlexIdx = initialOrder.findIndex((t) => t.includes('alex-workstation'));
+    const initialMayaIdx = initialOrder.findIndex((t) => t.includes('maya-mobile'));
+    expect(initialAlexIdx).toBeGreaterThanOrEqual(0);
+    expect(initialMayaIdx).toBeGreaterThan(initialAlexIdx);
+
+    // Open the ⋯ menu on alex-workstation and focus its first item.
+    const alexRow = wgGrid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first();
+    const menuTrigger = alexRow.locator('button[popovertarget], .af-menu-trigger').first();
+    await expect(menuTrigger).toBeVisible();
+    await menuTrigger.click();
+
+    const openMenu = page.locator('.af-menu:popover-open').first();
+    await expect(openMenu).toBeVisible();
+    const firstMenuItem = openMenu.locator('button, [role="menuitem"]').first();
+    await firstMenuItem.focus();
+    await expect(firstMenuItem).toBeFocused();
+
+    const captured = await page.evaluate(() => {
+      const menu = document.querySelector<HTMLElement>('.af-menu:popover-open');
+      const active = document.activeElement;
+      const row = menu?.closest('tr') ?? null;
+      (window as unknown as Record<string, unknown>).__afWgRxNodes = {
+        menu,
+        menuId: menu?.id ?? null,
+        active,
+        row,
+      };
+      return { hasMenu: Boolean(menu), hasActive: Boolean(active), hasRow: Boolean(row) };
+    });
+    expect(captured).toEqual({ hasMenu: true, hasActive: true, hasRow: true });
+
+    // Enable RX reorder and advance through two 10s polls.
+    triggerReorder = true;
+    const beforePolls = statusPolls;
+    const rowText0 = (await alexRow.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 1);
+    await expect.poll(async () => (await alexRow.textContent()) ?? '').not.toBe(rowText0);
+    const rowText1 = (await alexRow.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 2);
+    await expect.poll(async () => (await alexRow.textContent()) ?? '').not.toBe(rowText1);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, {
+        menu: HTMLElement | null;
+        menuId: string | null;
+        active: Element | null;
+        row: Element | null;
+      }>).__afWgRxNodes;
+      return {
+        rowConnected: Boolean(saved.row?.isConnected),
+        rowStillAlex: Boolean(saved.row?.textContent?.includes('alex-workstation')),
+        menuConnected: Boolean(saved.menu?.isConnected),
+        menuOpen: Boolean(saved.menu?.matches(':popover-open')),
+        menuIdBefore: saved.menuId,
+        menuIdAfter: saved.menu?.id ?? null,
+        activeConnected: Boolean(saved.active?.isConnected),
+        sameFocusNode: document.activeElement === saved.active,
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+
+    expect(after.rowConnected, '6.1a: WireGuard <tr> must stay mounted across RX reorder polls').toBe(true);
+    expect(after.rowStillAlex, '6.1a: WireGuard <tr> must stay bound to alex-workstation').toBe(true);
+    expect(after.menuConnected, '6.1a: WireGuard row menu must stay mounted').toBe(true);
+    expect(after.menuOpen, '6.1a: WireGuard row menu closed on RX reorder poll').toBe(true);
+    expect(after.menuIdAfter, '6.1a: WireGuard ActionMenu recreated on RX reorder poll').toBe(after.menuIdBefore);
+    expect(after.activeConnected, '6.1a: Focused menu item disconnected on RX reorder poll').toBe(true);
+    expect(after.sameFocusNode, `6.1a: Focus dropped to <${after.activeTag}> on RX reorder poll`).toBe(true);
+
+    // While engaged, order stays held (alex-workstation remains above maya-mobile).
+    const heldOrder = await readVisibleRowOrder(wgGrid);
+    expect(heldOrder.findIndex((t) => t.includes('alex-workstation'))).toBeLessThan(
+      heldOrder.findIndex((t) => t.includes('maya-mobile')),
+    );
+
+    // Close the menu and move focus out of the table: live Received sort now re-applies.
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.af-menu:popover-open')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'WireGuard', exact: true }).focus();
+
+    await expect.poll(async () => {
+      const order = await readVisibleRowOrder(wgGrid);
+      const mayaIdx = order.findIndex((t) => t.includes('maya-mobile'));
+      const alexIdx = order.findIndex((t) => t.includes('alex-workstation'));
+      return mayaIdx >= 0 && alexIdx >= 0 && mayaIdx < alexIdx;
+    }).toBe(true);
+  });
+
+  test('6.1b: WireGuard default sort holds row order and open menu focus when handshake ages past 180s, then re-sorts on disengage', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    let statusPolls = 0;
+    let ageAlexPast180 = false;
+    let agedStep = 0;
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) => {
+      statusPolls += 1;
+      const nowMs = baseTimeMs + statusPolls * 10_000;
+      const payload = buildRichNetworkStatus(nowMs);
+      const wgPeers = (payload.wireguard as { peers: Array<Record<string, unknown>> }).peers;
+      if (ageAlexPast180) {
+        agedStep += 1;
+        for (const peer of wgPeers) {
+          if (peer.name === 'alex-workstation') {
+            // Crosses 180s Connected -> Idle boundary (drops from rank 0 to rank 1, behind maya-mobile).
+            peer.latest_handshake = Math.floor((nowMs - (240_000 + agedStep * 10_000)) / 1000);
+            peer.transfer_rx = String(48_318_382_080 + agedStep * 1_073_741_824);
+          }
+        }
+      }
+      return json(route, payload);
+    });
+
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => statusPolls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    const wgGrid = page.getByRole('grid', { name: 'WireGuard peers', exact: true });
+    await expect(wgGrid.getByText('alex-workstation')).toBeVisible({ timeout: 15_000 });
+
+    const initialOrder = await readVisibleRowOrder(wgGrid);
+    expect(initialOrder.findIndex((t) => t.includes('alex-workstation'))).toBeLessThan(
+      initialOrder.findIndex((t) => t.includes('maya-mobile')),
+    );
+
+    const alexRow = wgGrid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first();
+    const menuTrigger = alexRow.locator('button[popovertarget], .af-menu-trigger').first();
+    await expect(menuTrigger).toBeVisible();
+    await menuTrigger.click();
+
+    const openMenu = page.locator('.af-menu:popover-open').first();
+    await expect(openMenu).toBeVisible();
+    const firstMenuItem = openMenu.locator('button, [role="menuitem"]').first();
+    await firstMenuItem.focus();
+    await expect(firstMenuItem).toBeFocused();
+
+    await page.evaluate(() => {
+      const menu = document.querySelector<HTMLElement>('.af-menu:popover-open');
+      const active = document.activeElement;
+      const row = menu?.closest('tr') ?? null;
+      (window as unknown as Record<string, unknown>).__afWgDefaultNodes = {
+        menu,
+        menuId: menu?.id ?? null,
+        active,
+        row,
+      };
+    });
+
+    ageAlexPast180 = true;
+    const beforePolls = statusPolls;
+    const rowText0 = (await alexRow.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 1);
+    await expect.poll(async () => (await alexRow.textContent()) ?? '').not.toBe(rowText0);
+    const rowText1 = (await alexRow.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 2);
+    await expect.poll(async () => (await alexRow.textContent()) ?? '').not.toBe(rowText1);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, {
+        menu: HTMLElement | null;
+        menuId: string | null;
+        active: Element | null;
+        row: Element | null;
+      }>).__afWgDefaultNodes;
+      return {
+        rowConnected: Boolean(saved.row?.isConnected),
+        rowStillAlex: Boolean(saved.row?.textContent?.includes('alex-workstation')),
+        menuConnected: Boolean(saved.menu?.isConnected),
+        menuOpen: Boolean(saved.menu?.matches(':popover-open')),
+        menuIdBefore: saved.menuId,
+        menuIdAfter: saved.menu?.id ?? null,
+        activeConnected: Boolean(saved.active?.isConnected),
+        sameFocusNode: document.activeElement === saved.active,
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+
+    expect(after.rowConnected, '6.1b: WireGuard <tr> must stay mounted across 180s rank transition').toBe(true);
+    expect(after.rowStillAlex, '6.1b: WireGuard <tr> must stay bound to alex-workstation').toBe(true);
+    expect(after.menuConnected, '6.1b: WireGuard row menu must stay mounted').toBe(true);
+    expect(after.menuOpen, '6.1b: WireGuard row menu closed when handshake aged past 180s').toBe(true);
+    expect(after.menuIdAfter, '6.1b: WireGuard ActionMenu recreated on 180s rank transition').toBe(after.menuIdBefore);
+    expect(after.activeConnected, '6.1b: Focused menu item disconnected on 180s rank transition').toBe(true);
+    expect(after.sameFocusNode, `6.1b: Focus dropped to <${after.activeTag}> on 180s rank transition`).toBe(true);
+
+    // Order stays held while engaged.
+    const heldOrder = await readVisibleRowOrder(wgGrid);
+    expect(heldOrder.findIndex((t) => t.includes('alex-workstation'))).toBeLessThan(
+      heldOrder.findIndex((t) => t.includes('maya-mobile')),
+    );
+
+    // Close menu and leave table -> alex-workstation moves below maya-mobile (Idle rank).
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.af-menu:popover-open')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'WireGuard', exact: true }).focus();
+
+    await expect.poll(async () => {
+      const order = await readVisibleRowOrder(wgGrid);
+      const mayaIdx = order.findIndex((t) => t.includes('maya-mobile'));
+      const alexIdx = order.findIndex((t) => t.includes('alex-workstation'));
+      return mayaIdx >= 0 && alexIdx >= 0 && mayaIdx < alexIdx;
+    }).toBe(true);
+  });
+
+  test('6.1c: WireGuard keyboard arrow selection opens the same peer after a reordering poll', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    let statusPolls = 0;
+    let ageAlexPast180 = false;
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) => {
+      statusPolls += 1;
+      const nowMs = baseTimeMs + statusPolls * 10_000;
+      const payload = buildRichNetworkStatus(nowMs);
+      const wgPeers = (payload.wireguard as { peers: Array<Record<string, unknown>> }).peers;
+      if (ageAlexPast180) {
+        for (const peer of wgPeers) {
+          if (peer.name === 'alex-workstation') {
+            peer.latest_handshake = Math.floor((nowMs - 240_000) / 1000);
+          }
+        }
+      }
+      return json(route, payload);
+    });
+
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => statusPolls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    const wgGrid = page.getByRole('grid', { name: 'WireGuard peers', exact: true });
+    await expect(wgGrid.getByText('maya-mobile')).toBeVisible({ timeout: 15_000 });
+
+    // Default order: [0] alex-workstation, [1] ephemeral-debug, [2] maya-mobile.
+    // Focus grid and arrow down twice to select maya-mobile.
+    await wgGrid.focus();
+    await expect(wgGrid).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+
+    const selectedRowBefore = await wgGrid.evaluate((el) => {
+      const id = el.getAttribute('aria-activedescendant');
+      return id ? (document.getElementById(id)?.textContent ?? '') : '';
+    });
+    expect(selectedRowBefore).toContain('maya-mobile');
+
+    // Trigger poll that drops alex-workstation from rank 0 to rank 1 (index 2 if unheld).
+    ageAlexPast180 = true;
+    const beforePolls = statusPolls;
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 1);
+    await expect(wgGrid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first()).toContainText('Idle');
+
+    // Pressing Enter must still open maya-mobile's Edit dialog, not alex-workstation's.
+    await page.keyboard.press('Enter');
+    const editDialog = page.getByRole('dialog', { name: 'Edit WireGuard peer', exact: true });
+    await expect(editDialog).toBeVisible();
+    await expect(
+      editDialog.getByLabel('Peer name', { exact: true }),
+      '6.1c: Enter after reordering poll opened the wrong WireGuard peer',
+    ).toHaveValue('maya-mobile');
+  });
+
+  // 6.1d is a regression guard, not proof of a fixed defect: Leptos patches an equal-length tab list in
+  // place, so no build so far has rebuilt a tab button when a count badge appears or disappears.
+  test('6.1d: regression guard: focused Network tab keeps focus on the same node when Tailscale warn count appears and disappears', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    let statusPolls = 0;
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) => {
+      statusPolls += 1;
+      const nowMs = baseTimeMs + statusPolls * 10_000;
+      const payload = buildRichNetworkStatus(nowMs);
+      const ts = payload.tailscale as Record<string, unknown>;
+      const self = ts.self as Record<string, unknown>;
+      // Poll 1: 0 warnings (no count badge); Poll 2: 2 warnings (count badge appears); Poll 3: 0 warnings (count disappears).
+      const showWarnings = statusPolls % 2 === 0;
+      if (showWarnings) {
+        ts.advertised_routes = ['10.66.66.0/24', '198.51.100.0/24'];
+        ts.approved_routes = ['10.66.66.0/24'];
+        ts.health = ['Subnet route 198.51.100.0/24 is awaiting approval in the Tailscale admin console.'];
+        self.key_expiry = new Date(nowMs + 5 * 86_400_000).toISOString();
+      } else {
+        ts.advertised_routes = ['10.66.66.0/24'];
+        ts.approved_routes = ['10.66.66.0/24'];
+        ts.health = [];
+        self.key_expiry = new Date(nowMs + 90 * 86_400_000).toISOString();
+      }
+      return json(route, payload);
+    });
+
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => statusPolls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    // Match both v2 (exact "Tailscale", count aria-hidden) and r1 ("Tailscale 2") for cross-bundle verification.
+    const tsTab = page.getByRole('tab', { name: /^Tailscale(?:\s+\d+)?$/ });
+    await expect(tsTab).toBeVisible({ timeout: 15_000 });
+    await expect(tsTab.locator('.af-v2-tab-count')).toHaveCount(0);
+
+    await tsTab.focus();
+    await expect(tsTab).toBeFocused();
+    await page.evaluate(() => {
+      (window as unknown as Record<string, unknown>).__afTsTabBefore = document.activeElement;
+    });
+
+    const beforePolls = statusPolls;
+    // Poll 2: warn count appears (None -> Some("2")).
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 1);
+    await expect(tsTab.locator('.af-v2-tab-count')).toHaveCount(1);
+    await expect(tsTab.locator('.af-v2-tab-count')).toHaveAttribute('data-tone', 'warn');
+
+    // Poll 3: warn count disappears (Some("2") -> None).
+    await page.clock.runFor(11_000);
+    await expect.poll(() => statusPolls).toBeGreaterThanOrEqual(beforePolls + 2);
+    await expect(tsTab.locator('.af-v2-tab-count')).toHaveCount(0);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, Element | null>).__afTsTabBefore;
+      return {
+        connected: Boolean(saved?.isConnected),
+        sameFocusNode: document.activeElement === saved,
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+
+    expect(after.connected, '6.1d: Tailscale tab button must stay mounted when warn count appears/disappears').toBe(true);
+    expect(after.sameFocusNode, `6.1d: Focused Tailscale tab dropped to <${after.activeTag}> when warn count toggled`).toBe(true);
+  });
+
+  test('6.1e (insert): Outline holds focused maya-phone node and Enter target when a poll inserts bob-phone above it', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    let insertBob = false;
+    let outlineStatusPolls = 0;
+
+    await page.route(/\/api\/v1\/admin\/network\/outline\/status(?:\?.*)?$/, (route) => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      outlineStatusPolls += 1;
+      if (insertBob && !recorder.keys.some((k) => k.id === '9')) {
+        recorder.keys.push({
+          id: '9',
+          name: 'bob-phone',
+          port: 28442,
+          method: 'chacha20-ietf-poly1305',
+          data_limit_bytes: 10_000_000_000,
+          transfer_30d_bytes: 1_250_000_000,
+        });
+      }
+      return json(route, {
+        installed: true,
+        service_state: 'active',
+        configured: true,
+        key_count: recorder.keys.length,
+        transfer_30d_bytes: 57_770_000_000 + outlineStatusPolls * 1_000_000,
+        server: {
+          name: 'Atlas Outline',
+          server_id: 'srv-atlas-01',
+          version: '1.11.0',
+          hostname_for_access_keys: 'vpn.atlas.example.com',
+          port_for_new_access_keys: 28442,
+          metrics_enabled: true,
+        },
+      });
+    });
+
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('tab', { name: 'Outline', exact: true }).click();
+
+    const grid = page.getByRole('grid', { name: 'Outline access keys', exact: true });
+    await expect(grid.getByText('maya-phone')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => recorder.keysGetCalls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    // Focus maya-phone's key button (works whether tabindex is default or -1).
+    const mayaRow = grid.locator('tbody tr').filter({ hasText: 'maya-phone' }).first();
+    const mayaBtn = mayaRow.locator('.af-net-key-name-btn');
+    await mayaBtn.focus();
+    await expect(mayaBtn).toBeFocused();
+    await page.evaluate(() => {
+      (window as unknown as Record<string, unknown>).__afOutlineMayaBtn = document.activeElement;
+    });
+
+    // Next 15s poll inserts bob-phone (sorts alphabetically between alex-laptop and maya-phone).
+    insertBob = true;
+    const keysCallsBefore = recorder.keysGetCalls;
+    await page.clock.runFor(16_000);
+    await expect.poll(() => recorder.keysGetCalls).toBeGreaterThan(keysCallsBefore);
+    await expect(grid.getByText('bob-phone')).toBeVisible();
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, HTMLElement | null>).__afOutlineMayaBtn;
+      const active = document.activeElement as HTMLElement | null;
+      return {
+        connected: Boolean(saved?.isConnected),
+        sameFocusNode: active === saved,
+        activeText: (active?.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        activeAria: active?.getAttribute('aria-label') ?? '',
+      };
+    });
+
+    expect(after.connected, '6.1e: Focused maya-phone button must stay mounted').toBe(true);
+    expect(after.sameFocusNode, '6.1e: Focus must stay on maya-phone button node').toBe(true);
+    expect(after.activeText, '6.1e: Focused button was silently rewritten to another key').toContain('maya-phone');
+
+    // Pressing Enter must open maya-phone's Edit dialog, NOT bob-phone's.
+    await page.keyboard.press('Enter');
+    const editDialog = page.getByRole('dialog', { name: 'Edit Outline access key', exact: true });
+    await expect(editDialog).toBeVisible();
+    await expect(
+      editDialog.getByLabel('Key name', { exact: true }),
+      '6.1e: Enter after insert poll opened the wrong Outline key dialog',
+    ).toHaveValue('maya-phone');
+
+    // Close dialog and move focus out of table -> bob-phone now sorts above maya-phone.
+    await page.keyboard.press('Escape');
+    await expect(editDialog).toBeHidden();
+    await page.getByRole('tab', { name: 'Outline', exact: true }).focus();
+    await expect.poll(async () => {
+      const order = await readVisibleRowOrder(grid);
+      const bobIdx = order.findIndex((t) => t.includes('bob-phone'));
+      const mayaIdx = order.findIndex((t) => t.includes('maya-phone'));
+      return bobIdx >= 0 && mayaIdx >= 0 && bobIdx < mayaIdx;
+    }).toBe(true);
+  });
+
+  test('6.1e (Data used sort): Outline holds focused key and Enter target across usage-reordering polls', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    let reorderUsage = false;
+    let outlineStatusPolls = 0;
+
+    await page.route(/\/api\/v1\/admin\/network\/outline\/status(?:\?.*)?$/, (route) => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      outlineStatusPolls += 1;
+      if (reorderUsage) {
+        for (const key of recorder.keys) {
+          if (key.name === 'studio-tablet') {
+            key.transfer_30d_bytes = 95_000_000_000 + outlineStatusPolls * 1_000_000_000;
+          } else if (key.name === 'alex-laptop') {
+            key.transfer_30d_bytes = 46_200_000_000 + outlineStatusPolls * 100_000_000;
+          }
+        }
+      }
+      return json(route, {
+        installed: true,
+        service_state: 'active',
+        configured: true,
+        key_count: recorder.keys.length,
+        transfer_30d_bytes: 57_770_000_000 + outlineStatusPolls * 2_000_000,
+        server: {
+          name: 'Atlas Outline',
+          server_id: 'srv-atlas-01',
+          version: '1.11.0',
+          hostname_for_access_keys: 'vpn.atlas.example.com',
+          port_for_new_access_keys: 28442,
+          metrics_enabled: true,
+        },
+      });
+    });
+
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('tab', { name: 'Outline', exact: true }).click();
+
+    const grid = page.getByRole('grid', { name: 'Outline access keys', exact: true });
+    await expect(grid.getByText('alex-laptop')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => recorder.keysGetCalls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    // Sort by Data used (30 days) descending: alex-laptop (46.2 GB) is row 0 ahead of studio-tablet (3.15 GB).
+    const usedHeader = grid.getByRole('columnheader', { name: /Data used/i });
+    const usedSortBtn = usedHeader.getByRole('button');
+    await usedSortBtn.click();
+    await expect(usedHeader).toHaveAttribute('aria-sort', 'ascending');
+    await usedSortBtn.click();
+    await expect(usedHeader).toHaveAttribute('aria-sort', 'descending');
+
+    const initialOrder = await readVisibleRowOrder(grid);
+    expect(initialOrder.findIndex((t) => t.includes('alex-laptop'))).toBeLessThan(
+      initialOrder.findIndex((t) => t.includes('studio-tablet')),
+    );
+
+    const alexBtn = grid.locator('tbody tr').filter({ hasText: 'alex-laptop' }).first().locator('.af-net-key-name-btn');
+    await alexBtn.focus();
+    await expect(alexBtn).toBeFocused();
+    await page.evaluate(() => {
+      (window as unknown as Record<string, unknown>).__afOutlineAlexBtn = document.activeElement;
+    });
+
+    // Poll makes studio-tablet overtake alex-laptop in 30-day data usage.
+    reorderUsage = true;
+    const keysCallsBefore = recorder.keysGetCalls;
+    await page.clock.runFor(16_000);
+    await expect.poll(() => recorder.keysGetCalls).toBeGreaterThan(keysCallsBefore);
+    await expect.poll(async () => {
+      const studioText = (await grid.locator('tbody tr').filter({ hasText: 'studio-tablet' }).first().textContent()) ?? '';
+      return !studioText.includes('3.15') && !studioText.includes('2.93');
+    }).toBe(true);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, HTMLElement | null>).__afOutlineAlexBtn;
+      const active = document.activeElement as HTMLElement | null;
+      return {
+        connected: Boolean(saved?.isConnected),
+        sameFocusNode: active === saved,
+        activeText: (active?.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      };
+    });
+
+    expect(after.connected, '6.1e (Data used): Focused alex-laptop button must stay mounted').toBe(true);
+    expect(after.sameFocusNode, '6.1e (Data used): Focus must stay on alex-laptop button node').toBe(true);
+    expect(after.activeText, '6.1e (Data used): Focused button was hijacked by studio-tablet').toContain('alex-laptop');
+
+    // Held order keeps alex-laptop above studio-tablet while engaged.
+    const heldOrder = await readVisibleRowOrder(grid);
+    expect(heldOrder.findIndex((t) => t.includes('alex-laptop'))).toBeLessThan(
+      heldOrder.findIndex((t) => t.includes('studio-tablet')),
+    );
+
+    // Pressing Enter opens alex-laptop, NOT studio-tablet.
+    await page.keyboard.press('Enter');
+    const editDialog = page.getByRole('dialog', { name: 'Edit Outline access key', exact: true });
+    await expect(editDialog).toBeVisible();
+    await expect(
+      editDialog.getByLabel('Key name', { exact: true }),
+      '6.1e (Data used): Enter opened the wrong Outline key dialog after usage reorder',
+    ).toHaveValue('alex-laptop');
+
+    // Close dialog and disengage table -> studio-tablet now overtakes alex-laptop.
+    await page.keyboard.press('Escape');
+    await expect(editDialog).toBeHidden();
+    await page.getByRole('tab', { name: 'Outline', exact: true }).focus();
+    await expect.poll(async () => {
+      const order = await readVisibleRowOrder(grid);
+      const studioIdx = order.findIndex((t) => t.includes('studio-tablet'));
+      const alexIdx = order.findIndex((t) => t.includes('alex-laptop'));
+      return studioIdx >= 0 && alexIdx >= 0 && studioIdx < alexIdx;
+    }).toBe(true);
+  });
+});
+
+test.describe('Network UI v2 poll stability, part 3', () => {
+  const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+
+  type StatusMutator = (payload: Record<string, unknown>, nowMs: number, poll: number) => void;
+
+  async function installMutatingStatus(page: Page, mutate: StatusMutator) {
+    let polls = 0;
+    await page.clock.install({ time: baseTimeMs });
+    const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) => {
+      polls += 1;
+      const nowMs = baseTimeMs + polls * 10_000;
+      const payload = buildRichNetworkStatus(nowMs);
+      mutate(payload, nowMs, polls);
+      return json(route, payload);
+    });
+    return { recorder, get polls() { return polls; } };
+  }
+
+  async function openWireGuard(page: Page, counters: { readonly polls: number }) {
+    await page.goto('/?tab=network');
+    await expect(page.getByRole('tablist', { name: 'Network sections', exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => counters.polls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    const grid = page.getByRole('grid', { name: 'WireGuard peers', exact: true });
+    await expect(grid.getByText('alex-workstation')).toBeVisible({ timeout: 15_000 });
+    return grid;
+  }
+
+  async function rowOrder(grid: ReturnType<Page['getByRole']>): Promise<string[]> {
+    return grid.locator('tbody tr:not([aria-hidden="true"])').evaluateAll((rows) =>
+      rows.map((tr) => (tr.textContent ?? '').replace(/\s+/g, ' ').trim()),
+    );
+  }
+
+  function ageAlex(payload: Record<string, unknown>, nowMs: number) {
+    const peers = (payload.wireguard as { peers: Array<Record<string, unknown>> }).peers;
+    for (const peer of peers) {
+      if (peer.name === 'alex-workstation') {
+        // Crosses the 180 s Connected -> Idle boundary.
+        peer.latest_handshake = Math.floor((nowMs - 240_000) / 1000);
+        peer.active = false;
+      }
+    }
+  }
+
+  test('6.1i: WireGuard Connected filter keeps an engaged row and its open menu when the peer stops matching, then re-filters on release', async ({ page }) => {
+    let aged = false;
+    const counters = await installMutatingStatus(page, (payload, nowMs) => {
+      if (aged) ageAlex(payload, nowMs);
+    });
+    const grid = await openWireGuard(page, counters);
+
+    const segment = page.getByRole('group', { name: 'Filter peers by status', exact: true });
+    const connected = segment.getByRole('button', { name: /^Connected/ });
+    await connected.click();
+    await expect(connected).toHaveAttribute('aria-pressed', 'true');
+    await expect(connected).toContainText('3');
+    await expect(grid.getByText('studio-gateway')).toHaveCount(0);
+
+    const alexRow = grid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first();
+    await alexRow.locator('button[popovertarget], .af-menu-trigger').first().click();
+    const openMenu = page.locator('.af-menu:popover-open').first();
+    await expect(openMenu).toBeVisible();
+    const firstItem = openMenu.locator('button, [role="menuitem"]').first();
+    await firstItem.focus();
+    await expect(firstItem).toBeFocused();
+    await page.evaluate(() => {
+      const menu = document.querySelector<HTMLElement>('.af-menu:popover-open');
+      (window as unknown as Record<string, unknown>).__afI = {
+        menu,
+        active: document.activeElement,
+        row: menu?.closest('tr') ?? null,
+      };
+    });
+
+    aged = true;
+    const before = counters.polls;
+    await page.clock.runFor(11_000);
+    await expect.poll(() => counters.polls).toBeGreaterThanOrEqual(before + 1);
+    // The segment count is computed from live data, so it proves the aged payload was applied.
+    await expect(connected).toContainText('2');
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, {
+        menu: HTMLElement | null; active: Element | null; row: Element | null;
+      }>).__afI;
+      return {
+        rowConnected: Boolean(saved.row?.isConnected),
+        rowStillAlex: Boolean(saved.row?.textContent?.includes('alex-workstation')),
+        menuOpen: Boolean(saved.menu?.isConnected && saved.menu.matches(':popover-open')),
+        sameFocusNode: document.activeElement === saved.active,
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+    expect(after.rowConnected, '6.1i: engaged row was removed by the live status filter').toBe(true);
+    expect(after.rowStillAlex, '6.1i: engaged row must stay bound to alex-workstation').toBe(true);
+    expect(after.menuOpen, '6.1i: row menu closed when the peer stopped matching the filter').toBe(true);
+    expect(after.sameFocusNode, `6.1i: focus dropped to <${after.activeTag}>`).toBe(true);
+    await expect(grid.getByText('alex-workstation')).toBeVisible();
+
+    // Release: close the menu and leave the table; the filter applies again.
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.af-menu:popover-open')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'WireGuard', exact: true }).focus();
+    await expect(grid.getByText('alex-workstation')).toHaveCount(0);
+    await expect(grid.getByText('maya-mobile')).toBeVisible();
+  });
+
+  // A real window blur cannot be produced in headless Chromium, so this dispatches the event a blur
+  // produces: a bubbling focusout with relatedTarget null while document.activeElement stays put.
+  test('6.1j: a focusout with null relatedTarget (window blur) keeps the held order and focus', async ({ page }) => {
+    let aged = false;
+    const counters = await installMutatingStatus(page, (payload, nowMs) => {
+      if (aged) ageAlex(payload, nowMs);
+    });
+    const grid = await openWireGuard(page, counters);
+
+    const alexRow = grid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first();
+    const trigger = alexRow.locator('button[popovertarget], .af-menu-trigger').first();
+    await trigger.focus();
+    await expect(trigger).toBeFocused();
+    await expect(page.locator('.af-menu:popover-open')).toHaveCount(0);
+
+    await trigger.evaluate((el) => {
+      (window as unknown as Record<string, unknown>).__afJ = el;
+      el.dispatchEvent(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null }));
+    });
+
+    aged = true;
+    const before = counters.polls;
+    await page.clock.runFor(11_000);
+    await expect.poll(() => counters.polls).toBeGreaterThanOrEqual(before + 1);
+    await expect(grid.locator('tbody tr').filter({ hasText: 'alex-workstation' }).first()).toContainText('Idle');
+
+    const order = await rowOrder(grid);
+    const alexIdx = order.findIndex((t) => t.includes('alex-workstation'));
+    const mayaIdx = order.findIndex((t) => t.includes('maya-mobile'));
+    expect(alexIdx, '6.1j: held row order was released by a blur-style focusout').toBeLessThan(mayaIdx);
+    const sameFocus = await page.evaluate(
+      () => document.activeElement === (window as unknown as Record<string, Element>).__afJ,
+    );
+    expect(sameFocus, '6.1j: focus must stay on the same row menu trigger').toBe(true);
+  });
+
+  test('6.1k: External access save does not steal focus from another row after a delayed PUT returns', async ({ page }) => {
+    const gate = deferred();
+    let putStarted = 0;
+    let ingressState = structuredClone(RICH_INGRESS.configs);
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/admin\/ingress\/configs(?:\?.*)?$/, (route) =>
+      json(route, { configs: ingressState }),
+    );
+    await page.route(/\/api\/v1\/admin\/ingress\/apps\/jellyfin(?:\?.*)?$/, async (route) => {
+      expect(route.request().method()).toBe('PUT');
+      putStarted += 1;
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+      await gate.promise;
+      ingressState = ingressState.map((cfg) =>
+        cfg.appName === 'jellyfin' ? { ...cfg, tlsEnabled: Boolean(body.tlsEnabled) } : cfg,
+      );
+      return json(route, { config: ingressState.find((cfg) => cfg.appName === 'jellyfin') });
+    });
+
+    await page.goto('/?tab=network');
+    await page.getByRole('tab', { name: 'External access', exact: true }).click();
+    const table = page.getByRole('table', { name: 'Application external access', exact: true });
+    await expect(table).toBeVisible();
+    const jellyfinRow = table.getByRole('row').filter({ hasText: 'jellyfin' }).first();
+    const grafanaRow = table.getByRole('row').filter({ hasText: 'grafana' }).first();
+
+    await jellyfinRow.getByRole('switch', { name: 'Enable automatic TLS', exact: true }).click();
+    await jellyfinRow.getByRole('button', { name: 'Save external access', exact: true }).click();
+    await expect.poll(() => putStarted).toBe(1);
+
+    const domain = grafanaRow.getByLabel('Public domain');
+    await domain.click();
+    await domain.press('End');
+    await page.keyboard.type('.typed');
+    await expect(domain).toBeFocused();
+
+    gate.resolve();
+    await expect(page.getByText('External access saved')).toBeVisible();
+    await expect(jellyfinRow.getByRole('status')).toHaveText('Up to date');
+    await expect(domain, '6.1k: the finished save moved focus away from the field being typed in').toBeFocused();
+    await page.keyboard.type('x');
+    await expect(domain).toHaveValue('grafana.atlas.example.com.typedx');
+  });
+
+  test('6.1l: Tailnet devices keep the active row on nova by key when a poll reorders the RX sort', async ({ page }) => {
+    let vegaOvertakes = false;
+    const counters = await installMutatingStatus(page, (payload) => {
+      const peers = (payload.tailscale as { peers: Array<Record<string, unknown>> }).peers;
+      if (vegaOvertakes) {
+        for (const peer of peers) {
+          if (peer.hostname === 'vega') peer.rx_bytes = 90_000_000_000;
+        }
+      }
+    });
+    await page.goto('/?tab=network');
+    await expect.poll(() => counters.polls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    await page.getByRole('tab', { name: 'Tailscale', exact: true }).click();
+    const grid = page.getByRole('grid', { name: 'Tailscale mesh peers', exact: true });
+    await expect(grid.getByText('100.64.0.21')).toBeVisible({ timeout: 15_000 });
+
+    const rxHeader = grid.getByRole('columnheader', { name: /^RX/ });
+    await rxHeader.getByRole('button').click();
+    await expect(rxHeader).toHaveAttribute('aria-sort', 'ascending');
+    await rxHeader.getByRole('button').click();
+    await expect(rxHeader).toHaveAttribute('aria-sort', 'descending');
+
+    const activeText = () => grid.evaluate((el) => {
+      const id = el.getAttribute('aria-activedescendant');
+      return id ? (document.getElementById(id)?.textContent ?? '') : '';
+    });
+
+    // Descending RX: nova is first. Move down and back up so the active row is set from the keyboard.
+    await grid.focus();
+    await expect(grid).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect.poll(activeText).toContain('vega');
+    await page.keyboard.press('ArrowUp');
+    await expect.poll(activeText).toContain('nova');
+    await grid.evaluate((el) => {
+      const id = el.getAttribute('aria-activedescendant') ?? '';
+      (window as unknown as Record<string, unknown>).__afL = document.getElementById(id);
+    });
+
+    vegaOvertakes = true;
+    const before = counters.polls;
+    await page.clock.runFor(11_000);
+    await expect.poll(() => counters.polls).toBeGreaterThanOrEqual(before + 1);
+    await expect.poll(async () => {
+      const order = await rowOrder(grid);
+      return order.findIndex((t) => t.includes('vega')) < order.findIndex((t) => t.includes('nova'));
+    }).toBe(true);
+
+    expect(await activeText(), '6.1l: aria-activedescendant moved to another device').toContain('nova');
+    const selected = grid.locator('tbody tr[aria-selected="true"]');
+    await expect(selected).toHaveCount(1);
+    await expect(selected, '6.1l: aria-selected moved to another device').toContainText('nova');
+    const node = await page.evaluate(() => {
+      const row = (window as unknown as Record<string, HTMLElement | null>).__afL;
+      return { connected: Boolean(row?.isConnected), text: row?.textContent ?? '' };
+    });
+    expect(node.connected, '6.1l: nova row node must stay mounted').toBe(true);
+    expect(node.text, "6.1l: nova's row node was patched with another device").toContain('100.64.0.21');
+  });
+
+  // Coverage of the real keyboard path (not proof of a fixed defect): no .focus() on the tabindex="-1" name button.
+  test('6.1m: Outline keyboard path opens maya-phone after a poll inserts a key above it', async ({ page }) => {
+    await page.clock.install({ time: baseTimeMs });
+    const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(baseTimeMs), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+    const outlineTab = page.getByRole('tab', { name: 'Outline', exact: true });
+    await outlineTab.click();
+    const grid = page.getByRole('grid', { name: 'Outline access keys', exact: true });
+    await expect(grid.getByText('maya-phone')).toBeVisible({ timeout: 15_000 });
+
+    await outlineTab.focus();
+    for (let i = 0; i < 40; i += 1) {
+      await page.keyboard.press('Tab');
+      if (await grid.evaluate((el) => document.activeElement === el)) break;
+    }
+    await expect(grid).toBeFocused();
+
+    const activeText = () => grid.evaluate((el) => {
+      const id = el.getAttribute('aria-activedescendant');
+      return id ? (document.getElementById(id)?.textContent ?? '') : '';
+    });
+    for (let i = 0; i < 10 && !(await activeText()).includes('maya-phone'); i += 1) {
+      await page.keyboard.press('ArrowDown');
+    }
+    expect(await activeText()).toContain('maya-phone');
+
+    recorder.keys.push({
+      id: '9',
+      name: 'bob-phone',
+      port: 28442,
+      method: 'chacha20-ietf-poly1305',
+      data_limit_bytes: 10_000_000_000,
+      transfer_30d_bytes: 1_250_000_000,
+    });
+    const before = recorder.keysGetCalls;
+    await page.clock.runFor(16_000);
+    await expect.poll(() => recorder.keysGetCalls).toBeGreaterThan(before);
+    await expect(grid.getByText('bob-phone')).toBeVisible();
+
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Edit Outline access key', exact: true });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByLabel('Key name', { exact: true })).toHaveValue('maya-phone');
+  });
+});
+
+test.describe('Network UI v2 dialogs, round 5', () => {
+  test('6.1q: a clean Edit Outline access key dialog has a disabled Save changes and no "Up to date"', async ({ page }) => {
+    const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+    await page.getByRole('tab', { name: 'Outline', exact: true }).click();
+    const grid = page.getByRole('grid', { name: 'Outline access keys', exact: true });
+    await grid.locator('tbody tr:not([aria-hidden="true"])').filter({ hasText: 'alex-laptop' }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Edit Outline access key' });
+    await expect(dialog).toBeVisible();
+    const name = dialog.getByLabel('Key name', { exact: true });
+    const save = dialog.getByRole('button', { name: 'Save changes', exact: true });
+    const status = dialog.getByTestId('outline-edit-status');
+    await expect(name).toHaveValue('alex-laptop');
+
+    await expect(save).toBeDisabled();
+    await expect(
+      dialog.getByText('Up to date', { exact: true }),
+      '6.1q: a clean dialog form must not say "Up to date"',
+    ).toHaveCount(0);
+    // The live region stays mounted, empty and off-screen, so the first edit is announced.
+    await expect(status).toHaveAttribute('role', 'status');
+    await expect(status).toHaveText('');
+    await expect(status).toHaveClass(/(^|\s)sr-only(\s|$)/);
+    const liveRegion = await status.elementHandle();
+
+    await name.pressSequentially('-2');
+    await expect(status).toHaveText('Unsaved changes');
+    await expect(status).not.toHaveClass(/(^|\s)sr-only(\s|$)/);
+    await expect(save).toBeEnabled();
+    expect(await liveRegion!.evaluate((node) => node.isConnected), '6.1q: the live region was remounted').toBe(true);
+
+    await name.fill('alex-laptop');
+    await expect(status).toHaveText('');
+    await expect(status).toHaveClass(/(^|\s)sr-only(\s|$)/);
+    await expect(save).toBeDisabled();
+    expect(recorder.updatedRequests).toHaveLength(0);
   });
 });

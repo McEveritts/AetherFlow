@@ -3,21 +3,126 @@
 //! management with state/error hints, interior app library folder hints, high-latency warnings,
 //! and media-app safety guidance over direct local `/api/v1/admin/peers/:id/*` routes.
 
-use super::peers::{compatibility_guidance, format_rtt, supports_storage_catalog, PeerLinkView};
+use super::peers::{
+    compatibility_guidance, format_rtt, supports_storage_catalog, v2_tone, PeerLinkView,
+};
 use super::{
     copy_text_to_clipboard, local_fs_browse_path, local_same_origin_get, peer_api_request,
     peer_api_request_with_request_id, peer_exports_path, peer_mounts_path, sanitize_request_id,
     CompletionScope, DialogGate, MutationToken, PeerApiError, PeerErrorAlert,
 };
 use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, Badge, Modal};
+use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::i18n::{translate, translate_with};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
 pub const LOCAL_FS_QUICK_ROOTS: [&str; 5] = ["/srv", "/mnt", "/media", "/data", "/home"];
+
+/// Splits a localized template into `(text, is_mono)` segments so prose stays in the UI font
+/// while only interpolated code/path/ID tokens render in `.af-v2-mono`.
+pub(super) fn split_template_with_mono(
+    template: &str,
+    mono_values: &[(&str, &str)],
+) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        let mut earliest: Option<(usize, usize, &str)> = None;
+        for (key, value) in mono_values {
+            let needle = format!("{{{key}}}");
+            if let Some(pos) = rest.find(&needle) {
+                if earliest.is_none_or(|(best_pos, _, _)| pos < best_pos) {
+                    earliest = Some((pos, needle.len(), *value));
+                }
+            }
+        }
+        match earliest {
+            Some((pos, needle_len, value)) => {
+                if pos > 0 {
+                    segments.push((rest[..pos].to_string(), false));
+                }
+                segments.push((value.to_string(), true));
+                rest = &rest[pos + needle_len..];
+            }
+            None => {
+                segments.push((rest.to_string(), false));
+                break;
+            }
+        }
+    }
+    segments
+}
+
+/// The element that has focus now. Read it before awaiting a save.
+pub(super) fn focused_element() -> Option<web_sys::Element> {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+}
+
+/// Whether a finished save may move focus: only while focus is still on `origin` (the control
+/// that started it), on `<body>`, or on a detached node. Anywhere else the user has moved on, and
+/// stealing focus would redirect their typing.
+pub(super) fn save_may_move_focus(origin: Option<&web_sys::Element>) -> bool {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return false;
+    };
+    let Some(active) = document.active_element() else {
+        return true;
+    };
+    !active.is_connected()
+        || origin == Some(&active)
+        || document
+            .body()
+            .is_some_and(|body| active.is_same_node(Some(body.as_ref())))
+}
+
+/// Splits a filesystem path into chunks that each end at a `/`, so the rendered value can only
+/// wrap after a separator. A leading `/` stays with its first directory.
+pub(super) fn path_segments(path: &str) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    for piece in path.split_inclusive('/') {
+        match segments.last_mut() {
+            Some(last) if last == "/" => last.push_str(piece),
+            _ => segments.push(piece.to_string()),
+        }
+    }
+    segments
+}
+
+/// Renders a path with a `<wbr>` after each `/`. Text content stays byte-identical to `path`.
+pub(super) fn path_with_breaks(path: &str) -> impl IntoView {
+    path_segments(path)
+        .into_iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            view! {
+                {(index > 0).then(|| view! { <wbr /> })}
+                <span class="af-cluster-path-seg">{segment}</span>
+            }
+        })
+        .collect_view()
+}
+
+pub(super) fn render_template_with_mono(
+    template: &str,
+    mono_values: &[(&str, &str)],
+) -> impl IntoView {
+    split_template_with_mono(template, mono_values)
+        .into_iter()
+        .map(|(text, is_mono)| {
+            if is_mono {
+                view! { <span class="af-v2-mono">{text}</span> }.into_any()
+            } else {
+                text.into_any()
+            }
+        })
+        .collect_view()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -603,10 +708,18 @@ fn storage_focus_selector(target: &StorageFocusTarget) -> String {
 fn try_focus_storage_control(body: &web_sys::Element, selector: &str) -> bool {
     use wasm_bindgen::JsCast;
 
-    if !body.is_connected() || body.closest("dialog[open]").ok().flatten().is_none() {
+    if !body.is_connected() {
         return false;
     }
-    let Ok(Some(element)) = body.query_selector(selector) else {
+    let Some(dialog) = body.closest("dialog[open]").ok().flatten() else {
+        return false;
+    };
+    let element = body
+        .query_selector(selector)
+        .ok()
+        .flatten()
+        .or_else(|| dialog.query_selector(selector).ok().flatten());
+    let Some(element) = element else {
         return false;
     };
     let Ok(html_el) = element.dyn_into::<web_sys::HtmlElement>() else {
@@ -660,7 +773,12 @@ impl StorageModalFocus {
                 return;
             }
         }
+        let origin = focused_element();
         let timer = gloo_timers::callback::Timeout::new(0, move || {
+            // The user may have moved on since the first attempt.
+            if !save_may_move_focus(origin.as_ref()) {
+                return;
+            }
             let matches_later = move || {
                 self.target
                     .try_with_untracked(|cur| cur.as_ref().is_some_and(|p| p.id == peer_id))
@@ -700,189 +818,651 @@ impl StorageModalFocus {
     }
 }
 
-/// Compact live summary rendered on each [`super::peers::PeerRowCard`] whenever the peer
-/// has stored local exports or mounts. Updates automatically on 10-second health polls.
+/// Canonical mount-health bucket shared by peer cards ([`PeerRowStorageSummary`])
+/// and the Cluster summary strip (`compute_storage_strip_summary`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MountHealth {
+    /// Mount is actively mounted on a reachable (non-down) peer.
+    Healthy,
+    /// Mount is transitioning (mounting/stopping), stopped while link is up, or unknown.
+    Warning,
+    /// Mount is failed, errored, sentinel-stopped, or its peer link is down.
+    Error,
+}
+
+impl MountHealth {
+    pub(crate) fn is_healthy(self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+}
+
+/// Single source of truth for classifying a peer mount's health from
+/// [`mount_state_presentation`] and the peer's link state.
+pub(crate) fn classify_mount_health(mount_state: &str, peer_state: &str) -> MountHealth {
+    let (_, tone) = mount_state_presentation(mount_state, peer_state);
+    match tone {
+        "danger" => MountHealth::Error,
+        "success" if peer_state == "down" => MountHealth::Error,
+        "success" => MountHealth::Healthy,
+        _ => MountHealth::Warning,
+    }
+}
+
+/// Returns the compact status dot tone for a peer's storage summary cell (`None` when empty).
+pub fn compact_storage_tone(peer: &PeerLinkView, rtt_warn_ms: f64) -> Option<&'static str> {
+    if peer.exports.is_empty() && peer.mounts.is_empty() {
+        return None;
+    }
+    if peer
+        .mounts
+        .iter()
+        .any(|m| classify_mount_health(&m.state, &peer.state) == MountHealth::Error)
+    {
+        return Some("bad");
+    }
+    if peer
+        .mounts
+        .iter()
+        .any(|m| classify_mount_health(&m.state, &peer.state) == MountHealth::Warning)
+        || is_peer_high_latency(peer, rtt_warn_ms)
+    {
+        return Some("warn");
+    }
+    Some("ok")
+}
+
+/// Formats a localized export count (`"0 exports"`, `"1 export"`, `"3 exports"`).
+pub(crate) fn format_storage_export_count(locale: &str, count: usize) -> String {
+    if count == 1 {
+        translate(locale, "Cluster.storageExportCountOne")
+    } else {
+        let count_str = count.to_string();
+        translate_with(
+            locale,
+            "Cluster.storageExportCountMany",
+            &[("count", &count_str)],
+        )
+    }
+}
+
+/// Formats a localized mount count (`"0 mounts"`, `"1 mount"`, `"2 mounts"`).
+pub(crate) fn format_storage_mount_count(locale: &str, count: usize) -> String {
+    if count == 1 {
+        translate(locale, "Cluster.storageMountCountOne")
+    } else {
+        let count_str = count.to_string();
+        translate_with(
+            locale,
+            "Cluster.storageMountCountMany",
+            &[("count", &count_str)],
+        )
+    }
+}
+
+/// Formats the compact peer-card storage cell text (e.g. `"1 export · 1 mount"` or `"None shared"`).
+pub fn format_compact_storage_summary(locale: &str, exports: usize, mounts: usize) -> String {
+    if exports == 0 && mounts == 0 {
+        return translate(locale, "Cluster.storageSummaryNone");
+    }
+    let mut parts = Vec::with_capacity(2);
+    if exports > 0 {
+        parts.push(format_storage_export_count(locale, exports));
+    }
+    if mounts > 0 {
+        parts.push(format_storage_mount_count(locale, mounts));
+    }
+    parts.join(" · ")
+}
+
+/// Returns a short non-color status label appended to the compact storage cell whenever the peer
+/// has errored/degraded mounts or high latency (WCAG 1.4.1).
+pub fn compact_storage_status_suffix(
+    locale: &str,
+    peer: &PeerLinkView,
+    rtt_warn_ms: f64,
+) -> Option<String> {
+    if peer.exports.is_empty() && peer.mounts.is_empty() {
+        return None;
+    }
+    let error_count = peer
+        .mounts
+        .iter()
+        .filter(|m| classify_mount_health(&m.state, &peer.state) == MountHealth::Error)
+        .count();
+    if error_count > 0 {
+        return Some(translate(locale, "Cluster.storageCompactError"));
+    }
+    let warning_count = peer
+        .mounts
+        .iter()
+        .filter(|m| classify_mount_health(&m.state, &peer.state) == MountHealth::Warning)
+        .count();
+    if warning_count > 0 {
+        let count_str = warning_count.to_string();
+        return Some(translate_with(
+            locale,
+            "Cluster.storageCompactDegraded",
+            &[("count", &count_str)],
+        ));
+    }
+    if is_peer_high_latency(peer, rtt_warn_ms) {
+        return Some(translate(locale, "Cluster.storageCompactHighLatency"));
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerStorageProjection {
+    peer_id: String,
+    peer_state: String,
+    mounts: Vec<PeerMountView>,
+    exports: Vec<PeerExportView>,
+}
+
+/// Live storage summary rendered on each peer card.
+/// - When `compact = true`: renders a single-line fact value (e.g. `"1 export · 1 mount"` + dot,
+///   appending a short status suffix when warn/bad, or muted `"None shared"`) for the peer card's
+///   Storage fact cell, omitting `data-testid`.
+/// - When `compact = false` (default): renders the full live mount/export summary inside
+///   "Access and peer details" with `data-testid="peer-storage-summary-{id}"`.
 #[component]
 pub fn PeerRowStorageSummary(
     peer: Memo<Option<PeerLinkView>>,
     rtt_warn_ms: Signal<f64>,
+    #[prop(optional)] compact: bool,
 ) -> impl IntoView {
     let context = app();
+    if compact {
+        return view! {
+            {move || {
+                let current = peer.get()?;
+                let locale = crate::tabs::l10n::locale(context);
+                let threshold = rtt_warn_ms.get();
+                let mut text = format_compact_storage_summary(
+                    &locale,
+                    current.exports.len(),
+                    current.mounts.len(),
+                );
+                if let Some(status) = compact_storage_status_suffix(&locale, &current, threshold) {
+                    text.push_str(" · ");
+                    text.push_str(&status);
+                }
+                Some(match compact_storage_tone(&current, threshold) {
+                    Some(tone) => {
+                        let text_title = text.clone();
+                        view! {
+                            <span
+                                class="af-cluster-storage-fact"
+                                data-tone=tone
+                                title=text_title
+                            >
+                                <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                <span>{text}</span>
+                            </span>
+                        }
+                        .into_any()
+                    }
+                    None => view! {
+                        <span class="af-cluster-faint">{text}</span>
+                    }
+                    .into_any(),
+                })
+            }}
+        }
+        .into_any();
+    }
+
+    // Decouple storage lists from volatile `rtt_ms` polls so 10 s RTT ticks never re-diff mounts
+    // or exports (or rebind focus on "Copy library path" buttons).
+    let storage_proj = Memo::new(move |_| {
+        peer.with(|p| {
+            p.as_ref().map(|cur| PeerStorageProjection {
+                peer_id: cur.id.clone(),
+                peer_state: cur.state.clone(),
+                mounts: cur.mounts.clone(),
+                exports: cur.exports.clone(),
+            })
+        })
+    });
+
     let has_storage = Memo::new(move |_| {
+        storage_proj.with(|p| {
+            p.as_ref()
+                .is_some_and(|s| !s.exports.is_empty() || !s.mounts.is_empty())
+        })
+    });
+
+    let latency_banner = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        let threshold = rtt_warn_ms.get();
         peer.with(|p| {
             p.as_ref()
-                .is_some_and(|p| !p.exports.is_empty() || !p.mounts.is_empty())
+                .and_then(|cur| format_high_latency_banner(&locale, cur, threshold))
+        })
+    });
+
+    let mount_ids = Memo::new(move |_| {
+        storage_proj.with(|p| {
+            p.as_ref()
+                .map(|s| s.mounts.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+
+    let export_ids = Memo::new(move |_| {
+        storage_proj.with(|p| {
+            p.as_ref()
+                .map(|s| s.exports.iter().map(|e| e.id.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
         })
     });
 
     view! {
         <Show when=move || has_storage.get()>
-            {move || {
-                let current = peer.get()?;
-                let locale = crate::tabs::l10n::locale(context);
-                let peer_state = current.state.clone();
-                let exports_count = current.exports.len().to_string();
-                let mounts_count = current.mounts.len().to_string();
-                let summary_text = translate_with(
-                    &locale,
-                    "Cluster.storageSummaryBadge",
-                    &[("exports", &exports_count), ("mounts", &mounts_count)],
-                );
-                let latency_banner =
-                    format_high_latency_banner(&locale, &current, rtt_warn_ms.get());
+            <div
+                data-testid=move || {
+                    storage_proj.with(|p| {
+                        p.as_ref()
+                            .map(|s| format!("peer-storage-summary-{}", s.peer_id))
+                            .unwrap_or_default()
+                    })
+                }
+                class="af-cluster-storage-detail"
+            >
+                <div class="af-cluster-storage-detail-head">
+                    <h4 class="af-cluster-storage-detail-title">
+                        {move || tt(context, "Cluster.storageRowHeading")}
+                    </h4>
+                    <span class="af-cluster-submeta af-cluster-tabular">
+                        {move || {
+                            let locale = crate::tabs::l10n::locale(context);
+                            storage_proj.with(|p| {
+                                let (exports_len, mounts_len) = p
+                                    .as_ref()
+                                    .map(|s| (s.exports.len(), s.mounts.len()))
+                                    .unwrap_or((0, 0));
+                                let exports_count = exports_len.to_string();
+                                let mounts_count = mounts_len.to_string();
+                                translate_with(
+                                    &locale,
+                                    "Cluster.storageSummaryBadge",
+                                    &[("exports", &exports_count), ("mounts", &mounts_count)],
+                                )
+                            })
+                        }}
+                    </span>
+                </div>
 
+                {move || {
+                    latency_banner.get().map(|warning| {
+                        view! {
+                            <div
+                                role="status"
+                                data-testid="peer-storage-latency-warning"
+                                class="af-v2-callout"
+                                data-tone="warn"
+                            >
+                                <Icon name=IconName::TriangleAlert />
+                                <p class="af-v2-callout-body">{warning}</p>
+                            </div>
+                        }
+                    })
+                }}
+
+                <Show when=move || !mount_ids.with(Vec::is_empty)>
+                    <ul class="af-cluster-storage-mounts af-cluster-list" role="list">
+                        <For
+                            each=move || mount_ids.get()
+                            key=|id| id.clone()
+                            children=move |mount_id| {
+                                view! {
+                                    <PeerRowMountItem
+                                        mount_id=mount_id
+                                        storage_proj=storage_proj
+                                    />
+                                }
+                            }
+                        />
+                    </ul>
+                </Show>
+
+                <Show when=move || !export_ids.with(Vec::is_empty)>
+                    <div class="af-cluster-exports-block">
+                        <span class="af-v2-fact-label af-cluster-exports-label">
+                            {move || tt(context, "Cluster.detailExports")}
+                        </span>
+                        <ul class="af-cluster-exports-inline" role="list">
+                            <For
+                                each=move || export_ids.get()
+                                key=|id| id.clone()
+                                children=move |export_id| {
+                                    view! {
+                                        <PeerRowExportItem
+                                            export_id=export_id
+                                            storage_proj=storage_proj
+                                        />
+                                    }
+                                }
+                            />
+                        </ul>
+                    </div>
+                </Show>
+            </div>
+        </Show>
+    }
+    .into_any()
+}
+
+#[component]
+fn PeerRowMountItem(
+    mount_id: String,
+    storage_proj: Memo<Option<PeerStorageProjection>>,
+) -> impl IntoView {
+    let context = app();
+    let mount_id_store = StoredValue::new(mount_id);
+
+    let mount_entry = Memo::new(move |_| {
+        mount_id_store.with_value(|id| {
+            storage_proj.with(|proj| {
+                let s = proj.as_ref()?;
+                let mount = s.mounts.iter().find(|m| m.id == *id)?.clone();
+                Some((mount, s.peer_state.clone()))
+            })
+        })
+    });
+
+    let library_path_memo = Memo::new(move |_| {
+        mount_entry.with(|entry| {
+            let (mount, _) = entry.as_ref()?;
+            app_library_hint_path(&mount.mount_path)
+        })
+    });
+
+    let remote_path_memo = Memo::new(move |_| {
+        mount_entry.with(|entry| {
+            entry
+                .as_ref()
+                .map(|(mount, _)| mount.remote_path.clone())
+                .unwrap_or_default()
+        })
+    });
+
+    view! {
+        <li class="af-cluster-storage-item">
+            <div class="af-cluster-storage-item-head">
+                <span class="af-v2-mono af-cluster-break">
+                    {move || path_with_breaks(&remote_path_memo.get())}
+                </span>
+                <div class="af-cluster-badge-row">
+                    {move || {
+                        let (state_key, state_tone, mode_key) = mount_entry.with(|entry| {
+                            entry
+                                .as_ref()
+                                .map(|(mount, peer_state)| {
+                                    let (sk, st) =
+                                        mount_state_presentation(&mount.state, peer_state);
+                                    let mk = if mount.writable {
+                                        "Cluster.storageExportModeReadWrite"
+                                    } else {
+                                        "Cluster.storageExportModeReadOnly"
+                                    };
+                                    (sk, v2_tone(st), mk)
+                                })
+                                .unwrap_or((
+                                    "Cluster.storageMountStateUnknown",
+                                    "idle",
+                                    "Cluster.storageExportModeReadOnly",
+                                ))
+                        });
+                        view! {
+                            <span
+                                class="af-v2-status"
+                                data-tone=state_tone
+                            >
+                                <span
+                                    class="af-v2-dot"
+                                    data-tone=state_tone
+                                    aria-hidden="true"
+                                ></span>
+                                {move || tt(context, state_key)}
+                            </span>
+                            <span class="af-v2-chip af-cluster-chip-inline">
+                                {move || tt(context, mode_key)}
+                            </span>
+                        }
+                    }}
+                </div>
+            </div>
+            <Show
+                when=move || library_path_memo.with(Option::is_some)
+                fallback=move || {
+                    view! {
+                        <p class="af-cluster-submeta">
+                            {move || tt(context, "Cluster.storageMountLibraryPathUnavailable")}
+                        </p>
+                    }
+                }
+            >
+                <div class="af-cluster-lib-row">
+                    <div class="af-cluster-lib-copy">
+                        <span class="af-cluster-muted">
+                            {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
+                        </span>
+                        ": "
+                        <code
+                            data-testid="peer-mount-library-path"
+                            class="af-v2-mono af-cluster-lib-path"
+                        >
+                            {move || path_with_breaks(&library_path_memo.get().unwrap_or_default())}
+                        </code>
+                    </div>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        data-variant="ghost"
+                        aria-label=move || {
+                            let remote = remote_path_memo.get();
+                            tt_with(
+                                context,
+                                "Cluster.storageCopyLibraryPathAria",
+                                &[("path", &remote)],
+                            )
+                        }
+                        on:click=move |_| {
+                            if let Some(copy_value) = library_path_memo.get_untracked() {
+                                copy_text_to_clipboard(context, copy_value);
+                            }
+                        }
+                    >
+                        <Icon name=IconName::Copy />
+                        <span>{move || tt(context, "Cluster.storageCopyLibraryPathAction")}</span>
+                    </button>
+                </div>
+            </Show>
+            {move || {
+                let err_msg = mount_entry.with(|entry| {
+                    let (mount, _) = entry.as_ref()?;
+                    mount
+                        .last_error
+                        .clone()
+                        .filter(|msg| !msg.trim().is_empty())
+                })?;
                 Some(view! {
                     <div
-                        data-testid=format!("peer-storage-summary-{}", current.id)
-                        class="af-subsection space-y-3"
+                        role="status"
+                        class="af-v2-callout af-cluster-worker-callout"
+                        data-tone="bad"
                     >
-                        <div class="flex flex-wrap items-center justify-between gap-2">
-                            <h4 class="af-caps">
-                                {move || tt(context, "Cluster.storageRowHeading")}
-                            </h4>
-                            <span class="text-xs text-slate-400 tabular-nums">{summary_text}</span>
-                        </div>
-
-                        {latency_banner.map(|warning| {
-                            view! {
-                                <div
-                                    role="status"
-                                    data-testid="peer-storage-latency-warning"
-                                    class="af-notice af-notice-warn text-xs"
-                                >
-                                    {warning}
-                                </div>
-                            }
-                        })}
-
-                        {(!current.mounts.is_empty()).then(|| {
-                            let mounts = current.mounts.clone();
-                            let peer_state_mounts = peer_state.clone();
-                            view! {
-                                <ul>
-                                    {mounts
-                                        .into_iter()
-                                        .map(|mount| {
-                                            let (state_key, state_tone) = mount_state_presentation(
-                                                &mount.state,
-                                                &peer_state_mounts,
-                                            );
-                                            let mode_key = if mount.writable {
-                                                "Cluster.storageExportModeReadWrite"
-                                            } else {
-                                                "Cluster.storageExportModeReadOnly"
-                                            };
-                                            let library_path = app_library_hint_path(&mount.mount_path);
-                                            let last_error = mount
-                                                .last_error
-                                                .clone()
-                                                .filter(|msg| !msg.trim().is_empty());
-                                            let remote_path = mount.remote_path.clone();
-                                            let remote_for_aria = remote_path.clone();
-
-                                            view! {
-                                                <li class="af-row space-y-1.5 text-xs">
-                                                    <div class="flex flex-wrap items-center justify-between gap-2">
-                                                        <span class="font-mono text-slate-200 break-all">
-                                                            {remote_path}
-                                                        </span>
-                                                        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                                                            <Badge label=state_key tone=state_tone />
-                                                            <Badge label=mode_key tone="muted" />
-                                                        </div>
-                                                    </div>
-                                                    {match library_path {
-                                                        Some(lib_path) => {
-                                                            let copy_value = lib_path.clone();
-                                                            view! {
-                                                                <div class="flex flex-wrap items-center justify-between gap-2 text-slate-300">
-                                                                    <div class="min-w-0">
-                                                                        <span class="text-slate-400">
-                                                                            {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
-                                                                        </span>
-                                                                        ": "
-                                                                        <code
-                                                                            data-testid="peer-mount-library-path"
-                                                                            class="font-mono text-cyan-200 break-all"
-                                                                        >
-                                                                            {lib_path}
-                                                                        </code>
-                                                                    </div>
-                                                                    <button
-                                                                        type="button"
-                                                                        class="af-btn af-flush-start af-flush-end shrink-0"
-                                                                        aria-label=move || {
-                                                                            tt_with(
-                                                                                context,
-                                                                                "Cluster.storageCopyLibraryPathAria",
-                                                                                &[("path", &remote_for_aria)],
-                                                                            )
-                                                                        }
-                                                                        on:click=move |_| {
-                                                                            copy_text_to_clipboard(context, copy_value.clone());
-                                                                        }
-                                                                    >
-                                                                        {move || tt(context, "Cluster.storageCopyLibraryPathAction")}
-                                                                    </button>
-                                                                </div>
-                                                            }
-                                                            .into_any()
-                                                        }
-                                                        None => view! {
-                                                            <p class="text-slate-400">
-                                                                {move || tt(context, "Cluster.storageMountLibraryPathUnavailable")}
-                                                            </p>
-                                                        }
-                                                        .into_any(),
-                                                    }}
-                                                    {last_error.map(|err_msg| {
-                                                        view! {
-                                                            <p role="status" class="af-notice af-notice-danger text-xs break-words">
-                                                                <span class="font-semibold">
-                                                                    {move || tt(context, "Cluster.lastErrorLabel")}
-                                                                </span>
-                                                                ": "
-                                                                {err_msg}
-                                                            </p>
-                                                        }
-                                                    })}
-                                                </li>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </ul>
-                            }
-                        })}
-
-                        {(!current.exports.is_empty()).then(|| {
-                            let exports = current.exports.clone();
-                            view! {
-                                <ul class="flex flex-wrap gap-x-6 gap-y-1.5">
-                                    {exports
-                                        .into_iter()
-                                        .map(|export| {
-                                            let mode_key = if export.writable {
-                                                "Cluster.storageExportModeReadWrite"
-                                            } else {
-                                                "Cluster.storageExportModeReadOnly"
-                                            };
-                                            view! {
-                                                <li class="inline-flex items-center gap-2 text-xs min-w-0">
-                                                    <span class="font-mono text-slate-200 break-all">
-                                                        {export.path}
-                                                    </span>
-                                                    <Badge label=mode_key tone="muted" />
-                                                </li>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </ul>
-                            }
-                        })}
+                        <Icon name=IconName::CircleAlert />
+                        <p class="af-v2-callout-body">
+                            <strong>
+                                {move || tt(context, "Cluster.lastErrorLabel")}
+                            </strong>
+                            ": "
+                            {err_msg}
+                        </p>
                     </div>
                 })
             }}
-        </Show>
+        </li>
+    }
+}
+
+#[component]
+fn PeerRowExportItem(
+    export_id: String,
+    storage_proj: Memo<Option<PeerStorageProjection>>,
+) -> impl IntoView {
+    let context = app();
+    let export_id_store = StoredValue::new(export_id);
+
+    let export_entry = Memo::new(move |_| {
+        export_id_store.with_value(|id| {
+            storage_proj.with(|proj| {
+                let s = proj.as_ref()?;
+                s.exports.iter().find(|e| e.id == *id).cloned()
+            })
+        })
+    });
+
+    view! {
+        <li class="af-cluster-export-pill">
+            <span class="af-v2-mono af-cluster-break">
+                {move || {
+                    export_entry.with(|e| {
+                        path_with_breaks(e.as_ref().map(|exp| exp.path.as_str()).unwrap_or_default())
+                    })
+                }}
+            </span>
+            <span class="af-v2-chip af-cluster-chip-inline">
+                {move || {
+                    let mode_key = export_entry.with(|e| {
+                        if e.as_ref().is_some_and(|exp| exp.writable) {
+                            "Cluster.storageExportModeReadWrite"
+                        } else {
+                            "Cluster.storageExportModeReadOnly"
+                        }
+                    });
+                    tt(context, mode_key)
+                }}
+            </span>
+        </li>
+    }
+}
+
+/// The exports and mounts entries of [`super::peers::PeerDetailsDrawer`]'s definition list.
+/// Reuses the peer card's sunken mount box: each path sits alone in mono on its own line, states
+/// are chips, and only interior library paths (never bare mount roots) are shown.
+#[component]
+pub fn PeerDrawerStorage(peer: PeerLinkView) -> impl IntoView {
+    let context = app();
+    let peer_state = peer.state;
+    let exports = peer.exports;
+    let mounts = peer.mounts;
+    let none_value = move || {
+        view! {
+            <span class="af-cluster-muted">{move || tt(context, "Cluster.detailStorageNone")}</span>
+        }
+    };
+
+    view! {
+        <div class="af-cluster-drawer-storage">
+            <dt class="af-v2-fact-label">{move || tt(context, "Cluster.detailExports")}</dt>
+            <dd>
+                {if exports.is_empty() {
+                    none_value().into_any()
+                } else {
+                    view! {
+                        <ul class="af-cluster-storage-mounts af-cluster-list" role="list">
+                            {exports
+                                .into_iter()
+                                .map(|export| {
+                                    let mode_key = if export.writable {
+                                        "Cluster.storageExportModeReadWrite"
+                                    } else {
+                                        "Cluster.storageExportModeReadOnly"
+                                    };
+                                    view! {
+                                        <li class="af-cluster-storage-item">
+                                            <code class="af-v2-mono af-cluster-drawer-path">
+                                                {path_with_breaks(&export.path)}
+                                            </code>
+                                            <div class="af-cluster-badge-row">
+                                                <span class="af-v2-chip af-cluster-chip-inline">
+                                                    {move || tt(context, mode_key)}
+                                                </span>
+                                            </div>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    }
+                    .into_any()
+                }}
+            </dd>
+        </div>
+        <div class="af-cluster-drawer-storage">
+            <dt class="af-v2-fact-label">{move || tt(context, "Cluster.detailMounts")}</dt>
+            <dd>
+                {if mounts.is_empty() {
+                    none_value().into_any()
+                } else {
+                    view! {
+                        <ul class="af-cluster-storage-mounts af-cluster-list" role="list">
+                            {mounts
+                                .into_iter()
+                                .map(|mount| {
+                                    let (state_key, state_tone) =
+                                        mount_state_presentation(&mount.state, &peer_state);
+                                    let state_v2_tone = v2_tone(state_tone);
+                                    let mode_key = if mount.writable {
+                                        "Cluster.storageExportModeReadWrite"
+                                    } else {
+                                        "Cluster.storageExportModeReadOnly"
+                                    };
+                                    let library_path = app_library_hint_path(&mount.mount_path);
+                                    view! {
+                                        <li class="af-cluster-storage-item">
+                                            <code class="af-v2-mono af-cluster-drawer-path">
+                                                {path_with_breaks(&mount.remote_path)}
+                                            </code>
+                                            <div class="af-cluster-badge-row">
+                                                <span class="af-v2-status" data-tone=state_v2_tone>
+                                                    <span
+                                                        class="af-v2-dot"
+                                                        data-tone=state_v2_tone
+                                                        aria-hidden="true"
+                                                    ></span>
+                                                    {move || tt(context, state_key)}
+                                                </span>
+                                                <span class="af-v2-chip af-cluster-chip-inline">
+                                                    {move || tt(context, mode_key)}
+                                                </span>
+                                            </div>
+                                            {library_path
+                                                .map(|lib_path| {
+                                                    view! {
+                                                        <div class="af-cluster-mount-lib">
+                                                            <span class="af-v2-fact-label af-cluster-mount-lib-label">
+                                                                {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
+                                                            </span>
+                                                            <code class="af-v2-mono af-cluster-drawer-path">
+                                                                {path_with_breaks(&lib_path)}
+                                                            </code>
+                                                        </div>
+                                                    }
+                                                })}
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    }
+                    .into_any()
+                }}
+            </dd>
+        </div>
     }
 }
 
@@ -1161,6 +1741,7 @@ pub fn StorageManagerModal(
         mutation_error.set(None);
         status_notice.set(None);
         active_action.set(Some(StorageAction::CreateExport));
+        let origin = focused_element();
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
             let result =
@@ -1199,11 +1780,15 @@ pub fn StorageManagerModal(
                         &[("path", &created_path), ("peer", &peer_name)],
                         false,
                     );
-                    focus.schedule(token, peer_id, StorageFocusTarget::ExportPathInput);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, StorageFocusTarget::ExportPathInput);
+                    }
                 }
                 Err(api_err) => {
                     mutation_error.set(Some(api_err));
-                    focus.schedule(token, peer_id, StorageFocusTarget::ExportPathInput);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, StorageFocusTarget::ExportPathInput);
+                    }
                 }
             }
         });
@@ -1232,6 +1817,7 @@ pub fn StorageManagerModal(
         mutation_error.set(None);
         status_notice.set(None);
         active_action.set(Some(StorageAction::RemoveExport(export_id.clone())));
+        let origin = focused_element();
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
             let result = peer_api_request::<Value>(&path, "DELETE", Some(&body)).await;
@@ -1265,7 +1851,9 @@ pub fn StorageManagerModal(
                         &[("path", &export_path), ("peer", &peer_name)],
                         false,
                     );
-                    focus.schedule(token, peer_id, StorageFocusTarget::ExportPathInput);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, StorageFocusTarget::ExportPathInput);
+                    }
                 }
                 Err(api_err) => {
                     mutation_error.set(Some(api_err));
@@ -1314,6 +1902,7 @@ pub fn StorageManagerModal(
         mutation_error.set(None);
         status_notice.set(None);
         active_action.set(Some(StorageAction::CreateMount));
+        let origin = focused_element();
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
             let result =
@@ -1351,11 +1940,15 @@ pub fn StorageManagerModal(
                         &[("path", &mounted_remote), ("peer", &peer_name)],
                         false,
                     );
-                    focus.schedule(token, peer_id, StorageFocusTarget::MountSubmit);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, StorageFocusTarget::MountSubmit);
+                    }
                 }
                 Err(api_err) => {
                     mutation_error.set(Some(api_err));
-                    focus.schedule(token, peer_id, StorageFocusTarget::MountSubmit);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, StorageFocusTarget::MountSubmit);
+                    }
                 }
             }
         });
@@ -1472,7 +2065,7 @@ pub fn StorageManagerModal(
 
     view! {
         <Modal open=open title=modal_title>
-            <div node_ref=body_ref class="space-y-5">
+            <div node_ref=body_ref class="af-v2-modal-body af-cluster-modal-body af-cluster-storage-modal">
                 {move || {
                     if storage_supported.get() {
                         return None;
@@ -1485,9 +2078,11 @@ pub fn StorageManagerModal(
                         <div
                             role="status"
                             data-testid="cluster-storage-compat-warning"
-                            class="af-notice af-notice-warn text-xs"
+                            class="af-v2-callout"
+                            data-tone="warn"
                         >
-                            {text}
+                            <Icon name=IconName::TriangleAlert />
+                            <p class="af-v2-callout-body">{text}</p>
                         </div>
                     })
                 }}
@@ -1496,12 +2091,16 @@ pub fn StorageManagerModal(
                     <div
                         role="status"
                         data-testid="cluster-storage-down-warning"
-                        class="af-notice af-notice-warn text-xs"
+                        class="af-v2-callout"
+                        data-tone="warn"
                     >
-                        {move || {
-                            let peer = peer_name_memo.get();
-                            tt_with(context, "Cluster.storageDownWarning", &[("peer", &peer)])
-                        }}
+                        <Icon name=IconName::TriangleAlert />
+                        <p class="af-v2-callout-body">
+                            {move || {
+                                let peer = peer_name_memo.get();
+                                tt_with(context, "Cluster.storageDownWarning", &[("peer", &peer)])
+                            }}
+                        </p>
                     </div>
                 </Show>
 
@@ -1518,9 +2117,11 @@ pub fn StorageManagerModal(
                                 <div
                                     role="status"
                                     data-testid="cluster-storage-latency-warning"
-                                    class="af-notice af-notice-warn text-xs"
+                                    class="af-v2-callout"
+                                    data-tone="warn"
                                 >
-                                    {warning}
+                                    <Icon name=IconName::TriangleAlert />
+                                    <p class="af-v2-callout-body">{warning}</p>
                                 </div>
                             }
                         })
@@ -1558,9 +2159,11 @@ pub fn StorageManagerModal(
                         view! {
                             <div
                                 role="status"
-                                class="af-notice af-notice-ok text-sm break-words"
+                                class="af-v2-callout"
+                                data-tone="ok"
                             >
-                                {text}
+                                <Icon name=IconName::Check />
+                                <p class="af-v2-callout-body">{text}</p>
                             </div>
                         }
                     })
@@ -1569,19 +2172,19 @@ pub fn StorageManagerModal(
                 // ── Section 1: Local exports (this server -> peer) ──────────────────────
                 <section
                     aria-labelledby="cluster-storage-exports-heading"
-                    class="space-y-4 min-w-0"
+                    class="af-cluster-modal-sec"
                 >
-                    <div class="space-y-1">
+                    <div class="af-cluster-modal-sec-head">
                         <h3
                             id="cluster-storage-exports-heading"
-                            class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
+                            class="af-cluster-modal-sec-title"
                         >
                             {move || {
                                 let peer = peer_name_memo.get();
                                 tt_with(context, "Cluster.storageExportsHeading", &[("peer", &peer)])
                             }}
                         </h3>
-                        <p class="text-xs text-slate-400 break-words">
+                        <p class="af-v2-section-desc">
                             {move || {
                                 let peer = peer_name_memo.get();
                                 let tunnel_ip = peer_tunnel_ip_memo.get();
@@ -1595,22 +2198,24 @@ pub fn StorageManagerModal(
                     </div>
 
                     <Show when=move || exports_load_state.get() == SectionLoadState::Loading>
-                        <p role="status" class="text-xs text-slate-400">
+                        <p role="status" class="af-cluster-inline-loading">
                             {move || tt(context, "Cluster.storageExportsLoading")}
                         </p>
                     </Show>
 
                     <Show when=move || exports_load_state.get() == SectionLoadState::Failed>
-                        <div class="space-y-2">
+                        <div class="af-cluster-stack-sm">
                             <PeerErrorAlert error=exports_load_error />
-                            <button
-                                id="cluster-storage-exports-retry"
-                                type="button"
-                                class="af-btn"
-                                on:click=move |_| retry_exports()
-                            >
-                                {move || tt(context, "Common.retry")}
-                            </button>
+                            <div>
+                                <button
+                                    id="cluster-storage-exports-retry"
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    on:click=move |_| retry_exports()
+                                >
+                                    {move || tt(context, "Common.retry")}
+                                </button>
+                            </div>
                         </div>
                     </Show>
 
@@ -1621,221 +2226,256 @@ pub fn StorageManagerModal(
                         if exports.is_empty() {
                             if exports_load_state.get() == SectionLoadState::Ready {
                                 Some(view! {
-                                    <p class="text-sm text-slate-400 break-words">
-                                        {tt_with(
-                                            context,
-                                            "Cluster.storageExportsEmpty",
-                                            &[("peer", &peer_name)],
-                                        )}
-                                    </p>
+                                    <div class="af-v2-panel af-v2-empty af-cluster-empty-compact">
+                                        <p>
+                                            {tt_with(
+                                                context,
+                                                "Cluster.storageExportsEmpty",
+                                                &[("peer", &peer_name)],
+                                            )}
+                                        </p>
+                                    </div>
                                 }.into_any())
                             } else {
                                 None
                             }
                         } else {
                             Some(view! {
-                                <ul
-                                    data-testid="cluster-storage-exports-list"
-                                >
-                                    {exports
-                                        .into_iter()
-                                        .map(|export| {
-                                            let exp_id = export.id.clone();
-                                            let exp_path = export.path.clone();
-                                            let exp_path_for_aria = exp_path.clone();
-                                            let exp_path_for_prompt = exp_path.clone();
-                                            let exp_path_for_remove = exp_path.clone();
-                                            let exp_id_for_open = exp_id.clone();
-                                            let exp_id_for_keep = exp_id.clone();
-                                            let exp_id_for_confirm = exp_id.clone();
-                                            let exp_id_for_busy = exp_id.clone();
-                                            let safe_id = dom_safe_id(&exp_id);
-                                            let confirming =
-                                                pending_confirm.as_deref() == Some(exp_id.as_str());
-                                            let peer_name_row = peer_name.clone();
-                                            let peer_name_prompt = peer_name.clone();
-                                            let mode_key = if export.writable {
-                                                "Cluster.storageExportModeReadWrite"
-                                            } else {
-                                                "Cluster.storageExportModeReadOnly"
-                                            };
-                                            let squash_info = match (export.squash_uid, export.squash_gid) {
-                                                (Some(uid), Some(gid)) => Some((uid.to_string(), gid.to_string())),
-                                                _ => None,
-                                            };
-                                            let system_gid_warning = export
-                                                .writable
-                                                .then_some(export.squash_gid)
-                                                .flatten()
-                                                .filter(|&gid| gid > 0 && gid < 1000)
-                                                .map(|gid| gid.to_string());
-                                            let created_at = export.created_at.trim().to_string();
-
-                                            view! {
-                                                <li class="af-row space-y-2">
-                                                    <div class="flex flex-wrap items-start justify-between gap-2">
-                                                        <div class="space-y-1 min-w-0">
-                                                            <div class="flex flex-wrap items-center gap-2">
-                                                                <code class="text-sm font-mono text-slate-100 break-all">
-                                                                    {exp_path}
-                                                                </code>
-                                                                <Badge label=mode_key tone="muted" />
-                                                            </div>
-                                                            {squash_info.map(|(uid, gid)| {
-                                                                view! {
-                                                                    <p class="text-xs text-slate-400 font-mono">
-                                                                        {move || tt_with(
-                                                                            context,
-                                                                            "Cluster.storageExportOwnerMapping",
-                                                                            &[("uid", &uid), ("gid", &gid)],
-                                                                        )}
-                                                                    </p>
-                                                                }
-                                                            })}
-                                                            {system_gid_warning.map(|gid| {
-                                                                view! {
-                                                                    <p class="text-xs text-amber-300">
-                                                                        {move || tt_with(
-                                                                            context,
-                                                                            "Cluster.storageExportSystemGidWarning",
-                                                                            &[("gid", &gid)],
-                                                                        )}
-                                                                    </p>
-                                                                }
-                                                            })}
-                                                            {(!created_at.is_empty()).then(|| {
-                                                                view! {
-                                                                    <p class="text-xs text-slate-500 font-mono">
-                                                                        {move || tt_with(
-                                                                            context,
-                                                                            "Cluster.storageExportCreatedAt",
-                                                                            &[("created_at", &created_at)],
-                                                                        )}
-                                                                    </p>
-                                                                }
-                                                            })}
-                                                        </div>
-                                                        {if confirming {
-                                                            view! {
-                                                                <div class="space-y-2 text-right">
-                                                                    <p class="text-xs font-medium text-rose-300 break-words">
-                                                                        {move || tt_with(
-                                                                            context,
-                                                                            "Cluster.storageExportRemoveConfirmPrompt",
-                                                                            &[("path", &exp_path_for_prompt), ("peer", &peer_name_prompt)],
-                                                                        )}
-                                                                    </p>
-                                                                    <div class="flex flex-wrap justify-end gap-2">
-                                                                        <button
-                                                                            id=format!("cluster-storage-export-keep-{safe_id}")
-                                                                            type="button"
-                                                                            class="af-btn"
-                                                                            disabled=move || gate.is_busy()
-                                                                            on:click=move |_| {
-                                                                                state.update(|s| s.confirm_remove_export_id = None);
-                                                                                if let Some(peer) = target.get_untracked() {
-                                                                                    let token = gate.current_token(context.session_epoch);
-                                                                                    focus.schedule(
-                                                                                        token,
-                                                                                        peer.id,
-                                                                                        StorageFocusTarget::ExportRemoveOpen(exp_id_for_keep.clone()),
-                                                                                    );
-                                                                                }
-                                                                            }
-                                                                        >
-                                                                            {move || tt(context, "Cluster.storageExportRemoveKeepAction")}
-                                                                        </button>
-                                                                        <button
-                                                                            id=format!("cluster-storage-export-confirm-{safe_id}")
-                                                                            type="button"
-                                                                            class="af-btn"
-                                                                            data-tone="danger"
-                                                                            disabled=move || gate.is_busy()
-                                                                            on:click=move |_| {
-                                                                                confirm_remove_export(
-                                                                                    exp_id_for_confirm.clone(),
-                                                                                    exp_path_for_remove.clone(),
-                                                                                );
-                                                                            }
-                                                                        >
-                                                                            {move || {
-                                                                                if active_action.get()
-                                                                                    == Some(StorageAction::RemoveExport(exp_id_for_busy.clone()))
-                                                                                {
-                                                                                    tt(context, "Cluster.storageExportRemoving")
-                                                                                } else {
-                                                                                    tt(context, "Cluster.storageExportRemoveConfirmAction")
-                                                                                }
-                                                                            }}
-                                                                        </button>
-                                                                    </div>
-                                                                </div>
-                                                            }.into_any()
+                                <div class="af-v2-panel">
+                                    <div
+                                        class="af-v2-table-wrap"
+                                        tabindex="0"
+                                        role="region"
+                                        aria-labelledby="cluster-storage-exports-heading"
+                                    >
+                                        <table
+                                            data-testid="cluster-storage-exports-list"
+                                            class="af-v2-table"
+                                        >
+                                            <thead>
+                                                <tr>
+                                                    <th>{move || tt(context, "Cluster.storageColPath")}</th>
+                                                    <th>{move || tt(context, "Cluster.storageColMode")}</th>
+                                                    <th class="af-cluster-col-right">
+                                                        {move || tt(context, "Cluster.storageColActions")}
+                                                    </th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {exports
+                                                    .into_iter()
+                                                    .map(|export| {
+                                                        let exp_id = export.id.clone();
+                                                        let exp_path = export.path.clone();
+                                                        let exp_path_for_aria = exp_path.clone();
+                                                        let exp_path_for_prompt = exp_path.clone();
+                                                        let exp_path_for_remove = exp_path.clone();
+                                                        let exp_id_for_open = exp_id.clone();
+                                                        let exp_id_for_keep = exp_id.clone();
+                                                        let exp_id_for_confirm = exp_id.clone();
+                                                        let exp_id_for_busy = exp_id.clone();
+                                                        let safe_id = dom_safe_id(&exp_id);
+                                                        let confirming =
+                                                            pending_confirm.as_deref() == Some(exp_id.as_str());
+                                                        let peer_name_row = peer_name.clone();
+                                                        let peer_name_prompt = peer_name.clone();
+                                                        let mode_key = if export.writable {
+                                                            "Cluster.storageExportModeReadWrite"
                                                         } else {
-                                                            view! {
-                                                                <button
-                                                                    id=format!("cluster-storage-export-remove-{safe_id}")
-                                                                    type="button"
-                                                                    class="af-btn shrink-0"
-                                                                    data-tone="danger"
-                                                                    disabled=move || gate.is_busy()
-                                                                    aria-label=move || tt_with(
-                                                                        context,
-                                                                        "Cluster.storageExportRemoveAria",
-                                                                        &[("path", &exp_path_for_aria), ("peer", &peer_name_row)],
-                                                                    )
-                                                                    on:click=move |_| {
-                                                                        mutation_error.set(None);
-                                                                        state.update(|s| {
-                                                                            s.confirm_remove_export_id = Some(exp_id_for_open.clone());
-                                                                            s.confirm_remove_mount_id = None;
-                                                                        });
-                                                                        if let Some(peer) = target.get_untracked() {
-                                                                            let token = gate.current_token(context.session_epoch);
-                                                                            focus.schedule(
-                                                                                token,
-                                                                                peer.id,
-                                                                                StorageFocusTarget::ExportRemoveKeep(exp_id_for_open.clone()),
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                >
-                                                                    {move || tt(context, "Cluster.storageExportRemoveAction")}
-                                                                </button>
-                                                            }.into_any()
-                                                        }}
-                                                    </div>
-                                                </li>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </ul>
+                                                            "Cluster.storageExportModeReadOnly"
+                                                        };
+                                                        let mode_tone = export.writable.then_some("warn");
+                                                        let squash_info = match (export.squash_uid, export.squash_gid) {
+                                                            (Some(uid), Some(gid)) => Some((uid.to_string(), gid.to_string())),
+                                                            _ => None,
+                                                        };
+                                                        let system_gid_warning = export
+                                                            .writable
+                                                            .then_some(export.squash_gid)
+                                                            .flatten()
+                                                            .filter(|&gid| gid > 0 && gid < 1000)
+                                                            .map(|gid| gid.to_string());
+                                                        let created_at = export.created_at.trim().to_string();
+
+                                                        view! {
+                                                            <tr>
+                                                                <td>
+                                                                    <div class="af-cluster-stack-xs">
+                                                                        <code class="af-v2-mono af-cluster-break">
+                                                                            {path_with_breaks(&exp_path)}
+                                                                        </code>
+                                                                        {squash_info.map(|(uid, gid)| {
+                                                                            view! {
+                                                                                <p class="af-cluster-submeta">
+                                                                                    {move || {
+                                                                                        let tpl = tt(
+                                                                                            context,
+                                                                                            "Cluster.storageExportOwnerMapping",
+                                                                                        );
+                                                                                        render_template_with_mono(
+                                                                                            &tpl,
+                                                                                            &[("uid", &uid), ("gid", &gid)],
+                                                                                        )
+                                                                                    }}
+                                                                                </p>
+                                                                            }
+                                                                        })}
+                                                                        {system_gid_warning.map(|gid| {
+                                                                            view! {
+                                                                                <p class="af-cluster-warn-note">
+                                                                                    {move || tt_with(
+                                                                                        context,
+                                                                                        "Cluster.storageExportSystemGidWarning",
+                                                                                        &[("gid", &gid)],
+                                                                                    )}
+                                                                                </p>
+                                                                            }
+                                                                        })}
+                                                                        {(!created_at.is_empty()).then(|| {
+                                                                            view! {
+                                                                                <p class="af-cluster-submeta af-cluster-tabular">
+                                                                                    {move || tt_with(
+                                                                                        context,
+                                                                                        "Cluster.storageExportCreatedAt",
+                                                                                        &[("created_at", &created_at)],
+                                                                                    )}
+                                                                                </p>
+                                                                            }
+                                                                        })}
+                                                                    </div>
+                                                                </td>
+                                                                <td>
+                                                                    <span
+                                                                        class="af-v2-chip af-cluster-chip-inline"
+                                                                        data-tone=mode_tone
+                                                                    >
+                                                                        {move || tt(context, mode_key)}
+                                                                    </span>
+                                                                </td>
+                                                                <td class="af-cluster-col-right">
+                                                                    {if confirming {
+                                                                        view! {
+                                                                            <div class="af-cluster-confirm-inline">
+                                                                                <p class="af-cluster-danger-prompt">
+                                                                                    {move || tt_with(
+                                                                                        context,
+                                                                                        "Cluster.storageExportRemoveConfirmPrompt",
+                                                                                        &[("path", &exp_path_for_prompt), ("peer", &peer_name_prompt)],
+                                                                                    )}
+                                                                                </p>
+                                                                                <div class="af-cluster-confirm-btns">
+                                                                                    <button
+                                                                                        id=format!("cluster-storage-export-keep-{safe_id}")
+                                                                                        type="button"
+                                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                                        data-variant="ghost"
+                                                                                        disabled=move || gate.is_busy()
+                                                                                        on:click=move |_| {
+                                                                                            state.update(|s| s.confirm_remove_export_id = None);
+                                                                                            if let Some(peer) = target.get_untracked() {
+                                                                                                let token = gate.current_token(context.session_epoch);
+                                                                                                focus.schedule(
+                                                                                                    token,
+                                                                                                    peer.id,
+                                                                                                    StorageFocusTarget::ExportRemoveOpen(exp_id_for_keep.clone()),
+                                                                                                );
+                                                                                            }
+                                                                                        }
+                                                                                    >
+                                                                                        {move || tt(context, "Cluster.storageExportRemoveKeepAction")}
+                                                                                    </button>
+                                                                                    <button
+                                                                                        id=format!("cluster-storage-export-confirm-{safe_id}")
+                                                                                        type="button"
+                                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                                        data-tone="danger"
+                                                                                        disabled=move || gate.is_busy()
+                                                                                        on:click=move |_| {
+                                                                                            confirm_remove_export(
+                                                                                                exp_id_for_confirm.clone(),
+                                                                                                exp_path_for_remove.clone(),
+                                                                                            );
+                                                                                        }
+                                                                                    >
+                                                                                        {move || {
+                                                                                            if active_action.get()
+                                                                                                == Some(StorageAction::RemoveExport(exp_id_for_busy.clone()))
+                                                                                            {
+                                                                                                tt(context, "Cluster.storageExportRemoving")
+                                                                                            } else {
+                                                                                                tt(context, "Cluster.storageExportRemoveConfirmAction")
+                                                                                            }
+                                                                                        }}
+                                                                                    </button>
+                                                                                </div>
+                                                                            </div>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! {
+                                                                            <button
+                                                                                id=format!("cluster-storage-export-remove-{safe_id}")
+                                                                                type="button"
+                                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                                data-variant="ghost"
+                                                                                disabled=move || gate.is_busy()
+                                                                                aria-label=move || tt_with(
+                                                                                    context,
+                                                                                    "Cluster.storageExportRemoveAria",
+                                                                                    &[("path", &exp_path_for_aria), ("peer", &peer_name_row)],
+                                                                                )
+                                                                                on:click=move |_| {
+                                                                                    mutation_error.set(None);
+                                                                                    state.update(|s| {
+                                                                                        s.confirm_remove_export_id = Some(exp_id_for_open.clone());
+                                                                                        s.confirm_remove_mount_id = None;
+                                                                                    });
+                                                                                    if let Some(peer) = target.get_untracked() {
+                                                                                        let token = gate.current_token(context.session_epoch);
+                                                                                        focus.schedule(
+                                                                                            token,
+                                                                                            peer.id,
+                                                                                            StorageFocusTarget::ExportRemoveKeep(exp_id_for_open.clone()),
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                            >
+                                                                                <Icon name=IconName::Trash />
+                                                                                <span>{move || tt(context, "Cluster.storageExportRemoveAction")}</span>
+                                                                            </button>
+                                                                        }.into_any()
+                                                                    }}
+                                                                </td>
+                                                            </tr>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
                             }.into_any())
                         }
                     }}
 
                     <form
-                        class="space-y-3 border-t border-[var(--af-border-hairline)] pt-3"
+                        class="af-v2-panel af-cluster-panel-form"
                         on:submit=move |event| {
                             event.prevent_default();
                             submit_create_export();
                         }
                     >
-                        <div class="space-y-1.5">
-                            <label
-                                for="cluster-storage-export-path"
-                                class="block text-xs text-slate-400"
-                            >
+                        <div class="af-v2-field">
+                            <label for="cluster-storage-export-path">
                                 {move || tt(context, "Cluster.storageExportPathLabel")}
                             </label>
-                            <div class="flex flex-wrap gap-x-5 gap-y-1">
+                            <div class="af-cluster-path-row">
                                 <input
                                     id="cluster-storage-export-path"
                                     type="text"
                                     data-af-autofocus="true"
                                     autocomplete="off"
                                     aria-describedby="cluster-storage-export-path-hint"
-                                    class="af-input flex-1 min-w-48 font-mono text-sm"
+                                    class="af-v2-input af-v2-mono af-cluster-path-input"
                                     placeholder=move || tt(context, "Cluster.storageExportPathPlaceholder")
                                     disabled=move || gate.is_busy() || !storage_supported.get()
                                     prop:value=move || state.with(|s| s.export_path.clone())
@@ -1848,7 +2488,7 @@ pub fn StorageManagerModal(
                                 <button
                                     id="cluster-storage-browse-toggle"
                                     type="button"
-                                    class="af-btn af-flush-start af-flush-end shrink-0"
+                                    class="af-v2-btn af-v2-btn--sm"
                                     disabled=move || gate.is_busy() || !storage_supported.get()
                                     aria-expanded=move || browser_open.get().to_string()
                                     on:click=move |_| {
@@ -1871,7 +2511,7 @@ pub fn StorageManagerModal(
                                     }}
                                 </button>
                             </div>
-                            <p id="cluster-storage-export-path-hint" class="text-xs text-slate-400">
+                            <p id="cluster-storage-export-path-hint" class="af-cluster-submeta">
                                 {move || tt(context, "Cluster.storageExportPathHint")}
                             </p>
                         </div>
@@ -1879,14 +2519,14 @@ pub fn StorageManagerModal(
                         <Show when=move || browser_open.get()>
                             <div
                                 data-testid="cluster-storage-folder-browser"
-                                class="af-subsection space-y-3"
+                                class="af-cluster-fs-browser"
                             >
-                                <div class="flex flex-wrap items-center justify-between gap-2">
-                                    <h4 class="af-caps">
+                                <div class="af-cluster-fs-head">
+                                    <h4 class="af-v2-row-title">
                                         {move || tt(context, "Cluster.storageBrowserHeading")}
                                     </h4>
-                                    <div class="flex flex-wrap items-center gap-1.5">
-                                        <span class="text-xs text-slate-400">
+                                    <div class="af-cluster-fs-roots">
+                                        <span class="af-cluster-submeta">
                                             {move || tt(context, "Cluster.storageBrowserRootsLabel")}
                                         </span>
                                         {LOCAL_FS_QUICK_ROOTS
@@ -1895,7 +2535,7 @@ pub fn StorageManagerModal(
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class="af-btn text-xs font-mono"
+                                                        class="af-v2-chip af-cluster-chip-inline af-v2-mono"
                                                         disabled=move || browser_loading.get()
                                                         on:click=move |_| fetch_local_dir(root.to_string())
                                                     >
@@ -1914,19 +2554,25 @@ pub fn StorageManagerModal(
                                         let parent = listing.parent_path.clone();
                                         let has_parent = parent.is_some();
                                         view! {
-                                            <div class="flex flex-wrap items-center justify-between gap-2">
-                                                <p class="text-xs font-mono text-slate-300 break-all">
-                                                    {tt_with(
-                                                        context,
-                                                        "Cluster.storageBrowserCurrentPath",
-                                                        &[("path", &current)],
-                                                    )}
+                                            <div class="af-cluster-fs-bar">
+                                                <p class="af-cluster-submeta af-cluster-break">
+                                                    {move || {
+                                                        let tpl = tt(
+                                                            context,
+                                                            "Cluster.storageBrowserCurrentPath",
+                                                        );
+                                                        render_template_with_mono(
+                                                            &tpl,
+                                                            &[("path", &current)],
+                                                        )
+                                                    }}
                                                 </p>
-                                                <div class="af-actions af-actions-end shrink-0">
+                                                <div class="af-cluster-fs-actions">
                                                     <button
                                                         id="cluster-storage-browser-up"
                                                         type="button"
-                                                        class="af-btn"
+                                                        class="af-v2-btn af-v2-btn--sm"
+                                                        data-variant="ghost"
                                                         disabled=move || {
                                                             browser_loading.get() || !has_parent
                                                         }
@@ -1941,8 +2587,7 @@ pub fn StorageManagerModal(
                                                     <button
                                                         id="cluster-storage-browser-use"
                                                         type="button"
-                                                        class="af-btn"
-                                                        data-tone="accent"
+                                                        class="af-v2-btn af-v2-btn--sm"
                                                         disabled=move || browser_loading.get()
                                                         on:click=move |_| {
                                                             mutation_error.set(None);
@@ -1961,7 +2606,7 @@ pub fn StorageManagerModal(
                                 }}
 
                                 <Show when=move || browser_loading.get()>
-                                    <p role="status" class="text-xs text-slate-400">
+                                    <p role="status" class="af-cluster-inline-loading">
                                         {move || tt(context, "Cluster.storageBrowserLoading")}
                                     </p>
                                 </Show>
@@ -1973,14 +2618,14 @@ pub fn StorageManagerModal(
                                         let listing = browser_listing.get()?;
                                         if listing.directories.is_empty() {
                                             return Some(view! {
-                                                <p class="text-xs text-slate-400">
+                                                <p class="af-cluster-submeta af-cluster-fs-empty">
                                                     {move || tt(context, "Cluster.storageBrowserEmpty")}
                                                 </p>
                                             }.into_any());
                                         }
                                         let base = listing.current_path.clone();
                                         Some(view! {
-                                            <div class="max-h-44 overflow-auto space-y-1">
+                                            <div class="af-v2-rows af-cluster-fs-list">
                                                 {listing
                                                     .directories
                                                     .into_iter()
@@ -1990,7 +2635,7 @@ pub fn StorageManagerModal(
                                                         view! {
                                                             <button
                                                                 type="button"
-                                                                class="block w-full text-left af-btn text-xs font-mono break-all"
+                                                                class="af-cluster-fs-row af-v2-mono"
                                                                 on:click=move |_| {
                                                                     match join_local_child_dir(&base_for_click, &name) {
                                                                         Ok(child) => fetch_local_dir(child),
@@ -2000,7 +2645,7 @@ pub fn StorageManagerModal(
                                                                     }
                                                                 }
                                                             >
-                                                                {label}
+                                                                <span>{label}</span>
                                                             </button>
                                                         }
                                                     })
@@ -2012,23 +2657,12 @@ pub fn StorageManagerModal(
                             </div>
                         </Show>
 
-                        <div class="space-y-2">
-                            <label
-                                for="cluster-storage-export-writable"
-                                class="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer"
-                            >
-                                <input
-                                    id="cluster-storage-export-writable"
-                                    type="checkbox"
-                                    class="obs-checkbox mt-0.5"
-                                    disabled=move || gate.is_busy() || !storage_supported.get()
-                                    prop:checked=move || state.with(|s| s.export_writable)
-                                    on:change=move |event| {
-                                        let checked = event_target_checked(&event);
-                                        state.update(|s| s.export_writable = checked);
-                                    }
-                                />
-                                <span>
+                        <div class="af-cluster-stack-sm">
+                            <div class="af-cluster-switch-row">
+                                <label
+                                    for="cluster-storage-export-writable"
+                                    class="af-cluster-switch-label"
+                                >
                                     {move || {
                                         let peer = peer_name_memo.get();
                                         tt_with(
@@ -2037,14 +2671,33 @@ pub fn StorageManagerModal(
                                             &[("peer", &peer)],
                                         )
                                     }}
-                                </span>
-                            </label>
+                                </label>
+                                <input
+                                    id="cluster-storage-export-writable"
+                                    type="checkbox"
+                                    role="switch"
+                                    class="af-v2-switch"
+                                    aria-checked=move || {
+                                        if state.with(|s| s.export_writable) {
+                                            "true"
+                                        } else {
+                                            "false"
+                                        }
+                                    }
+                                    disabled=move || gate.is_busy() || !storage_supported.get()
+                                    prop:checked=move || state.with(|s| s.export_writable)
+                                    on:change=move |event| {
+                                        let checked = event_target_checked(&event);
+                                        state.update(|s| s.export_writable = checked);
+                                    }
+                                />
+                            </div>
 
                             <Show
                                 when=move || state.with(|s| s.export_writable)
                                 fallback=move || {
                                     view! {
-                                        <p class="text-xs text-slate-400">
+                                        <p class="af-cluster-submeta">
                                             {move || {
                                                 let peer = peer_name_memo.get();
                                                 tt_with(
@@ -2060,26 +2713,30 @@ pub fn StorageManagerModal(
                                 <div
                                     role="alert"
                                     data-testid="cluster-export-write-warning"
-                                    class="af-notice af-notice-warn text-xs break-words"
+                                    class="af-v2-callout"
+                                    data-tone="warn"
                                 >
-                                    {move || {
-                                        let peer = peer_name_memo.get();
-                                        let tunnel_ip = peer_tunnel_ip_memo.get();
-                                        tt_with(
-                                            context,
-                                            "Cluster.storageExportWriteWarning",
-                                            &[("peer", &peer), ("tunnel_ip", &tunnel_ip)],
-                                        )
-                                    }}
+                                    <Icon name=IconName::TriangleAlert />
+                                    <p class="af-v2-callout-body">
+                                        {move || {
+                                            let peer = peer_name_memo.get();
+                                            let tunnel_ip = peer_tunnel_ip_memo.get();
+                                            tt_with(
+                                                context,
+                                                "Cluster.storageExportWriteWarning",
+                                                &[("peer", &peer), ("tunnel_ip", &tunnel_ip)],
+                                            )
+                                        }}
+                                    </p>
                                 </div>
                             </Show>
                         </div>
 
-                        <div class="flex flex-wrap justify-end">
+                        <div class="af-cluster-modal-footer">
                             <button
                                 id="cluster-storage-export-submit"
                                 type="submit"
-                                class="af-btn-primary"
+                                class="af-v2-btn-primary af-v2-btn-primary--sm"
                                 disabled=move || gate.is_busy() || !storage_supported.get()
                             >
                                 {move || {
@@ -2097,55 +2754,61 @@ pub fn StorageManagerModal(
                 // ── Section 2: Local mounts & remote export catalog (peer -> this server) ──
                 <section
                     aria-labelledby="cluster-storage-mounts-heading"
-                    class="space-y-4 min-w-0 border-t border-[var(--af-border-hairline)] pt-5"
+                    class="af-cluster-modal-sec af-cluster-modal-sec--divided"
                 >
-                    <div class="space-y-1">
+                    <div class="af-cluster-modal-sec-head">
                         <h3
                             id="cluster-storage-mounts-heading"
-                            class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
+                            class="af-cluster-modal-sec-title"
                         >
                             {move || {
                                 let peer = peer_name_memo.get();
                                 tt_with(context, "Cluster.storageMountsHeading", &[("peer", &peer)])
                             }}
                         </h3>
-                        <p class="text-xs text-slate-400 break-words">
+                        <p class="af-v2-section-desc">
                             {move || tt(context, "Cluster.storageMountsDescription")}
                         </p>
                     </div>
 
                     <div
                         data-testid="cluster-storage-media-safety"
-                        class="af-notice af-notice-info space-y-1.5 text-xs"
+                        class="af-v2-callout"
+                        data-tone="info"
                     >
-                        <p class="font-semibold text-slate-200">
-                            {move || tt(context, "Cluster.storageMediaSafetyHeading")}
-                        </p>
-                        <ul class="list-disc pl-5 space-y-1 text-slate-300">
-                            <li>{move || tt(context, "Cluster.storageMediaSafetyInteriorRule")}</li>
-                            <li>{move || tt(context, "Cluster.storageMediaSafetyJellyfin")}</li>
-                            <li>{move || tt(context, "Cluster.storageMediaSafetyPlex")}</li>
-                            <li>{move || tt(context, "Cluster.storageMediaSafetyEmbyArr")}</li>
-                        </ul>
+                        <Icon name=IconName::CircleAlert />
+                        <div class="min-w-0">
+                            <p class="af-v2-callout-title">
+                                {move || tt(context, "Cluster.storageMediaSafetyHeading")}
+                            </p>
+                            <ul class="af-cluster-safety-list">
+                                <li>{move || tt(context, "Cluster.storageMediaSafetyInteriorRule")}</li>
+                                <li>{move || tt(context, "Cluster.storageMediaSafetyJellyfin")}</li>
+                                <li>{move || tt(context, "Cluster.storageMediaSafetyPlex")}</li>
+                                <li>{move || tt(context, "Cluster.storageMediaSafetyEmbyArr")}</li>
+                            </ul>
+                        </div>
                     </div>
 
                     <Show when=move || mounts_load_state.get() == SectionLoadState::Loading>
-                        <p role="status" class="text-xs text-slate-400">
+                        <p role="status" class="af-cluster-inline-loading">
                             {move || tt(context, "Cluster.storageMountsLoading")}
                         </p>
                     </Show>
 
                     <Show when=move || mounts_load_state.get() == SectionLoadState::Failed>
-                        <div class="space-y-2">
+                        <div class="af-cluster-stack-sm">
                             <PeerErrorAlert error=mounts_load_error />
-                            <button
-                                id="cluster-storage-mounts-retry"
-                                type="button"
-                                class="af-btn"
-                                on:click=move |_| retry_mounts()
-                            >
-                                {move || tt(context, "Common.retry")}
-                            </button>
+                            <div>
+                                <button
+                                    id="cluster-storage-mounts-retry"
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    on:click=move |_| retry_mounts()
+                                >
+                                    {move || tt(context, "Common.retry")}
+                                </button>
+                            </div>
                         </div>
                     </Show>
 
@@ -2158,13 +2821,15 @@ pub fn StorageManagerModal(
                         if mounts.is_empty() {
                             if mounts_load_state.get() == SectionLoadState::Ready {
                                 Some(view! {
-                                    <p class="text-sm text-slate-400 break-words">
-                                        {tt_with(
-                                            context,
-                                            "Cluster.storageMountsEmpty",
-                                            &[("peer", &peer_name)],
-                                        )}
-                                    </p>
+                                    <div class="af-v2-panel af-v2-empty af-cluster-empty-compact">
+                                        <p>
+                                            {tt_with(
+                                                context,
+                                                "Cluster.storageMountsEmpty",
+                                                &[("peer", &peer_name)],
+                                            )}
+                                        </p>
+                                    </div>
                                 }.into_any())
                             } else {
                                 None
@@ -2173,6 +2838,9 @@ pub fn StorageManagerModal(
                             Some(view! {
                                 <ul
                                     data-testid="cluster-storage-mounts-list"
+                                    role="list"
+                                    aria-labelledby="cluster-storage-mounts-heading"
+                                    class="af-cluster-storage-mounts af-cluster-list"
                                 >
                                     {mounts
                                         .into_iter()
@@ -2194,6 +2862,7 @@ pub fn StorageManagerModal(
                                             let peer_name_prompt = peer_name.clone();
                                             let (state_key, state_tone) =
                                                 mount_state_presentation(&mount.state, &peer_state);
+                                            let state_v2_tone = v2_tone(state_tone);
                                             let state_hint =
                                                 mount_state_hint_key(&mount.state, &peer_state);
                                             let mode_key = if mount.writable {
@@ -2209,172 +2878,184 @@ pub fn StorageManagerModal(
                                                 .filter(|msg| !msg.trim().is_empty());
 
                                             view! {
-                                                <li class="af-row space-y-2.5">
-                                                    <div class="flex flex-wrap items-start justify-between gap-2">
-                                                        <div class="space-y-1 min-w-0">
-                                                            <p class="text-xs text-slate-400">
-                                                                {move || tt(context, "Cluster.storageMountRemotePathLabel")}
-                                                            </p>
-                                                            <div class="flex flex-wrap items-center gap-2">
-                                                                <code class="text-sm font-mono text-slate-100 break-all">
-                                                                    {remote_path}
-                                                                </code>
-                                                                <Badge label=state_key tone=state_tone />
-                                                                <Badge label=mode_key tone="muted" />
-                                                                {purpose_key.map(|p_key| {
-                                                                    view! { <Badge label=p_key tone="muted" /> }
-                                                                })}
-                                                            </div>
+                                                <li class="af-cluster-storage-item af-cluster-mount-item">
+                                                    <div class="af-cluster-mount-head">
+                                                        <div class="af-cluster-mount-source">
+                                                            <code class="af-v2-mono af-cluster-mount-path">
+                                                                {path_with_breaks(&remote_path)}
+                                                            </code>
+                                                            <span class="af-v2-chip af-cluster-chip-inline">
+                                                                {move || tt(context, mode_key)}
+                                                            </span>
+                                                            {purpose_key.map(|p_key| {
+                                                                view! {
+                                                                    <span class="af-v2-chip af-cluster-chip-inline">
+                                                                        {move || tt(context, p_key)}
+                                                                    </span>
+                                                                }
+                                                            })}
                                                         </div>
-                                                        {if confirming {
-                                                            view! {
-                                                                <div class="space-y-2 text-right">
-                                                                    <p class="text-xs font-medium text-rose-300 break-words">
-                                                                        {move || tt_with(
-                                                                            context,
-                                                                            "Cluster.storageMountRemoveConfirmPrompt",
-                                                                            &[("path", &remote_for_prompt), ("peer", &peer_name_prompt)],
-                                                                        )}
-                                                                    </p>
-                                                                    <div class="flex flex-wrap justify-end gap-2">
-                                                                        <button
-                                                                            id=format!("cluster-storage-mount-keep-{safe_id}")
-                                                                            type="button"
-                                                                            class="af-btn"
-                                                                            disabled=move || gate.is_busy()
-                                                                            on:click=move |_| {
-                                                                                state.update(|s| s.confirm_remove_mount_id = None);
-                                                                                if let Some(peer) = target.get_untracked() {
-                                                                                    let token = gate.current_token(context.session_epoch);
-                                                                                    focus.schedule(
-                                                                                        token,
-                                                                                        peer.id,
-                                                                                        StorageFocusTarget::MountRemoveOpen(mount_id_for_keep.clone()),
+                                                        <div class="af-cluster-mount-side">
+                                                            <span
+                                                                class="af-v2-status af-cluster-nowrap"
+                                                                data-tone=state_v2_tone
+                                                            >
+                                                                <span
+                                                                    class="af-v2-dot"
+                                                                    data-tone=state_v2_tone
+                                                                    aria-hidden="true"
+                                                                ></span>
+                                                                {move || tt(context, state_key)}
+                                                            </span>
+                                                            {if confirming {
+                                                                view! {
+                                                                    <div class="af-cluster-confirm-inline">
+                                                                        <p class="af-cluster-danger-prompt">
+                                                                            {move || tt_with(
+                                                                                context,
+                                                                                "Cluster.storageMountRemoveConfirmPrompt",
+                                                                                &[("path", &remote_for_prompt), ("peer", &peer_name_prompt)],
+                                                                            )}
+                                                                        </p>
+                                                                        <div class="af-cluster-confirm-btns">
+                                                                            <button
+                                                                                id=format!("cluster-storage-mount-keep-{safe_id}")
+                                                                                type="button"
+                                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                                data-variant="ghost"
+                                                                                disabled=move || gate.is_busy()
+                                                                                on:click=move |_| {
+                                                                                    state.update(|s| s.confirm_remove_mount_id = None);
+                                                                                    if let Some(peer) = target.get_untracked() {
+                                                                                        let token = gate.current_token(context.session_epoch);
+                                                                                        focus.schedule(
+                                                                                            token,
+                                                                                            peer.id,
+                                                                                            StorageFocusTarget::MountRemoveOpen(mount_id_for_keep.clone()),
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                            >
+                                                                                {move || tt(context, "Cluster.storageMountRemoveKeepAction")}
+                                                                            </button>
+                                                                            <button
+                                                                                id=format!("cluster-storage-mount-confirm-{safe_id}")
+                                                                                type="button"
+                                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                                data-tone="danger"
+                                                                                disabled=move || gate.is_busy()
+                                                                                on:click=move |_| {
+                                                                                    confirm_remove_mount(
+                                                                                        mount_id_for_confirm.clone(),
+                                                                                        remote_for_confirm.clone(),
                                                                                     );
                                                                                 }
-                                                                            }
-                                                                        >
-                                                                            {move || tt(context, "Cluster.storageMountRemoveKeepAction")}
-                                                                        </button>
-                                                                        <button
-                                                                            id=format!("cluster-storage-mount-confirm-{safe_id}")
-                                                                            type="button"
-                                                                            class="af-btn"
-                                                                            data-tone="danger"
-                                                                            disabled=move || gate.is_busy()
-                                                                            on:click=move |_| {
-                                                                                confirm_remove_mount(
-                                                                                    mount_id_for_confirm.clone(),
-                                                                                    remote_for_confirm.clone(),
+                                                                            >
+                                                                                {move || {
+                                                                                    if active_action.get()
+                                                                                        == Some(StorageAction::RemoveMount(mount_id_for_busy.clone()))
+                                                                                    {
+                                                                                        tt(context, "Cluster.storageMountRemoving")
+                                                                                    } else {
+                                                                                        tt(context, "Cluster.storageMountRemoveConfirmAction")
+                                                                                    }
+                                                                                }}
+                                                                            </button>
+                                                                        </div>
+                                                                    </div>
+                                                                }.into_any()
+                                                            } else {
+                                                                view! {
+                                                                    <button
+                                                                        id=format!("cluster-storage-mount-remove-{safe_id}")
+                                                                        type="button"
+                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                        data-variant="ghost"
+                                                                        disabled=move || gate.is_busy()
+                                                                        aria-label=move || tt_with(
+                                                                            context,
+                                                                            "Cluster.storageMountRemoveAria",
+                                                                            &[("path", &remote_for_remove_aria), ("peer", &peer_name_aria)],
+                                                                        )
+                                                                        on:click=move |_| {
+                                                                            mutation_error.set(None);
+                                                                            state.update(|s| {
+                                                                                s.confirm_remove_mount_id = Some(mount_id_for_open.clone());
+                                                                                s.confirm_remove_export_id = None;
+                                                                            });
+                                                                            if let Some(peer) = target.get_untracked() {
+                                                                                let token = gate.current_token(context.session_epoch);
+                                                                                focus.schedule(
+                                                                                    token,
+                                                                                    peer.id,
+                                                                                    StorageFocusTarget::MountRemoveKeep(mount_id_for_open.clone()),
                                                                                 );
                                                                             }
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::Trash />
+                                                                        <span>{move || tt(context, "Cluster.storageMountRemoveAction")}</span>
+                                                                    </button>
+                                                                }.into_any()
+                                                            }}
+                                                        </div>
+                                                    </div>
+                                                    {match library_path {
+                                                        Some(lib_path) => {
+                                                            let copy_value = lib_path.clone();
+                                                            view! {
+                                                                <div class="af-cluster-mount-lib">
+                                                                    <span class="af-v2-fact-label af-cluster-mount-lib-label">
+                                                                        {move || tt(context, "Cluster.storageColLibraryPath")}
+                                                                    </span>
+                                                                    <div class="af-cluster-lib-inline">
+                                                                        <code
+                                                                            data-testid="storage-mount-library-path"
+                                                                            class="af-v2-mono af-cluster-lib-path"
                                                                         >
-                                                                            {move || {
-                                                                                if active_action.get()
-                                                                                    == Some(StorageAction::RemoveMount(mount_id_for_busy.clone()))
-                                                                                {
-                                                                                    tt(context, "Cluster.storageMountRemoving")
-                                                                                } else {
-                                                                                    tt(context, "Cluster.storageMountRemoveConfirmAction")
-                                                                                }
-                                                                            }}
+                                                                            {path_with_breaks(&lib_path)}
+                                                                        </code>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                                                            aria-label=move || tt_with(
+                                                                                context,
+                                                                                "Cluster.storageCopyLibraryPathAria",
+                                                                                &[("path", &remote_for_copy_aria)],
+                                                                            )
+                                                                            title=move || tt(context, "Cluster.storageCopyLibraryPathAction")
+                                                                            on:click=move |_| {
+                                                                                copy_text_to_clipboard(context, copy_value.clone());
+                                                                            }
+                                                                        >
+                                                                            <Icon name=IconName::Copy />
                                                                         </button>
                                                                     </div>
                                                                 </div>
+                                                                <p class="af-cluster-submeta">
+                                                                    {move || tt(context, "Cluster.storageMountLibraryPathHint")}
+                                                                </p>
                                                             }.into_any()
-                                                        } else {
-                                                            view! {
-                                                                <button
-                                                                    id=format!("cluster-storage-mount-remove-{safe_id}")
-                                                                    type="button"
-                                                                    class="af-btn shrink-0"
-                                                                    data-tone="danger"
-                                                                    disabled=move || gate.is_busy()
-                                                                    aria-label=move || tt_with(
-                                                                        context,
-                                                                        "Cluster.storageMountRemoveAria",
-                                                                        &[("path", &remote_for_remove_aria), ("peer", &peer_name_aria)],
-                                                                    )
-                                                                    on:click=move |_| {
-                                                                        mutation_error.set(None);
-                                                                        state.update(|s| {
-                                                                            s.confirm_remove_mount_id = Some(mount_id_for_open.clone());
-                                                                            s.confirm_remove_export_id = None;
-                                                                        });
-                                                                        if let Some(peer) = target.get_untracked() {
-                                                                            let token = gate.current_token(context.session_epoch);
-                                                                            focus.schedule(
-                                                                                token,
-                                                                                peer.id,
-                                                                                StorageFocusTarget::MountRemoveKeep(mount_id_for_open.clone()),
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                >
-                                                                    {move || tt(context, "Cluster.storageMountRemoveAction")}
-                                                                </button>
-                                                            }.into_any()
-                                                        }}
-                                                    </div>
-
+                                                        }
+                                                        None => view! {
+                                                            <p class="af-cluster-submeta">
+                                                                {move || tt(context, "Cluster.storageMountLibraryPathUnavailable")}
+                                                            </p>
+                                                        }.into_any(),
+                                                    }}
                                                     {state_hint.map(|hint_key| {
                                                         view! {
-                                                            <p class="text-xs text-slate-400 break-words">
+                                                            <p class="af-cluster-submeta">
                                                                 {move || tt(context, hint_key)}
                                                             </p>
                                                         }
                                                     })}
-
-                                                    <div class="af-subsection space-y-1.5">
-                                                        <div class="flex flex-wrap items-center justify-between gap-2">
-                                                            <span class="text-xs font-medium text-slate-300">
-                                                                {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
-                                                            </span>
-                                                            {library_path.clone().map(|copy_value| {
-                                                                view! {
-                                                                    <button
-                                                                        type="button"
-                                                                        class="af-btn shrink-0"
-                                                                        aria-label=move || tt_with(
-                                                                            context,
-                                                                            "Cluster.storageCopyLibraryPathAria",
-                                                                            &[("path", &remote_for_copy_aria)],
-                                                                        )
-                                                                        on:click=move |_| {
-                                                                            copy_text_to_clipboard(context, copy_value.clone());
-                                                                        }
-                                                                    >
-                                                                        {move || tt(context, "Cluster.storageCopyLibraryPathAction")}
-                                                                    </button>
-                                                                }
-                                                            })}
-                                                        </div>
-                                                        {match library_path {
-                                                            Some(lib_path) => view! {
-                                                                <code
-                                                                    data-testid="storage-mount-library-path"
-                                                                    class="block text-xs font-mono text-cyan-200 break-all"
-                                                                >
-                                                                    {lib_path}
-                                                                </code>
-                                                                <p class="text-xs text-slate-400">
-                                                                    {move || tt(context, "Cluster.storageMountLibraryPathHint")}
-                                                                </p>
-                                                            }.into_any(),
-                                                            None => view! {
-                                                                <p class="text-xs text-slate-400">
-                                                                    {move || tt(context, "Cluster.storageMountLibraryPathUnavailable")}
-                                                                </p>
-                                                            }.into_any(),
-                                                        }}
-                                                    </div>
-
                                                     {last_error.map(|err_msg| {
                                                         view! {
-                                                            <p role="status" class="af-notice af-notice-danger text-xs break-words">
-                                                                <span class="font-semibold">
+                                                            <p role="status" class="af-cluster-danger-prompt">
+                                                                <strong>
                                                                     {move || tt(context, "Cluster.lastErrorLabel")}
-                                                                </span>
+                                                                </strong>
                                                                 ": "
                                                                 {err_msg}
                                                             </p>
@@ -2390,15 +3071,15 @@ pub fn StorageManagerModal(
                     }}
 
                     // Remote export catalog & new mount creation form.
-                    <div class="border-t border-[var(--af-border-hairline)] pt-3 space-y-3">
-                        <div class="space-y-1">
-                            <h4 class="text-sm font-semibold text-slate-200 break-words">
+                    <div class="af-v2-panel af-cluster-panel-form">
+                        <div class="af-cluster-modal-sec-head">
+                            <h4 class="af-v2-row-title">
                                 {move || {
                                     let peer = peer_name_memo.get();
                                     tt_with(context, "Cluster.storageAvailableHeading", &[("peer", &peer)])
                                 }}
                             </h4>
-                            <p class="text-xs text-slate-400 break-words">
+                            <p class="af-v2-row-desc">
                                 {move || {
                                     let peer = peer_name_memo.get();
                                     tt_with(context, "Cluster.storageAvailableDescription", &[("peer", &peer)])
@@ -2409,9 +3090,9 @@ pub fn StorageManagerModal(
                         <Show when=move || catalog_error_signal.with(Option::is_some)>
                             <div
                                 data-testid="cluster-storage-catalog-error"
-                                class="space-y-2.5"
+                                class="af-cluster-stack-sm"
                             >
-                                <p class="text-xs text-slate-300">
+                                <p class="af-cluster-submeta">
                                     {move || tt(context, "Cluster.storageAvailableUnavailableNote")}
                                 </p>
                                 <PeerErrorAlert error=catalog_error_signal />
@@ -2419,7 +3100,7 @@ pub fn StorageManagerModal(
                                     <button
                                         id="cluster-storage-retry-catalog"
                                         type="button"
-                                        class="af-btn"
+                                        class="af-v2-btn af-v2-btn--sm"
                                         disabled=move || {
                                             gate.is_busy()
                                                 || mounts_load_state.get() == SectionLoadState::Loading
@@ -2440,7 +3121,7 @@ pub fn StorageManagerModal(
                                 when=move || has_available_exports.get()
                                 fallback=move || {
                                     view! {
-                                        <p class="text-sm text-slate-400 break-words">
+                                        <p class="af-cluster-submeta">
                                             {move || {
                                                 let peer_name = peer_name_memo.get();
                                                 tt_with(
@@ -2454,22 +3135,19 @@ pub fn StorageManagerModal(
                                 }
                             >
                                 <form
-                                    class="space-y-3"
+                                    class="af-cluster-stack-sm"
                                     on:submit=move |event| {
                                         event.prevent_default();
                                         submit_create_mount();
                                     }
                                 >
-                                    <div class="space-y-1.5">
-                                        <label
-                                            for="cluster-storage-mount-export"
-                                            class="block text-xs text-slate-400"
-                                        >
+                                    <div class="af-v2-field">
+                                        <label for="cluster-storage-mount-export">
                                             {move || tt(context, "Cluster.storageAvailableSelectLabel")}
                                         </label>
                                         <select
                                             id="cluster-storage-mount-export"
-                                            class="af-input w-full text-sm font-mono"
+                                            class="af-v2-select"
                                             disabled=move || {
                                                 gate.is_busy()
                                                     || !storage_supported.get()
@@ -2512,20 +3190,33 @@ pub fn StorageManagerModal(
                                     </div>
 
                                     <Show when=move || selected_already_mounted.get()>
-                                        <p class="text-xs text-slate-400">
+                                        <p class="af-cluster-submeta">
                                             {move || tt(context, "Cluster.storageAvailableAlreadyMountedNote")}
                                         </p>
                                     </Show>
 
-                                    <div class="space-y-2">
-                                        <label
-                                            for="cluster-storage-mount-writable"
-                                            class="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer"
-                                        >
+                                    <div class="af-cluster-stack-sm">
+                                        <div class="af-cluster-switch-row">
+                                            <label
+                                                for="cluster-storage-mount-writable"
+                                                class="af-cluster-switch-label"
+                                            >
+                                                {move || tt(context, "Cluster.storageMountWritableLabel")}
+                                            </label>
                                             <input
                                                 id="cluster-storage-mount-writable"
                                                 type="checkbox"
-                                                class="obs-checkbox mt-0.5"
+                                                role="switch"
+                                                class="af-v2-switch"
+                                                aria-checked=move || {
+                                                    if selected_allows_write.get()
+                                                        && mount_writable_memo.get()
+                                                    {
+                                                        "true"
+                                                    } else {
+                                                        "false"
+                                                    }
+                                                }
                                                 disabled=move || {
                                                     gate.is_busy()
                                                         || !storage_supported.get()
@@ -2544,10 +3235,7 @@ pub fn StorageManagerModal(
                                                     });
                                                 }
                                             />
-                                            <span>
-                                                {move || tt(context, "Cluster.storageMountWritableLabel")}
-                                            </span>
-                                        </label>
+                                        </div>
 
                                         <Show when=move || {
                                             !selected_allows_write.get()
@@ -2555,7 +3243,7 @@ pub fn StorageManagerModal(
                                         }>
                                             <p
                                                 data-testid="cluster-mount-readonly-hint"
-                                                class="text-xs text-slate-400 break-words"
+                                                class="af-cluster-submeta"
                                             >
                                                 {move || {
                                                     let peer = peer_name_memo.get();
@@ -2574,25 +3262,29 @@ pub fn StorageManagerModal(
                                             <div
                                                 role="alert"
                                                 data-testid="cluster-mount-write-warning"
-                                                class="af-notice af-notice-warn text-xs break-words"
+                                                class="af-v2-callout"
+                                                data-tone="warn"
                                             >
-                                                {move || {
-                                                    let peer = peer_name_memo.get();
-                                                    tt_with(
-                                                        context,
-                                                        "Cluster.storageMountWriteWarning",
-                                                        &[("peer", &peer)],
-                                                    )
-                                                }}
+                                                <Icon name=IconName::TriangleAlert />
+                                                <p class="af-v2-callout-body">
+                                                    {move || {
+                                                        let peer = peer_name_memo.get();
+                                                        tt_with(
+                                                            context,
+                                                            "Cluster.storageMountWriteWarning",
+                                                            &[("peer", &peer)],
+                                                        )
+                                                    }}
+                                                </p>
                                             </div>
                                         </Show>
                                     </div>
 
-                                    <div class="flex flex-wrap justify-end">
+                                    <div class="af-cluster-modal-footer">
                                         <button
                                             id="cluster-storage-mount-submit"
                                             type="submit"
-                                            class="af-btn-primary"
+                                            class="af-v2-btn af-v2-btn--sm"
                                             disabled=move || {
                                                 gate.is_busy()
                                                     || !storage_supported.get()
@@ -2617,76 +3309,36 @@ pub fn StorageManagerModal(
                         </Show>
                     </div>
                 </section>
+            </div>
 
-                <div class="flex flex-wrap justify-between gap-3 pt-1">
-                    <button
-                        id="cluster-storage-refresh"
-                        type="button"
-                        class="af-btn af-flush-start"
-                        disabled=move || {
-                            gate.is_busy()
-                                || exports_load_state.get() == SectionLoadState::Loading
-                                || mounts_load_state.get() == SectionLoadState::Loading
-                        }
-                        on:click=move |_| refresh_all()
-                    >
-                        {move || tt(context, "Cluster.storageRefreshAction")}
-                    </button>
-                    <button
-                        id="cluster-storage-close"
-                        type="button"
-                        class="af-btn af-flush-end"
-                        on:click=move |_| open.set(false)
-                    >
-                        {move || tt(context, "Cluster.storageCloseAction")}
-                    </button>
-                </div>
+            <div class="af-modal-footer af-cluster-modal-footer--split">
+                <button
+                    id="cluster-storage-refresh"
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm"
+                    data-variant="ghost"
+                    disabled=move || {
+                        gate.is_busy()
+                            || exports_load_state.get() == SectionLoadState::Loading
+                            || mounts_load_state.get() == SectionLoadState::Loading
+                    }
+                    on:click=move |_| refresh_all()
+                >
+                    <Icon name=IconName::RefreshCw />
+                    <span>{move || tt(context, "Cluster.storageRefreshAction")}</span>
+                </button>
+                <button
+                    id="cluster-storage-close"
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm"
+                    data-variant="ghost"
+                    on:click=move |_| open.set(false)
+                >
+                    {move || tt(context, "Cluster.storageCloseAction")}
+                </button>
             </div>
         </Modal>
     }
-}
-
-/// Formats read-only export/mount summaries for [`super::peers::PeerDetailsDrawer`].
-pub fn format_drawer_exports_summary(locale: &str, exports: &[PeerExportView]) -> String {
-    if exports.is_empty() {
-        return translate(locale, "Cluster.detailStorageNone");
-    }
-    exports
-        .iter()
-        .map(|exp| {
-            let mode = if exp.writable {
-                translate(locale, "Cluster.storageExportModeReadWrite")
-            } else {
-                translate(locale, "Cluster.storageExportModeReadOnly")
-            };
-            format!("{} ({mode})", exp.path)
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
-/// Formats read-only mount summaries for [`super::peers::PeerDetailsDrawer`], exposing ONLY
-/// interior library paths (never bare mount roots).
-pub fn format_drawer_mounts_summary(
-    locale: &str,
-    mounts: &[PeerMountView],
-    peer_state: &str,
-) -> String {
-    if mounts.is_empty() {
-        return translate(locale, "Cluster.detailStorageNone");
-    }
-    mounts
-        .iter()
-        .map(|mount| {
-            let (state_key, _) = mount_state_presentation(&mount.state, peer_state);
-            let state_label = translate(locale, state_key);
-            match app_library_hint_path(&mount.mount_path) {
-                Some(lib_path) => format!("{} → {} ({state_label})", mount.remote_path, lib_path),
-                None => format!("{} ({state_label})", mount.remote_path),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 #[cfg(test)]
@@ -3048,16 +3700,154 @@ mod tests {
     }
 
     #[test]
-    fn drawer_mounts_summary_only_exposes_interior_library_paths() {
-        let mounts = vec![PeerMountView {
+    fn path_segments_break_only_after_separators_and_keep_the_text() {
+        assert_eq!(
+            path_segments("/mnt/af-peers/nova/library"),
+            ["/mnt/", "af-peers/", "nova/", "library"]
+        );
+        assert_eq!(path_segments("/srv/media/"), ["/srv/", "media/"]);
+        assert_eq!(path_segments("/"), ["/"]);
+        assert_eq!(path_segments("relative/dir"), ["relative/", "dir"]);
+        assert!(path_segments("").is_empty());
+        for path in ["//srv//media", "/srv/My Films (4K)/x"] {
+            assert_eq!(path_segments(path).concat(), path);
+        }
+    }
+
+    #[test]
+    fn compact_storage_tone_tracks_empty_healthy_warning_and_error_states() {
+        assert_eq!(
+            classify_mount_health("mounted", "active"),
+            MountHealth::Healthy
+        );
+        assert!(classify_mount_health("mounted", "active").is_healthy());
+        assert_eq!(classify_mount_health("mounted", "down"), MountHealth::Error);
+        assert!(!classify_mount_health("mounted", "down").is_healthy());
+        assert_eq!(
+            classify_mount_health("stopped_link_down", "down"),
+            MountHealth::Error
+        );
+        assert_eq!(
+            classify_mount_health("mounting", "active"),
+            MountHealth::Warning
+        );
+        assert!(!classify_mount_health("mounting", "active").is_healthy());
+        assert_eq!(
+            classify_mount_health("stopped", "active"),
+            MountHealth::Warning
+        );
+        assert_eq!(classify_mount_health("stopped", "down"), MountHealth::Error);
+        assert_eq!(
+            classify_mount_health("unknown", "active"),
+            MountHealth::Warning
+        );
+
+        let mut peer = PeerLinkView {
+            id: "p-1".into(),
+            state: "active".into(),
+            rtt_ms: Some(8.0),
+            ..Default::default()
+        };
+        assert_eq!(compact_storage_tone(&peer, 25.0), None);
+        assert_eq!(compact_storage_status_suffix("en", &peer, 25.0), None);
+
+        peer.exports.push(PeerExportView {
+            id: "e-1".into(),
+            path: "/srv/media".into(),
+            ..Default::default()
+        });
+        assert_eq!(compact_storage_tone(&peer, 25.0), Some("ok"));
+        assert_eq!(compact_storage_status_suffix("en", &peer, 25.0), None);
+
+        peer.high_latency = true;
+        assert_eq!(compact_storage_tone(&peer, 25.0), Some("warn"));
+        assert_eq!(
+            compact_storage_status_suffix("en", &peer, 25.0).as_deref(),
+            Some("high latency")
+        );
+
+        peer.mounts.push(PeerMountView {
             id: "m-1".into(),
-            remote_path: "/srv/media/movies".into(),
-            mount_path: "/mnt/af-peers/media-2/movies".into(),
             state: "stopped_link_down".into(),
             ..Default::default()
-        }];
-        let summary = format_drawer_mounts_summary("en", &mounts, "down");
-        assert!(summary.contains("/mnt/af-peers/media-2/movies/library"));
-        assert!(summary.contains("Stopped: link down"));
+        });
+        assert_eq!(compact_storage_tone(&peer, 25.0), Some("bad"));
+        assert_eq!(
+            compact_storage_status_suffix("en", &peer, 25.0).as_deref(),
+            Some("error")
+        );
+
+        peer.high_latency = false;
+        peer.mounts[0].state = "mounting".into();
+        assert_eq!(compact_storage_tone(&peer, 25.0), Some("warn"));
+        assert_eq!(
+            compact_storage_status_suffix("en", &peer, 25.0).as_deref(),
+            Some("1 degraded")
+        );
+
+        peer.mounts[0].state = "mounted".into();
+        assert_eq!(compact_storage_tone(&peer, 25.0), Some("ok"));
+        assert_eq!(compact_storage_status_suffix("en", &peer, 25.0), None);
+
+        // Mounted on a down peer is classified as Error on both card and strip.
+        peer.state = "down".into();
+        assert_eq!(compact_storage_tone(&peer, 25.0), Some("bad"));
+        assert_eq!(
+            compact_storage_status_suffix("en", &peer, 25.0).as_deref(),
+            Some("error")
+        );
+
+        assert_eq!(format_storage_export_count("en", 0), "0 exports");
+        assert_eq!(format_storage_export_count("en", 1), "1 export");
+        assert_eq!(format_storage_export_count("en", 3), "3 exports");
+        assert_eq!(format_storage_mount_count("en", 0), "0 mounts");
+        assert_eq!(format_storage_mount_count("en", 1), "1 mount");
+        assert_eq!(format_storage_mount_count("en", 2), "2 mounts");
+
+        assert_eq!(format_compact_storage_summary("en", 0, 0), "None shared");
+        assert_eq!(format_compact_storage_summary("en", 1, 0), "1 export");
+        assert_eq!(format_compact_storage_summary("en", 0, 2), "2 mounts");
+        assert_eq!(
+            format_compact_storage_summary("en", 1, 1),
+            "1 export · 1 mount"
+        );
+        assert_eq!(
+            format_compact_storage_summary("en", 2, 1),
+            "2 exports · 1 mount"
+        );
+    }
+
+    #[test]
+    fn split_template_with_mono_isolates_only_code_tokens() {
+        assert_eq!(
+            split_template_with_mono(
+                "Remote writes mapped to UID {uid}, GID {gid}",
+                &[("uid", "1000"), ("gid", "1000")],
+            ),
+            vec![
+                ("Remote writes mapped to UID ".to_string(), false),
+                ("1000".to_string(), true),
+                (", GID ".to_string(), false),
+                ("1000".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            split_template_with_mono(
+                "Granted by {creator} · Nov 5, 7:43 PM",
+                &[("creator", "alex")],
+            ),
+            vec![
+                ("Granted by ".to_string(), false),
+                ("alex".to_string(), true),
+                (" · Nov 5, 7:43 PM".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            split_template_with_mono("Current folder: {path}", &[("path", "/srv/media")]),
+            vec![
+                ("Current folder: ".to_string(), false),
+                ("/srv/media".to_string(), true),
+            ]
+        );
     }
 }

@@ -7,13 +7,15 @@ use super::peers::{
     supports_grant_delivery, AccessLevel, AccessMapView, GrantSummaryView, LinkGrantsView,
     PeerLinkView,
 };
+use super::storage::{focused_element, render_template_with_mono, save_may_move_focus};
 use super::{
     peer_api_request, peer_grant_offer_path, peer_grant_path, CompletionScope, DialogGate,
     MutationToken, PeerApiError, PeerErrorAlert,
 };
 use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, Badge, Modal};
+use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::i18n::translate_with;
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
@@ -141,16 +143,6 @@ impl GrantPreset {
     }
 }
 
-pub fn matching_preset(access: &AccessMapView) -> Option<GrantPreset> {
-    if *access == GrantPreset::ReadOnlyAll.access_map() {
-        Some(GrantPreset::ReadOnlyAll)
-    } else if *access == GrantPreset::ReadWriteAll.access_map() {
-        Some(GrantPreset::ReadWriteAll)
-    } else {
-        None
-    }
-}
-
 pub const fn access_level_value(level: AccessLevel) -> &'static str {
     match level {
         AccessLevel::None => "none",
@@ -246,6 +238,22 @@ impl GrantEditorDraft {
         self.loaded.outbound.is_some()
     }
 
+    pub fn is_dirty(&self) -> bool {
+        match self.loaded.inbound.as_ref() {
+            Some(existing) => self.draft != existing.access,
+            None => self.draft != AccessMapView::default(),
+        }
+    }
+
+    pub fn discard_changes(&mut self) {
+        self.draft = self
+            .loaded
+            .inbound
+            .as_ref()
+            .map(|grant| grant.access.clone())
+            .unwrap_or_default();
+    }
+
     pub fn apply_loaded(&mut self, view: LinkGrantsView) {
         self.draft = view
             .inbound
@@ -326,10 +334,18 @@ fn grant_focus_selector(target: GrantFocusTarget) -> &'static str {
 fn try_focus_grant_control(body: &web_sys::Element, selector: &str) -> bool {
     use wasm_bindgen::JsCast;
 
-    if !body.is_connected() || body.closest("dialog[open]").ok().flatten().is_none() {
+    if !body.is_connected() {
         return false;
     }
-    let Ok(Some(element)) = body.query_selector(selector) else {
+    let Some(dialog) = body.closest("dialog[open]").ok().flatten() else {
+        return false;
+    };
+    let element = body
+        .query_selector(selector)
+        .ok()
+        .flatten()
+        .or_else(|| dialog.query_selector(selector).ok().flatten());
+    let Some(element) = element else {
         return false;
     };
     let Ok(html_el) = element.dyn_into::<web_sys::HtmlElement>() else {
@@ -383,7 +399,12 @@ impl GrantModalFocus {
                 return;
             }
         }
+        let origin = focused_element();
         let timer = gloo_timers::callback::Timeout::new(0, move || {
+            // The user may have moved on since the first attempt.
+            if !save_may_move_focus(origin.as_ref()) {
+                return;
+            }
             let matches_later = move || {
                 self.target
                     .try_with_untracked(|cur| cur.as_ref().is_some_and(|p| p.id == peer_id))
@@ -470,6 +491,9 @@ pub fn GrantEditorModal(
         let path = peer_grant_path(&peer_id);
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
+            // Read inside the task, not before it: the task runs after the dialog's open effect has
+            // placed its initial focus, so this is where focus stays unless the user moves it.
+            let origin = focused_element();
             let result = peer_api_request::<LinkGrantsView>(&path, "GET", None).await;
             match gate.classify(context.session_epoch, open, token, || {
                 target
@@ -480,17 +504,23 @@ pub fn GrantEditorModal(
                 CompletionScope::CurrentDialog => {}
             }
             busy_guard.release();
+            // Decided before the state update swaps the loading line for the editor.
+            let may_move_focus = save_may_move_focus(origin.as_ref());
             match result {
                 Ok(view) => {
                     draft.update(|d| d.apply_loaded(view));
                     load_error.set(None);
                     load_state.set(GrantLoadState::Ready);
-                    focus.schedule(token, peer_id, GrantFocusTarget::PrimaryEditor);
+                    if may_move_focus {
+                        focus.schedule(token, peer_id, GrantFocusTarget::PrimaryEditor);
+                    }
                 }
                 Err(api_err) => {
                     load_error.set(Some(api_err));
                     load_state.set(GrantLoadState::Failed);
-                    focus.schedule(token, peer_id, GrantFocusTarget::RetryButton);
+                    if may_move_focus {
+                        focus.schedule(token, peer_id, GrantFocusTarget::RetryButton);
+                    }
                 }
             }
         });
@@ -574,6 +604,7 @@ pub fn GrantEditorModal(
         mutation_error.set(None);
         status_notice.set(None);
         active_action.set(Some(GrantAction::Save));
+        let origin = focused_element();
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
             let result = peer_api_request::<LinkGrantsView>(&path, "PUT", Some(&body)).await;
@@ -601,13 +632,19 @@ pub fn GrantEditorModal(
                     }));
                     on_refresh.run(());
                     context.toast_with("Cluster.grantSavedToast", &[("peer", &peer_name)], false);
-                    focus.schedule(token, peer_id, GrantFocusTarget::SaveButton);
+                    // Saving cleans the draft, which disables Save grant; move focus to the primary
+                    // editor control unless the user has already moved on.
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::PrimaryEditor);
+                    }
                 }
                 Err(api_err) => {
                     // Preserve edited area selections so the admin can adjust and retry.
                     draft.update(|d| d.apply_save_result(Err(())));
                     mutation_error.set(Some(api_err));
-                    focus.schedule(token, peer_id, GrantFocusTarget::SaveButton);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::SaveButton);
+                    }
                 }
             }
         });
@@ -629,6 +666,7 @@ pub fn GrantEditorModal(
         mutation_error.set(None);
         status_notice.set(None);
         active_action.set(Some(GrantAction::Revoke));
+        let origin = focused_element();
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
             let result = peer_api_request::<LinkGrantsView>(&path, "DELETE", None).await;
@@ -656,12 +694,16 @@ pub fn GrantEditorModal(
                     }));
                     on_refresh.run(());
                     context.toast_with("Cluster.grantRevokedToast", &[("peer", &peer_name)], false);
-                    focus.schedule(token, peer_id, GrantFocusTarget::PrimaryEditor);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::PrimaryEditor);
+                    }
                 }
                 Err(api_err) => {
                     draft.update(|d| d.apply_revoke_result(Err(())));
                     mutation_error.set(Some(api_err));
-                    focus.schedule(token, peer_id, GrantFocusTarget::RevokeConfirmButton);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::RevokeConfirmButton);
+                    }
                 }
             }
         });
@@ -686,6 +728,7 @@ pub fn GrantEditorModal(
         mutation_error.set(None);
         status_notice.set(None);
         active_action.set(Some(GrantAction::Offer));
+        let origin = focused_element();
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
             let result = peer_api_request::<SendGrantOfferResponse>(&path, "POST", None).await;
@@ -710,7 +753,9 @@ pub fn GrantEditorModal(
                         &[("peer", &peer_name)],
                         false,
                     );
-                    focus.schedule(token, peer_id, GrantFocusTarget::OfferButton);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::OfferButton);
+                    }
                 }
                 Ok(_) => {
                     mutation_error.set(Some(PeerApiError::client(tt_with(
@@ -718,11 +763,15 @@ pub fn GrantEditorModal(
                         "Cluster.grantOfferNotSentError",
                         &[("peer", &peer_name)],
                     ))));
-                    focus.schedule(token, peer_id, GrantFocusTarget::OfferButton);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::OfferButton);
+                    }
                 }
                 Err(api_err) => {
                     mutation_error.set(Some(api_err));
-                    focus.schedule(token, peer_id, GrantFocusTarget::OfferButton);
+                    if save_may_move_focus(origin.as_ref()) {
+                        focus.schedule(token, peer_id, GrantFocusTarget::OfferButton);
+                    }
                 }
             }
         });
@@ -733,9 +782,9 @@ pub fn GrantEditorModal(
         tt_with(context, "Cluster.grantModalTitle", &[("peer", &name)])
     });
 
-    let active_preset = Memo::new(move |_| draft.with(|d| matching_preset(&d.draft)));
     let has_inbound = Memo::new(move |_| draft.with(GrantEditorDraft::has_inbound));
     let has_outbound = Memo::new(move |_| draft.with(GrantEditorDraft::has_outbound));
+    let is_dirty = Memo::new(move |_| draft.with(GrantEditorDraft::is_dirty));
     let draft_has_write = Memo::new(move |_| draft.with(|d| access_has_write(&d.draft)));
     let peer_name_memo = Memo::new(move |_| {
         target.with(|peer| peer.as_ref().map(|p| p.name.clone()).unwrap_or_default())
@@ -748,7 +797,7 @@ pub fn GrantEditorModal(
 
     view! {
         <Modal open=open title=modal_title>
-            <div node_ref=body_ref class="space-y-5">
+            <div node_ref=body_ref class="af-v2-modal-body af-cluster-modal-body af-cluster-grant-modal">
                 {move || {
                     if delivery_supported.get() {
                         return None;
@@ -758,40 +807,39 @@ pub fn GrantEditorModal(
                         peer.as_ref().and_then(|peer| compatibility_guidance(&locale, peer))
                     });
                     hint.map(|text| view! {
-                        <div role="status" class="af-notice af-notice-warn text-xs">{text}</div>
+                        <div role="status" class="af-v2-callout" data-tone="warn">
+                            <Icon name=IconName::TriangleAlert />
+                            <p class="af-v2-callout-body">{text}</p>
+                        </div>
                     })
                 }}
                 <Show when=move || peer_is_down.get()>
-                    <div role="status" class="af-notice af-notice-warn text-xs">
-                        {move || {
-                            let peer = peer_name_memo.get();
-                            tt_with(context, "Cluster.grantDownWarning", &[("peer", &peer)])
-                        }}
+                    <div role="status" class="af-v2-callout" data-tone="warn">
+                        <Icon name=IconName::TriangleAlert />
+                        <p class="af-v2-callout-body">
+                            {move || {
+                                let peer = peer_name_memo.get();
+                                tt_with(context, "Cluster.grantDownWarning", &[("peer", &peer)])
+                            }}
+                        </p>
                     </div>
                 </Show>
 
                 <Show when=move || load_state.get() == GrantLoadState::Loading>
-                    <p role="status" class="text-sm text-slate-300 py-3">
+                    <p role="status" class="af-cluster-inline-loading">
                         {move || tt(context, "Cluster.grantLoading")}
                     </p>
                 </Show>
 
                 <Show when=move || load_state.get() == GrantLoadState::Failed>
-                    <div class="space-y-4">
+                    <div class="af-cluster-stack">
                         <PeerErrorAlert error=load_error />
-                        <div class="flex flex-wrap justify-end gap-3">
-                            <button
-                                type="button"
-                                class="af-btn"
-                                on:click=move |_| open.set(false)
-                            >
-                                {move || tt(context, "Cluster.grantCloseAction")}
-                            </button>
+                        <div class="af-cluster-modal-footer">
                             <button
                                 id="cluster-grant-retry"
                                 type="button"
                                 data-af-autofocus="true"
-                                class="af-btn-primary"
+                                class="af-v2-btn-primary af-v2-btn-primary--sm"
                                 disabled=move || gate.is_busy()
                                 on:click=move |_| retry_fetch()
                             >
@@ -802,12 +850,12 @@ pub fn GrantEditorModal(
                 </Show>
 
                 <Show when=move || load_state.get() == GrantLoadState::Ready>
-                    <div class="space-y-5">
-                        <div class="space-y-1 min-w-0">
-                            <p class="af-caps">
+                    <div class="af-cluster-modal-sections">
+                        <div class="af-v2-panel af-cluster-modal-summary">
+                            <span class="af-v2-fact-label">
                                 {move || tt(context, "Cluster.grantDirectionOverviewHeading")}
-                            </p>
-                            <p class="text-sm text-slate-200 break-words">
+                            </span>
+                            <p class="af-cluster-summary-val">
                                 {move || {
                                     let locale = crate::tabs::l10n::locale(context);
                                     let peer = peer_name_memo.get();
@@ -845,9 +893,11 @@ pub fn GrantEditorModal(
                                 view! {
                                     <div
                                         role="status"
-                                        class="af-notice af-notice-ok text-sm break-words"
+                                        class="af-v2-callout"
+                                        data-tone="ok"
                                     >
-                                        {text}
+                                        <Icon name=IconName::Check />
+                                        <p class="af-v2-callout-body">{text}</p>
                                     </div>
                                 }
                             })
@@ -855,13 +905,13 @@ pub fn GrantEditorModal(
 
                         <section
                             aria-labelledby="cluster-grant-inbound-heading"
-                            class="space-y-4 min-w-0"
+                            class="af-cluster-modal-sec"
                         >
-                            <div class="space-y-1.5">
-                                <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="af-cluster-modal-sec-head">
+                                <div class="af-cluster-modal-sec-title-row">
                                     <h3
                                         id="cluster-grant-inbound-heading"
-                                        class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
+                                        class="af-cluster-modal-sec-title"
                                     >
                                         {move || {
                                             let peer = peer_name_memo.get();
@@ -872,22 +922,34 @@ pub fn GrantEditorModal(
                                             )
                                         }}
                                     </h3>
-                                    <div class="flex flex-wrap items-center gap-2 shrink-0">
-                                        <Badge label="Cluster.grantInboundEditableBadge" tone="muted" />
+                                    <div class="af-cluster-badge-row">
+                                        <span class="af-v2-chip af-cluster-chip-inline">
+                                            {move || tt(context, "Cluster.grantInboundEditableBadge")}
+                                        </span>
                                         {move || {
                                             if has_inbound.get() {
                                                 view! {
-                                                    <Badge label="Cluster.grantInboundActiveBadge" tone="success" />
+                                                    <span
+                                                        class="af-v2-chip af-cluster-chip-inline"
+                                                        data-tone="ok"
+                                                    >
+                                                        <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
+                                                        {move || tt(context, "Cluster.grantInboundActiveBadge")}
+                                                    </span>
                                                 }
+                                                .into_any()
                                             } else {
                                                 view! {
-                                                    <Badge label="Cluster.grantInboundNoneBadge" tone="muted" />
+                                                    <span class="af-v2-chip af-cluster-chip-inline">
+                                                        {move || tt(context, "Cluster.grantInboundNoneBadge")}
+                                                    </span>
                                                 }
+                                                .into_any()
                                             }
                                         }}
                                     </div>
                                 </div>
-                                <p class="text-xs text-slate-400 break-words">
+                                <p class="af-v2-section-desc">
                                     {move || {
                                         let peer = peer_name_memo.get();
                                         tt_with(
@@ -898,82 +960,93 @@ pub fn GrantEditorModal(
                                     }}
                                 </p>
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
-                                    draft
-                                        .with(|d| {
-                                            d.loaded
-                                                .inbound
-                                                .as_ref()
-                                                .and_then(|g| format_grant_metadata(&locale, g))
-                                        })
-                                        .map(|meta| {
-                                            view! {
-                                                <p class="text-xs font-mono text-slate-400 break-all">
-                                                    {meta}
-                                                </p>
-                                            }
-                                        })
+                                    let meta = draft.with(|d| {
+                                        let g = d.loaded.inbound.as_ref()?;
+                                        let creator = g.created_by.trim().to_string();
+                                        let created_at = g.created_at.trim().to_string();
+                                        (!created_at.is_empty()).then_some((creator, created_at))
+                                    })?;
+                                    let (creator, created_at) = meta;
+                                    Some(if creator.is_empty() {
+                                        view! {
+                                            <p class="af-cluster-submeta af-cluster-tabular">
+                                                {tt_with(
+                                                    context,
+                                                    "Cluster.grantMetadataCreatedOnly",
+                                                    &[("created_at", &created_at)],
+                                                )}
+                                            </p>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        let tpl = tt_with(
+                                            context,
+                                            "Cluster.grantMetadata",
+                                            &[("created_at", &created_at)],
+                                        );
+                                        view! {
+                                            <p class="af-cluster-submeta af-cluster-tabular">
+                                                {render_template_with_mono(
+                                                    &tpl,
+                                                    &[("creator", &creator)],
+                                                )}
+                                            </p>
+                                        }
+                                        .into_any()
+                                    })
                                 }}
                             </div>
 
                             <form
-                                class="space-y-4"
+                                class="af-cluster-stack"
                                 on:submit=move |event| {
                                     event.prevent_default();
                                     submit_save();
                                 }
                             >
-                                <div class="space-y-1.5">
-                                    <div class="af-actions">
-                                        <span class="text-xs font-medium text-slate-300">
+                                <div class="af-cluster-preset-bar">
+                                    <div class="af-cluster-preset-row">
+                                        <span class="af-v2-fact-label af-cluster-preset-label">
                                             {move || tt(context, "Cluster.grantPresetsLabel")}
                                         </span>
-                                        <button
-                                            id="cluster-grant-preset-ro"
-                                            type="button"
-                                            data-af-autofocus="true"
-                                            class="af-btn"
-                                            aria-pressed=move || {
-                                                (active_preset.get()
-                                                    == Some(GrantPreset::ReadOnlyAll))
-                                                .to_string()
-                                            }
-                                            disabled=move || gate.is_busy() || !delivery_supported.get()
-                                            on:click=move |_| {
-                                                mutation_error.set(None);
-                                                draft.update(|d| {
-                                                    d.apply_preset(GrantPreset::ReadOnlyAll)
-                                                });
-                                            }
-                                        >
-                                            {move || tt(context, "Cluster.accessReadOnlyAll")}
-                                        </button>
-                                        <button
-                                            id="cluster-grant-preset-rw"
-                                            type="button"
-                                            class="af-btn"
-                                            aria-pressed=move || {
-                                                (active_preset.get()
-                                                    == Some(GrantPreset::ReadWriteAll))
-                                                .to_string()
-                                            }
-                                            disabled=move || gate.is_busy() || !delivery_supported.get()
-                                            on:click=move |_| {
-                                                mutation_error.set(None);
-                                                draft.update(|d| {
-                                                    d.apply_preset(GrantPreset::ReadWriteAll)
-                                                });
-                                            }
-                                        >
-                                            {move || tt(context, "Cluster.accessReadWriteAll")}
-                                        </button>
+                                        <div class="af-cluster-preset-actions" role="group" aria-label=move || tt(context, "Cluster.grantPresetsLabel")>
+                                            <button
+                                                id="cluster-grant-preset-ro"
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-af-autofocus="true"
+                                                disabled=move || gate.is_busy() || !delivery_supported.get()
+                                                on:click=move |_| {
+                                                    mutation_error.set(None);
+                                                    draft.update(|d| {
+                                                        d.apply_preset(GrantPreset::ReadOnlyAll)
+                                                    });
+                                                }
+                                            >
+                                                {move || tt(context, "Cluster.accessReadOnlyAll")}
+                                            </button>
+                                            <button
+                                                id="cluster-grant-preset-rw"
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                disabled=move || gate.is_busy() || !delivery_supported.get()
+                                                on:click=move |_| {
+                                                    mutation_error.set(None);
+                                                    draft.update(|d| {
+                                                        d.apply_preset(GrantPreset::ReadWriteAll)
+                                                    });
+                                                }
+                                            >
+                                                {move || tt(context, "Cluster.accessReadWriteAll")}
+                                            </button>
+                                        </div>
                                     </div>
-                                    <p class="text-xs text-slate-400">
+                                    <p class="af-cluster-submeta">
                                         {move || tt(context, "Cluster.grantPresetsHint")}
                                     </p>
                                 </div>
 
-                                <fieldset class="space-y-3 border-0 p-0">
+                                <fieldset class="af-cluster-fieldset">
                                     <legend class="sr-only">
                                         {move || {
                                             let peer = peer_name_memo.get();
@@ -984,21 +1057,18 @@ pub fn GrantEditorModal(
                                             )
                                         }}
                                     </legend>
-                                    <div class="grid sm:grid-cols-2 gap-3">
+                                    <div class="af-v2-panel af-cluster-grant-grid">
                                         {GrantArea::ALL
                                             .into_iter()
                                             .map(|area| {
                                                 view! {
-                                                    <div class="space-y-1 min-w-0">
-                                                        <label
-                                                            for=area.dom_id()
-                                                            class="block text-xs font-medium text-slate-200"
-                                                        >
+                                                    <div class="af-v2-field af-cluster-grant-cell">
+                                                        <label for=area.dom_id()>
                                                             {move || tt(context, area.label_key())}
                                                         </label>
                                                         <select
                                                             id=area.dom_id()
-                                                            class="af-input w-full"
+                                                            class="af-v2-select"
                                                             disabled=move || gate.is_busy() || !delivery_supported.get()
                                                             prop:value=move || {
                                                                 draft.with(|d| {
@@ -1033,24 +1103,58 @@ pub fn GrantEditorModal(
                                 </fieldset>
 
                                 <Show when=move || draft_has_write.get()>
-                                    <p class="af-notice af-notice-warn text-xs break-words">
-                                        {move || {
-                                            let peer = peer_name_memo.get();
-                                            tt_with(
-                                                context,
-                                                "Cluster.grantWriteCaution",
-                                                &[("peer", &peer)],
-                                            )
-                                        }}
-                                    </p>
+                                    <div class="af-v2-callout" data-tone="warn">
+                                        <Icon name=IconName::TriangleAlert />
+                                        <p class="af-v2-callout-body">
+                                            {move || {
+                                                let peer = peer_name_memo.get();
+                                                tt_with(
+                                                    context,
+                                                    "Cluster.grantWriteCaution",
+                                                    &[("peer", &peer)],
+                                                )
+                                            }}
+                                        </p>
+                                    </div>
                                 </Show>
 
-                                <div class="flex flex-wrap justify-end gap-3 pt-1">
+                                <div class="af-cluster-modal-footer">
+                                    <Show when=move || {
+                                        is_dirty.get()
+                                            || active_action.get() == Some(GrantAction::Save)
+                                    }>
+                                        <button
+                                            id="cluster-grant-discard"
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            disabled=move || gate.is_busy()
+                                            on:click=move |_| {
+                                                mutation_error.set(None);
+                                                status_notice.set(None);
+                                                draft.update(GrantEditorDraft::discard_changes);
+                                                if let Some(peer) = target.get_untracked() {
+                                                    let token =
+                                                        gate.current_token(context.session_epoch);
+                                                    focus.schedule(
+                                                        token,
+                                                        peer.id,
+                                                        GrantFocusTarget::PrimaryEditor,
+                                                    );
+                                                }
+                                            }
+                                        >
+                                            {move || tt(context, "Common.discardChanges")}
+                                        </button>
+                                    </Show>
                                     <button
                                         id="cluster-grant-save"
                                         type="submit"
-                                        class="af-btn-primary"
-                                        disabled=move || gate.is_busy() || !delivery_supported.get()
+                                        class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                        disabled=move || {
+                                            gate.is_busy()
+                                                || !delivery_supported.get()
+                                                || !is_dirty.get()
+                                        }
                                     >
                                         {move || {
                                             if active_action.get() == Some(GrantAction::Save) {
@@ -1064,12 +1168,13 @@ pub fn GrantEditorModal(
                             </form>
 
                             <Show when=move || has_inbound.get()>
-                                <div class="af-notice af-notice-danger space-y-2.5">
-                                    <div class="space-y-1">
-                                        <h4 class="text-xs font-semibold text-rose-300">
+                                <div class="af-v2-callout" data-tone="bad">
+                                    <Icon name=IconName::TriangleAlert />
+                                    <div class="min-w-0">
+                                        <h4 class="af-v2-callout-title">
                                             {move || tt(context, "Cluster.revokeGrantSectionHeading")}
                                         </h4>
-                                        <p class="text-xs text-slate-300 break-words">
+                                        <p class="af-v2-callout-body">
                                             {move || {
                                                 let peer = peer_name_memo.get();
                                                 tt_with(
@@ -1079,17 +1184,28 @@ pub fn GrantEditorModal(
                                                 )
                                             }}
                                         </p>
+                                        <Show when=move || draft.with(|d| d.confirm_revoke)>
+                                            <p class="af-cluster-danger-prompt">
+                                                {move || {
+                                                    let peer = peer_name_memo.get();
+                                                    tt_with(
+                                                        context,
+                                                        "Cluster.revokeGrantConfirmPrompt",
+                                                        &[("peer", &peer)],
+                                                    )
+                                                }}
+                                            </p>
+                                        </Show>
                                     </div>
-
-                                    <Show
-                                        when=move || draft.with(|d| d.confirm_revoke)
-                                        fallback=move || {
-                                            view! {
-                                                <div class="af-actions">
+                                    <div class="af-v2-callout-actions">
+                                        <Show
+                                            when=move || draft.with(|d| d.confirm_revoke)
+                                            fallback=move || {
+                                                view! {
                                                     <button
                                                         id="cluster-grant-revoke-open"
                                                         type="button"
-                                                        class="af-btn"
+                                                        class="af-v2-btn af-v2-btn--sm"
                                                         data-tone="danger"
                                                         disabled=move || gate.is_busy()
                                                         aria-label=move || {
@@ -1116,79 +1232,66 @@ pub fn GrantEditorModal(
                                                     >
                                                         {move || tt(context, "Cluster.revokeGrantAction")}
                                                     </button>
-                                                </div>
+                                                }
                                             }
-                                        }
-                                    >
-                                        <div class="space-y-2 pt-1">
-                                            <p class="text-xs font-medium text-rose-300 break-words">
-                                                {move || {
-                                                    let peer = peer_name_memo.get();
-                                                    tt_with(
-                                                        context,
-                                                        "Cluster.revokeGrantConfirmPrompt",
-                                                        &[("peer", &peer)],
-                                                    )
-                                                }}
-                                            </p>
-                                            <div class="af-actions">
-                                                <button
-                                                    id="cluster-grant-revoke-keep"
-                                                    type="button"
-                                                    class="af-btn"
-                                                    disabled=move || gate.is_busy()
-                                                    on:click=move |_| {
-                                                        draft.update(|d| d.confirm_revoke = false);
-                                                        if let Some(peer) = target.get_untracked() {
-                                                            let token = gate
-                                                                .current_token(context.session_epoch);
-                                                            focus.schedule(
-                                                                token,
-                                                                peer.id,
-                                                                GrantFocusTarget::RevokeOpenButton,
-                                                            );
-                                                        }
+                                        >
+                                            <button
+                                                id="cluster-grant-revoke-keep"
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-variant="ghost"
+                                                disabled=move || gate.is_busy()
+                                                on:click=move |_| {
+                                                    draft.update(|d| d.confirm_revoke = false);
+                                                    if let Some(peer) = target.get_untracked() {
+                                                        let token = gate
+                                                            .current_token(context.session_epoch);
+                                                        focus.schedule(
+                                                            token,
+                                                            peer.id,
+                                                            GrantFocusTarget::RevokeOpenButton,
+                                                        );
                                                     }
-                                                >
-                                                    {move || tt(context, "Cluster.revokeGrantKeepAction")}
-                                                </button>
-                                                <button
-                                                    id="cluster-grant-revoke-confirm"
-                                                    type="button"
-                                                    class="af-btn"
-                                                    data-tone="danger"
-                                                    disabled=move || gate.is_busy()
-                                                    on:click=move |_| confirm_revoke()
-                                                >
-                                                    {move || {
-                                                        if active_action.get()
-                                                            == Some(GrantAction::Revoke)
-                                                        {
-                                                            tt(context, "Cluster.revokingGrant")
-                                                        } else {
-                                                            tt(
-                                                                context,
-                                                                "Cluster.revokeGrantConfirmAction",
-                                                            )
-                                                        }
-                                                    }}
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </Show>
+                                                }
+                                            >
+                                                {move || tt(context, "Cluster.revokeGrantKeepAction")}
+                                            </button>
+                                            <button
+                                                id="cluster-grant-revoke-confirm"
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-tone="danger"
+                                                disabled=move || gate.is_busy()
+                                                on:click=move |_| confirm_revoke()
+                                            >
+                                                {move || {
+                                                    if active_action.get()
+                                                        == Some(GrantAction::Revoke)
+                                                    {
+                                                        tt(context, "Cluster.revokingGrant")
+                                                    } else {
+                                                        tt(
+                                                            context,
+                                                            "Cluster.revokeGrantConfirmAction",
+                                                        )
+                                                    }
+                                                }}
+                                            </button>
+                                        </Show>
+                                    </div>
                                 </div>
                             </Show>
                         </section>
 
                         <section
                             aria-labelledby="cluster-grant-outbound-heading"
-                            class="space-y-4 min-w-0 border-t border-[var(--af-border-hairline)] pt-5"
+                            class="af-cluster-modal-sec af-cluster-modal-sec--divided"
                         >
-                            <div class="space-y-1.5">
-                                <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="af-cluster-modal-sec-head">
+                                <div class="af-cluster-modal-sec-title-row">
                                     <h3
                                         id="cluster-grant-outbound-heading"
-                                        class="text-[15px] font-semibold leading-snug text-slate-200 break-words"
+                                        class="af-cluster-modal-sec-title"
                                     >
                                         {move || {
                                             let peer = peer_name_memo.get();
@@ -1199,22 +1302,34 @@ pub fn GrantEditorModal(
                                             )
                                         }}
                                     </h3>
-                                    <div class="flex flex-wrap items-center gap-2 shrink-0">
-                                        <Badge label="Cluster.grantOutboundReadOnlyBadge" tone="muted" />
+                                    <div class="af-cluster-badge-row">
+                                        <span class="af-v2-chip af-cluster-chip-inline">
+                                            {move || tt(context, "Cluster.grantOutboundReadOnlyBadge")}
+                                        </span>
                                         {move || {
                                             if has_outbound.get() {
                                                 view! {
-                                                    <Badge label="Cluster.grantOutboundActiveBadge" tone="success" />
+                                                    <span
+                                                        class="af-v2-chip af-cluster-chip-inline"
+                                                        data-tone="ok"
+                                                    >
+                                                        <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
+                                                        {move || tt(context, "Cluster.grantOutboundActiveBadge")}
+                                                    </span>
                                                 }
+                                                .into_any()
                                             } else {
                                                 view! {
-                                                    <Badge label="Cluster.grantOutboundNoneBadge" tone="muted" />
+                                                    <span class="af-v2-chip af-cluster-chip-inline">
+                                                        {move || tt(context, "Cluster.grantOutboundNoneBadge")}
+                                                    </span>
                                                 }
+                                                .into_any()
                                             }
                                         }}
                                     </div>
                                 </div>
-                                <p class="text-xs text-slate-400 break-words">
+                                <p class="af-v2-section-desc">
                                     {move || {
                                         let peer = peer_name_memo.get();
                                         tt_with(
@@ -1232,36 +1347,67 @@ pub fn GrantEditorModal(
                                 match draft.with(|d| d.loaded.outbound.clone()) {
                                     Some(grant) => {
                                         let summary = summarize_access_map(&locale, &grant.access);
-                                        let meta = format_grant_metadata(&locale, &grant);
+                                        let creator = grant.created_by.trim().to_string();
+                                        let created_at = grant.created_at.trim().to_string();
                                         let area_levels: Vec<(&'static str, AccessLevel)> =
                                             GrantArea::ALL
                                                 .into_iter()
                                                 .map(|area| (area.label_key(), area.get(&grant.access)))
                                                 .collect();
                                         view! {
-                                            <div class="space-y-3">
-                                                <p class="text-sm text-slate-200 break-words">
-                                                    {summary}
-                                                </p>
-                                                {meta.map(|line| {
-                                                    view! {
-                                                        <p class="text-xs font-mono text-slate-400 break-all">
-                                                            {line}
-                                                        </p>
-                                                    }
-                                                })}
-                                                <dl class="grid sm:grid-cols-2 gap-x-8 text-xs">
+                                            <div class="af-cluster-stack-sm">
+                                                <div class="af-cluster-stack-xs">
+                                                    <p class="af-cluster-summary-val">{summary}</p>
+                                                    {(!created_at.is_empty()).then(|| {
+                                                        if creator.is_empty() {
+                                                            view! {
+                                                                <p class="af-cluster-submeta af-cluster-tabular">
+                                                                    {tt_with(
+                                                                        context,
+                                                                        "Cluster.grantMetadataCreatedOnly",
+                                                                        &[("created_at", &created_at)],
+                                                                    )}
+                                                                </p>
+                                                            }
+                                                            .into_any()
+                                                        } else {
+                                                            let tpl = tt_with(
+                                                                context,
+                                                                "Cluster.grantMetadata",
+                                                                &[("created_at", &created_at)],
+                                                            );
+                                                            view! {
+                                                                <p class="af-cluster-submeta af-cluster-tabular">
+                                                                    {render_template_with_mono(
+                                                                        &tpl,
+                                                                        &[("creator", &creator)],
+                                                                    )}
+                                                                </p>
+                                                            }
+                                                            .into_any()
+                                                        }
+                                                    })}
+                                                </div>
+                                                <dl class="af-v2-panel af-cluster-grant-ro-grid">
                                                     {area_levels
                                                         .into_iter()
                                                         .map(|(label_key, level)| {
                                                             let level_key = access_level_label_key(level);
+                                                            // A permission level is neither a
+                                                            // health state nor a selection, so it
+                                                            // carries no status tone.
+                                                            let value_class = if level == AccessLevel::Write {
+                                                                "af-cluster-grant-ro-value"
+                                                            } else {
+                                                                "af-cluster-grant-ro-value af-cluster-muted"
+                                                            };
                                                             view! {
-                                                                <div class="flex items-center justify-between gap-2 py-1.5 min-w-0 border-b border-[var(--af-rule-soft)]">
-                                                                    <dt class="text-slate-300">
+                                                                <div class="af-cluster-grant-ro-row">
+                                                                    <dt class="af-cluster-grant-ro-label">
                                                                         {move || tt(context, label_key)}
                                                                     </dt>
-                                                                    <dd>
-                                                                        <Badge label=level_key tone="muted" />
+                                                                    <dd class=value_class>
+                                                                        {move || tt(context, level_key)}
                                                                     </dd>
                                                                 </div>
                                                             }
@@ -1273,78 +1419,82 @@ pub fn GrantEditorModal(
                                         .into_any()
                                     }
                                     None => view! {
-                                        <p class="text-sm text-slate-400 break-words">
-                                            {translate_with(
-                                                &locale,
-                                                "Cluster.grantOutboundEmpty",
-                                                &[("peer", &peer)],
-                                            )}
-                                        </p>
+                                        <div class="af-v2-panel af-v2-empty af-cluster-empty-compact">
+                                            <p>
+                                                {translate_with(
+                                                    &locale,
+                                                    "Cluster.grantOutboundEmpty",
+                                                    &[("peer", &peer)],
+                                                )}
+                                            </p>
+                                        </div>
                                     }
                                     .into_any(),
                                 }
                             }}
 
-                            <div class="space-y-2.5 min-w-0">
-                                <div class="space-y-1">
-                                    <h4 class="af-caps">
-                                        {move || tt(context, "Cluster.grantOfferHeading")}
-                                    </h4>
-                                    <p class="text-xs text-slate-400 break-words">
-                                        {move || {
-                                            let peer = peer_name_memo.get();
-                                            tt_with(
-                                                context,
-                                                "Cluster.grantOfferDescription",
-                                                &[("peer", &peer)],
-                                            )
-                                        }}
-                                    </p>
-                                </div>
-                                <div class="af-actions">
-                                    <button
-                                        id="cluster-grant-offer"
-                                        type="button"
-                                        class="af-btn"
-                                        data-tone="accent"
-                                        disabled=move || gate.is_busy() || !delivery_supported.get()
-                                        aria-label=move || {
-                                            (active_action.get() != Some(GrantAction::Offer))
-                                                .then(|| {
-                                                    let peer = peer_name_memo.get();
-                                                    tt_with(
-                                                        context,
-                                                        "Cluster.sendGrantOfferAria",
-                                                        &[("peer", &peer)],
-                                                    )
-                                                })
-                                        }
-                                        on:click=move |_| send_offer()
-                                    >
-                                        {move || {
-                                            if active_action.get() == Some(GrantAction::Offer) {
-                                                tt(context, "Cluster.sendingGrantOffer")
-                                            } else {
-                                                tt(context, "Cluster.sendGrantOfferAction")
+                            <div class="af-v2-panel af-v2-rows">
+                                <div class="af-v2-row">
+                                    <div class="af-cluster-row-copy">
+                                        <h4 class="af-v2-row-title">
+                                            {move || tt(context, "Cluster.grantOfferHeading")}
+                                        </h4>
+                                        <p class="af-v2-row-desc">
+                                            {move || {
+                                                let peer = peer_name_memo.get();
+                                                tt_with(
+                                                    context,
+                                                    "Cluster.grantOfferDescription",
+                                                    &[("peer", &peer)],
+                                                )
+                                            }}
+                                        </p>
+                                    </div>
+                                    <div class="af-cluster-row-ctl">
+                                        <button
+                                            id="cluster-grant-offer"
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            disabled=move || gate.is_busy() || !delivery_supported.get()
+                                            aria-label=move || {
+                                                (active_action.get() != Some(GrantAction::Offer))
+                                                    .then(|| {
+                                                        let peer = peer_name_memo.get();
+                                                        tt_with(
+                                                            context,
+                                                            "Cluster.sendGrantOfferAria",
+                                                            &[("peer", &peer)],
+                                                        )
+                                                    })
                                             }
-                                        }}
-                                    </button>
+                                            on:click=move |_| send_offer()
+                                        >
+                                            {move || {
+                                                if active_action.get() == Some(GrantAction::Offer) {
+                                                    tt(context, "Cluster.sendingGrantOffer")
+                                                } else {
+                                                    tt(context, "Cluster.sendGrantOfferAction")
+                                                }
+                                            }}
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
                         </section>
-
-                        <div class="flex flex-wrap justify-end gap-3 pt-1">
-                            <button
-                                id="cluster-grant-close"
-                                type="button"
-                                class="af-btn"
-                                on:click=move |_| open.set(false)
-                            >
-                                {move || tt(context, "Cluster.grantCloseAction")}
-                            </button>
-                        </div>
                     </div>
                 </Show>
+            </div>
+
+            <div class="af-modal-footer">
+                <button
+                    id="cluster-grant-close"
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm"
+                    data-variant="ghost"
+                    on:click=move |_| open.set(false)
+                >
+                    {move || tt(context, "Cluster.grantCloseAction")}
+                </button>
             </div>
         </Modal>
     }
@@ -1357,27 +1507,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn presets_fill_all_eight_areas_and_detect_custom_modifications() {
+    fn presets_fill_all_eight_areas() {
         let ro = GrantPreset::ReadOnlyAll.access_map();
         for area in GrantArea::ALL {
             assert_eq!(area.get(&ro), AccessLevel::Read);
         }
-        assert_eq!(matching_preset(&ro), Some(GrantPreset::ReadOnlyAll));
         assert!(!access_has_write(&ro));
 
         let rw = GrantPreset::ReadWriteAll.access_map();
         for area in GrantArea::ALL {
             assert_eq!(area.get(&rw), AccessLevel::Write);
         }
-        assert_eq!(matching_preset(&rw), Some(GrantPreset::ReadWriteAll));
         assert!(access_has_write(&rw));
 
         let mut custom = ro.clone();
         GrantArea::Services.set(&mut custom, AccessLevel::Write);
-        assert_eq!(matching_preset(&custom), None);
+        assert_ne!(custom, ro);
+        assert_ne!(custom, rw);
         assert!(access_has_write(&custom));
-
-        assert_eq!(matching_preset(&AccessMapView::default()), None);
     }
 
     #[test]
@@ -1466,6 +1613,45 @@ mod tests {
         assert!(!state.confirm_revoke);
         assert_eq!(state.draft, AccessMapView::default());
         assert_eq!(state.loaded.outbound, Some(outbound));
+        assert!(!state.is_dirty());
+    }
+
+    #[test]
+    fn grant_editor_draft_tracks_dirty_state_and_discards_changes() {
+        let mut state = GrantEditorDraft::default();
+        assert!(!state.is_dirty());
+
+        let inbound = GrantSummaryView {
+            id: "g-in".into(),
+            run_as_user_id: 42,
+            access: AccessMapView {
+                services: AccessLevel::Read,
+                ..Default::default()
+            },
+            created_by: "alice".into(),
+            created_at: "2026-11-23T12:05:00Z".into(),
+        };
+        state.apply_loaded(LinkGrantsView {
+            inbound: Some(inbound.clone()),
+            outbound: None,
+        });
+        assert!(!state.is_dirty());
+
+        state.set_area(GrantArea::Files, AccessLevel::Write);
+        assert!(state.is_dirty());
+
+        state.discard_changes();
+        assert!(!state.is_dirty());
+        assert_eq!(state.draft, inbound.access);
+
+        // No existing inbound grant: dirty only when at least one area is non-none.
+        state.apply_loaded(LinkGrantsView::default());
+        assert!(!state.is_dirty());
+        state.apply_preset(GrantPreset::ReadOnlyAll);
+        assert!(state.is_dirty());
+        state.discard_changes();
+        assert!(!state.is_dirty());
+        assert_eq!(state.draft, AccessMapView::default());
     }
 
     #[test]

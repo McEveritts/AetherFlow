@@ -2,16 +2,16 @@
 
 use super::grants::GrantEditorModal;
 use super::storage::{
-    format_drawer_exports_summary, format_drawer_mounts_summary, PeerExportView, PeerMountView,
-    PeerRowStorageSummary, StorageManagerModal,
+    PeerDrawerStorage, PeerExportView, PeerMountView, PeerRowStorageSummary, StorageManagerModal,
 };
 use super::{
     copy_text_to_clipboard, format_countdown, peer_api_request, peer_endpoint_path,
     peer_revoke_path, CompletionScope, DialogGate, PeerApiError, PeerErrorAlert,
 };
 use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, ActionMenu, Badge, Drawer, EmptyState, Modal, Section};
+use crate::tabs::l10n::{tt, tt_with, ActionMenu, Drawer, Modal};
 use af_web_core::i18n::{translate, translate_with};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
@@ -229,6 +229,16 @@ pub fn status_presentation(state: &str) -> (&'static str, &'static str) {
         "down" => ("Cluster.statusDown", "danger"),
         "revoked" => ("Cluster.statusRevoked", "danger"),
         _ => ("Unknown", "muted"),
+    }
+}
+
+/// The peer card chip. A healthy link whose card also shows the high-latency note must not
+/// read green "healthy" next to amber values.
+pub fn peer_card_status(state: &str, high_latency: bool) -> (&'static str, &'static str) {
+    if state == "active" && high_latency {
+        ("Cluster.statusHighLatency", "warning")
+    } else {
+        status_presentation(state)
     }
 }
 
@@ -541,6 +551,157 @@ pub fn build_update_endpoint_request(
     })
 }
 
+pub(crate) fn v2_tone(legacy_tone: &str) -> &'static str {
+    match legacy_tone {
+        "success" | "ok" => "ok",
+        "warning" | "warn" => "warn",
+        "danger" | "bad" => "bad",
+        "accent" => "accent",
+        _ => "idle",
+    }
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+pub fn compact_direction_summary(locale: &str, peer: &PeerLinkView) -> String {
+    let has_access = |grant: &Option<GrantSummaryView>| {
+        grant
+            .as_ref()
+            .is_some_and(|grant| grant.access.has_any_access())
+    };
+    translate(
+        locale,
+        match (
+            has_access(&peer.grants.outbound),
+            has_access(&peer.grants.inbound),
+        ) {
+            (true, true) => "Cluster.managementTwoWay",
+            (true, false) => "Cluster.managementOutbound",
+            (false, true) => "Cluster.managementInbound",
+            (false, false) => "Cluster.managementNone",
+        },
+    )
+}
+
+fn summarize_access_compact(locale: &str, access: &AccessMapView) -> String {
+    let areas = access.areas();
+    if areas.iter().all(|(_, level)| level.allows_write()) {
+        return translate(locale, "Cluster.accessCompactReadWriteAll");
+    }
+    if areas.iter().all(|(_, level)| *level == AccessLevel::Read) {
+        return translate(locale, "Cluster.accessCompactReadOnlyAll");
+    }
+    let write_areas: Vec<String> = areas
+        .iter()
+        .filter(|(_, level)| level.allows_write())
+        .map(|(key, _)| capitalize_first(&translate(locale, key)))
+        .collect();
+    let read_areas: Vec<String> = areas
+        .iter()
+        .filter(|(_, level)| *level == AccessLevel::Read)
+        .map(|(key, _)| capitalize_first(&translate(locale, key)))
+        .collect();
+    match (write_areas.len(), read_areas.len()) {
+        (0, 0) => translate(locale, "Cluster.managementNone"),
+        (1, 0) => translate_with(
+            locale,
+            "Cluster.accessCompactSingleWrite",
+            &[("area", &write_areas[0])],
+        ),
+        (w, 0) => translate_with(
+            locale,
+            "Cluster.accessCompactMultiWrite",
+            &[("count", &w.to_string())],
+        ),
+        (0, 1) => translate_with(
+            locale,
+            "Cluster.accessCompactSingleRead",
+            &[("area", &read_areas[0])],
+        ),
+        (0, r) => translate_with(
+            locale,
+            "Cluster.accessCompactMultiRead",
+            &[("count", &r.to_string())],
+        ),
+        (w, r) => translate_with(
+            locale,
+            "Cluster.accessCompactMixed",
+            &[("write", &w.to_string()), ("read", &r.to_string())],
+        ),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StructuredAccessDetail {
+    ReadWriteAll,
+    ReadOnlyAll,
+    Buckets {
+        write_areas: Vec<String>,
+        read_areas: Vec<String>,
+    },
+}
+
+pub fn structured_access_detail(
+    locale: &str,
+    access: &AccessMapView,
+) -> Option<StructuredAccessDetail> {
+    if !access.has_any_access() {
+        return None;
+    }
+    let areas = access.areas();
+    if areas.iter().all(|(_, level)| level.allows_write()) {
+        return Some(StructuredAccessDetail::ReadWriteAll);
+    }
+    if areas.iter().all(|(_, level)| *level == AccessLevel::Read) {
+        return Some(StructuredAccessDetail::ReadOnlyAll);
+    }
+    let write_areas: Vec<String> = areas
+        .iter()
+        .filter(|(_, level)| level.allows_write())
+        .map(|(key, _)| translate(locale, key))
+        .collect();
+    let read_areas: Vec<String> = areas
+        .iter()
+        .filter(|(_, level)| *level == AccessLevel::Read)
+        .map(|(key, _)| translate(locale, key))
+        .collect();
+    Some(StructuredAccessDetail::Buckets {
+        write_areas,
+        read_areas,
+    })
+}
+
+pub fn compact_access_summary(locale: &str, peer: &PeerLinkView) -> String {
+    let outbound = peer
+        .grants
+        .outbound
+        .as_ref()
+        .filter(|grant| grant.access.has_any_access())
+        .map(|grant| summarize_access_compact(locale, &grant.access));
+    let inbound = peer
+        .grants
+        .inbound
+        .as_ref()
+        .filter(|grant| grant.access.has_any_access())
+        .map(|grant| summarize_access_compact(locale, &grant.access));
+    match (outbound, inbound) {
+        (Some(out_text), Some(in_text)) => translate_with(
+            locale,
+            "Cluster.accessCompactTwoWay",
+            &[("outbound", &out_text), ("inbound", &in_text)],
+        ),
+        (Some(out_text), None) => out_text,
+        (None, Some(in_text)) => in_text,
+        (None, None) => translate(locale, "Cluster.managementNone"),
+    }
+}
+
 #[component]
 pub fn PeerListSection(
     peers: Signal<Vec<PeerLinkView>>,
@@ -548,6 +709,7 @@ pub fn PeerListSection(
     now_secs: RwSignal<i64>,
     loaded: Signal<bool>,
     on_refresh: Callback<()>,
+    #[prop(optional)] on_pair: Option<Callback<()>>,
 ) -> impl IntoView {
     let context = app();
     let edit_target = RwSignal::new(None::<PeerLinkView>);
@@ -622,16 +784,34 @@ pub fn PeerListSection(
     });
 
     view! {
-        <Section>
+        <div class="af-v2-section min-w-0 max-w-full">
             <Show
                 when=move || !peers.with(Vec::is_empty)
                 fallback=move || {
                     view! {
                         <Show when=move || loaded.get()>
-                            <EmptyState
-                                title="Cluster.emptyTitle"
-                                description="Cluster.emptyDescription"
-                            />
+                            <div class="af-v2-panel af-v2-empty">
+                                <h3 class="af-v2-empty-title">
+                                    {move || tt(context, "Cluster.emptyTitle")}
+                                </h3>
+                                <p class="af-v2-empty-desc">
+                                    {move || tt(context, "Cluster.emptyDescription")}
+                                </p>
+                                {on_pair.map(|pair_cb| {
+                                    view! {
+                                        <div class="af-v2-empty-actions">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                on:click=move |_| pair_cb.run(())
+                                            >
+                                                <Icon name=IconName::Link />
+                                                <span>{move || tt(context, "Cluster.emptyPairAction")}</span>
+                                            </button>
+                                        </div>
+                                    }
+                                })}
+                            </div>
                         </Show>
                     }
                 }
@@ -639,7 +819,7 @@ pub fn PeerListSection(
                 <div
                     role="list"
                     aria-label=move || tt(context, "Cluster.peerListLabel")
-                    class="min-w-0"
+                    class="af-cluster-peers min-w-0"
                 >
                     <For
                         each=move || peer_ids.get()
@@ -689,7 +869,75 @@ pub fn PeerListSection(
                 target=detail_target
                 now_secs=now_secs
             />
-        </Section>
+        </div>
+    }
+}
+
+fn render_access_detail_row(
+    context: crate::state::AppContext,
+    dir_key: &'static str,
+    detail: StructuredAccessDetail,
+) -> impl IntoView {
+    view! {
+        <div class="af-cluster-access-row">
+            <span class="af-cluster-access-dir">{tt(context, dir_key)}</span>
+            <span class="af-cluster-access-entries">
+                {match detail {
+                    StructuredAccessDetail::ReadWriteAll => view! {
+                        <span class="af-cluster-access-entry">
+                            <span class="af-cluster-access-term">
+                                {tt(context, "Cluster.accessReadWriteAll")}
+                            </span>
+                        </span>
+                    }
+                    .into_any(),
+                    StructuredAccessDetail::ReadOnlyAll => view! {
+                        <span class="af-cluster-access-entry">
+                            <span class="af-cluster-access-term">
+                                {tt(context, "Cluster.accessReadOnlyAll")}
+                            </span>
+                        </span>
+                    }
+                    .into_any(),
+                    StructuredAccessDetail::Buckets {
+                        write_areas,
+                        read_areas,
+                    } => {
+                        let write_entry = (!write_areas.is_empty()).then(|| {
+                            let areas_text = write_areas.join(", ");
+                            view! {
+                                <span class="af-cluster-access-entry">
+                                    <span class="af-cluster-access-term">
+                                        {tt(context, "Cluster.accessTermReadWrite")}
+                                        ":"
+                                    </span>
+                                    " "
+                                    <span class="af-cluster-access-areas">{areas_text}</span>
+                                </span>
+                            }
+                        });
+                        let read_entry = (!read_areas.is_empty()).then(|| {
+                            let areas_text = read_areas.join(", ");
+                            view! {
+                                <span class="af-cluster-access-entry">
+                                    <span class="af-cluster-access-term">
+                                        {tt(context, "Cluster.grantLevelRead")}
+                                        ":"
+                                    </span>
+                                    " "
+                                    <span class="af-cluster-access-areas">{areas_text}</span>
+                                </span>
+                            }
+                        });
+                        view! {
+                            {write_entry}
+                            {read_entry}
+                        }
+                        .into_any()
+                    }
+                }}
+            </span>
+        </div>
     }
 }
 
@@ -706,6 +954,8 @@ fn PeerRowCard(
     on_revoke: Callback<PeerLinkView>,
 ) -> impl IntoView {
     let context = app();
+    let details_open = RwSignal::new(false);
+    let details_id = StoredValue::new(format!("peer-details-{peer_id}"));
     let peer_id = StoredValue::new(peer_id);
     let peer = Memo::new(move |_| {
         peer_id.with_value(|id| peers.with(|list| list.iter().find(|p| p.id == *id).cloned()))
@@ -713,7 +963,7 @@ fn PeerRowCard(
     let status_badge = Memo::new(move |_| {
         peer.with(|p| {
             p.as_ref()
-                .map(|p| status_presentation(&p.state))
+                .map(|p| peer_card_status(&p.state, p.high_latency))
                 .unwrap_or(("Unknown", "muted"))
         })
     });
@@ -743,80 +993,268 @@ fn PeerRowCard(
                 .and_then(|p| p.pending_expires_at.filter(|_| p.state == "pending"))
         })
     });
+    let is_high_latency =
+        Memo::new(move |_| peer.with(|p| p.as_ref().is_some_and(|p| p.high_latency)));
 
     view! {
         <article
             role="listitem"
-            class="af-row py-5 space-y-4"
+            class="af-v2-card af-cluster-peer"
         >
-            <div class="flex flex-wrap items-start justify-between gap-3">
-                <div class="space-y-1 min-w-0">
-                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <h3 class="text-[15px] font-semibold leading-snug break-all">
-                            {move || {
-                                peer.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default())
-                            }}
-                        </h3>
-                        {move || {
-                            let (label, tone) = status_badge.get();
-                            view! { <Badge label=label tone=tone /> }
-                        }}
-                        {move || {
-                            let (label, tone) = compat_badge.get();
-                            peer.with(|p| p.as_ref().is_some_and(|p| p.compatibility != "compatible"))
-                                .then(|| view! { <Badge label=label tone=tone /> })
-                        }}
-                    </div>
-                    <p class="text-xs font-mono text-slate-400 break-all">
-                        {move || {
-                            peer.with(|p| {
-                                p.as_ref()
-                                    .map(|p| {
-                                        format!(
-                                            "{} · {}",
-                                            endpoint_display(&p.endpoint, p.wg_port),
-                                            p.tunnel_ip
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            })
-                        }}
-                    </p>
-                </div>
-                <div class="af-actions af-actions-end shrink-0">
-                    {move || {
-                        let current = peer.get();
-                        let current_peer = current?;
-                        let id = current_peer.id.clone();
-                        let is_active = context.active_server_id.get().as_deref() == Some(id.as_str());
-                        let eligibility = crate::state::peer_switch_eligibility(&current_peer);
-                        let disabled = is_active || eligibility.is_err();
-                        let title = match eligibility {
-                            Ok(()) => String::new(),
-                            Err(key) => tt(context, key),
-                        };
-                        let label = if is_active {
-                            tt(context, "PeerSwitch.currentlyManaging")
-                        } else {
-                            tt(context, "PeerSwitch.manageServer")
-                        };
-                        Some(view! {
-                            <button
-                                type="button"
-                                class="af-btn"
-                                data-tone=(!is_active).then_some("accent")
-                                data-testid=format!("peer-manage-{}", id)
-                                data-active=is_active.to_string()
-                                disabled=disabled
-                                title=title
-                                on:click=move |_| {
-                                    let _ = context.select_server(Some(id.clone()));
+            <div class="af-cluster-peer-main">
+                <div class="af-cluster-peer-who">
+                    <div class="af-cluster-peer-name">
+                        // The name and state chip stay on one line (the name truncates);
+                        // only the extra compatibility chip may wrap below them.
+                        <div class="af-cluster-peer-idline">
+                            <h3
+                                class="af-cluster-peer-title"
+                                title=move || {
+                                    peer.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default())
                                 }
                             >
-                                {label}
-                            </button>
+                                {move || {
+                                    peer.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default())
+                                }}
+                            </h3>
+                            {move || {
+                                let (label, tone) = status_badge.get();
+                                let tone_v2 = v2_tone(tone);
+                                view! {
+                                    <span class="af-v2-chip af-cluster-status-chip" data-tone=tone_v2>
+                                        <span class="af-v2-dot" data-tone=tone_v2 aria-hidden="true"></span>
+                                        <span>{tt(context, label)}</span>
+                                    </span>
+                                }
+                            }}
+                        </div>
+                        {move || {
+                            let (label, tone) = compat_badge.get();
+                            let tone_v2 = v2_tone(tone);
+                            peer.with(|p| p.as_ref().is_some_and(|p| p.compatibility != "compatible"))
+                                .then(|| {
+                                    view! {
+                                        <span
+                                            class="af-v2-chip af-cluster-status-chip"
+                                            data-tone=tone_v2
+                                        >
+                                            {tt(context, label)}
+                                        </span>
+                                    }
+                                })
+                        }}
+                    </div>
+                    <p class="af-v2-mono af-cluster-peer-ep">
+                        <span class="af-cluster-ep-part">
+                            {move || {
+                                peer.with(|p| {
+                                    p.as_ref()
+                                        .map(|p| endpoint_display(&p.endpoint, p.wg_port))
+                                        .unwrap_or_default()
+                                })
+                            }}
+                        </span>
+                        <span class="af-cluster-ep-part">
+                            {move || {
+                                peer.with(|p| {
+                                    p.as_ref().map(|p| p.tunnel_ip.clone()).unwrap_or_default()
+                                })
+                            }}
+                        </span>
+                    </p>
+                    {move || {
+                        pending_expires.get().map(|exp| {
+                            view! {
+                                <p
+                                    aria-live="off"
+                                    class="af-v2-mono af-cluster-peer-pending"
+                                >
+                                    {move || {
+                                        let loc = crate::tabs::l10n::locale(context);
+                                        format_countdown(&loc, exp, now_secs.get()).0
+                                    }}
+                                </p>
+                            }
                         })
                     }}
+                </div>
+
+                <div class="af-cluster-peer-facts">
+                    <dl class="af-cluster-peer-kv">
+                        <dt class="af-cluster-peer-fl">
+                            {move || tt(context, "Cluster.colManagement")}
+                        </dt>
+                        <dd class="af-cluster-peer-fv">
+                            <span
+                                class="af-cluster-peer-fv-text"
+                                title=move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    peer.with(|p| {
+                                        p.as_ref()
+                                            .map(|p| compact_direction_summary(&locale, p))
+                                            .unwrap_or_default()
+                                    })
+                                }
+                            >
+                                {move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    peer.with(|p| {
+                                        p.as_ref()
+                                            .map(|p| compact_direction_summary(&locale, p))
+                                            .unwrap_or_default()
+                                    })
+                                }}
+                            </span>
+                        </dd>
+                    </dl>
+
+                    <dl
+                        class="af-cluster-peer-kv"
+                        class:af-cluster-peer-keep=move || is_high_latency.get()
+                    >
+                        <dt class="af-cluster-peer-fl">
+                            {move || tt(context, "Cluster.colRoundTrip")}
+                        </dt>
+                        <dd
+                            class="af-cluster-peer-fv af-cluster-peer-rtt tabular-nums"
+                            data-tone=move || is_high_latency.get().then_some("warn")
+                        >
+                            <span class="af-cluster-rtt-line">
+                                <Show when=move || is_high_latency.get()>
+                                    <Icon name=IconName::TriangleAlert class="af-cluster-rtt-icon" />
+                                </Show>
+                                <span>
+                                    {move || {
+                                        let locale = crate::tabs::l10n::locale(context);
+                                        peer.with(|p| {
+                                            p.as_ref()
+                                                .map(|p| format_rtt(&locale, p.rtt_ms))
+                                                .unwrap_or_default()
+                                        })
+                                    }}
+                                </span>
+                            </span>
+                            {move || {
+                                is_high_latency.get().then(|| {
+                                    let full_warning = move || {
+                                        let threshold = format!("{:.0}", rtt_warn_ms.get());
+                                        tt_with(
+                                            context,
+                                            "Cluster.highLatencyWarning",
+                                            &[("threshold", &threshold)],
+                                        )
+                                    };
+                                    let short_warning = move || {
+                                        let threshold = format!("{:.0}", rtt_warn_ms.get());
+                                        tt_with(
+                                            context,
+                                            "Cluster.highLatencyShort",
+                                            &[("threshold", &threshold)],
+                                        )
+                                    };
+                                    view! {
+                                        <span class="af-cluster-rtt-sep" aria-hidden="true">
+                                            "·"
+                                        </span>
+                                        <span class="af-cluster-rtt-warn" title=full_warning>
+                                            <span aria-hidden="true">{short_warning}</span>
+                                            <span class="sr-only">{full_warning}</span>
+                                        </span>
+                                    }
+                                })
+                            }}
+                        </dd>
+                    </dl>
+
+                    <dl class="af-cluster-peer-kv">
+                        <dt class="af-cluster-peer-fl">
+                            {move || tt(context, "Storage")}
+                        </dt>
+                        <dd class="af-cluster-peer-fv">
+                            <PeerRowStorageSummary
+                                peer=peer
+                                rtt_warn_ms=rtt_warn_ms
+                                compact=true
+                            />
+                        </dd>
+                    </dl>
+
+                    <dl class="af-cluster-peer-kv">
+                        <dt class="af-cluster-peer-fl">
+                            {move || tt(context, "Cluster.colAccess")}
+                        </dt>
+                        <dd
+                            class="af-cluster-peer-fv af-cluster-peer-access"
+                            title=move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                peer.with(|p| {
+                                    p.as_ref()
+                                        .map(|p| access_summary(&locale, p))
+                                        .unwrap_or_default()
+                                })
+                            }
+                        >
+                            <span class="af-cluster-peer-fv-text">
+                                {move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    peer.with(|p| {
+                                        p.as_ref()
+                                            .map(|p| compact_access_summary(&locale, p))
+                                            .unwrap_or_default()
+                                    })
+                                }}
+                            </span>
+                        </dd>
+                    </dl>
+                </div>
+
+                <div class="af-cluster-peer-acts">
+                    <Show when=move || peer.with(Option::is_some)>
+                        <button
+                            type="button"
+                            class="af-v2-btn af-v2-btn--xs"
+                            data-testid=move || format!("peer-manage-{}", peer_id.get_value())
+                            data-active=move || {
+                                peer_id.with_value(|id| {
+                                    (context.active_server_id.get().as_deref() == Some(id.as_str()))
+                                        .to_string()
+                                })
+                            }
+                            disabled=move || {
+                                let is_active = peer_id.with_value(|id| {
+                                    context.active_server_id.get().as_deref() == Some(id.as_str())
+                                });
+                                let eligible = peer.with(|p| {
+                                    p.as_ref().is_some_and(|p| {
+                                        crate::state::peer_switch_eligibility(p).is_ok()
+                                    })
+                                });
+                                is_active || !eligible
+                            }
+                            title=move || {
+                                peer.with(|p| {
+                                    match p.as_ref().map(crate::state::peer_switch_eligibility) {
+                                        Some(Err(key)) => tt(context, key),
+                                        _ => String::new(),
+                                    }
+                                })
+                            }
+                            on:click=move |_| {
+                                let _ = context.select_server(Some(peer_id.get_value()));
+                            }
+                        >
+                            {move || {
+                                let is_active = peer_id.with_value(|id| {
+                                    context.active_server_id.get().as_deref() == Some(id.as_str())
+                                });
+                                if is_active {
+                                    tt(context, "PeerSwitch.currentlyManaging")
+                                } else {
+                                    tt(context, "PeerSwitch.manageServer")
+                                }
+                            }}
+                        </button>
+                    </Show>
                     <ActionMenu label=Signal::derive(move || {
                         let name = peer.with(|p| {
                             p.as_ref().map(|p| p.name.clone()).unwrap_or_default()
@@ -838,7 +1276,8 @@ fn PeerRowCard(
                                 }
                             }
                         >
-                            {move || tt(context, "Cluster.inspectPeer")}
+                            <Icon name=IconName::Eye />
+                            <span>{move || tt(context, "Cluster.inspectPeer")}</span>
                         </button>
                         <Show when=move || grants_manageable.get()>
                             <button
@@ -856,7 +1295,8 @@ fn PeerRowCard(
                                     }
                                 }
                             >
-                                {move || tt(context, "Cluster.manageGrantsAction")}
+                                <Icon name=IconName::ShieldCheck />
+                                <span>{move || tt(context, "Cluster.manageGrantsAction")}</span>
                             </button>
                         </Show>
                         <Show when=move || storage_manageable.get()>
@@ -875,7 +1315,8 @@ fn PeerRowCard(
                                     }
                                 }
                             >
-                                {move || tt(context, "Cluster.manageStorageAction")}
+                                <Icon name=IconName::HardDrive />
+                                <span>{move || tt(context, "Cluster.manageStorageAction")}</span>
                             </button>
                         </Show>
                         <Show when=move || editable.get()>
@@ -894,9 +1335,11 @@ fn PeerRowCard(
                                     }
                                 }
                             >
-                                {move || tt(context, "Cluster.editEndpointAction")}
+                                <Icon name=IconName::Pencil />
+                                <span>{move || tt(context, "Cluster.editEndpointAction")}</span>
                             </button>
                         </Show>
+                        <hr class="af-v2-divider af-v2-menu-sep" />
                         <button
                             type="button"
                             class="af-btn"
@@ -918,119 +1361,32 @@ fn PeerRowCard(
                                 }
                             }
                         >
-                            {move || {
-                                let key = match revoke_mode.get() {
-                                    RevokeMode::ActiveOrDown => "Cluster.revokeLinkAction",
-                                    RevokeMode::Pending => "Cluster.cancelPendingLinkAction",
-                                    RevokeMode::AlreadyRevoked => "Cluster.removeRevokedLinkAction",
-                                };
-                                tt(context, key)
-                            }}
-                        </button>
-                    </ActionMenu>
-                </div>
-            </div>
-
-            <div class="flex flex-wrap items-baseline gap-x-6 gap-y-1 text-sm">
-                <span>{move || {
-                    let locale = crate::tabs::l10n::locale(context);
-                    peer.with(|p| p.as_ref().map(|p| direction_summary(&locale, p)).unwrap_or_default())
-                }}</span>
-                <dl class="flex items-baseline gap-2">
-                    <dt class="text-slate-400">{move || tt(context, "Cluster.colRtt")}</dt>
-                    <dd class="tabular-nums">
-                        {move || {
-                            let locale = crate::tabs::l10n::locale(context);
-                            peer.with(|p| p.as_ref().map(|p| format_rtt(&locale, p.rtt_ms)).unwrap_or_default())
-                        }}
-                        {move || peer.with(|p| p.as_ref().is_some_and(|p| p.high_latency)).then(|| view! {
-                            <span class="block text-xs text-amber-300">
-                                {move || tt_with(context, "Cluster.highLatencyWarning",
-                                    &[("threshold", &format!("{:.0}", rtt_warn_ms.get()))])}
-                            </span>
-                        })}
-                    </dd>
-                </dl>
-                {move || {
-                    pending_expires.get().map(|exp| {
-                        view! {
-                            <span
-                                aria-live="off"
-                                class="text-xs text-amber-300 ml-2 font-mono"
-                            >
+                            <Icon name=IconName::Trash />
+                            <span>
                                 {move || {
-                                    let loc = crate::tabs::l10n::locale(context);
-                                    format_countdown(&loc, exp, now_secs.get()).0
+                                    let key = match revoke_mode.get() {
+                                        RevokeMode::ActiveOrDown => "Cluster.revokeLinkAction",
+                                        RevokeMode::Pending => "Cluster.cancelPendingLinkAction",
+                                        RevokeMode::AlreadyRevoked => "Cluster.removeRevokedLinkAction",
+                                    };
+                                    tt(context, key)
                                 }}
                             </span>
-                        }
-                    })
-                }}
+                        </button>
+                    </ActionMenu>
+                    <button
+                        type="button"
+                        class="af-v2-icon-btn af-v2-icon-btn--sm af-cluster-peer-expand"
+                        aria-expanded=move || details_open.get().to_string()
+                        aria-controls=move || details_id.get_value()
+                        aria-label=move || tt(context, "Cluster.grantsDetails")
+                        title=move || tt(context, "Cluster.grantsDetails")
+                        on:click=move |_| details_open.update(|open| *open = !*open)
+                    >
+                        <Icon name=IconName::ChevronDown />
+                    </button>
+                </div>
             </div>
-            <details>
-                <summary class="af-disclosure text-xs">{move || tt(context, "Cluster.grantsDetails")}</summary>
-                <dl class="grid sm:grid-cols-2 gap-x-8 gap-y-3 mt-2 text-sm">
-                    <div class="space-y-0.5 min-w-0">
-                        <dt class="text-xs text-slate-400">
-                            {move || tt(context, "Cluster.colAccess")}
-                        </dt>
-                        <dd class="text-slate-200 break-words">
-                            {move || {
-                                let locale = crate::tabs::l10n::locale(context);
-                                peer.with(|p| {
-                                    p.as_ref()
-                                        .map(|p| access_summary(&locale, p))
-                                        .unwrap_or_default()
-                                })
-                            }}
-                        </dd>
-                    </div>
-                    <div class="space-y-0.5 min-w-0">
-                        <dt class="text-xs text-slate-400">
-                            {move || tt(context, "Cluster.colVersion")}
-                        </dt>
-                        <dd class="text-slate-200 break-words">
-                            {move || {
-                                let locale = crate::tabs::l10n::locale(context);
-                                peer.with(|p| {
-                                    p.as_ref()
-                                        .map(|p| {
-                                            format_version(
-                                                &locale,
-                                                p.peer_version.as_deref(),
-                                                p.peer_protocol,
-                                            )
-                                        })
-                                        .unwrap_or_default()
-                                })
-                            }}
-                        </dd>
-                    </div>
-                    <div class="space-y-0.5 min-w-0">
-                        <dt class="text-xs text-slate-400">
-                            {move || tt(context, "Cluster.colCompatibility")}
-                        </dt>
-                        <dd class="text-slate-200 break-words">
-                            {move || tt(context, compat_badge.get().0)}
-                            {move || {
-                                let locale = crate::tabs::l10n::locale(context);
-                                peer.with(|p| {
-                                    p.as_ref().and_then(|p| compatibility_guidance(&locale, p))
-                                })
-                                .map(|hint| {
-                                    view! {
-                                        <span class="block text-xs text-amber-300 mt-0.5">
-                                            {hint}
-                                        </span>
-                                    }
-                                })
-                            }}
-                        </dd>
-                    </div>
-                </dl>
-
-                <PeerRowStorageSummary peer=peer rtt_warn_ms=rtt_warn_ms />
-            </details>
 
             {move || {
                 peer.with(|p| {
@@ -1040,21 +1396,144 @@ fn PeerRowCard(
                 })
                 .map(|err_msg| {
                     view! {
-                        <p
+                        <div
                             role="status"
-                            class="af-notice af-notice-danger text-xs break-words"
+                            class="af-v2-callout af-cluster-peer-error"
+                            data-tone="bad"
                         >
-                            <span class="font-semibold">
-                                {move || tt(context, "Cluster.lastErrorLabel")}
-                            </span>
-                            ": "
-                            {err_msg}
-                        </p>
+                            <Icon name=IconName::TriangleAlert />
+                            <div class="min-w-0">
+                                <p class="af-v2-callout-body break-words">
+                                    <span class="af-v2-callout-title">
+                                        {move || tt(context, "Cluster.lastErrorLabel")}
+                                    </span>
+                                    ": "
+                                    {err_msg}
+                                </p>
+                            </div>
+                        </div>
                     }
                 })
             }}
+
+            <Show when=move || details_open.get()>
+                <div
+                    id=move || details_id.get_value()
+                    class="af-cluster-peer-details-body"
+                >
+                    <dl class="af-v2-facts" data-cols="4">
+                        <div class="af-v2-fact af-v2-fact--wide">
+                            <dt class="af-v2-fact-label">
+                                {move || tt(context, "Cluster.colAccess")}
+                            </dt>
+                            <dd class="af-v2-fact-value af-cluster-access-detail">
+                                {move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    let (outbound, inbound) = peer.with(|p| {
+                                        let Some(p) = p.as_ref() else {
+                                            return (None, None);
+                                        };
+                                        let out = p
+                                            .grants
+                                            .outbound
+                                            .as_ref()
+                                            .and_then(|g| structured_access_detail(&locale, &g.access));
+                                        let inc = p
+                                            .grants
+                                            .inbound
+                                            .as_ref()
+                                            .and_then(|g| structured_access_detail(&locale, &g.access));
+                                        (out, inc)
+                                    });
+                                    if outbound.is_none() && inbound.is_none() {
+                                        view! {
+                                            <span>{tt(context, "Cluster.accessNoGrants")}</span>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        view! {
+                                            <div class="af-cluster-access-rows">
+                                                {outbound.map(|detail| {
+                                                    render_access_detail_row(
+                                                        context,
+                                                        "Cluster.accessDirectionOutbound",
+                                                        detail,
+                                                    )
+                                                })}
+                                                {inbound.map(|detail| {
+                                                    render_access_detail_row(
+                                                        context,
+                                                        "Cluster.accessDirectionInbound",
+                                                        detail,
+                                                    )
+                                                })}
+                                            </div>
+                                        }
+                                        .into_any()
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">
+                                {move || tt(context, "Cluster.colVersion")}
+                            </dt>
+                            <dd class="af-v2-fact-value af-cluster-fact-wrap">
+                                {move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    peer.with(|p| {
+                                        p.as_ref()
+                                            .map(|p| {
+                                                format_version(
+                                                    &locale,
+                                                    p.peer_version.as_deref(),
+                                                    p.peer_protocol,
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">
+                                {move || tt(context, "Cluster.colCompatibility")}
+                            </dt>
+                            <dd class="af-v2-fact-value af-cluster-fact-col">
+                                <span>{move || tt(context, compat_badge.get().0)}</span>
+                                {move || {
+                                    let locale = crate::tabs::l10n::locale(context);
+                                    peer.with(|p| {
+                                        p.as_ref().and_then(|p| compatibility_guidance(&locale, p))
+                                    })
+                                    .map(|hint| {
+                                        view! {
+                                            <span class="af-cluster-compat-hint">{hint}</span>
+                                        }
+                                    })
+                                }}
+                            </dd>
+                        </div>
+                    </dl>
+
+                    <PeerRowStorageSummary peer=peer rtt_warn_ms=rtt_warn_ms />
+                </div>
+            </Show>
         </article>
     }
+}
+
+/// Whether the Edit endpoint form differs from the peer's current endpoint and port.
+/// A blank port keeps the current one (the request omits it), so it is not a change.
+pub fn endpoint_form_is_dirty(
+    current_endpoint: &str,
+    current_port: u16,
+    endpoint_input: &str,
+    port_input: &str,
+) -> bool {
+    let port = port_input.trim();
+    endpoint_input.trim() != current_endpoint.trim()
+        || (!port.is_empty() && port != current_port.to_string())
 }
 
 #[component]
@@ -1097,8 +1576,17 @@ pub fn EditEndpointModal(
         }
     });
 
+    let dirty = Memo::new(move |_| {
+        let endpoint = endpoint_input.get();
+        let port = port_input.get();
+        target.with(|peer| {
+            peer.as_ref()
+                .is_some_and(|p| endpoint_form_is_dirty(&p.endpoint, p.wg_port, &endpoint, &port))
+        })
+    });
+
     let submit = move || {
-        if gate.is_busy_untracked() || !context.is_admin() {
+        if gate.is_busy_untracked() || !context.is_admin() || !dirty.get_untracked() {
             return;
         }
         let Some(peer) = target.get_untracked() else {
@@ -1170,43 +1658,62 @@ pub fn EditEndpointModal(
     view! {
         <Modal open=open title=modal_title>
             <form
-                class="space-y-4"
+                class="af-cluster-modal-form"
                 on:submit=move |event| {
                     event.prevent_default();
                     submit();
                 }
             >
-                <p class="text-sm text-slate-300 font-mono break-all">
+                <p class="af-cluster-modal-meta break-all">
                     {move || {
                         target
                             .get()
                             .map(|peer| {
                                 let current = endpoint_display(&peer.endpoint, peer.wg_port);
-                                tt_with(
-                                    context,
-                                    "Cluster.editEndpointCurrent",
-                                    &[("endpoint", &current)],
-                                )
+                                let template = tt(context, "Cluster.editEndpointCurrent");
+                                if let Some((before, after)) = template.split_once("{endpoint}") {
+                                    let before = before.to_string();
+                                    let after = after.to_string();
+                                    view! {
+                                        <span>{before}</span>
+                                        <span class="af-v2-mono">{current}</span>
+                                        <span>{after}</span>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <span>
+                                            {tt_with(
+                                                context,
+                                                "Cluster.editEndpointCurrent",
+                                                &[("endpoint", &current)],
+                                            )}
+                                        </span>
+                                    }
+                                    .into_any()
+                                }
                             })
-                            .unwrap_or_default()
                     }}
                 </p>
 
-                <div class="af-notice af-notice-warn text-xs space-y-1.5">
-                    <p class="font-semibold">
-                        {move || tt(context, "Cluster.effectsHeading")}
-                    </p>
-                    <ul class="list-disc pl-5 space-y-1 text-slate-300">
-                        <li>{move || tt(context, "Cluster.editEndpointEffect1")}</li>
-                        <li>{move || tt(context, "Cluster.editEndpointEffect2")}</li>
-                        <li>{move || tt(context, "Cluster.editEndpointEffect3")}</li>
-                    </ul>
+                <div class="af-v2-callout af-cluster-modal-callout" data-tone="warn">
+                    <Icon name=IconName::TriangleAlert />
+                    <div class="min-w-0">
+                        <p class="af-v2-callout-title">
+                            {move || tt(context, "Cluster.effectsHeading")}
+                        </p>
+                        <ul class="af-cluster-effects-list">
+                            <li>{move || tt(context, "Cluster.editEndpointEffect1")}</li>
+                            <li>{move || tt(context, "Cluster.editEndpointEffect2")}</li>
+                            <li>{move || tt(context, "Cluster.editEndpointEffect3")}</li>
+                        </ul>
+                    </div>
                 </div>
 
                 <PeerErrorAlert error=error />
 
-                <div class="space-y-1.5">
-                    <label for="cluster-edit-endpoint-host" class="block text-xs text-slate-400">
+                <div class="af-v2-field">
+                    <label for="cluster-edit-endpoint-host">
                         {move || tt(context, "Cluster.endpointHostLabel")}
                     </label>
                     <input
@@ -1215,7 +1722,7 @@ pub fn EditEndpointModal(
                         data-af-autofocus="true"
                         autocomplete="off"
                         required
-                        class="af-input w-full"
+                        class="af-v2-input"
                         placeholder=move || tt(context, "Cluster.endpointHostPlaceholder")
                         disabled=move || gate.is_busy()
                         prop:value=move || endpoint_input.get()
@@ -1223,8 +1730,8 @@ pub fn EditEndpointModal(
                     />
                 </div>
 
-                <div class="space-y-1.5">
-                    <label for="cluster-edit-endpoint-port" class="block text-xs text-slate-400">
+                <div class="af-v2-field">
+                    <label for="cluster-edit-endpoint-port">
                         {move || tt(context, "Cluster.wgPortLabel")}
                     </label>
                     <input
@@ -1234,20 +1741,29 @@ pub fn EditEndpointModal(
                         max="65535"
                         inputmode="numeric"
                         aria-describedby="cluster-edit-endpoint-port-hint"
-                        class="af-input w-full"
+                        class="af-v2-input"
                         disabled=move || gate.is_busy()
                         prop:value=move || port_input.get()
                         on:input=move |event| port_input.set(event_target_value(&event))
                     />
-                    <p id="cluster-edit-endpoint-port-hint" class="text-xs text-slate-400">
+                    <p id="cluster-edit-endpoint-port-hint" class="af-cluster-field-hint">
                         {move || tt(context, "Cluster.wgPortHint")}
                     </p>
                 </div>
 
-                <div class="flex flex-wrap justify-end gap-3 pt-2">
+                <div class="af-actions af-actions-end af-cluster-modal-actions">
+                    // A clean dialog form says nothing: the disabled primary is enough.
+                    // The live region stays mounted (off-screen) so edits are announced.
+                    <span
+                        role="status"
+                        class="af-cluster-dirty-note"
+                        class:sr-only=move || !dirty.get()
+                    >
+                        {move || dirty.get().then(|| tt(context, "Common.unsavedChanges"))}
+                    </span>
                     <button
                         type="button"
-                        class="af-btn"
+                        class="af-v2-btn af-v2-btn--sm"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >
@@ -1255,8 +1771,8 @@ pub fn EditEndpointModal(
                     </button>
                     <button
                         type="submit"
-                        class="af-btn-primary"
-                        disabled=move || gate.is_busy()
+                        class="af-v2-btn-primary af-v2-btn-primary--sm"
+                        disabled=move || gate.is_busy() || !dirty.get()
                     >
                         {move || {
                             if gate.is_busy() {
@@ -1366,41 +1882,46 @@ pub fn RevokeLinkModal(
 
     view! {
         <Modal open=open title=modal_title>
-            <div class="space-y-4">
-                <div class="af-notice af-notice-danger space-y-2">
-                    <p class="font-semibold">
-                        {move || tt(context, "Cluster.revokeEffectsHeading")}
-                    </p>
-                    <ul class="list-disc pl-5 space-y-1.5 text-slate-200">
-                        {move || {
-                            let Some(peer) = target.get() else {
-                                return Vec::new().collect_view();
-                            };
-                            let mode = revoke_dialog_mode(&peer.state);
-                            revoke_consequence_keys(mode)
-                                .iter()
-                                .map(|key| {
-                                    let peer_name = peer.name.clone();
-                                    let key = *key;
-                                    view! {
-                                        <li>
-                                            {move || tt_with(context, key, &[("peer", &peer_name)])}
-                                        </li>
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .collect_view()
-                        }}
-                    </ul>
+            <div class="af-cluster-modal-form">
+                <div class="af-v2-callout af-cluster-modal-callout" data-tone="bad">
+                    <Icon name=IconName::TriangleAlert />
+                    <div class="min-w-0">
+                        <p class="af-v2-callout-title">
+                            {move || tt(context, "Cluster.revokeEffectsHeading")}
+                        </p>
+                        <ul class="af-cluster-effects-list">
+                            {move || {
+                                let Some(peer) = target.get() else {
+                                    return Vec::new().collect_view();
+                                };
+                                let mode = revoke_dialog_mode(&peer.state);
+                                revoke_consequence_keys(mode)
+                                    .iter()
+                                    .map(|key| {
+                                        let peer_name = peer.name.clone();
+                                        let key = *key;
+                                        view! {
+                                            <li>
+                                                {move || tt_with(context, key, &[("peer", &peer_name)])}
+                                            </li>
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .collect_view()
+                            }}
+                        </ul>
+                    </div>
                 </div>
 
                 <PeerErrorAlert error=error />
 
-                <div class="flex flex-wrap justify-end gap-3 pt-2">
+                <div class="af-actions af-actions-end af-cluster-modal-actions">
                     <button
                         type="button"
                         data-af-autofocus="true"
-                        class="af-btn"
+                        class="af-v2-btn af-v2-btn--sm"
+                        // The same ghost dismiss as the shared `ConfirmDialog`.
+                        data-variant="ghost"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >
@@ -1408,7 +1929,7 @@ pub fn RevokeLinkModal(
                     </button>
                     <button
                         type="button"
-                        class="af-btn"
+                        class="af-v2-btn af-v2-btn--sm"
                         data-tone="danger"
                         data-confirm="true"
                         disabled=move || gate.is_busy()
@@ -1450,6 +1971,7 @@ pub fn PeerDetailsDrawer(
                 target.get().map(|peer| {
                     let locale = crate::tabs::l10n::locale(context);
                     let pubkey_copy = peer.wg_pubkey.clone();
+                    let storage_peer = peer.clone();
                     let endpoint = endpoint_display(&peer.endpoint, peer.wg_port);
                     let caps = if peer.capabilities.is_empty() {
                         translate(&locale, "Not reported")
@@ -1462,103 +1984,118 @@ pub fn PeerDetailsDrawer(
                         .filter(|s| !s.trim().is_empty())
                         .map(|seen| af_web_core::format::humanize_value(&seen, &locale))
                         .unwrap_or_else(|| translate(&locale, "Not reported"));
-                    let exports_summary = format_drawer_exports_summary(&locale, &peer.exports);
-                    let mounts_summary =
-                        format_drawer_mounts_summary(&locale, &peer.mounts, &peer.state);
                     let pending_exp = peer.pending_expires_at;
 
                     view! {
-                        <div class="space-y-4 text-sm">
-                            <dl class="space-y-3">
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.colEndpoint")}
-                                    </dt>
-                                    <dd class="font-mono break-all">{endpoint}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.colTunnelIp")}
-                                    </dt>
-                                    <dd class="font-mono break-all">{peer.tunnel_ip.clone()}</dd>
-                                </div>
-                                <div class="space-y-1.5">
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailWgPubkey")}
-                                    </dt>
-                                    <dd class="space-y-2">
-                                        <code class="af-code block text-xs break-all p-2.5 font-mono">
-                                            {peer.wg_pubkey.clone()}
-                                        </code>
-                                        <button
-                                            type="button"
-                                            class="af-btn af-flush-start"
-                                            on:click=move |_| {
-                                                copy_text_to_clipboard(context, pubkey_copy.clone());
-                                            }
-                                        >
-                                            {move || tt(context, "Cluster.copyPubkey")}
-                                        </button>
-                                    </dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailCapabilities")}
-                                    </dt>
-                                    <dd class="font-mono text-xs break-words">{caps}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailExports")}
-                                    </dt>
-                                    <dd class="font-mono text-xs break-words">{exports_summary}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailMounts")}
-                                    </dt>
-                                    <dd class="font-mono text-xs break-words">{mounts_summary}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailLastHealthy")}
-                                    </dt>
-                                    <dd class="text-xs tabular-nums">{last_ok}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailFailures")}
-                                    </dt>
-                                    <dd class="font-mono text-xs">{peer.consecutive_failures}</dd>
-                                </div>
+                        <div class="af-cluster-drawer">
+                            <div class="af-v2-panel">
+                                <dl class="af-v2-facts" data-cols="2">
+                                    <div class="af-v2-fact">
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.colEndpoint")}
+                                        </dt>
+                                        <dd class="af-v2-fact-value af-v2-mono break-all">
+                                            {endpoint}
+                                        </dd>
+                                    </div>
+                                    <div class="af-v2-fact">
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.colTunnelIp")}
+                                        </dt>
+                                        <dd class="af-v2-fact-value af-v2-mono break-all">
+                                            {peer.tunnel_ip.clone()}
+                                        </dd>
+                                    </div>
+                                </dl>
+                                <dl class="af-v2-facts" data-cols="2">
+                                    <div class="af-v2-fact">
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.detailLastHealthy")}
+                                        </dt>
+                                        <dd class="af-v2-fact-value tabular-nums">{last_ok}</dd>
+                                    </div>
+                                    <div class="af-v2-fact">
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.detailFailures")}
+                                        </dt>
+                                        <dd class="af-v2-fact-value af-v2-mono tabular-nums">
+                                            {peer.consecutive_failures}
+                                        </dd>
+                                    </div>
+                                </dl>
+                                <dl class="af-v2-facts" data-cols="2">
+                                    <div class="af-v2-fact">
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.detailCreatedAt")}
+                                        </dt>
+                                        <dd class="af-v2-fact-value tabular-nums" title=peer.created_at.clone()>
+                                            {crate::tabs::l10n::fmt_time(context, &peer.created_at)}
+                                        </dd>
+                                    </div>
+                                    <div class="af-v2-fact">
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.detailUpdatedAt")}
+                                        </dt>
+                                        <dd class="af-v2-fact-value tabular-nums" title=peer.updated_at.clone()>
+                                            {crate::tabs::l10n::fmt_time(context, &peer.updated_at)}
+                                        </dd>
+                                    </div>
+                                </dl>
                                 {pending_exp.map(|exp| {
                                     view! {
-                                        <div>
-                                            <dt class="text-xs text-slate-400">
-                                                {move || tt(context, "Cluster.detailPendingExpiry")}
-                                            </dt>
-                                            <dd aria-live="off" class="font-mono text-xs text-amber-300">
-                                                {move || {
-                                                    let loc = crate::tabs::l10n::locale(context);
-                                                    format_countdown(&loc, exp, now_secs.get()).0
-                                                }}
-                                            </dd>
-                                        </div>
+                                        <dl class="af-v2-facts" data-cols="2">
+                                            <div class="af-v2-fact af-v2-fact--wide">
+                                                <dt class="af-v2-fact-label">
+                                                    {move || tt(context, "Cluster.detailPendingExpiry")}
+                                                </dt>
+                                                <dd
+                                                    aria-live="off"
+                                                    class="af-v2-fact-value af-v2-mono af-cluster-warn-text"
+                                                >
+                                                    {move || {
+                                                        let loc = crate::tabs::l10n::locale(context);
+                                                        format_countdown(&loc, exp, now_secs.get()).0
+                                                    }}
+                                                </dd>
+                                            </div>
+                                        </dl>
                                     }
                                 })}
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailCreatedAt")}
-                                    </dt>
-                                    <dd class="text-xs tabular-nums" title=peer.created_at.clone()>{crate::tabs::l10n::fmt_time(context, &peer.created_at)}</dd>
+                            </div>
+
+                            <div class="af-v2-panel af-cluster-drawer-block">
+                                <p class="af-v2-fact-label">
+                                    {move || tt(context, "Cluster.detailWgPubkey")}
+                                </p>
+                                <div class="af-cluster-keyfield">
+                                    <code class="af-v2-mono af-cluster-pubkey-code">
+                                        {peer.wg_pubkey.clone()}
+                                    </code>
+                                    <button
+                                        type="button"
+                                        class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                        aria-label=move || tt(context, "Cluster.copyPubkey")
+                                        title=move || tt(context, "Cluster.copyPubkey")
+                                        on:click=move |_| {
+                                            copy_text_to_clipboard(context, pubkey_copy.clone());
+                                        }
+                                    >
+                                        <Icon name=IconName::Copy />
+                                    </button>
                                 </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">
-                                        {move || tt(context, "Cluster.detailUpdatedAt")}
-                                    </dt>
-                                    <dd class="text-xs tabular-nums" title=peer.updated_at.clone()>{crate::tabs::l10n::fmt_time(context, &peer.updated_at)}</dd>
-                                </div>
-                            </dl>
+                            </div>
+
+                            <div class="af-v2-panel af-cluster-drawer-block">
+                                <dl class="af-cluster-drawer-list">
+                                    <div>
+                                        <dt class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.detailCapabilities")}
+                                        </dt>
+                                        <dd class="af-v2-mono af-cluster-fact-wrap">{caps}</dd>
+                                    </div>
+                                    <PeerDrawerStorage peer=storage_peer />
+                                </dl>
+                            </div>
                         </div>
                     }
                 })
@@ -2062,5 +2599,161 @@ mod tests {
             ..Default::default()
         };
         assert!(!supports_transcode(&incompatible));
+    }
+
+    #[test]
+    fn edit_endpoint_form_is_dirty_only_when_a_field_differs() {
+        let dirty = |host, port| endpoint_form_is_dirty("192.0.2.21", 51821, host, port);
+        assert!(!dirty("192.0.2.21", "51821"));
+        assert!(!dirty(" 192.0.2.21 ", "51821 "));
+        assert!(!dirty("192.0.2.21", ""));
+        assert!(dirty("192.0.2.22", "51821"));
+        assert!(dirty("192.0.2.22", ""));
+        assert!(dirty("192.0.2.21", "51999"));
+        assert!(dirty("", "51821"));
+    }
+
+    #[test]
+    fn peer_card_status_warns_only_for_a_slow_healthy_link() {
+        assert_eq!(
+            peer_card_status("active", true),
+            ("Cluster.statusHighLatency", "warning")
+        );
+        assert_eq!(
+            peer_card_status("active", false),
+            status_presentation("active")
+        );
+        for state in ["pending", "down", "revoked"] {
+            assert_eq!(peer_card_status(state, true), status_presentation(state));
+        }
+    }
+
+    #[test]
+    fn compact_peer_card_helpers_classify_tones_direction_and_access() {
+        assert_eq!(v2_tone("success"), "ok");
+        assert_eq!(v2_tone("ok"), "ok");
+        assert_eq!(v2_tone("warning"), "warn");
+        assert_eq!(v2_tone("warn"), "warn");
+        assert_eq!(v2_tone("danger"), "bad");
+        assert_eq!(v2_tone("bad"), "bad");
+        assert_eq!(v2_tone("accent"), "accent");
+        assert_eq!(v2_tone("muted"), "idle");
+
+        let mut peer = PeerLinkView {
+            name: "nova.example.com".into(),
+            state: "active".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(compact_direction_summary("en", &peer), "No grants");
+        assert_eq!(compact_access_summary("en", &peer), "No grants");
+
+        peer.grants.outbound = Some(GrantSummaryView {
+            id: "g-out".into(),
+            access: AccessMapView {
+                transcoding: AccessLevel::Write,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(compact_direction_summary("en", &peer), "Outbound only");
+        assert_eq!(compact_access_summary("en", &peer), "Transcoding write");
+
+        peer.grants.inbound = Some(GrantSummaryView {
+            id: "g-in".into(),
+            access: AccessMapView {
+                services: AccessLevel::Read,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(compact_direction_summary("en", &peer), "Two-way");
+        assert_eq!(
+            compact_access_summary("en", &peer),
+            "Out: Transcoding write · In: Services read"
+        );
+
+        peer.grants.outbound = Some(GrantSummaryView {
+            id: "g-out-mix".into(),
+            access: AccessMapView {
+                services: AccessLevel::Write,
+                marketplace: AccessLevel::Write,
+                settings: AccessLevel::Write,
+                files: AccessLevel::Write,
+                updates: AccessLevel::Write,
+                transcoding: AccessLevel::Write,
+                users: AccessLevel::None,
+                network: AccessLevel::None,
+            },
+            ..Default::default()
+        });
+        peer.grants.inbound = Some(GrantSummaryView {
+            id: "g-in-2".into(),
+            access: AccessMapView {
+                services: AccessLevel::Read,
+                network: AccessLevel::Read,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            compact_access_summary("en", &peer),
+            "Out: 6 areas write · In: 2 areas read"
+        );
+
+        peer.grants.outbound = None;
+        assert_eq!(compact_direction_summary("en", &peer), "Inbound only");
+        assert_eq!(compact_access_summary("en", &peer), "2 areas read");
+    }
+
+    #[test]
+    fn structured_access_detail_separates_write_and_read_areas_cleanly() {
+        let empty = AccessMapView::default();
+        assert_eq!(structured_access_detail("en", &empty), None);
+
+        let all_write = AccessMapView {
+            services: AccessLevel::Write,
+            marketplace: AccessLevel::Write,
+            settings: AccessLevel::Write,
+            files: AccessLevel::Write,
+            users: AccessLevel::Write,
+            network: AccessLevel::Write,
+            updates: AccessLevel::Write,
+            transcoding: AccessLevel::Write,
+        };
+        assert_eq!(
+            structured_access_detail("en", &all_write),
+            Some(StructuredAccessDetail::ReadWriteAll)
+        );
+
+        let all_read = AccessMapView {
+            services: AccessLevel::Read,
+            marketplace: AccessLevel::Read,
+            settings: AccessLevel::Read,
+            files: AccessLevel::Read,
+            users: AccessLevel::Read,
+            network: AccessLevel::Read,
+            updates: AccessLevel::Read,
+            transcoding: AccessLevel::Read,
+        };
+        assert_eq!(
+            structured_access_detail("en", &all_read),
+            Some(StructuredAccessDetail::ReadOnlyAll)
+        );
+
+        let mixed = AccessMapView {
+            services: AccessLevel::Write,
+            updates: AccessLevel::Write,
+            users: AccessLevel::Read,
+            network: AccessLevel::Read,
+            ..Default::default()
+        };
+        assert_eq!(
+            structured_access_detail("en", &mixed),
+            Some(StructuredAccessDetail::Buckets {
+                write_areas: vec!["services".into(), "updates".into()],
+                read_areas: vec!["users".into(), "network".into()],
+            })
+        );
     }
 }

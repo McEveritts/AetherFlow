@@ -2214,12 +2214,51 @@ fn v2_boxes_use_subtle_lines() {
     );
 }
 
+/// Network & Cluster tone lines that the box-line allowlist does not cover:
+/// (selector, property, value). Each entry is matched exactly, so no other rule
+/// can use these colors on a border.
+const NC_TONE_LINE_EXEMPTIONS: &[(&str, &str, &str)] = &[
+    (
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-callout"#,
+        "border-left",
+        "2px solid var(--af-v2-callout-rule)",
+    ),
+    (
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-callout-facts > *"#,
+        "border-left",
+        "1px solid var(--af-v2-callout-hairline)",
+    ),
+    (
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) :is(.obs-checkbox, input[type="checkbox"]):not(.af-v2-switch):checked"#,
+        "border-color",
+        "var(--af-v2-accent-strong)",
+    ),
+    (
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-notice"#,
+        "border-left",
+        "2px solid var(--af-v2-accent)",
+    ),
+    (
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-notice-ok"#,
+        "border-left-color",
+        "var(--af-v2-ok-rule)",
+    ),
+    (
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-notice-info"#,
+        "border-left-color",
+        "var(--af-v2-accent)",
+    ),
+];
+
 fn css_box_line_violations(css: &str) -> Vec<String> {
     let mut violations = Vec::new();
 
     for rule in parse_css_rules(css) {
         for (line_no, property, value) in &rule.declarations {
-            if !is_allowed_v2_box_border(&rule.selector, property, value) {
+            let exempt = NC_TONE_LINE_EXEMPTIONS
+                .iter()
+                .any(|(sel, prop, val)| rule.selector == *sel && property == prop && value == val);
+            if !exempt && !is_allowed_v2_box_border(&rule.selector, property, value) {
                 violations.push(format!(
                     "[v2-subtle-box-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 non-overlay borders may only use `var(--af-v2-border-subtle)`, the v2 tone rule/hairline tokens (`--af-v2-warn-rule`, `--af-v2-bad-rule`, `--af-v2-warn-hairline`, `--af-v2-bad-hairline`), `transparent`/`0`/`none`, `var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`), a `<= 1.5px` `var(--af-fg-muted)` ring on `.af-v2-dot`, or (Dashboard shared addition) `var(--af-v2-ok-rule)`/`var(--af-v2-accent-rule)` on left-rule declarations only (`border-left`, `border-left-color`, `border-inline-start*`), or (Svc/Mkt, the Outline divider on the dark v1 Network host) `border-top-color: var(--af-svc-outline-divider)` on `.af-svc-outline-foot` only (see {DESIGN_DOC_REF})",
                     rule.selector
@@ -4597,7 +4636,10 @@ fn css_is_unfilled_background(value: &str) -> bool {
 /// markup states nothing (no `aria-expanded`), so the hook is the native popover state on the
 /// trigger's next sibling, `:has(+ .af-menu:popover-open)`. The open rule must apply on every
 /// pointer (not only inside the fine-pointer hover block), paint a real fill, and outrank the
-/// transparent resting trigger.
+/// transparent resting trigger. A page may also hook the open state higher up, on the anchor
+/// (`.af-menu-anchor:has(> .af-menu:popover-open) > .af-menu-trigger`): that is an open rule too and
+/// must paint a real fill, but it covers only its own scope, so it neither satisfies the required
+/// sibling hook nor raises the specificity the resting rules are compared with.
 fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let mut violations = Vec::new();
@@ -4621,6 +4663,8 @@ fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
                 continue;
             }
             let is_open = subject.contains(":popover-open");
+            // The positive part of the whole selector, so `:not(:has(…:popover-open))` stays a resting rule.
+            let hooked_above = !is_open && css_split_not_groups(sel).1.contains(":popover-open");
             if is_open {
                 if !subject.contains(":has(+ .af-menu") {
                     violations.push(format!(
@@ -4637,6 +4681,13 @@ fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
                         css_selector_specificity(sel),
                         sel.to_string(),
                         rule.selector_line,
+                    ));
+                }
+            } else if hooked_above {
+                if css_is_unfilled_background(background) && !css_selector_is_disabled_state(sel) {
+                    violations.push(format!(
+                        "[v2-menu-trigger-open-unfilled] frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; the open trigger keeps the hover fill",
+                        rule.selector_line
                     ));
                 }
             } else if css_selector_interaction_state(sel) == "rest"
@@ -4721,6 +4772,49 @@ fn v2_menu_trigger_shows_its_open_state() {
         caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-missing]"),
         "{caught:?}"
     );
+    // An open-state rule hooked on the anchor is not a resting trigger; a heavy resting rule still is.
+    let anchor_hooked = r#"
+@layer components {
+  [data-ui="v2"] .af-menu-trigger:has(+ .af-menu:popover-open) { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"].af-page .af-menu-anchor:has(> .af-menu:popover-open) > .af-menu-trigger { background-color: var(--af-v2-surface-2); }
+}
+"#;
+    assert!(check_v2_menu_trigger_open_state(anchor_hooked).is_empty());
+    // An anchor-hooked rule is an open rule, so it may not leave the trigger bare.
+    let anchor_hooked_unfilled = anchor_hooked.replace(
+        "\n}\n",
+        "\n  [data-ui=\"v2\"] .af-svc-card-foot .af-menu-anchor:has(> .af-menu:popover-open) > .af-menu-trigger.af-btn { background-color: transparent; }\n}\n",
+    );
+    let caught = check_v2_menu_trigger_open_state(&anchor_hooked_unfilled);
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-unfilled]"),
+        "{caught:?}"
+    );
+    // It does not stand in for the sibling hook either.
+    let anchor_only = r#"
+@layer components {
+  [data-ui="v2"].af-page .af-menu-anchor:has(> .af-menu:popover-open) > .af-menu-trigger { background-color: var(--af-v2-surface-2); }
+}
+"#;
+    let caught = check_v2_menu_trigger_open_state(anchor_only);
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-missing]"),
+        "{caught:?}"
+    );
+    for heavy_rest in [
+        r#"[data-ui="v2"].af-page .af-menu-anchor > .af-menu-trigger"#,
+        r#"[data-ui="v2"].af-page .af-menu-anchor:not(:has(> .af-menu:popover-open)) > .af-menu-trigger"#,
+    ] {
+        let css = anchor_hooked.replace(
+            "\n}\n",
+            &format!("\n  {heavy_rest} {{ background-color: transparent; }}\n}}\n"),
+        );
+        let caught = check_v2_menu_trigger_open_state(&css);
+        assert!(
+            caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-loses]"),
+            "{heavy_rest}: {caught:?}"
+        );
+    }
     // Open state only on fine pointers: still missing on touch.
     let hover_only = r#"
 @layer components {
@@ -5002,10 +5096,11 @@ fn confirm_dialog_cancel_uses_the_shared_ghost_skin() {
 
 /// The zero-specificity guard every rule in the Svc/Mkt shared section carries on its subject
 /// compound. `:where` keeps cascade outcomes against the page sections unchanged, and a complex
-/// `:not(.af-flowai *, .af-overview *)` on the subject cannot be satisfied by some other
-/// `[data-ui="v2"]` ancestor. It keeps the generic skins off both signed-off v2 pages, FlowAI and
-/// the Dashboard (Overview).
-const SVCMKT_V2_FLOWAI_GUARD: &str = ":where(:not(.af-flowai *, .af-overview *))";
+/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)` on the subject cannot be
+/// satisfied by some other `[data-ui="v2"]` ancestor. It keeps the generic skins off the signed-off
+/// v2 pages: FlowAI, the Dashboard (Overview), Network and Cluster.
+const SVCMKT_V2_FLOWAI_GUARD: &str =
+    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *))";
 const FLOWAI_PAGE_CSS_END_MARKER: &str = "/* === end FlowAI v2 (B3) === */";
 
 fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
@@ -5016,9 +5111,8 @@ fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
 }
 
 /// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must carry `SVCMKT_V2_FLOWAI_GUARD` on its
-/// subject compound (before any pseudo-element), may not mention `.af-flowai` or `.af-overview` any
-/// other way, and the
-/// section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
+/// subject compound (before any pseudo-element), may not mention `.af-flowai`, `.af-overview`,
+/// `.af-network` or `.af-cluster` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
 /// specificity, and Services' fact grid relies on ours coming later.
 fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -5056,16 +5150,19 @@ fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
             checked += 1;
             let line = rule.selector_line;
             let unguarded = sel.replace(SVCMKT_V2_FLOWAI_GUARD, "");
-            if unguarded.contains("af-flowai") || unguarded.contains("af-overview") {
+            if ["af-flowai", "af-overview", "af-network", "af-cluster"]
+                .iter()
+                .any(|page| unguarded.contains(page))
+            {
                 violations.push(format!(
-                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai` or `.af-overview` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
+                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network` or `.af-cluster` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
                 ));
                 continue;
             }
             let subject = selector_subject(sel);
             match subject.find(SVCMKT_V2_FLOWAI_GUARD) {
                 None => violations.push(format!(
-                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai` or `.af-overview`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
+                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network` or `.af-cluster`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
                 )),
                 Some(at) => {
                     if subject.find("::").is_some_and(|pe| pe < at) {
@@ -5104,14 +5201,14 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         )
     };
     let good = wrap(
-        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) { gap: 7px; }
-  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *))::-webkit-scrollbar { display: none; }
+        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { gap: 7px; }
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *))::-webkit-scrollbar { display: none; }
   html[data-touch-mode="true"] [data-ui="v2"] :is(
     .af-btn,
     .af-menu > button
-  ):where(:not(.af-flowai *, .af-overview *)) { min-height: 44px; }
+  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { min-height: 44px; }
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *)) { color: red; }
+    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { color: red; }
   }"#,
     );
     let ok = check_svcmkt_shared_section_flowai_guard(&good);
@@ -5123,11 +5220,11 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *)) .af-v2-facts { display: grid; }"#,
+            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) .af-v2-facts { display: grid; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
@@ -5139,7 +5236,7 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *)) { display: none; }"#,
+            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { display: none; }"#,
             "[v2-flowai-guard-after-pseudo-element]",
         ),
         // The FlowAI-only guard no longer suffices: the skin would still reach the Overview.
@@ -5152,7 +5249,16 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *)) { display: grid; }"#,
+            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { display: grid; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        // The two-page guard no longer suffices either: the skin would still reach Network and Cluster.
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
     ];
@@ -5171,4 +5277,1678 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         caught.len() == 1 && caught[0].contains("[v2-flowai-guard-section-order]"),
         "{caught:?}"
     );
+}
+
+// --- UI v2 Network & Cluster guards (NC) ---
+
+/// The Network & Cluster page sections of `input.css`. Their table and tile rules never
+/// take the shared left rules, which the runtime audit also forbids on these pages
+/// (`allowDashboardLeftRules: false`).
+const NC_PAGE_SECTION_MARKERS: [(&str, &str); 6] = [
+    (
+        "/* === UI v2 data primitives (NC-B1) === */",
+        "/* === end UI v2 data primitives (NC-B1) === */",
+    ),
+    (
+        "/* === UI v2 skin for shared primitives (NC-B1) === */",
+        "/* === end UI v2 skin for shared primitives (NC-B1) === */",
+    ),
+    (
+        "/* === Network v2: frame, summary, WireGuard, diagnostics (NC-B2) === */",
+        "/* === end Network v2: frame, summary, WireGuard, diagnostics (NC-B2) === */",
+    ),
+    (
+        "/* === Network v2: Tailscale, external access, Outline (NC-B3) === */",
+        "/* === end Network v2: Tailscale, external access, Outline (NC-B3) === */",
+    ),
+    (
+        "/* === Cluster v2: frame, summary, peers, pairing (NC-B4) === */",
+        "/* === end Cluster v2: frame, summary, peers, pairing (NC-B4) === */",
+    ),
+    (
+        "/* === Cluster v2: transcoding, grants, storage (NC-B5) === */",
+        "/* === end Cluster v2: transcoding, grants, storage (NC-B5) === */",
+    ),
+];
+
+/// 1-based inclusive line ranges of `NC_PAGE_SECTION_MARKERS` in `raw_css`.
+fn nc_page_section_line_ranges(raw_css: &str) -> Vec<(usize, usize)> {
+    let line_of = |marker: &str| {
+        raw_css
+            .lines()
+            .position(|line| line.trim() == marker)
+            .map(|idx| idx + 1)
+            .unwrap_or_else(|| {
+                panic!("frontend-rs/styles/input.css is missing `{marker}` (see {DESIGN_DOC_REF})")
+            })
+    };
+    NC_PAGE_SECTION_MARKERS
+        .iter()
+        .map(|&(start_marker, end_marker)| {
+            let (start, end) = (line_of(start_marker), line_of(end_marker));
+            assert!(
+                start < end,
+                "`{start_marker}` must come before `{end_marker}` (see {DESIGN_DOC_REF})"
+            );
+            (start, end)
+        })
+        .collect()
+}
+
+fn is_allowed_v2_table_or_tile_border(
+    property: &str,
+    value: &str,
+    allow_shared_left_rules: bool,
+) -> bool {
+    let is_border_line = (property == "border" || property.starts_with("border-"))
+        && !property.ends_with("-radius")
+        && property != "border-collapse"
+        && property != "border-spacing";
+    if !is_border_line {
+        return true;
+    }
+    let val = value.trim().trim_end_matches("!important").trim();
+    matches!(val, "0" | "0px" | "none" | "transparent")
+        || split_css_value_tokens(val).contains(&"var(--af-v2-border-subtle)")
+        // For rules that are not Network & Cluster rules, the shared left-rule colours
+        // (selected-row and tone rules) stay legal on the leading edge only, as whole tokens,
+        // matching `is_allowed_v2_border_color`.
+        || (allow_shared_left_rules
+            && is_v2_left_rule_border_property(property)
+            && split_css_value_tokens(val)
+                .iter()
+                .any(|token| DASHBOARD_V2_LEFT_RULE_BORDER_COLORS.contains(token)))
+}
+
+/// Whether a rule may use the shared left-rule colours on a table or tile. Not if it sits in a
+/// Network & Cluster page section, and not if any selector in its list names one of those page
+/// roots outside `:not(…)`, wherever the rule is written.
+fn v2_rule_allows_shared_left_rules(
+    selector_list: &str,
+    line: usize,
+    nc_ranges: &[(usize, usize)],
+) -> bool {
+    let in_nc_section = nc_ranges
+        .iter()
+        .any(|&(start, end)| (start..=end).contains(&line));
+    let names_nc_root = split_top_level_commas(selector_list)
+        .into_iter()
+        .any(|sel| {
+            let positive = css_split_not_groups(sel).1;
+            [".af-network", ".af-cluster"]
+                .iter()
+                .any(|root| line_has_token_boundary(&positive, root))
+        });
+    !in_nc_section && !names_nc_root
+}
+
+#[test]
+fn v2_table_tile_border_rule_allows_only_shared_left_rules() {
+    assert!(is_allowed_v2_table_or_tile_border(
+        "border-inline-start",
+        "2px solid var(--af-v2-accent-rule)",
+        true
+    ));
+    assert!(is_allowed_v2_table_or_tile_border(
+        "border-left",
+        "2px solid var(--af-v2-ok-rule)",
+        true
+    ));
+    assert!(is_allowed_v2_table_or_tile_border(
+        "border-left-color",
+        "var(--af-v2-ok-rule) !important",
+        true
+    ));
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-top",
+        "2px solid var(--af-v2-accent-rule)",
+        true
+    ));
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border",
+        "1px solid var(--af-v2-ok-rule)",
+        true
+    ));
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-inline-start",
+        "2px solid var(--af-v2-accent)",
+        true
+    ));
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-left",
+        "1px solid var(--af-v2-border)",
+        true
+    ));
+    // Whole tokens only: a mix or a longer name that contains the token is not the shared rule.
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-left",
+        "2px solid color-mix(in srgb, var(--af-v2-ok-rule) 40%, red)",
+        true
+    ));
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-inline-start-color",
+        "var(--af-v2-accent-rule-strong)",
+        true
+    ));
+    // Inside the Network & Cluster sections the shared left rules are not allowed at all.
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-inline-start",
+        "2px solid var(--af-v2-accent-rule)",
+        false
+    ));
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-left-color",
+        "var(--af-v2-ok-rule)",
+        false
+    ));
+    assert!(is_allowed_v2_table_or_tile_border(
+        "border-left",
+        "1px solid var(--af-v2-border-subtle)",
+        false
+    ));
+    // The subtle line counts as a whole token only.
+    assert!(!is_allowed_v2_table_or_tile_border(
+        "border-top",
+        "1px solid color-mix(in srgb, var(--af-v2-border-subtle) 40%, white)",
+        false
+    ));
+
+    // The same left rule, written outside every Network & Cluster section.
+    let left_rule = "{ border-left: 2px solid var(--af-v2-accent-rule); }";
+    let dashboard_selected_row =
+        r#"[data-ui="v2"] .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child"#;
+    for allowed in [
+        dashboard_selected_row.to_string(),
+        r#"[data-ui="v2"] .af-v2-tile:where(:not(.af-services *, .af-network *, .af-cluster *))"#
+            .to_string(),
+    ] {
+        let caught = check_v2_table_tile_borders(&format!("{allowed} {left_rule}"), &[]);
+        assert!(caught.is_empty(), "{allowed}: {caught:?}");
+    }
+    for rejected in [
+        r#"[data-ui="v2"].af-network .af-v2-tile"#.to_string(),
+        r#"[data-ui="v2"].af-cluster .af-v2-table td:first-child"#.to_string(),
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-tile"#.to_string(),
+        // One Network selector withholds the allowance from the whole list.
+        format!(r#"{dashboard_selected_row}, [data-ui="v2"].af-network .af-grid td"#),
+    ] {
+        let caught = check_v2_table_tile_borders(&format!("{rejected} {left_rule}"), &[]);
+        assert!(
+            caught.len() == 1 && caught[0].contains("[v2-table-tile-border]"),
+            "{rejected}: {caught:?}"
+        );
+    }
+    // Inside a section the allowance is withheld whatever the selector says.
+    let caught = check_v2_table_tile_borders(
+        &format!(r#"[data-ui="v2"] .af-v2-tile {left_rule}"#),
+        &[(1, 1)],
+    );
+    assert_eq!(caught.len(), 1, "{caught:?}");
+}
+
+#[test]
+fn nc_page_section_ranges_cover_the_network_and_cluster_sections() {
+    let raw_css = read_input_css();
+    let ranges = nc_page_section_line_ranges(&raw_css);
+    assert_eq!(ranges.len(), NC_PAGE_SECTION_MARKERS.len());
+    let lines: Vec<&str> = raw_css.lines().collect();
+    for &(start, end) in &ranges {
+        let section = lines[start - 1..end].join("\n");
+        assert!(
+            [
+                NC_PAGE_SCOPE,
+                r#"[data-ui="v2"].af-network "#,
+                r#"[data-ui="v2"].af-cluster "#,
+                r#"[data-ui="v2"] .af-cluster-"#,
+            ]
+            .iter()
+            .any(|scope| section.contains(scope)),
+            "NC section at input.css:{start}-{end} holds no Network & Cluster rule"
+        );
+    }
+    // The Dashboard's shared selected-row rule, which needs the allowance, sits outside them.
+    let dashboard_rule = lines
+        .iter()
+        .position(|line| {
+            line.trim()
+                == r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
+        })
+        .map(|idx| idx + 1)
+        .expect("the Dashboard selected-row left rule is present");
+    assert!(ranges
+        .iter()
+        .all(|&(start, end)| dashboard_rule < start || dashboard_rule > end));
+}
+
+fn selector_targets_v2_table_or_tile(sel: &str) -> bool {
+    let subject = selector_subject(sel);
+    if line_has_token_boundary(subject, ".af-v2-tile")
+        || line_has_token_boundary(subject, ".af-tile")
+        || line_has_token_boundary(subject, ".af-v2-table")
+        || line_has_token_boundary(subject, ".af-grid")
+    {
+        return true;
+    }
+    let in_table_context =
+        line_has_token_boundary(sel, ".af-v2-table") || line_has_token_boundary(sel, ".af-grid");
+    if in_table_context {
+        let base = subject.split([':', '[', '.']).next().unwrap_or("").trim();
+        if matches!(
+            base,
+            "table" | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td"
+        ) || subject.contains(":is(th,")
+            || subject.contains("td)")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn v2_data_primitives_are_declared_and_scoped() {
+    let css = strip_css_comments(&read_input_css());
+    let rules = parse_css_rules(&css);
+    let mut violations = Vec::new();
+
+    let required_data_primitives = [
+        ".af-v2-page-head",
+        ".af-v2-page-title",
+        ".af-v2-lede",
+        ".af-v2-sep",
+        ".af-v2-inline-list",
+        ".af-v2-page-actions",
+        ".af-v2-strip",
+        ".af-v2-tile",
+        ".af-v2-tile-label",
+        ".af-v2-tile-value",
+        ".af-v2-tile-unit",
+        ".af-v2-tile-meta",
+        ".af-v2-tile-note",
+        ".af-v2-tabs",
+        ".af-v2-tab",
+        ".af-v2-tab-count",
+        ".af-v2-section",
+        ".af-v2-section-head",
+        ".af-v2-section-desc",
+        ".af-v2-section-actions",
+        ".af-v2-facts",
+        ".af-v2-fact",
+        ".af-v2-fact--wide",
+        ".af-v2-fact-label",
+        ".af-v2-fact-value",
+        ".af-v2-mono",
+        ".af-v2-status",
+        ".af-v2-callout",
+        ".af-v2-callout-title",
+        ".af-v2-callout-body",
+        ".af-v2-callout-facts",
+        ".af-v2-callout-actions",
+        ".af-v2-toolbar",
+        ".af-v2-toolbar-count",
+        ".af-v2-search",
+        ".af-v2-seg",
+        ".af-v2-table",
+        ".af-v2-grid-host",
+        ".af-v2-name",
+        ".af-v2-modal-body",
+        ".af-v2-rows",
+        ".af-v2-row",
+        ".af-v2-row-title",
+        ".af-v2-row-desc",
+        ".af-v2-switch",
+        ".af-v2-field",
+        ".af-v2-select",
+        ".af-v2-meter",
+        ".af-v2-disclosure",
+        ".af-v2-empty",
+    ];
+    let mut found_in_layer: BTreeSet<&str> = BTreeSet::new();
+
+    for rule in &rules {
+        let in_components = rule.at_rules.iter().any(|at| at == "@layer components");
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if sel.contains(".af-v2-") && !is_v2_scoped_selector(sel) {
+                violations.push(format!(
+                    "[v2-data-scope-leak] frontend-rs/styles/input.css:{} styles `{sel}` outside `[data-ui=\"v2\"]` (see {DESIGN_DOC_REF})",
+                    rule.selector_line
+                ));
+            }
+            if in_components && is_v2_scoped_selector(sel) {
+                for &prim in &required_data_primitives {
+                    if line_has_token_boundary(sel, prim) {
+                        found_in_layer.insert(prim);
+                    }
+                }
+            }
+        }
+    }
+
+    for &prim in &required_data_primitives {
+        if !found_in_layer.contains(prim) {
+            violations.push(format!(
+                "[missing-v2-data-primitive] frontend-rs/styles/input.css is missing `{prim}` under `[data-ui=\"v2\"]` inside `@layer components` (see {DESIGN_DOC_REF})"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 data primitive contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn v2_skin_for_shared_primitives_is_strictly_scoped() {
+    let raw_css = read_input_css();
+    let start_marker = "/* === UI v2 skin for shared primitives (NC-B1) === */";
+    let end_marker = "/* === end UI v2 skin for shared primitives (NC-B1) === */";
+
+    let start = raw_css.find(start_marker).unwrap_or_else(|| {
+        panic!("frontend-rs/styles/input.css is missing `{start_marker}` (see {DESIGN_DOC_REF})")
+    });
+    let end = raw_css[start..].find(end_marker).unwrap_or_else(|| {
+        panic!("frontend-rs/styles/input.css is missing `{end_marker}` (see {DESIGN_DOC_REF})")
+    }) + start;
+
+    let skin_css = strip_css_comments(&raw_css[start..end]);
+    let rules = parse_css_rules(&skin_css);
+    assert!(
+        !rules.is_empty(),
+        "UI v2 shared-primitive skin section must declare rules (see {DESIGN_DOC_REF})"
+    );
+
+    let required_skinned_v1_classes = [
+        ".af-btn",
+        ".af-btn-primary",
+        ".af-actions",
+        ".af-input",
+        ".af-tab",
+        ".af-segmented",
+        ".af-notice",
+        ".af-grid",
+        ".af-disclosure",
+        ".af-code",
+        ".af-caps",
+        "dialog.af-modal",
+        ".af-menu",
+        ".af-setting-row",
+        ".af-tile",
+        ".af-row",
+        ".af-item-title",
+        ".af-empty",
+    ];
+    let mut found: BTreeSet<&str> = BTreeSet::new();
+    let mut violations = Vec::new();
+
+    for rule in &rules {
+        if !rule_is_v2_scoped(&rule.selector) {
+            violations.push(format!(
+                "[v2-skin-scope-leak] UI v2 shared-primitive skin declares unscoped selector `{}` — every v2-skin rule must be prefixed with `[data-ui=\"v2\"]` (or `html[...] [data-ui=\"v2\"]`; see {DESIGN_DOC_REF})",
+                rule.selector
+            ));
+        }
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for &cls in &required_skinned_v1_classes {
+                if sel.contains(cls) {
+                    found.insert(cls);
+                }
+            }
+        }
+    }
+
+    for &cls in &required_skinned_v1_classes {
+        if !found.contains(cls) {
+            violations.push(format!(
+                "[missing-v2-skin] UI v2 shared-primitive skin is missing coverage for `{cls}` (see {DESIGN_DOC_REF})"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 shared-primitive skin contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn v2_forbids_uppercase_text_transform() {
+    let css = strip_css_comments(&read_input_css());
+    let mut violations = Vec::new();
+
+    for rule in parse_css_rules(&css) {
+        if !rule_touches_v2(&rule.selector) {
+            continue;
+        }
+        // The other uppercase v2 rules: FlowAI's conversation group label, and the initials
+        // Streaming's poster shows in place of missing artwork.
+        let all_exempt = split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .all(|sel| {
+                line_has_token_boundary(selector_subject(sel), ".af-v2-kbd")
+                    || sel == r#"[data-ui="v2"] .af-v2-convos-group-label"#
+                    || sel == r#"[data-ui="v2"]:where(.af-streaming) .af-v2-poster"#
+            });
+        if all_exempt {
+            continue;
+        }
+        for (line_no, property, value) in &rule.declarations {
+            if property == "text-transform"
+                && value
+                    .trim()
+                    .trim_end_matches("!important")
+                    .trim()
+                    .eq_ignore_ascii_case("uppercase")
+            {
+                violations.push(format!(
+                    "[v2-no-uppercase] frontend-rs/styles/input.css:{line_no} (`{}`) sets `text-transform: {value}` — UI v2 uses sentence-case labels (only `.af-v2-kbd`, FlowAI's `.af-v2-convos-group-label` and Streaming's `.af-v2-poster` may uppercase; see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 sentence-case contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn check_v2_table_tile_borders(raw_css: &str, nc_ranges: &[(usize, usize)]) -> Vec<String> {
+    let css = strip_css_comments(raw_css);
+    let mut violations = Vec::new();
+
+    for rule in parse_css_rules(&css) {
+        if !rule_touches_v2(&rule.selector) {
+            continue;
+        }
+        let targets_table_or_tile = split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(selector_targets_v2_table_or_tile);
+        if !targets_table_or_tile {
+            continue;
+        }
+        let allow_shared_left_rules =
+            v2_rule_allows_shared_left_rules(&rule.selector, rule.selector_line, nc_ranges);
+        for (line_no, property, value) in &rule.declarations {
+            if !is_allowed_v2_table_or_tile_border(property, value, allow_shared_left_rules) {
+                violations.push(format!(
+                    "[v2-table-tile-border] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — v2 tables and tiles must use no border or `var(--af-v2-border-subtle)` only (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_tables_and_tiles_use_only_subtle_or_no_borders() {
+    let raw_css = read_input_css();
+    let violations = check_v2_table_tile_borders(&raw_css, &nc_page_section_line_ranges(&raw_css));
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 table/tile border contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn find_nc_section_scope_violations(
+    raw_css: &str,
+    start_marker: &str,
+    end_marker: &str,
+) -> Vec<String> {
+    let start = raw_css.find(start_marker).unwrap_or_else(|| {
+        panic!("frontend-rs/styles/input.css is missing `{start_marker}` (see {DESIGN_DOC_REF})")
+    });
+    let end = raw_css[start..].find(end_marker).unwrap_or_else(|| {
+        panic!("frontend-rs/styles/input.css is missing `{end_marker}` (see {DESIGN_DOC_REF})")
+    }) + start;
+
+    let section_css = strip_css_comments(&raw_css[start..end]);
+    let rules = parse_css_rules(&section_css);
+    assert!(
+        !rules.is_empty(),
+        "section `{start_marker}` must declare rules (see {DESIGN_DOC_REF})"
+    );
+
+    let line_offset = raw_css[..start].bytes().filter(|&b| b == b'\n').count();
+    let mut violations = Vec::new();
+    for rule in &rules {
+        if !rule_is_v2_scoped(&rule.selector) {
+            violations.push(format!(
+                "[nc-section-scope-leak] frontend-rs/styles/input.css:{} inside `{start_marker}` declares unscoped selector `{}` — every rule in NC-B1..NC-B5 must be scoped under `[data-ui=\"v2\"]` (see {DESIGN_DOC_REF})",
+                line_offset + rule.selector_line,
+                rule.selector
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_nc_page_sections_are_strictly_v2_scoped() {
+    let raw_css = read_input_css();
+    let sections = [
+        (
+            "/* === UI v2 data primitives (NC-B1) === */",
+            "/* === end UI v2 data primitives (NC-B1) === */",
+        ),
+        (
+            "/* === Network v2: frame, summary, WireGuard, diagnostics (NC-B2) === */",
+            "/* === end Network v2: frame, summary, WireGuard, diagnostics (NC-B2) === */",
+        ),
+        (
+            "/* === Network v2: Tailscale, external access, Outline (NC-B3) === */",
+            "/* === end Network v2: Tailscale, external access, Outline (NC-B3) === */",
+        ),
+        (
+            "/* === Cluster v2: frame, summary, peers, pairing (NC-B4) === */",
+            "/* === end Cluster v2: frame, summary, peers, pairing (NC-B4) === */",
+        ),
+        (
+            "/* === Cluster v2: transcoding, grants, storage (NC-B5) === */",
+            "/* === end Cluster v2: transcoding, grants, storage (NC-B5) === */",
+        ),
+    ];
+
+    let mut violations = Vec::new();
+    for (start_marker, end_marker) in sections {
+        violations.extend(find_nc_section_scope_violations(
+            &raw_css,
+            start_marker,
+            end_marker,
+        ));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 NC-section scoping violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+fn normalize_selector_whitespace(sel: &str) -> String {
+    sel.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_v1_uppercase_override_violations(raw_css: &str) -> Vec<String> {
+    let css = strip_css_comments(raw_css);
+    let rules = parse_css_rules(&css);
+
+    let mut v1_uppercase: Vec<(usize, String)> = Vec::new();
+    let mut v2_none_overrides: BTreeSet<String> = BTreeSet::new();
+
+    for rule in &rules {
+        let sets_uppercase = rule.declarations.iter().any(|(_, prop, val)| {
+            prop == "text-transform"
+                && val
+                    .trim()
+                    .trim_end_matches("!important")
+                    .trim()
+                    .eq_ignore_ascii_case("uppercase")
+        });
+        let sets_none = rule.declarations.iter().any(|(_, prop, val)| {
+            prop == "text-transform"
+                && val
+                    .trim()
+                    .trim_end_matches("!important")
+                    .trim()
+                    .eq_ignore_ascii_case("none")
+        });
+
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = normalize_selector_whitespace(sel);
+            if sets_uppercase && !rule_touches_v2(&norm) {
+                v1_uppercase.push((rule.selector_line, norm));
+            } else if sets_none && is_v2_scoped_selector(&norm) {
+                // The v1 classes concerned are rendered by Network and Cluster
+                // only, so their resets carry that page scope.
+                v2_none_overrides.insert(norm.replace(":where(.af-network, .af-cluster)", ""));
+            }
+        }
+    }
+
+    assert!(
+        !v1_uppercase.is_empty(),
+        "expected at least one v1 `text-transform: uppercase` selector to guard against leaking into v2"
+    );
+
+    let mut violations = Vec::new();
+    for (line_no, v1_sel) in &v1_uppercase {
+        let expected = format!(r#"[data-ui="v2"] {v1_sel}"#);
+        if !v2_none_overrides.contains(&expected) {
+            violations.push(format!(
+                "[v2-missing-uppercase-reset] frontend-rs/styles/input.css:{line_no} sets `text-transform: uppercase` on v1 selector `{v1_sel}` without a matching `{expected} {{ text-transform: none; }}` override (see {DESIGN_DOC_REF})"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_overrides_every_v1_uppercase_selector() {
+    let violations = find_v1_uppercase_override_violations(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "UI v2 uppercase-reset contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn v2_nc_section_and_uppercase_guards_fail_when_broken() {
+    // Negative test 1: an unscoped selector added inside NC-B4 must trip the section guard.
+    let leaked_section = r#"
+/* === Cluster v2: frame, summary, peers, pairing (NC-B4) === */
+@layer components {
+  [data-ui="v2"] .af-cluster-ok { color: inherit; }
+  .af-cluster-leaked { color: red; }
+}
+/* === end Cluster v2: frame, summary, peers, pairing (NC-B4) === */
+"#;
+    let scope_violations = find_nc_section_scope_violations(
+        leaked_section,
+        "/* === Cluster v2: frame, summary, peers, pairing (NC-B4) === */",
+        "/* === end Cluster v2: frame, summary, peers, pairing (NC-B4) === */",
+    );
+    assert_eq!(scope_violations.len(), 1, "{scope_violations:?}");
+    assert!(
+        scope_violations[0].contains(".af-cluster-leaked"),
+        "{scope_violations:?}"
+    );
+
+    // Negative test 2: a v1 uppercase selector without a matching `[data-ui="v2"]` reset must fail.
+    let missing_reset = r#"
+.af-caps { text-transform: uppercase; }
+.af-page-eyebrow { text-transform: uppercase; }
+[data-ui="v2"] .af-caps { text-transform: none; }
+"#;
+    let uppercase_violations = find_v1_uppercase_override_violations(missing_reset);
+    assert_eq!(uppercase_violations.len(), 1, "{uppercase_violations:?}");
+    assert!(
+        uppercase_violations[0].contains(".af-page-eyebrow"),
+        "{uppercase_violations:?}"
+    );
+}
+
+#[test]
+fn light_theme_buttons_are_soft_filled_and_menu_items_stay_transparent_at_rest() {
+    let raw_css = read_input_css();
+    let skin_css = strip_css_comments(nc_section(
+        &raw_css,
+        "UI v2 skin for shared primitives (NC-B1)",
+    ));
+    let primitives_css = strip_css_comments(nc_section(&raw_css, "UI v2 data primitives (NC-B1)"));
+    let rules = parse_css_rules(&skin_css);
+
+    // Secondary buttons look the same on the page and in a panel: the base soft
+    // fill, with no light-theme outline or white-card variant.
+    for rule in rules.iter().chain(parse_css_rules(&primitives_css).iter()) {
+        for sel in split_top_level_commas(&rule.selector) {
+            let sel = normalize_selector_whitespace(sel);
+            let subject = selector_subject(&sel);
+            if !sel.contains(r#"html[data-theme="light"]"#)
+                || !(line_has_token_boundary(subject, ".af-btn")
+                    || line_has_token_boundary(subject, ".af-v2-btn"))
+                || sel.contains(".af-menu >")
+            {
+                continue;
+            }
+            for (line_no, property, value) in &rule.declarations {
+                let outlines = property.starts_with("border")
+                    && property != "border-radius"
+                    && value.trim() != "0";
+                let white =
+                    property.starts_with("background") && value.contains("var(--af-v2-surface-1)");
+                assert!(
+                    !outlines && !white,
+                    "input.css:{line_no} (`{sel}`) sets `{property}: {value}` — light secondary buttons are soft-filled with no outline"
+                );
+            }
+        }
+    }
+
+    let mut found_light_menu_rest_transparent = false;
+    let mut found_light_menu_focus_surface2 = false;
+    let mut found_light_menu_hover_surface2 = false;
+
+    for rule in &rules {
+        let sel = normalize_selector_whitespace(&rule.selector);
+        if sel.contains(r#"html[data-theme="light"]"#) && sel.contains(".af-menu >") {
+            let sets_transparent = rule
+                .declarations
+                .iter()
+                .any(|(_, prop, val)| prop == "background-color" && val.trim() == "transparent");
+            let sets_surface2 = rule.declarations.iter().any(|(_, prop, val)| {
+                prop == "background-color" && val.contains("var(--af-v2-surface-2)")
+            });
+            if sets_transparent && !sel.contains(":hover") && !sel.contains(":focus-visible") {
+                found_light_menu_rest_transparent = true;
+            }
+            if sets_surface2 && sel.contains(":focus-visible") && sel.contains(":active") {
+                found_light_menu_focus_surface2 = true;
+            }
+            if sets_surface2 && sel.contains(":hover") {
+                found_light_menu_hover_surface2 = true;
+            }
+        }
+    }
+
+    assert!(
+        found_light_menu_rest_transparent,
+        "missing explicit light-theme `.af-menu > … {{ background-color: transparent }}` rest rule (WO 1.1)"
+    );
+    assert!(
+        found_light_menu_focus_surface2,
+        "missing explicit light-theme `.af-menu > …` `:focus-visible`/`:active` surface-2 rule (WO 1.1)"
+    );
+    assert!(
+        found_light_menu_hover_surface2,
+        "missing explicit light-theme `.af-menu > …` `:hover` surface-2 rule (WO 1.1)"
+    );
+}
+
+/// A resting border on a control in a sunken dialog panel out-ranks the shared
+/// `:focus` rules and hides keyboard focus in light.
+#[test]
+fn sunken_dialog_control_rules_never_hide_the_focus_border() {
+    let css = strip_css_comments(&read_input_css());
+    let controls = [
+        ".af-input",
+        ".af-select",
+        ".af-v2-input",
+        ".af-v2-input-wrap",
+        ".af-v2-select",
+    ];
+    let mut found_light_rest_rule = false;
+    let mut violations = Vec::new();
+
+    for rule in parse_css_rules(&css) {
+        for sel in split_top_level_commas(&rule.selector) {
+            let sel = normalize_selector_whitespace(sel);
+            if !sel.contains("dialog.af-modal .af-v2-panel")
+                || !controls
+                    .iter()
+                    .any(|class| line_has_token_boundary(&sel, class))
+            {
+                continue;
+            }
+            let stops_at_focus = sel.contains(":not(:focus-within)");
+            for (line_no, property, value) in &rule.declarations {
+                if !property.starts_with("border") || property == "border-radius" {
+                    continue;
+                }
+                let is_focus_rule = !stops_at_focus && sel.contains(":focus");
+                if is_focus_rule && value.contains("var(--af-v2-accent)") {
+                    continue;
+                }
+                if stops_at_focus && value.trim() == "transparent" {
+                    found_light_rest_rule |= sel.starts_with(r#"html[data-theme="light"]"#);
+                    continue;
+                }
+                violations.push(format!(
+                    "[v2-dialog-focus] frontend-rs/styles/input.css:{line_no} (`{sel}`) sets `{property}: {value}` on a control in a sunken dialog panel — keep it borderless (`transparent`) and scope it with `:not(:focus-within)`"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "sunken dialog control contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+    assert!(
+        found_light_rest_rule,
+        "missing the light-theme borderless rule for controls in sunken dialog panels"
+    );
+}
+
+#[test]
+fn v2_grid_columns_share_their_edges_with_headers_and_toolbar() {
+    let css = strip_css_comments(&read_input_css());
+    let rules = parse_css_rules(&css);
+    let declares = |selector: &str, property: &str, value: &str| {
+        rules.iter().any(|rule| {
+            normalize_selector_whitespace(&rule.selector) == selector
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|(_, prop, val)| prop == property && val == value)
+        })
+    };
+
+    // Numeric header: nothing is reserved after the label, so it ends where the
+    // right-aligned values end.
+    let numeric_button = r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-grid-host .af-v2-grid-th.af-v2-num .af-v2-grid-sort-btn"#;
+    assert!(declares(numeric_button, "flex-direction", "row-reverse"));
+    assert!(declares(numeric_button, "padding-inline", "0"));
+    // First column: 16px, like the toolbar and the footer hint.
+    assert!(declares(
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-panel :is(.af-v2-table, .af-v2-grid-table) tr > :is(th, td):first-child:not([colspan])"#,
+        "padding-inline-start",
+        "16px"
+    ));
+    // Last column: the same 16px on the end side, except a row-actions column.
+    assert!(declares(
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-panel :is(.af-v2-table, .af-v2-grid-table) tr > :is(th, td):last-child:not([colspan]):not(.af-net-col-actions)"#,
+        "padding-inline-end",
+        "16px"
+    ));
+    // Stacked rows carry the inset themselves, so their edge cells add none.
+    assert!(declares(
+        r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-panel .af-v2-table.af-net-wg-table tbody tr > :is(th, td):is(:first-child, :last-child):not([colspan])"#,
+        "padding-inline",
+        "0"
+    ));
+}
+
+const NC_PAGE_SCOPE: &str = r#"[data-ui="v2"]:where(.af-network, .af-cluster)"#;
+
+fn nc_section<'a>(raw_css: &'a str, name: &str) -> &'a str {
+    let start_marker = format!("/* === {name} === */");
+    let end_marker = format!("/* === end {name} === */");
+    let start = raw_css
+        .find(&start_marker)
+        .unwrap_or_else(|| panic!("input.css is missing `{start_marker}`"));
+    let end = raw_css[start..]
+        .find(&end_marker)
+        .unwrap_or_else(|| panic!("input.css is missing `{end_marker}`"))
+        + start;
+    &raw_css[start..end]
+}
+
+/// The shared Network & Cluster sections use class names that FlowAI and the
+/// foundation also style, so each of their rules names the two page roots.
+fn nc_page_scope_violations(css: &str) -> Vec<String> {
+    let page_lists = [
+        r#"[data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster, [data-layout="data"])"#,
+        r#"[data-ui="v2"]:where(:not(.af-streaming)):is(.af-network, .af-cluster, [data-layout="data"])"#,
+    ];
+    let mut violations = Vec::new();
+    for rule in parse_css_rules(css) {
+        for sel in split_top_level_commas(&rule.selector) {
+            let sel = normalize_selector_whitespace(sel);
+            if sel.is_empty() {
+                continue;
+            }
+            let Some(attr) = sel.find(r#"[data-ui="v2"]"#) else {
+                violations.push(format!("line {}: `{sel}`", rule.selector_line));
+                continue;
+            };
+            let from_attr = &sel[attr..];
+            if !from_attr.starts_with(NC_PAGE_SCOPE)
+                && !page_lists.iter().any(|list| from_attr.starts_with(list))
+            {
+                violations.push(format!("line {}: `{sel}`", rule.selector_line));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_nc_shared_sections_are_scoped_to_the_network_and_cluster_roots() {
+    let raw_css = read_input_css();
+    for name in [
+        "UI v2 data primitives (NC-B1)",
+        "UI v2 skin for shared primitives (NC-B1)",
+    ] {
+        let violations = nc_page_scope_violations(&strip_css_comments(nc_section(&raw_css, name)));
+        assert!(
+            violations.is_empty(),
+            "`{name}` rules must start `{NC_PAGE_SCOPE}` so they cannot restyle other v2 pages:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    let leak = r#"[data-ui="v2"] .af-v2-facts { display: grid; }"#;
+    assert_eq!(nc_page_scope_violations(leak).len(), 1);
+}
+
+/// Ghost buttons are soft-filled app-wide.
+#[test]
+fn v2_nc_sections_never_make_a_ghost_button_transparent() {
+    let raw_css = read_input_css();
+    for name in [
+        "UI v2 data primitives (NC-B1)",
+        "UI v2 skin for shared primitives (NC-B1)",
+        "Network v2: frame, summary, WireGuard, diagnostics (NC-B2)",
+        "Cluster v2: transcoding, grants, storage (NC-B5)",
+        "Cluster v2: frame, summary, peers, pairing (NC-B4)",
+        "Network v2: Tailscale, external access, Outline (NC-B3)",
+    ] {
+        for rule in parse_css_rules(&strip_css_comments(nc_section(&raw_css, name))) {
+            if !rule.selector.contains("ghost") {
+                continue;
+            }
+            for (_, property, value) in &rule.declarations {
+                assert!(
+                    !(property.starts_with("background") && value.contains("transparent")),
+                    "`{name}`: `{}` sets `{property}: {value}` on a ghost button",
+                    rule.selector
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nc_tone_line_exemptions_all_match_a_declaration() {
+    let rules = parse_css_rules(&strip_css_comments(&read_input_css()));
+    for (selector, property, value) in NC_TONE_LINE_EXEMPTIONS {
+        assert!(
+            rules.iter().any(|rule| rule.selector == *selector
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|(_, prop, val)| prop == property && val == value)),
+            "unused exemption: `{selector}` {{ {property}: {value} }}"
+        );
+    }
+}
+
+/// FlowAI styles `.af-v2-facts` / `.af-v2-fact` for its approval callout without
+/// a page scope; the data-page facts reset what those rules set.
+#[test]
+fn v2_nc_facts_reset_the_flowai_approval_fact_styles() {
+    let raw_css = read_input_css();
+    let css = strip_css_comments(nc_section(&raw_css, "UI v2 data primitives (NC-B1)"));
+    let rules = parse_css_rules(&css);
+    let declares = |subject: &str, property: &str, value: &str| {
+        let wanted = format!("{NC_PAGE_SCOPE} {subject}");
+        rules.iter().any(|rule| {
+            split_top_level_commas(&rule.selector)
+                .into_iter()
+                .any(|sel| normalize_selector_whitespace(sel) == wanted)
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|(_, prop, val)| prop == property && val == value)
+        })
+    };
+    for (subject, property, value) in [
+        (".af-v2-facts", "margin", "0"),
+        (".af-v2-fact", "border-left", "0"),
+        (".af-v2-fact:first-child", "padding-left", "18px"),
+        (".af-v2-fact:nth-child(odd)", "padding-left", "18px"),
+        (".af-v2-fact:nth-child(n + 3)", "border-top", "0"),
+        (".af-v2-fact:nth-child(n + 3)", "padding-top", "12px"),
+        ("dt.af-v2-fact-label", "font-size", "12px"),
+        ("dd.af-v2-fact-value", "font-size", "13.5px"),
+        ("dd.af-v2-fact-value", "font-weight", "400"),
+    ] {
+        assert!(
+            declares(subject, property, value),
+            "missing `{subject} {{ {property}: {value} }}`"
+        );
+    }
+}
+
+// --- Other pages' shared skins never reach Network or Cluster ---
+
+const NC_PAGE_ROOT_EXCLUSIONS: [&str; 2] = [".af-network *", ".af-cluster *"];
+const NC_DASHBOARD_SHARED_MARKERS: (&str, &str) = (
+    "/* === UI v2 shared additions (Dashboard B1) === */",
+    "/* === end UI v2 shared additions (Dashboard B1) === */",
+);
+/// The Dashboard shared-section selectors that carry a page exclusion, by identity: each is listed
+/// without its `:where(:not(…))`, sorted, once per occurrence in `input.css`. Dropping a guard,
+/// moving one or adding a rule changes this list or the next one.
+const NC_DASHBOARD_EXCLUDED_SELECTORS: &[&str] = &[
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary:not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"]):disabled"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="danger"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-drawer dialog.af-modal"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-empty"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-empty h3"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-empty p"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input::placeholder"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input:focus"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-modal-head .af-btn:not([role="switch"])"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-modal-head .af-btn:not([role="switch"])"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-modal-head .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-tag"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-tag-accent"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-btn[data-tone="accent"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-title"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-title > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="accent"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="bad"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="bad"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="warn"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="warn"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="warn"] > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-code"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-field"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-field > label"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meta"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-row"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-row + .af-v2-row"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-rows"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-section-head"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-section-head .af-v2-tools"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-section-head > :is(h2, h3)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"])"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:not([aria-pressed="true"]):not([aria-selected="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg::-webkit-scrollbar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline > select"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline > select:focus"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline:focus-within"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-toolbar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-tools"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, .af-input) option"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline):not(:disabled):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) dialog.af-modal"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) dialog.af-modal .af-modal-head"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress::-moz-progress-bar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress::-webkit-progress-bar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress::-webkit-progress-value"#,
+    r#"html:not([data-touch-mode="false"]) [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-segmented > .af-tab, .af-modal-head .af-btn:not([role="switch"]) )"#,
+    r#"html:not([data-touch-mode="false"]) [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-v2-disclosure > summary, .af-v2-select, select.af-v2-input, .af-v2-select--inline, .af-v2-select--inline > select, .af-btn, .af-btn-primary, .af-segmented > .af-tab )"#,
+    r#"html:not([data-touch-mode="false"]) [data-ui="v2"]:where(:not(.af-streaming)) :is(.af-input, .af-v2-select--inline > select)"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-code"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"])"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input)"#,
+    r#"html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-segmented > .af-tab, .af-modal-head .af-btn:not([role="switch"]) )"#,
+    r#"html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-v2-disclosure > summary, .af-v2-select, select.af-v2-input, .af-v2-select--inline, .af-v2-select--inline > select, .af-btn, .af-btn-primary, .af-segmented > .af-tab, .af-input )"#,
+];
+/// The rest of the Dashboard shared section: selectors with no page exclusion, listed the same way.
+/// A new one is a decision to make: give it the page exclusion, or add it here after checking what
+/// it does on Network and Cluster.
+const NC_DASHBOARD_UNEXCLUDED_SELECTORS: &[&str] = &[
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary:disabled"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary[aria-disabled="true"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[aria-disabled="true"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[aria-pressed="true"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="accent"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="warn"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="warn"]:not(:disabled):not([aria-disabled="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart path.af-wasm-area-curve"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart path.af-wasm-secondary-curve"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart svg text"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart-tooltip"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-disclosure"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-disclosure:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid + p"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):is(:first-child, :last-child)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible tr[aria-selected="true"] > td"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid tbody tr:not([data-grid-spacer]) > td"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid tbody tr:not([data-grid-spacer]):hover > td"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid th"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid thead"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-danger"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-info"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-ok"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-warn"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-ov-row:has(> .af-v2-panel:first-child .af-empty):has(> .af-v2-panel:last-child .af-empty)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-head"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-head > :is(h2, h3)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-title"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-title"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:is(.af-tab-active, [aria-pressed="true"], [aria-selected="true"])"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:not(.af-tab-active):not([aria-pressed="true"]):not([aria-selected="true"]):hover"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented::-webkit-scrollbar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-skeleton"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-body"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-body--mono"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-content"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-main"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-main > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="bad"] > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="ok"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="ok"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="ok"] > .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary .af-v2-disclosure-chev"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary > .af-icon:first-child"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary::-webkit-details-marker"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary::marker"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure[open] > summary .af-v2-disclosure-chev"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure[open] > summary > .af-icon:first-child"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-hint"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-legend"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-legend :is(b, strong)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-legend > span"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-buffer"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="bad"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="danger"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="muted"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="ok"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="series-2"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="two"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="warn"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="bad"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="danger"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="muted"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="ok"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="series-2"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="two"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="warn"] .af-v2-meter-fill"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel .af-empty"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel .af-grid-empty"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel--pad"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel--pad"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-head"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-head .af-v2-tools"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-head :is(h2, h3)"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-lede"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline > label"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack--lg"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack--thin"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="bad"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="muted"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="ok"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="series-2"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="two"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="warn"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-label"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-label .af-icon"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-sub"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-unit"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-value"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-value"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stats"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stats"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch--two"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="bad"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="muted"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="ok"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="series-2"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="two"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="warn"]"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table tbody tr:hover td"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table tbody tr:last-child td"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table td"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table th"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table-num"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-tile"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-toolbar .af-v2-input-wrap"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-toolbar .af-v2-input-wrap"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="bad"]::-moz-progress-bar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="bad"]::-webkit-progress-value"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="muted"]::-moz-progress-bar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="muted"]::-webkit-progress-value"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="ok"]::-moz-progress-bar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="ok"]::-webkit-progress-value"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="warn"]::-moz-progress-bar"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="warn"]::-webkit-progress-value"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) select.af-input"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) select.af-v2-input"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)) select.af-v2-input:focus-visible"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dd"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dt"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--inline"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--inline dd"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--inline dt"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--wide"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[aria-pressed="true"]"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-empty h3:is(.text-slate-100, .text-slate-200, .text-slate-300, .text-white):not(.af-btn-primary):not([data-tone="primary"]):not(.af-skip-link)"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:is(.af-tab-active, [aria-pressed="true"], [aria-selected="true"])"#,
+    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-tile"#,
+];
+/// A shared selector written for another page's root may use `[data-ui="v2"]` as its subject.
+const NC_OTHER_PAGE_ROOTS: [&str; 4] = [
+    ".af-flowai",
+    ".af-overview",
+    ".af-services",
+    ".af-marketplace",
+];
+/// The one selector that cannot be excluded: it matches the page roots themselves, which a
+/// descendant exclusion cannot reach. It is allowed only while it declares nothing but the Dashboard's
+/// chart tokens, which neither page reads.
+const NC_INERT_DASHBOARD_SELECTOR: &str = STREAMING_EXCLUSION;
+const NC_INERT_PROPERTY_PREFIX: &str = "--af-chart-";
+
+/// Index of the `)` that closes a group whose `(` has just been consumed.
+fn css_group_end(rest: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(idx),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A selector without its `:where(:not(… *))` page exclusions: the identity the inventories list.
+/// An exclusion of a page root itself, such as `STREAMING_EXCLUSION`, is part of the identity.
+fn selector_without_page_exclusions(sel: &str) -> String {
+    let sel = normalize_selector_whitespace(sel);
+    let mut out = String::new();
+    let mut rest = sel.as_str();
+    while let Some(at) = rest.find(":where(:not(") {
+        let body = &rest[at + ":where(".len()..];
+        let Some(close) = css_group_end(body) else {
+            break;
+        };
+        let excludes_descendants = body[..close].contains(" *");
+        let keep = if excludes_descendants {
+            at
+        } else {
+            at + ":where(".len() + close + 1
+        };
+        out.push_str(&rest[..keep]);
+        rest = &body[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether the selector's subject is a v2 page root itself, which no descendant exclusion can keep
+/// it off.
+fn selector_matches_a_page_root(sel: &str) -> bool {
+    let subject = css_split_not_groups(selector_subject(sel)).1;
+    subject.contains("[data-ui=")
+        && !NC_OTHER_PAGE_ROOTS
+            .iter()
+            .any(|page| line_has_token_boundary(&subject, page))
+}
+
+/// `- ` lines for pinned selectors that are gone, `+ ` lines for selectors that are new.
+fn nc_inventory_diff(pinned: &[&str], found: &[String]) -> String {
+    let mut unmatched: Vec<&str> = found.iter().map(String::as_str).collect();
+    let mut lines = Vec::new();
+    for wanted in pinned {
+        match unmatched.iter().position(|sel| sel == wanted) {
+            Some(at) => {
+                unmatched.remove(at);
+            }
+            None => lines.push(format!("  - {wanted}")),
+        }
+    }
+    unmatched.sort_unstable();
+    lines.extend(unmatched.iter().map(|sel| format!("  + {sel}")));
+    lines.join("\n")
+}
+
+/// Whether the subject compound carries one `:where(:not(…))` that lists both page exclusions
+/// before any pseudo-element. The `:where(` must hold that `:not(…)` and nothing else.
+fn selector_excludes_network_and_cluster(sel: &str) -> bool {
+    let subject = selector_subject(sel);
+    let end = subject.find("::").unwrap_or(subject.len());
+    let head = &subject[..end];
+    head.match_indices(":where(:not(").any(|(at, open)| {
+        let rest = &head[at + open.len()..];
+        let Some(close) = css_group_end(rest) else {
+            return false;
+        };
+        // `:where(:not(…), *)` would exclude nothing.
+        if !rest[close + 1..].starts_with(')') {
+            return false;
+        }
+        let listed: Vec<&str> = split_top_level_commas(&rest[..close])
+            .into_iter()
+            .map(str::trim)
+            .collect();
+        NC_PAGE_ROOT_EXCLUSIONS
+            .iter()
+            .all(|root| listed.contains(root))
+    })
+}
+
+/// The Dashboard's excluded selectors and every selector of the Svc/Mkt shared section must keep
+/// off `.af-network` and `.af-cluster`.
+fn check_other_pages_shared_skins_exclude_nc(
+    raw_css: &str,
+    pinned_excluded: &[&str],
+    pinned_unexcluded: &[&str],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let svcmkt = SVCMKT_V2_SECTION_MARKERS[0];
+    let sections = [
+        (NC_DASHBOARD_SHARED_MARKERS, true),
+        ((svcmkt.1, svcmkt.2), false),
+    ];
+    let stripped = strip_css_comments(raw_css);
+    let rules = parse_css_rules(&stripped);
+
+    for ((start_marker, end_marker), is_dashboard) in sections {
+        let (Some(start), Some(end)) = (
+            css_marker_line(raw_css, start_marker),
+            css_marker_line(raw_css, end_marker),
+        ) else {
+            violations.push(format!(
+                "[v2-nc-exclusion-section-missing] missing marker pair `{start_marker}` .. `{end_marker}`"
+            ));
+            continue;
+        };
+        let mut checked = 0usize;
+        let mut excluded_found = Vec::new();
+        let mut unexcluded_found = Vec::new();
+        for rule in &rules {
+            if rule.selector_line < start
+                || rule.selector_line > end
+                || rule.at_rules.iter().any(|at| at.contains("keyframes"))
+            {
+                continue;
+            }
+            let line = rule.selector_line;
+            for sel in split_top_level_commas(&rule.selector)
+                .into_iter()
+                .map(str::trim)
+                // A rule on `:root` itself declares tokens; `:root … .x` is checked like any other.
+                .filter(|s| !s.is_empty() && !selector_subject(s).starts_with(":root"))
+            {
+                if is_dashboard && sel == NC_INERT_DASHBOARD_SELECTOR {
+                    if rule
+                        .declarations
+                        .iter()
+                        .any(|(_, prop, _)| !prop.starts_with(NC_INERT_PROPERTY_PREFIX))
+                    {
+                        violations.push(format!(
+                            "[v2-nc-exclusion-inert-rule] frontend-rs/styles/input.css:{line} `{sel}` matches the Network and Cluster roots and may declare only `{NC_INERT_PROPERTY_PREFIX}*` tokens"
+                        ));
+                    }
+                    continue;
+                }
+                // Selectors written for the roots themselves: a descendant exclusion cannot help.
+                if selector_matches_a_page_root(sel) {
+                    violations.push(format!(
+                        "[v2-nc-exclusion-root-selector] frontend-rs/styles/input.css:{line} `{sel}` matches the page roots; only the Dashboard section's `{NC_INERT_DASHBOARD_SELECTOR}` token rule is allowed to"
+                    ));
+                }
+                if is_dashboard {
+                    // The excluded set: selectors that carry a `:where(:not(…))` naming a page root.
+                    let carries_page_exclusion = sel.contains(":where(:not(")
+                        && [
+                            "af-services",
+                            "af-marketplace",
+                            "af-svc-",
+                            "af-network",
+                            "af-cluster",
+                        ]
+                        .iter()
+                        .any(|page| sel.contains(page));
+                    if !carries_page_exclusion {
+                        unexcluded_found.push(normalize_selector_whitespace(sel));
+                        continue;
+                    }
+                    excluded_found.push(selector_without_page_exclusions(sel));
+                }
+                checked += 1;
+                if !selector_excludes_network_and_cluster(sel) {
+                    violations.push(format!(
+                        "[v2-nc-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-network` or `.af-cluster`: exclude both in a `:where(:not(…))` on its subject compound, before any pseudo-element"
+                    ));
+                }
+            }
+        }
+        if is_dashboard {
+            for (name, pinned, found) in [
+                (
+                    "NC_DASHBOARD_EXCLUDED_SELECTORS",
+                    pinned_excluded,
+                    &excluded_found,
+                ),
+                (
+                    "NC_DASHBOARD_UNEXCLUDED_SELECTORS",
+                    pinned_unexcluded,
+                    &unexcluded_found,
+                ),
+            ] {
+                let diff = nc_inventory_diff(pinned, found);
+                if !diff.is_empty() {
+                    violations.push(format!(
+                        "[v2-nc-exclusion-inventory] the Dashboard shared section differs from {name} (- gone, + new):\n{diff}"
+                    ));
+                }
+            }
+        }
+        if !is_dashboard && checked == 0 {
+            violations.push(
+                "[v2-nc-exclusion-section-empty] no Svc/Mkt shared selectors found".to_string(),
+            );
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_other_pages_shared_skin_exclusions_cover_network_and_cluster() {
+    for pinned in [
+        NC_DASHBOARD_EXCLUDED_SELECTORS,
+        NC_DASHBOARD_UNEXCLUDED_SELECTORS,
+    ] {
+        assert!(pinned.is_sorted(), "keep the pinned selectors sorted");
+    }
+    let violations = check_other_pages_shared_skins_exclude_nc(
+        &read_input_css(),
+        NC_DASHBOARD_EXCLUDED_SELECTORS,
+        NC_DASHBOARD_UNEXCLUDED_SELECTORS,
+    );
+    assert!(
+        violations.is_empty(),
+        "shared skins that can reach Network or Cluster ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn v2_other_pages_shared_skin_check_rejects_missing_and_misplaced_exclusions() {
+    let wrap = |dashboard: &str, svcmkt: &str| {
+        format!(
+            "/* === UI v2 shared additions (Dashboard B1) === */\n@layer components {{\n{dashboard}\n}}\n/* === end UI v2 shared additions (Dashboard B1) === */\n/* === UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {{\n{svcmkt}\n}}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n"
+        )
+    };
+    let dashboard = r#"  [data-ui="v2"]:where(:not(.af-streaming)) { --af-chart-grid: var(--af-v2-chart-grid); }
+  [data-ui="v2"] .af-btn:where(:not(.af-services *, .af-network *, .af-cluster *)) { gap: 7px; }
+  [data-ui="v2"] progress:where(:not(.af-services *, .af-network *, .af-cluster *))::-webkit-progress-bar { height: 4px; }
+  [data-ui="v2"] .af-ov-only { gap: 7px; }
+  :root[data-theme="light"] { --af-v2-ov: 0; }"#;
+    let excluded = [
+        r#"[data-ui="v2"] .af-btn"#,
+        r#"[data-ui="v2"] progress::-webkit-progress-bar"#,
+    ];
+    let unexcluded = [r#"[data-ui="v2"] .af-ov-only"#];
+    let svcmkt = r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-network *, .af-cluster *)) { min-width: 224px; }"#;
+    let check = |dashboard: &str, svcmkt: &str| {
+        check_other_pages_shared_skins_exclude_nc(&wrap(dashboard, svcmkt), &excluded, &unexcluded)
+    };
+    let ok = check(dashboard, svcmkt);
+    assert!(ok.is_empty(), "guarded fixture must pass: {ok:?}");
+
+    // A new rule carrying a page exclusion, or none, also changes an inventory, so each case
+    // lists the tags it must raise.
+    let missing = "[v2-nc-exclusion-missing]";
+    let root = "[v2-nc-exclusion-root-selector]";
+    let inventory = "[v2-nc-exclusion-inventory]";
+    let dashboard_cases: [(&str, &[&str]); 11] = [
+        // A missing root, either one.
+        (
+            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-network *)) { gap: 7px; }"#,
+            &[missing, inventory],
+        ),
+        (
+            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-cluster *)) { gap: 7px; }"#,
+            &[missing, inventory],
+        ),
+        // The two roots split over two exclusions of which one is on an ancestor.
+        (
+            r#"  [data-ui="v2"]:where(:not(.af-network *, .af-cluster *)) .af-tag:where(:not(.af-services *)) { gap: 7px; }"#,
+            &[missing, inventory],
+        ),
+        // After a pseudo-element.
+        (
+            r#"  [data-ui="v2"] progress::-webkit-progress-value:where(:not(.af-services *, .af-network *, .af-cluster *)) { height: 4px; }"#,
+            &[missing, inventory],
+        ),
+        // A `:where` that holds more than the `:not(…)` excludes nothing.
+        (
+            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-network *, .af-cluster *), *) { gap: 7px; }"#,
+            &[missing, inventory],
+        ),
+        // Any other rule on the roots themselves.
+        (
+            r#"  html[data-theme="light"] [data-ui="v2"] { color: red; }"#,
+            &[root, inventory],
+        ),
+        (
+            r#"  [data-ui="v2"].af-page { color: red; }"#,
+            &[root, inventory],
+        ),
+        (
+            r#"  [data-ui="v2"]:where(:not(.af-streaming)) { color: red; }"#,
+            &["[v2-nc-exclusion-inert-rule]"],
+        ),
+        // The same without the Streaming exclusion is not the token rule.
+        (r#"  [data-ui="v2"] { color: red; }"#, &[root, inventory]),
+        // A new rule without an exclusion, including one led by `:root`.
+        (
+            r#"  [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            &[inventory],
+        ),
+        (
+            r#"  :root[data-theme="light"] [data-ui="v2"] .af-tag { gap: 7px; }"#,
+            &[inventory],
+        ),
+    ];
+    for (body, tags) in dashboard_cases {
+        let caught = check(&format!("{dashboard}\n{body}"), svcmkt);
+        for tag in tags {
+            assert!(
+                caught.iter().any(|v| v.contains(tag)),
+                "{tag} expected for `{body}`: {caught:?}"
+            );
+        }
+        assert!(
+            caught
+                .iter()
+                .all(|v| tags.iter().any(|tag| v.contains(tag))),
+            "only {tags:?} expected for `{body}`: {caught:?}"
+        );
+    }
+
+    // A dropped guard, and a guard moved to another selector: the diff names both sides.
+    let guard = ":where(:not(.af-services *, .af-network *, .af-cluster *))";
+    let guarded = format!(".af-btn{guard}");
+    let dropped = dashboard.replace(&guarded, ".af-btn");
+    let moved = dropped.replace(".af-ov-only", &format!(".af-ov-only{guard}"));
+    for (css, gone, new) in [
+        (
+            dropped,
+            r#"  - [data-ui="v2"] .af-btn"#,
+            r#"  + [data-ui="v2"] .af-btn"#,
+        ),
+        (
+            moved,
+            r#"  - [data-ui="v2"] .af-btn"#,
+            r#"  + [data-ui="v2"] .af-ov-only"#,
+        ),
+    ] {
+        let caught = check(&css, svcmkt);
+        assert!(
+            !caught.is_empty() && caught.iter().all(|v| v.contains(inventory)),
+            "{caught:?}"
+        );
+        let report = caught.join("\n");
+        assert!(report.contains(gone) && report.contains(new), "{report}");
+    }
+
+    for (body, tag) in [
+        (
+            r#"  [data-ui="v2"] .af-menu { min-width: 224px; }"#,
+            missing,
+        ),
+        (
+            r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *)) { min-width: 224px; }"#,
+            missing,
+        ),
+        (
+            r#"  [data-ui="v2"] .af-menu:not(.af-network *, .af-cluster *) { min-width: 224px; }"#,
+            missing,
+        ),
+        (
+            r#"  [data-ui="v2"] .af-menu::before:where(:not(.af-network *, .af-cluster *)) { content: ""; }"#,
+            missing,
+        ),
+        (
+            r#"  [data-ui="v2"] .af-menu:where(:not(.af-network *, .af-cluster *), *) { min-width: 224px; }"#,
+            missing,
+        ),
+        (
+            r#"  :root[data-theme="light"] [data-ui="v2"] .af-menu { min-width: 224px; }"#,
+            missing,
+        ),
+        (
+            r#"  [data-ui="v2"].af-page:where(:not(.af-network *, .af-cluster *)) { min-width: 0; }"#,
+            root,
+        ),
+    ] {
+        let caught = check(dashboard, &format!("{svcmkt}\n{body}"));
+        assert!(
+            caught.len() == 1 && caught[0].contains(tag),
+            "{tag} expected for `{body}`: {caught:?}"
+        );
+    }
 }

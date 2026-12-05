@@ -11,8 +11,9 @@ use super::{
 };
 use crate::state::app;
 use crate::tabs::busy::BusyGuard;
-use crate::tabs::l10n::{tt, tt_with, Badge, Modal, Section};
-use af_web_core::i18n::translate_with;
+use crate::tabs::l10n::{tt, tt_with, Modal};
+use af_web_core::i18n::{translate, translate_with};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -634,8 +635,8 @@ pub fn OpenPairingWindowModal(
             open=open
             title=Signal::derive(move || tt(context, "Cluster.openWindowTitle"))
         >
-            <div node_ref=body_ref class="space-y-4">
-                <p class="text-sm text-slate-300">
+            <div node_ref=body_ref class="af-cluster-modal-form">
+                <p class="af-cluster-modal-intro">
                     {move || tt(context, "Cluster.openWindowIntro")}
                 </p>
 
@@ -646,24 +647,21 @@ pub fn OpenPairingWindowModal(
                     fallback=move || {
                         view! {
                             <form
-                                class="space-y-4"
+                                class="af-cluster-modal-form"
                                 on:submit=move |event| {
                                     event.prevent_default();
                                     open_window();
                                 }
                             >
-                                <div class="space-y-1.5">
-                                    <label
-                                        for="cluster-window-endpoint"
-                                        class="block text-xs text-slate-400"
-                                    >
+                                <div class="af-v2-field">
+                                    <label for="cluster-window-endpoint">
                                         {move || tt(context, "Cluster.endpointPickerLabel")}
                                     </label>
                                     <select
                                         id="cluster-window-endpoint"
                                         data-af-autofocus="true"
                                         aria-describedby="cluster-window-endpoint-hint"
-                                        class="af-input w-full"
+                                        class="af-v2-select"
                                         disabled=move || gate.is_busy()
                                         prop:value=move || endpoint_selection.get()
                                         on:change=move |event| {
@@ -688,24 +686,21 @@ pub fn OpenPairingWindowModal(
                                             {move || tt(context, "Cluster.endpointCustomOption")}
                                         </option>
                                     </select>
-                                    <p id="cluster-window-endpoint-hint" class="text-xs text-slate-400">
+                                    <p id="cluster-window-endpoint-hint" class="af-cluster-field-hint">
                                         {move || tt(context, "Cluster.endpointPickerHint")}
                                     </p>
                                 </div>
 
                                 <Show when=move || { endpoint_selection.get() == ENDPOINT_CUSTOM }>
-                                    <div class="space-y-1.5">
-                                        <label
-                                            for="cluster-window-custom-endpoint"
-                                            class="block text-xs text-slate-400"
-                                        >
+                                    <div class="af-v2-field">
+                                        <label for="cluster-window-custom-endpoint">
                                             {move || tt(context, "Cluster.customEndpointLabel")}
                                         </label>
                                         <input
                                             id="cluster-window-custom-endpoint"
                                             type="text"
                                             autocomplete="off"
-                                            class="af-input w-full"
+                                            class="af-v2-input"
                                             placeholder=move || tt(context, "Cluster.endpointHostPlaceholder")
                                             disabled=move || gate.is_busy()
                                             prop:value=move || custom_endpoint.get()
@@ -716,12 +711,9 @@ pub fn OpenPairingWindowModal(
                                     </div>
                                 </Show>
 
-                                <div class="grid sm:grid-cols-2 gap-4">
-                                    <div class="space-y-1.5">
-                                        <label
-                                            for="cluster-window-https-url"
-                                            class="block text-xs text-slate-400"
-                                        >
+                                <div class="af-cluster-field-row">
+                                    <div class="af-v2-field">
+                                        <label for="cluster-window-https-url">
                                             {move || tt(context, "Cluster.httpsUrlOptionalLabel")}
                                         </label>
                                         <input
@@ -729,21 +721,18 @@ pub fn OpenPairingWindowModal(
                                             type="url"
                                             autocomplete="off"
                                             aria-describedby="cluster-window-https-url-hint"
-                                            class="af-input w-full"
+                                            class="af-v2-input"
                                             placeholder="https://peer.example.com"
                                             disabled=move || gate.is_busy()
                                             prop:value=move || https_url.get()
                                             on:input=move |event| https_url.set(event_target_value(&event))
                                         />
-                                        <p id="cluster-window-https-url-hint" class="text-xs text-slate-400">
+                                        <p id="cluster-window-https-url-hint" class="af-cluster-field-hint">
                                             {move || tt(context, "Cluster.httpsUrlOptionalHint")}
                                         </p>
                                     </div>
-                                    <div class="space-y-1.5">
-                                        <label
-                                            for="cluster-window-wg-port"
-                                            class="block text-xs text-slate-400"
-                                        >
+                                    <div class="af-v2-field">
+                                        <label for="cluster-window-wg-port">
                                             {move || tt(context, "Cluster.wgPortLabel")}
                                         </label>
                                         <input
@@ -753,22 +742,22 @@ pub fn OpenPairingWindowModal(
                                             max="65535"
                                             inputmode="numeric"
                                             aria-describedby="cluster-window-wg-port-hint"
-                                            class="af-input w-full"
+                                            class="af-v2-input"
                                             placeholder="51821"
                                             disabled=move || gate.is_busy()
                                             prop:value=move || wg_port.get()
                                             on:input=move |event| wg_port.set(event_target_value(&event))
                                         />
-                                        <p id="cluster-window-wg-port-hint" class="text-xs text-slate-400">
+                                        <p id="cluster-window-wg-port-hint" class="af-cluster-field-hint">
                                             {move || tt(context, "Cluster.wgPortHint")}
                                         </p>
                                     </div>
                                 </div>
 
-                                <div class="flex flex-wrap justify-end gap-3 pt-2">
+                                <div class="af-actions af-actions-end af-cluster-modal-actions">
                                     <button
                                         type="button"
-                                        class="af-btn"
+                                        class="af-v2-btn af-v2-btn--sm"
                                         disabled=move || gate.is_busy()
                                         on:click=move |_| open.set(false)
                                     >
@@ -776,7 +765,7 @@ pub fn OpenPairingWindowModal(
                                     </button>
                                     <button
                                         type="submit"
-                                        class="af-btn-primary"
+                                        class="af-v2-btn-primary af-v2-btn-primary--sm"
                                         disabled=move || gate.is_busy()
                                     >
                                         {move || {
@@ -802,52 +791,82 @@ pub fn OpenPairingWindowModal(
                                 window.tunnel_ip
                             );
                             view! {
-                                <div class="space-y-4">
-                                    <p class="af-notice af-notice-warn text-sm">
-                                        {move || tt(context, "Cluster.pairingStringPrivateWarning")}
-                                    </p>
-
-                                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                        <span class="font-mono text-slate-300 break-all">
-                                            {endpoint_meta}
-                                        </span>
-                                        <span
-                                            aria-live="off"
-                                            class=move || {
-                                                if now_secs.get() >= expires_at {
-                                                    "af-status af-status-bad font-mono"
-                                                } else {
-                                                    "af-status af-status-warn font-mono"
-                                                }
-                                            }
-                                        >
-                                            {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
-                                                format_countdown(&locale, expires_at, now_secs.get()).0
-                                            }}
-                                        </span>
+                                <div class="af-cluster-modal-form">
+                                    <div class="af-v2-callout af-cluster-modal-callout" data-tone="warn">
+                                        <Icon name=IconName::TriangleAlert />
+                                        <div class="min-w-0">
+                                            <p class="af-v2-callout-body">
+                                                {move || tt(context, "Cluster.pairingStringPrivateWarning")}
+                                            </p>
+                                        </div>
                                     </div>
 
-                                    <div class="space-y-1.5">
-                                        <label
-                                            for="cluster-generated-pairing-string"
-                                            class="block text-xs font-medium text-slate-400"
-                                        >
+                                    <div class="af-v2-panel">
+                                        <dl class="af-v2-facts" data-cols="2">
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">
+                                                    {move || tt(context, "Cluster.colEndpoint")}
+                                                </dt>
+                                                <dd class="af-v2-fact-value af-v2-mono break-all">
+                                                    {endpoint_meta}
+                                                </dd>
+                                            </div>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">
+                                                    {move || tt(context, "Expires")}
+                                                </dt>
+                                                <dd class="af-v2-fact-value tabular-nums">
+                                                    <span
+                                                        aria-live="off"
+                                                        class="af-v2-status af-v2-mono"
+                                                        data-tone=move || {
+                                                            if now_secs.get() >= expires_at {
+                                                                "bad"
+                                                            } else {
+                                                                "warn"
+                                                            }
+                                                        }
+                                                    >
+                                                        <span
+                                                            class="af-v2-dot"
+                                                            data-tone=move || {
+                                                                if now_secs.get() >= expires_at {
+                                                                    "bad"
+                                                                } else {
+                                                                    "warn"
+                                                                }
+                                                            }
+                                                            aria-hidden="true"
+                                                        ></span>
+                                                        <span>
+                                                            {move || {
+                                                                let locale = crate::tabs::l10n::locale(context);
+                                                                format_countdown(&locale, expires_at, now_secs.get()).0
+                                                            }}
+                                                        </span>
+                                                    </span>
+                                                </dd>
+                                            </div>
+                                        </dl>
+                                    </div>
+
+                                    <div class="af-v2-field">
+                                        <label for="cluster-generated-pairing-string">
                                             {move || tt(context, "Cluster.pairingStringLabel")}
                                         </label>
                                         <textarea
                                             id="cluster-generated-pairing-string"
                                             readonly
                                             rows="4"
-                                            class="af-input w-full font-mono text-xs break-all"
+                                            class="af-v2-input af-v2-input--mono af-cluster-textarea"
                                             prop:value=window.pairing_string.clone()
                                         ></textarea>
                                     </div>
 
-                                    <div class="flex flex-wrap justify-between items-center gap-3 pt-1">
+                                    <div class="af-cluster-modal-split-actions">
                                         <button
                                             type="button"
-                                            class="af-btn af-flush-start"
+                                            class="af-v2-btn af-v2-btn--sm"
                                             data-tone="danger"
                                             disabled=move || gate.is_busy()
                                             on:click=move |_| close_current_window()
@@ -857,13 +876,14 @@ pub fn OpenPairingWindowModal(
                                         <button
                                             type="button"
                                             data-af-autofocus="true"
-                                            class="af-btn-primary"
+                                            class="af-v2-btn-primary af-v2-btn-primary--sm"
                                             disabled=move || { now_secs.get() >= expires_at }
                                             on:click=move |_| {
                                                 copy_text_to_clipboard(context, copy_value.clone());
                                             }
                                         >
-                                            {move || tt(context, "Cluster.copyPairingString")}
+                                            <Icon name=IconName::Copy />
+                                            <span>{move || tt(context, "Cluster.copyPairingString")}</span>
                                         </button>
                                     </div>
                                 </div>
@@ -958,88 +978,141 @@ pub fn ActivePairingWindowsCard(
 
     view! {
         <Show when=move || !windows.with(Vec::is_empty)>
-            <Section>
-                <div class="af-section-head">
+            <div class="af-cluster-pairing-block">
+                <div class="af-v2-callout af-cluster-pairing-callout" data-tone="warn">
+                    <Icon name=IconName::Clock />
                     <div class="min-w-0">
-                        <h3 class="text-[15px] font-semibold leading-snug">
+                        <h3 class="af-v2-callout-title">
                             {move || tt(context, "Cluster.activeWindowsHeading")}
                         </h3>
-                        <p class="text-xs text-slate-400 mt-0.5">
+                        <p class="af-v2-callout-body">
                             {move || tt(context, "Cluster.activeWindowsHint")}
                         </p>
+
+                        <div role="list" class="af-cluster-window-list">
+                            <For
+                                each=move || windows.get()
+                                key=|win| win.id.clone()
+                                let:win
+                            >
+                                {
+                                    let expires_at = win.expires_at;
+                                    let short_id: String = win.id.chars().take(8).collect();
+                                    let short_id_aria = short_id.clone();
+                                    let win_id = win.id.clone();
+                                    view! {
+                                        <div role="listitem" class="af-cluster-window-item">
+                                            <div
+                                                role="region"
+                                                aria-label=move || tt_with(
+                                                    context,
+                                                    "Cluster.windowRowLabel",
+                                                    &[("id", &short_id_aria)],
+                                                )
+                                                class="af-cluster-window-row"
+                                            >
+                                                <div class="af-v2-callout-facts af-cluster-window-facts">
+                                                    <div>
+                                                        <div class="af-v2-fact-label">
+                                                            {move || {
+                                                                let label = tt(context, "Cluster.windowFactLabel");
+                                                                if label == "Cluster.windowFactLabel" {
+                                                                    "Window".to_string()
+                                                                } else {
+                                                                    label
+                                                                }
+                                                            }}
+                                                        </div>
+                                                        <div class="af-v2-fact-value af-v2-mono">
+                                                            {short_id.clone()}
+                                                        </div>
+                                                    </div>
+                                                    <div>
+                                                        <div class="af-v2-fact-label">
+                                                            {move || tt(context, "Expires")}
+                                                        </div>
+                                                        <div
+                                                            aria-live="off"
+                                                            class="af-v2-fact-value tabular-nums"
+                                                            data-tone=move || {
+                                                                if now_secs.get() >= expires_at {
+                                                                    "bad"
+                                                                } else {
+                                                                    "warn"
+                                                                }
+                                                            }
+                                                        >
+                                                            {move || {
+                                                                let locale = crate::tabs::l10n::locale(context);
+                                                                format_countdown(&locale, expires_at, now_secs.get()).0
+                                                            }}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                // With one window the button sits in the callout
+                                                // actions slot instead (top right).
+                                                <Show when=move || { windows.with(Vec::len) > 1 }>
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-btn af-v2-btn--xs"
+                                                        data-tone="warn"
+                                                        disabled=move || busy.get()
+                                                        on:click={
+                                                            let win_id = win_id.clone();
+                                                            move |_| close_one(win_id.clone())
+                                                        }
+                                                    >
+                                                        {move || tt(context, "Cluster.closeWindowAction")}
+                                                    </button>
+                                                </Show>
+                                            </div>
+                                        </div>
+                                    }
+                                }
+                            </For>
+                        </div>
                     </div>
-                    <Show when=move || { windows.with(Vec::len) > 1 }>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            data-tone="danger"
-                            disabled=move || busy.get()
-                            on:click=move |_| close_all()
+                    <div class="af-v2-callout-actions">
+                        <Show when=move || { windows.with(Vec::len) > 1 }>
+                            <button
+                                type="button"
+                                class="af-v2-btn af-v2-btn--xs"
+                                data-tone="danger"
+                                disabled=move || busy.get()
+                                on:click=move |_| close_all()
+                            >
+                                {move || tt(context, "Cluster.closeAllWindowsAction")}
+                            </button>
+                        </Show>
+                        // Keyed by window id, so the button always closes the window it
+                        // was rendered for.
+                        <For
+                            each=move || {
+                                windows.with(|list| {
+                                    if list.len() == 1 { list.clone() } else { Vec::new() }
+                                })
+                            }
+                            key=|win| win.id.clone()
+                            let:win
                         >
-                            {move || tt(context, "Cluster.closeAllWindowsAction")}
-                        </button>
-                    </Show>
+                            <button
+                                type="button"
+                                class="af-v2-btn af-v2-btn--xs"
+                                data-tone="warn"
+                                disabled=move || busy.get()
+                                on:click=move |_| close_one(win.id.clone())
+                            >
+                                {move || tt(context, "Cluster.closeWindowAction")}
+                            </button>
+                        </For>
+                    </div>
                 </div>
 
                 <PeerErrorAlert
                     error=error
                     on_dismiss=Callback::new(move |()| error.set(None))
                 />
-
-                <div role="list" class="min-w-0">
-                    <For
-                        each=move || windows.get()
-                        key=|win| win.id.clone()
-                        let:win
-                    >
-                        {
-                            let expires_at = win.expires_at;
-                            let short_id: String = win.id.chars().take(8).collect();
-                            let win_id = win.id.clone();
-                            view! {
-                                <div
-                                    role="listitem"
-                                    class="af-row flex flex-wrap items-center justify-between gap-3 text-sm"
-                                >
-                                    <div class="flex flex-wrap items-center gap-3 min-w-0">
-                                        <span class="font-mono text-slate-200">
-                                            {move || tt_with(
-                                                context,
-                                                "Cluster.windowRowLabel",
-                                                &[("id", &short_id)],
-                                            )}
-                                        </span>
-                                        <span
-                                            aria-live="off"
-                                            class=move || {
-                                                if now_secs.get() >= expires_at {
-                                                    "af-status af-status-bad font-mono"
-                                                } else {
-                                                    "af-status af-status-warn font-mono"
-                                                }
-                                            }
-                                        >
-                                            {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
-                                                format_countdown(&locale, expires_at, now_secs.get()).0
-                                            }}
-                                        </span>
-                                    </div>
-                                    <button
-                                        type="button"
-                                        class="af-btn af-flush-start af-flush-end"
-                                        data-tone="danger"
-                                        disabled=move || busy.get()
-                                        on:click=move |_| close_one(win_id.clone())
-                                    >
-                                        {move || tt(context, "Cluster.closeWindowAction")}
-                                    </button>
-                                </div>
-                            }
-                        }
-                    </For>
-                </div>
-            </Section>
+            </div>
         </Show>
     }
 }
@@ -1150,23 +1223,20 @@ pub fn StartPairingModal(
             title=Signal::derive(move || tt(context, "Cluster.pairServerTitle"))
         >
             <form
-                class="space-y-4"
+                class="af-cluster-modal-form"
                 on:submit=move |event| {
                     event.prevent_default();
                     submit();
                 }
             >
-                <p class="text-sm text-slate-300">
+                <p class="af-cluster-modal-intro">
                     {move || tt(context, "Cluster.pairServerIntro")}
                 </p>
 
                 <PeerErrorAlert error=error />
 
-                <div class="space-y-1.5">
-                    <label
-                        for="cluster-pair-string"
-                        class="block text-xs text-slate-400"
-                    >
+                <div class="af-v2-field">
+                    <label for="cluster-pair-string">
                         {move || tt(context, "Cluster.pastePairingStringLabel")}
                     </label>
                     <textarea
@@ -1176,7 +1246,7 @@ pub fn StartPairingModal(
                         required
                         autocomplete="off"
                         spellcheck="false"
-                        class="af-input w-full font-mono text-xs break-all"
+                        class="af-v2-input af-v2-input--mono af-cluster-textarea"
                         placeholder=move || tt(context, "Cluster.pastePairingStringPlaceholder")
                         disabled=move || gate.is_busy()
                         prop:value=move || draft.with(|d| d.pairing_string.clone())
@@ -1187,11 +1257,8 @@ pub fn StartPairingModal(
                     ></textarea>
                 </div>
 
-                <div class="space-y-1.5">
-                    <label
-                        for="cluster-pair-name"
-                        class="block text-xs text-slate-400"
-                    >
+                <div class="af-v2-field">
+                    <label for="cluster-pair-name">
                         {move || tt(context, "Cluster.peerNameOptionalLabel")}
                     </label>
                     <input
@@ -1199,7 +1266,7 @@ pub fn StartPairingModal(
                         type="text"
                         autocomplete="off"
                         aria-describedby="cluster-pair-name-hint"
-                        class="af-input w-full"
+                        class="af-v2-input"
                         placeholder="media-2"
                         disabled=move || gate.is_busy()
                         prop:value=move || draft.with(|d| d.peer_name.clone())
@@ -1208,22 +1275,19 @@ pub fn StartPairingModal(
                             draft.update(|d| d.peer_name = val);
                         }
                     />
-                    <p id="cluster-pair-name-hint" class="text-xs text-slate-400">
+                    <p id="cluster-pair-name-hint" class="af-cluster-field-hint">
                         {move || tt(context, "Cluster.peerNameOptionalHint")}
                     </p>
                 </div>
 
-                <div class="space-y-1.5">
-                    <label
-                        for="cluster-pair-endpoint"
-                        class="block text-xs text-slate-400"
-                    >
+                <div class="af-v2-field">
+                    <label for="cluster-pair-endpoint">
                         {move || tt(context, "Cluster.endpointPickerLabel")}
                     </label>
                     <select
                         id="cluster-pair-endpoint"
                         aria-describedby="cluster-pair-endpoint-hint"
-                        class="af-input w-full"
+                        class="af-v2-select"
                         disabled=move || gate.is_busy()
                         prop:value=move || draft.with(|d| d.endpoint_selection.clone())
                         on:change=move |event| {
@@ -1246,24 +1310,21 @@ pub fn StartPairingModal(
                             {move || tt(context, "Cluster.endpointCustomOption")}
                         </option>
                     </select>
-                    <p id="cluster-pair-endpoint-hint" class="text-xs text-slate-400">
+                    <p id="cluster-pair-endpoint-hint" class="af-cluster-field-hint">
                         {move || tt(context, "Cluster.endpointPickerHint")}
                     </p>
                 </div>
 
                 <Show when=move || { draft.with(|d| d.endpoint_selection == ENDPOINT_CUSTOM) }>
-                    <div class="space-y-1.5">
-                        <label
-                            for="cluster-pair-custom-endpoint"
-                            class="block text-xs text-slate-400"
-                        >
+                    <div class="af-v2-field">
+                        <label for="cluster-pair-custom-endpoint">
                             {move || tt(context, "Cluster.customEndpointLabel")}
                         </label>
                         <input
                             id="cluster-pair-custom-endpoint"
                             type="text"
                             autocomplete="off"
-                            class="af-input w-full"
+                            class="af-v2-input"
                             placeholder=move || tt(context, "Cluster.endpointHostPlaceholder")
                             disabled=move || gate.is_busy()
                             prop:value=move || draft.with(|d| d.custom_endpoint.clone())
@@ -1275,10 +1336,10 @@ pub fn StartPairingModal(
                     </div>
                 </Show>
 
-                <div class="flex flex-wrap justify-end gap-3 pt-2">
+                <div class="af-actions af-actions-end af-cluster-modal-actions">
                     <button
                         type="button"
-                        class="af-btn"
+                        class="af-v2-btn af-v2-btn--sm"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >
@@ -1286,7 +1347,7 @@ pub fn StartPairingModal(
                     </button>
                     <button
                         type="submit"
-                        class="af-btn-primary"
+                        class="af-v2-btn-primary af-v2-btn-primary--sm"
                         disabled=move || gate.is_busy()
                     >
                         {move || {
@@ -1353,69 +1414,70 @@ pub fn InitiatedPairingCard(
                     let peer_label_desc = pending.remote_server_name.clone();
                     let code = pending.comparison_code.clone();
                     view! {
-                        <Section>
-                            <div class="space-y-4">
-                                <div class="af-section-head items-start">
-                                    <div class="min-w-0">
-                                        <h3 class="text-[15px] font-semibold leading-snug">
-                                            {move || tt_with(
-                                                context,
-                                                "Cluster.outgoingPendingHeading",
-                                                &[("peer", &peer_label)],
-                                            )}
-                                        </h3>
-                                        <p class="text-sm text-slate-300 mt-1">
-                                            {move || tt_with(
-                                                context,
-                                                "Cluster.outgoingPendingInstructions",
-                                                &[("peer", &peer_label_desc)],
-                                            )}
-                                        </p>
+                        <div class="af-cluster-pairing-block">
+                            <div class="af-v2-callout af-cluster-pairing-callout" data-tone="warn">
+                                <Icon name=IconName::Link />
+                                <div class="min-w-0">
+                                    <h3 class="af-v2-callout-title">
+                                        {move || tt_with(
+                                            context,
+                                            "Cluster.outgoingPendingHeading",
+                                            &[("peer", &peer_label)],
+                                        )}
+                                    </h3>
+                                    <p class="af-v2-callout-body">
+                                        {move || tt_with(
+                                            context,
+                                            "Cluster.outgoingPendingInstructions",
+                                            &[("peer", &peer_label_desc)],
+                                        )}
+                                    </p>
+
+                                    <div class="af-v2-callout-facts">
+                                        <div>
+                                            <div class="af-v2-fact-label">
+                                                {move || tt(context, "Cluster.attemptCodeLabel")}
+                                            </div>
+                                            <div
+                                                class="af-v2-fact-value af-v2-mono af-cluster-code select-all"
+                                                aria-label=move || {
+                                                    format!(
+                                                        "{}: {}",
+                                                        tt(context, "Cluster.comparisonCodeLabel"),
+                                                        code
+                                                    )
+                                                }
+                                            >
+                                                {pending.comparison_code.clone()}
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <div class="af-v2-fact-label">
+                                                {move || tt(context, "Expires")}
+                                            </div>
+                                            <div
+                                                aria-live="off"
+                                                class="af-v2-fact-value tabular-nums"
+                                                data-tone=move || {
+                                                    if now_secs.get() >= expires_at {
+                                                        "bad"
+                                                    } else {
+                                                        "warn"
+                                                    }
+                                                }
+                                            >
+                                                {move || {
+                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    format_countdown(&locale, expires_at, now_secs.get()).0
+                                                }}
+                                            </div>
+                                        </div>
                                     </div>
-                                    <span
-                                        aria-live="off"
-                                        class=move || {
-                                            if now_secs.get() >= expires_at {
-                                                "af-status af-status-bad font-mono"
-                                            } else {
-                                                "af-status af-status-warn font-mono"
-                                            }
-                                        }
-                                    >
-                                        {move || {
-                                            let locale = crate::tabs::l10n::locale(context);
-                                            format_countdown(&locale, expires_at, now_secs.get()).0
-                                        }}
-                                    </span>
                                 </div>
-
-                                <div class="space-y-1 min-w-0">
-                                    <p class="af-caps">
-                                        {move || tt(context, "Cluster.comparisonCodeLabel")}
-                                    </p>
-                                    <p
-                                        class="text-3xl font-mono font-semibold tracking-[0.25em] text-white select-all"
-                                        aria-label=move || {
-                                            format!(
-                                                "{}: {}",
-                                                tt(context, "Cluster.comparisonCodeLabel"),
-                                                code
-                                            )
-                                        }
-                                    >
-                                        {pending.comparison_code.clone()}
-                                    </p>
-                                </div>
-
-                                <PeerErrorAlert
-                                    error=error
-                                    on_dismiss=Callback::new(move |()| error.set(None))
-                                />
-
-                                <div class="af-actions">
+                                <div class="af-v2-callout-actions">
                                     <button
                                         type="button"
-                                        class="af-btn"
+                                        class="af-v2-btn af-v2-btn--xs"
                                         data-tone="danger"
                                         disabled=move || busy.get()
                                         on:click=move |_| cancel_initiated()
@@ -1424,12 +1486,65 @@ pub fn InitiatedPairingCard(
                                     </button>
                                 </div>
                             </div>
-                        </Section>
+
+                            <PeerErrorAlert
+                                error=error
+                                on_dismiss=Callback::new(move |()| error.set(None))
+                            />
+                        </div>
                     }
                 })
             }}
         </Show>
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAttemptFact {
+    pub label: String,
+    pub value: String,
+    pub is_code: bool,
+}
+
+/// Builds the non-countdown facts for an incoming pairing attempt so operators always see both
+/// the server-observed source IP (`From`) and the remote-reported `Endpoint`, each falling back
+/// to `"Not reported"`.
+pub fn pending_attempt_facts(
+    locale: &str,
+    attempt: &PairingAttemptView,
+) -> Vec<PendingAttemptFact> {
+    let not_reported = || translate(locale, "Not reported");
+    let clean = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut facts = vec![
+        PendingAttemptFact {
+            label: translate(locale, "Cluster.attemptCodeLabel"),
+            value: clean(&attempt.comparison_code).unwrap_or_else(not_reported),
+            is_code: true,
+        },
+        PendingAttemptFact {
+            label: translate(locale, "Cluster.attemptFromLabel"),
+            value: clean(&attempt.source_ip).unwrap_or_else(not_reported),
+            is_code: false,
+        },
+        PendingAttemptFact {
+            label: translate(locale, "Cluster.colEndpoint"),
+            value: clean(&attempt.remote_endpoint).unwrap_or_else(not_reported),
+            is_code: false,
+        },
+    ];
+    if let Some(tunnel_ip) = clean(&attempt.remote_tunnel_ip) {
+        facts.push(PendingAttemptFact {
+            label: translate(locale, "Cluster.colTunnelIp"),
+            value: tunnel_ip,
+            is_code: false,
+        });
+    }
+    facts
 }
 
 #[component]
@@ -1539,19 +1654,18 @@ pub fn PendingAttemptsPanel(
 
     view! {
         <Show when=move || !attempts.with(Vec::is_empty)>
-            <Section>
-                <div class="af-section-head">
-                    <div class="min-w-0">
-                        <h3 class="text-[15px] font-semibold leading-snug">
-                            {move || tt(context, "Cluster.pendingAttemptsHeading")}
-                        </h3>
-                        <p class="text-xs text-slate-400 mt-0.5">
-                            {move || tt(context, "Cluster.pendingAttemptsIntro")}
-                        </p>
-                    </div>
-                </div>
-
-                <div role="list" class="min-w-0">
+            <section
+                class="af-cluster-pairing-stack"
+                aria-labelledby="cluster-pending-attempts-heading"
+            >
+                <h3 id="cluster-pending-attempts-heading" class="sr-only">
+                    {move || tt(context, "Cluster.pendingAttemptsHeading")}
+                </h3>
+                <div
+                    role="list"
+                    aria-labelledby="cluster-pending-attempts-heading"
+                    class="af-cluster-pairing-list"
+                >
                     <For
                         each=move || attempts.get()
                         key=|attempt| attempt.id.clone()
@@ -1559,14 +1673,11 @@ pub fn PendingAttemptsPanel(
                     >
                         {
                             let expires_at = attempt.expires_at;
+                            let attempt_for_facts = attempt.clone();
                             let remote_name_opt = attempt
                                 .remote_name
                                 .clone()
                                 .filter(|s| !s.trim().is_empty());
-                            let source_opt = attempt.source_ip.clone();
-                            let endpoint_opt = attempt.remote_endpoint.clone();
-                            let tunnel_ip_opt = attempt.remote_tunnel_ip.clone();
-                            let code_opt = attempt.comparison_code.clone();
                             let input_id = format!("cluster-attempt-name-{}", attempt.id);
                             let att_id_val = attempt.id.clone();
                             let att_id_input = attempt.id.clone();
@@ -1577,145 +1688,140 @@ pub fn PendingAttemptsPanel(
                             let att_id_busy_label = attempt.id.clone();
                             let remote_name_heading = remote_name_opt.clone();
                             let placeholder_name_opt = remote_name_opt;
-                            let code_for_aria = code_opt.clone();
 
                             view! {
-                                <article
-                                    role="listitem"
-                                    class="af-row py-5 space-y-4"
-                                >
-                                    <div class="flex flex-wrap items-start justify-between gap-3">
-                                        <div class="space-y-1 min-w-0">
-                                            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                                                <h4 class="font-semibold break-all">
-                                                    {move || {
-                                                        remote_name_heading
-                                                            .clone()
-                                                            .unwrap_or_else(|| tt(context, "Unknown"))
-                                                    }}
-                                                </h4>
-                                                <Badge label="Cluster.statusPending" tone="warning" />
-                                            </div>
-                                            <p class="text-xs font-mono text-slate-400 break-all">
+                                <div role="listitem" class="af-cluster-pairing-block">
+                                    <article
+                                        class="af-v2-callout af-cluster-pairing-callout"
+                                        data-tone="warn"
+                                    >
+                                        <Icon name=IconName::Link />
+                                        <div class="min-w-0">
+                                            <h4 class="af-v2-callout-title">
                                                 {move || {
-                                                    let locale = crate::tabs::l10n::locale(context);
-                                                    let source = source_opt
-                                                        .clone()
-                                                        .unwrap_or_else(|| tt(context, "Not reported"));
-                                                    let endpoint = endpoint_opt
-                                                        .clone()
-                                                        .unwrap_or_else(|| tt(context, "Not reported"));
-                                                    let tunnel_ip = tunnel_ip_opt
-                                                        .clone()
-                                                        .unwrap_or_else(|| tt(context, "Not reported"));
-                                                    translate_with(
-                                                        &locale,
-                                                        "Cluster.attemptSourceSummary",
-                                                        &[
-                                                            ("source", &source),
-                                                            ("endpoint", &endpoint),
-                                                            ("tunnel_ip", &tunnel_ip),
-                                                        ],
-                                                    )
-                                                }}
-                                            </p>
-                                        </div>
-                                        <span
-                                            aria-live="off"
-                                            class=move || {
-                                                if now_secs.get() >= expires_at {
-                                                    "af-status af-status-bad font-mono"
-                                                } else {
-                                                    "af-status af-status-warn font-mono"
-                                                }
-                                            }
-                                        >
-                                            {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
-                                                format_countdown(&locale, expires_at, now_secs.get()).0
-                                            }}
-                                        </span>
-                                    </div>
-
-                                    <div class="space-y-1 min-w-0">
-                                        <p class="af-caps">
-                                            {move || tt(context, "Cluster.comparisonCodeLabel")}
-                                        </p>
-                                        <p
-                                            class="text-3xl font-mono font-semibold tracking-[0.25em] text-white select-all"
-                                            aria-label=move || {
-                                                let code_val = code_for_aria
-                                                    .clone()
-                                                    .unwrap_or_else(|| tt(context, "Not reported"));
-                                                format!(
-                                                    "{}: {}",
-                                                    tt(context, "Cluster.comparisonCodeLabel"),
-                                                    code_val
-                                                )
-                                            }
-                                        >
-                                            {move || {
-                                                code_opt
-                                                    .clone()
-                                                    .unwrap_or_else(|| tt(context, "Not reported"))
-                                            }}
-                                        </p>
-                                    </div>
-
-                                    <PeerErrorAlert
-                                        error=Signal::derive(move || {
-                                            attempt_errors.with(|map| map.get(&att_id_err).cloned())
-                                        })
-                                        on_dismiss=Callback::new(move |()| {
-                                            attempt_errors.update(|map| {
-                                                map.remove(&att_id_dismiss);
-                                            });
-                                        })
-                                    />
-
-                                    <div class="flex flex-wrap items-end justify-between gap-3">
-                                        <div class="flex-1 min-w-[200px] space-y-1">
-                                            <label
-                                                for=input_id.clone()
-                                                class="block text-xs font-medium text-slate-300"
-                                            >
-                                                {move || tt(context, "Cluster.attemptLocalNameLabel")}
-                                            </label>
-                                            <input
-                                                id=input_id
-                                                type="text"
-                                                autocomplete="off"
-                                                class="af-input w-full"
-                                                placeholder=move || {
-                                                    let fallback = placeholder_name_opt
+                                                    let peer = remote_name_heading
                                                         .clone()
                                                         .unwrap_or_else(|| tt(context, "Unknown"));
                                                     tt_with(
                                                         context,
-                                                        "Cluster.attemptLocalNamePlaceholder",
-                                                        &[("name", &fallback)],
+                                                        "Cluster.attemptWantsToPair",
+                                                        &[("peer", &peer)],
                                                     )
-                                                }
-                                                disabled=move || busy_attempt.with(Option::is_some)
-                                                prop:value=move || {
-                                                    name_overrides.with(|map| {
-                                                        map.get(&att_id_val)
-                                                            .cloned()
-                                                            .unwrap_or_default()
-                                                    })
-                                                }
-                                                on:input=move |event| {
-                                                    let value = event_target_value(&event);
-                                                    name_overrides.update(|map| {
-                                                        map.insert(att_id_input.clone(), value);
-                                                    });
-                                                }
-                                            />
+                                                }}
+                                            </h4>
+                                            <p class="af-v2-callout-body">
+                                                {move || tt(context, "Cluster.pendingAttemptsIntro")}
+                                            </p>
+
+                                            <div class="af-v2-callout-facts">
+                                                {move || {
+                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    pending_attempt_facts(&locale, &attempt_for_facts)
+                                                        .into_iter()
+                                                        .map(|fact| {
+                                                            if fact.is_code {
+                                                                let code_for_aria = fact.value.clone();
+                                                                view! {
+                                                                    <div>
+                                                                        <div class="af-v2-fact-label">
+                                                                            {fact.label}
+                                                                        </div>
+                                                                        <div
+                                                                            class="af-v2-fact-value af-v2-mono af-cluster-code select-all"
+                                                                            aria-label=move || {
+                                                                                format!(
+                                                                                    "{}: {}",
+                                                                                    tt(context, "Cluster.comparisonCodeLabel"),
+                                                                                    code_for_aria
+                                                                                )
+                                                                            }
+                                                                        >
+                                                                            {fact.value}
+                                                                        </div>
+                                                                    </div>
+                                                                }
+                                                                .into_any()
+                                                            } else {
+                                                                view! {
+                                                                    <div>
+                                                                        <div class="af-v2-fact-label">
+                                                                            {fact.label}
+                                                                        </div>
+                                                                        <div class="af-v2-fact-value af-v2-mono">
+                                                                            {fact.value}
+                                                                        </div>
+                                                                    </div>
+                                                                }
+                                                                .into_any()
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                }}
+                                                <div>
+                                                    <div class="af-v2-fact-label">
+                                                        {move || tt(context, "Expires")}
+                                                    </div>
+                                                    <div
+                                                        aria-live="off"
+                                                        class="af-v2-fact-value tabular-nums"
+                                                        data-tone=move || {
+                                                            if now_secs.get() >= expires_at {
+                                                                "bad"
+                                                            } else {
+                                                                "warn"
+                                                            }
+                                                        }
+                                                    >
+                                                        {move || {
+                                                            let locale = crate::tabs::l10n::locale(context);
+                                                            format_countdown(&locale, expires_at, now_secs.get()).0
+                                                        }}
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <div class="af-v2-field af-cluster-attempt-name">
+                                                <label for=input_id.clone()>
+                                                    {move || tt(context, "Cluster.attemptLocalNameLabel")}
+                                                </label>
+                                                <input
+                                                    id=input_id
+                                                    type="text"
+                                                    autocomplete="off"
+                                                    class="af-v2-input"
+                                                    placeholder=move || {
+                                                        let fallback = placeholder_name_opt
+                                                            .clone()
+                                                            .unwrap_or_else(|| tt(context, "Unknown"));
+                                                        tt_with(
+                                                            context,
+                                                            "Cluster.attemptLocalNamePlaceholder",
+                                                            &[("name", &fallback)],
+                                                        )
+                                                    }
+                                                    disabled=move || busy_attempt.with(Option::is_some)
+                                                    prop:value=move || {
+                                                        name_overrides.with(|map| {
+                                                            map.get(&att_id_val)
+                                                                .cloned()
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }
+                                                    on:input=move |event| {
+                                                        let value = event_target_value(&event);
+                                                        name_overrides.update(|map| {
+                                                            map.insert(att_id_input.clone(), value);
+                                                        });
+                                                    }
+                                                />
+                                            </div>
                                         </div>
-                                        <div class="af-actions af-actions-end">
+
+                                        <div class="af-v2-callout-actions">
                                             <button
                                                 type="button"
-                                                class="af-btn-primary"
+                                                class="af-v2-btn af-v2-btn--xs"
+                                                data-tone="warn"
                                                 disabled=move || {
                                                     now_secs.get() >= expires_at
                                                         || busy_attempt.with(Option::is_some)
@@ -1735,21 +1841,32 @@ pub fn PendingAttemptsPanel(
                                             </button>
                                             <button
                                                 type="button"
-                                                class="af-btn"
-                                                data-tone="danger"
+                                                class="af-v2-btn af-v2-btn--xs"
+                                                data-variant="ghost"
                                                 disabled=move || busy_attempt.with(Option::is_some)
                                                 on:click=move |_| cancel(att_id_cancel.clone())
                                             >
                                                 {move || tt(context, "Cluster.cancelAttemptAction")}
                                             </button>
                                         </div>
-                                    </div>
-                                </article>
+                                    </article>
+
+                                    <PeerErrorAlert
+                                        error=Signal::derive(move || {
+                                            attempt_errors.with(|map| map.get(&att_id_err).cloned())
+                                        })
+                                        on_dismiss=Callback::new(move |()| {
+                                            attempt_errors.update(|map| {
+                                                map.remove(&att_id_dismiss);
+                                            });
+                                        })
+                                    />
+                                </div>
                             }
                         }
                     </For>
                 </div>
-            </Section>
+            </section>
         </Show>
     }
 }
@@ -2062,5 +2179,68 @@ mod tests {
             window_modal_focus_transition(&win1, &other_epoch_form),
             None
         );
+    }
+
+    #[test]
+    fn pending_attempt_facts_shows_both_observed_source_ip_and_claimed_endpoint() {
+        let spoofed_attempt = PairingAttemptView {
+            id: "att-1".into(),
+            comparison_code: Some("482177".into()),
+            source_ip: Some("203.0.113.9".into()),
+            remote_endpoint: Some("media-2.lan:51821".into()),
+            remote_tunnel_ip: Some("10.231.0.24".into()),
+            ..Default::default()
+        };
+        let facts = pending_attempt_facts("en", &spoofed_attempt);
+        assert_eq!(
+            facts,
+            vec![
+                PendingAttemptFact {
+                    label: "Code".into(),
+                    value: "482177".into(),
+                    is_code: true,
+                },
+                PendingAttemptFact {
+                    label: "From".into(),
+                    value: "203.0.113.9".into(),
+                    is_code: false,
+                },
+                PendingAttemptFact {
+                    label: "Endpoint".into(),
+                    value: "media-2.lan:51821".into(),
+                    is_code: false,
+                },
+                PendingAttemptFact {
+                    label: "Tunnel IP".into(),
+                    value: "10.231.0.24".into(),
+                    is_code: false,
+                },
+            ]
+        );
+
+        let missing_both = PairingAttemptView {
+            id: "att-2".into(),
+            comparison_code: Some("112233".into()),
+            source_ip: Some("   ".into()),
+            remote_endpoint: None,
+            remote_tunnel_ip: None,
+            ..Default::default()
+        };
+        let fallback_facts = pending_attempt_facts("en", &missing_both);
+        assert_eq!(fallback_facts.len(), 3);
+        assert_eq!(fallback_facts[1].label, "From");
+        assert_eq!(fallback_facts[1].value, "Not reported");
+        assert_eq!(fallback_facts[2].label, "Endpoint");
+        assert_eq!(fallback_facts[2].value, "Not reported");
+
+        let only_source = PairingAttemptView {
+            id: "att-3".into(),
+            source_ip: Some("198.51.100.7".into()),
+            remote_endpoint: Some("".into()),
+            ..Default::default()
+        };
+        let partial_facts = pending_attempt_facts("en", &only_source);
+        assert_eq!(partial_facts[1].value, "198.51.100.7");
+        assert_eq!(partial_facts[2].value, "Not reported");
     }
 }

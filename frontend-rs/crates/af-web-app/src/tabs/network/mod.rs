@@ -1,16 +1,15 @@
 use super::settings::{
-    download_text, draft_value, edit, encode, poll_resource_when, text, DraftButtons, DraftCheck,
-    DraftInput, DraftSelect, JsonDraft, ResourceFeedback,
+    download_text, draft_value, edit, encode, poll_resource_when, text, DraftCheck, DraftInput,
+    DraftSelect, JsonDraft, ResourceFeedback,
 };
 use crate::state::{
     app, json_rows, owned_resource_reads, run_resource_read, use_api, use_api_when, ApiResource,
     PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{fmt_or_dash, fmt_time, tt, tt_with};
-use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, Section, TabPanel, TabsBar};
+use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, TabPanel};
 use af_web_core::{api::ApiClient, draft::FormDraft, models::AppIngressConfig};
-use af_web_ui::{GridColumn, QrCodeSvg};
-use gloo_events::EventListener;
+use af_web_ui::{GridColumn, GridCountLabel, Icon, IconName, QrCodeSvg, TabCount, TabsBar};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen::closure::Closure;
@@ -25,48 +24,30 @@ use wireguard::*;
 mod tailscale;
 use tailscale::*;
 mod outline;
-use outline::{classify_outline_status, outline_state_meta, OutlineSettings};
+use outline::{classify_outline_status, outline_state_meta, OutlineSettings, OutlineState};
 mod tailscale_ingress;
 use tailscale_ingress::*;
 
-fn has_leading_overflow(scroll_left: i32) -> bool {
-    scroll_left > 1
-}
-
-fn has_trailing_overflow(scroll_width: i32, client_width: i32, scroll_left: i32) -> bool {
-    client_width > 0
-        && scroll_width > client_width + 1
-        && scroll_left.saturating_add(client_width) < scroll_width - 1
-}
-
-/// Width of the `.af-tabs-scroll` leading fade (1.5rem).
-const TAB_FADE_START_PX: f64 = 24.0;
-
-/// Width of the `.af-tabs-scroll` trailing fade (2.5rem).
-const TAB_FADE_PX: f64 = 40.0;
-
-/// How far to scroll the tab strip so the selected tab is fully visible and
-/// clear of both the leading and trailing fades. Negative scrolls left,
-/// positive scrolls right. The browser clamps the result to the scroll range,
-/// and at either end of the range that edge's fade is removed.
+/// How far to scroll the tab strip so the selected tab is fully visible inside
+/// its horizontal scroll viewport. Negative scrolls left, positive scrolls right.
 fn active_tab_scroll_delta(
     list_left: f64,
     list_right: f64,
     item_left: f64,
     item_right: f64,
-    leading_fade: f64,
-    trailing_fade: f64,
+    leading_pad: f64,
+    trailing_pad: f64,
 ) -> f64 {
-    if item_left < list_left + leading_fade {
-        item_left - (list_left + leading_fade)
-    } else if item_right > list_right - trailing_fade {
-        item_right - (list_right - trailing_fade)
+    if item_left < list_left + leading_pad {
+        item_left - (list_left + leading_pad)
+    } else if item_right > list_right - trailing_pad {
+        item_right - (list_right - trailing_pad)
     } else {
         0.0
     }
 }
 
-fn strip_tab_prefix(raw: &str) -> Option<&str> {
+pub(crate) fn strip_tab_prefix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let prefix = trimmed.as_bytes().get(..4)?;
     if prefix.eq_ignore_ascii_case(b"tab:") {
@@ -141,9 +122,21 @@ fn outline_key_count_key(count: u64) -> &'static str {
 
 fn outline_error_tile_meta(status: u16) -> (&'static str, &'static str) {
     if status == 404 {
-        ("Unavailable", "af-tag")
+        ("Unavailable", "idle")
     } else {
-        ("Error", "af-status af-status-bad")
+        ("Error", "bad")
+    }
+}
+
+fn v2_tone_from_badge_class(cls: &str) -> &'static str {
+    if cls.contains("ok") {
+        "ok"
+    } else if cls.contains("warn") {
+        "warn"
+    } else if cls.contains("bad") {
+        "bad"
+    } else {
+        "idle"
     }
 }
 
@@ -158,15 +151,15 @@ fn default_network_tab(
     }
 }
 
-fn tailscale_state_meta(state: &str) -> (&'static str, &'static str) {
+fn tailscale_state_v2_meta(state: &str) -> (&'static str, &'static str) {
     match state.trim() {
-        "running" => ("Running", "af-status af-status-ok"),
-        "needs_login" => ("Needs login", "af-status af-status-warn"),
-        "needs_approval" => ("Needs approval", "af-status af-status-warn"),
-        "stopped" => ("Stopped", "af-tag"),
-        "error" => ("Error", "af-status af-status-bad"),
-        "not_installed" => ("Not installed", "af-tag"),
-        _ => ("Unknown", "af-tag"),
+        "running" => ("Running", "ok"),
+        "needs_login" => ("Needs login", "warn"),
+        "needs_approval" => ("Needs approval", "warn"),
+        "stopped" => ("Stopped", "idle"),
+        "error" => ("Error", "bad"),
+        "not_installed" => ("Not installed", "idle"),
+        _ => ("Unknown", "idle"),
     }
 }
 
@@ -233,164 +226,168 @@ fn pending_routes_key(count: usize) -> &'static str {
     }
 }
 
-fn tailscale_key_expiry_alert(
-    self_node: &Value,
-    now_ms: f64,
-) -> Option<(&'static str, &'static str, Option<u64>)> {
-    if !self_node.is_object() {
-        return None;
+fn tailscale_warning_count(ts: &Value, now_ms: f64) -> usize {
+    if !ts.is_object() {
+        return 0;
     }
-    if self_node["key_expired"].as_bool() == Some(true) {
-        return Some(("af-net-tile-sub af-net-tile-bad", "Key expired", None));
-    }
-    let raw = text(self_node, "key_expiry");
-    let raw = raw.trim();
-    if raw.is_empty() || raw.starts_with("0001-01-01") || !now_ms.is_finite() {
-        return None;
-    }
-    let expiry_ms = af_web_core::charts::parse_utc_timestamp_str_ms(raw)?;
-    if !expiry_ms.is_finite() || expiry_ms <= 0.0 {
-        return None;
-    }
-    let remaining_secs = (expiry_ms - now_ms) / 1000.0;
-    if remaining_secs <= 0.0 {
-        return Some(("af-net-tile-sub af-net-tile-bad", "Key expired", None));
-    }
-    if remaining_secs >= TAILSCALE_KEY_EXPIRY_WARN_SECS {
-        return None;
-    }
-    let total = remaining_secs.floor() as u64;
-    let (label_key, count) = if total < 60 {
-        ("Key expires in <1m", None)
-    } else if total < 3_600 {
-        ("Key expires in {n}m", Some(total / 60))
-    } else if total < 86_400 {
-        ("Key expires in {n}h", Some(total / 3_600))
-    } else {
-        ("Key expires in {n}d", Some(total / 86_400))
-    };
-    Some(("af-net-tile-sub af-net-tile-warn", label_key, count))
+    let pending = tailscale_pending_route_count(ts);
+    let expiry = usize::from(
+        tailscale_key_expiry_status(&ts["self"], now_ms).is_some_and(|status| status.is_warn),
+    );
+    let state_warn = usize::from(matches!(
+        text(ts, "state").trim(),
+        "needs_login" | "needs_approval" | "error"
+    ));
+    pending + expiry + state_warn
 }
 
 fn diagnostic_check_meta(check: &Value) -> (&'static str, &'static str) {
     match check.get("ok").and_then(Value::as_bool) {
-        Some(true) => return ("af-status af-status-ok", "Passed"),
-        Some(false) => return ("af-status af-status-bad", "Failed"),
+        Some(true) => return ("ok", "Passed"),
+        Some(false) => return ("bad", "Failed"),
         None => {}
     }
     for field in ["state", "status", "severity", "level"] {
         if let Some(raw) = check.get(field).and_then(Value::as_str) {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "pending" | "awaiting_approval" | "awaiting-approval" => {
-                    return ("af-status af-status-warn", "Pending");
+                    return ("warn", "Pending");
                 }
                 "warn" | "warning" | "degraded" => {
-                    return ("af-status af-status-warn", "Warning");
+                    return ("warn", "Warning");
                 }
                 "ok" | "pass" | "passed" => {
-                    return ("af-status af-status-ok", "Passed");
+                    return ("ok", "Passed");
                 }
                 "fail" | "failed" | "error" => {
-                    return ("af-status af-status-bad", "Failed");
+                    return ("bad", "Failed");
                 }
                 _ => {}
             }
         }
     }
     if check.get("pending").and_then(Value::as_bool) == Some(true) {
-        return ("af-status af-status-warn", "Pending");
+        return ("warn", "Pending");
     }
     if check.get("warn").and_then(Value::as_bool) == Some(true) {
-        return ("af-status af-status-warn", "Warning");
+        return ("warn", "Warning");
     }
     let detail = text(check, "detail").to_ascii_lowercase();
     if detail.contains("awaiting approval") || detail.contains("pending") {
-        return ("af-status af-status-warn", "Pending");
+        return ("warn", "Pending");
     }
     if detail.contains("warning") || detail.contains("unavailable") || detail.contains("expired") {
-        return ("af-status af-status-warn", "Warning");
+        return ("warn", "Warning");
     }
-    ("af-tag", "Info")
+    ("idle", "Info")
 }
 
-fn render_subline_segments(segments: Vec<(String, bool)>, tabular: bool) -> AnyView {
-    let outer_cls = if tabular {
-        "af-net-tile-sub tabular-nums"
-    } else {
-        "af-net-tile-sub"
-    };
+/// A tile meta line built from several parts. Where the line may wrap (phones),
+/// it breaks only between parts, and the "·" travels with the part after it, so
+/// no line ever ends on a separator. A lone part wraps like ordinary text.
+fn render_tile_meta_parts(parts: Vec<String>) -> AnyView {
+    let title = parts.join(" · ");
+    let several = parts.len() > 1;
     view! {
-        <p class=outer_cls>
-            <span class="af-net-sub-line">
-                {segments
-                    .into_iter()
-                    .map(|(segment, mono)| {
-                        let text_cls = mono.then_some("font-mono tabular-nums");
-                        view! {
-                            <span class="af-net-sub-seg">
-                                <span class=text_cls>{segment}</span>
-                            </span>
-                        }
-                    })
-                    .collect_view()}
-            </span>
-        </p>
+        <span class="af-v2-tile-meta af-net-tile-meta-wrap tabular-nums" title=title>
+            {parts
+                .into_iter()
+                .enumerate()
+                .map(|(index, part)| {
+                    let space = (index > 0).then_some(" ");
+                    let part = if index > 0 { format!("· {part}") } else { part };
+                    view! {
+                        {space}
+                        <span class:af-net-nowrap=several>{part}</span>
+                    }
+                })
+                .collect_view()}
+        </span>
     }
     .into_any()
 }
 
-fn intro_meta_text(context: crate::state::AppContext, v: &Value) -> String {
+fn render_metric_value(text: String) -> AnyView {
+    if let Some((num, rest)) = split_leading_number(&text) {
+        let num = num.to_string();
+        let rest = rest.to_string();
+        view! {
+            <span class="af-v2-tile-value tabular-nums">
+                <span>{num}</span>
+                <span class="af-v2-tile-unit">{rest}</span>
+            </span>
+        }
+        .into_any()
+    } else {
+        view! {
+            <span class="af-v2-tile-value tabular-nums">{text}</span>
+        }
+        .into_any()
+    }
+}
+
+fn runner_down_tile(context: crate::state::AppContext) -> AnyView {
+    view! {
+        <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
+        <span class="af-v2-tile-meta">{tt(context, "Runner unavailable")}</span>
+    }
+    .into_any()
+}
+
+fn render_lede(context: crate::state::AppContext, v: &Value) -> AnyView {
     let decoded = crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(v);
-    let mut parts = Vec::new();
+    let mut items: Vec<AnyView> = Vec::new();
     let os = decoded.platform.trim();
     if !os.is_empty() {
-        parts.push(os.to_string());
+        let os = os.to_string();
+        items.push(view! { <span>{os}</span> }.into_any());
     }
     match decoded.runner_available {
-        Some(true) => parts.push(tt(context, "Runner available")),
-        Some(false) => parts.push(tt(context, "Runner unavailable")),
-        None if v.is_object() => parts.push(tt(context, "Runner status unknown")),
+        Some(true) => items.push(
+            view! {
+                <span class="af-v2-status" data-tone="ok">
+                    <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
+                    <span>{tt(context, "Runner available")}</span>
+                </span>
+            }
+            .into_any(),
+        ),
+        Some(false) => items.push(
+            view! {
+                <span class="af-v2-status" data-tone="warn">
+                    <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                    <span>{tt(context, "Runner unavailable")}</span>
+                </span>
+            }
+            .into_any(),
+        ),
+        None if v.is_object() => items.push(
+            view! {
+                <span class="af-v2-status" data-tone="idle">
+                    <span class="af-v2-dot" data-tone="idle" aria-hidden="true"></span>
+                    <span>{tt(context, "Runner status unknown")}</span>
+                </span>
+            }
+            .into_any(),
+        ),
         None => {}
     }
     let updated = fmt_time(context, &decoded.checked_at);
     if !updated.trim().is_empty() {
-        parts.push(tt_with(
-            context,
-            "Updated {time}",
-            &[("time", updated.trim())],
-        ));
+        let label = tt_with(context, "Updated {time}", &[("time", updated.trim())]);
+        items.push(view! { <span>{label}</span> }.into_any());
     }
-    if parts.is_empty() {
-        fmt_or_dash("")
-    } else {
-        parts.join(" · ")
+    if items.is_empty() {
+        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
     }
-}
-
-fn resolve_exit_node_label(ts: &Value, exit_node: &str) -> String {
-    let target = exit_node.trim();
-    if target.is_empty() {
-        return String::new();
-    }
-    if let Some(peers) = ts["peers"].as_array() {
-        if let Some(matched) = peers.iter().find(|peer| {
-            text(peer, "tailscale_ip").trim() == target
-                || peer["tailscale_ips"].as_array().is_some_and(|ips| {
-                    ips.iter()
-                        .any(|ip| ip.as_str().map(str::trim) == Some(target))
-                })
-        }) {
-            let host = text(matched, "hostname");
-            if !host.trim().is_empty() {
-                return host.trim().to_string();
-            }
-            let dns = short_dns_label(&text(matched, "dns_name"));
-            if !dns.is_empty() {
-                return dns;
-            }
+    let mut joined: Vec<AnyView> = Vec::with_capacity(items.len() * 2 - 1);
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            joined.push(view! { <span class="af-v2-sep" aria-hidden="true">"·"</span> }.into_any());
         }
+        joined.push(item);
     }
-    target.to_string()
+    joined.into_any()
 }
 
 #[component]
@@ -534,101 +531,18 @@ fn NetworkAdminContent() -> impl IntoView {
         }
     });
 
-    let tabs_wrap = NodeRef::<leptos::html::Div>::new();
-    let tabs_overflow = RwSignal::new(false);
-    let tabs_overflow_start = RwSignal::new(false);
-    let tab_listeners = StoredValue::new_local(Vec::<EventListener>::new());
-    let tab_settle = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
-    let tab_observer = StoredValue::new_local(
-        None::<(web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>)>,
-    );
-    let sync_tabs_overflow = move || {
-        let (overflows_start, overflows_end) = tabs_wrap
-            .try_get_untracked()
-            .flatten()
-            .and_then(|wrap| wrap.query_selector("[role='tablist']").ok().flatten())
-            .map(|el| {
-                (
-                    has_leading_overflow(el.scroll_left()),
-                    has_trailing_overflow(el.scroll_width(), el.client_width(), el.scroll_left()),
-                )
-            })
-            .unwrap_or((false, false));
-        if tabs_overflow_start
-            .try_get_untracked()
-            .is_some_and(|cur| cur != overflows_start)
-        {
-            let _ = tabs_overflow_start.try_set(overflows_start);
-        }
-        if tabs_overflow
-            .try_get_untracked()
-            .is_some_and(|cur| cur != overflows_end)
-        {
-            let _ = tabs_overflow.try_set(overflows_end);
-        }
-    };
-    Effect::new(move |_| {
-        context.locale.track();
-        context.sidebar_pinned.track();
-        let _ = context.is_remote();
-        let Some(wrap) = tabs_wrap.get() else {
-            return;
-        };
-        sync_tabs_overflow();
-        tab_settle.set_value(Some(gloo_timers::callback::Timeout::new(0, move || {
-            sync_tabs_overflow();
-        })));
-        tab_observer.update_value(|existing| {
-            if let Some((observer, _)) = existing.take() {
-                observer.disconnect();
-            }
-        });
-        let mut listeners = Vec::new();
-        if let Ok(Some(tablist)) = wrap.query_selector("[role='tablist']") {
-            let callback =
-                Closure::<dyn FnMut(js_sys::Array)>::new(move |_entries: js_sys::Array| {
-                    sync_tabs_overflow();
-                });
-            if let Ok(observer) = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) {
-                observer.observe(&tablist);
-                observer.observe(&wrap);
-                tab_observer.set_value(Some((observer, callback)));
-            }
-            let target: web_sys::EventTarget = tablist.unchecked_into();
-            listeners.push(EventListener::new(&target, "scroll", move |_| {
-                sync_tabs_overflow();
-            }));
-        }
-        if let Some(window) = web_sys::window() {
-            listeners.push(EventListener::new(&window, "resize", move |_| {
-                sync_tabs_overflow();
-            }));
-        }
-        tab_listeners.set_value(listeners);
-    });
-    // Keep the selected tab clear of the leading and trailing overflow fades (phone widths).
-    // Only the tab strip scrolls, so the page and Tab order are untouched.
+    let tablist_ref = NodeRef::<leptos::html::Div>::new();
+    // Keep the selected tab visible inside the horizontal tab strip on narrow screens
+    // without scrolling the page or changing Tab order.
     Effect::new(move |_| {
         let _ = active.get();
         let Some(window) = web_sys::window() else {
             return;
         };
-        // The frame callback can run after the page unmounts (for example in a
-        // background browser tab), so read the reactive handles with `try_*`
-        // and stop if they have been disposed.
         let callback = Closure::once_into_js(move || {
-            let Some(list) = tabs_wrap
-                .try_get_untracked()
-                .flatten()
-                .and_then(|wrap| wrap.query_selector("[role='tablist']").ok().flatten())
-            else {
+            let Some(list) = tablist_ref.try_get_untracked().flatten() else {
                 return;
             };
-            if tabs_overflow.try_get_untracked().is_none()
-                || tabs_overflow_start.try_get_untracked().is_none()
-            {
-                return;
-            }
             let Some(tab) = list
                 .query_selector("[role='tab'][aria-selected='true']")
                 .ok()
@@ -643,8 +557,8 @@ fn NetworkAdminContent() -> impl IntoView {
                 bounds.right(),
                 item.left(),
                 item.right(),
-                TAB_FADE_START_PX,
-                TAB_FADE_PX,
+                8.0,
+                8.0,
             );
             if delta != 0.0 {
                 let next_scroll = (list.scroll_left() + delta.round() as i32).max(0);
@@ -652,18 +566,8 @@ fn NetworkAdminContent() -> impl IntoView {
                     list.set_scroll_left(next_scroll);
                 }
             }
-            sync_tabs_overflow();
         });
         let _ = window.request_animation_frame(callback.unchecked_ref());
-    });
-    on_cleanup(move || {
-        tab_listeners.set_value(Vec::new());
-        tab_settle.set_value(None);
-        tab_observer.update_value(|existing| {
-            if let Some((observer, _)) = existing.take() {
-                observer.disconnect();
-            }
-        });
     });
 
     let runner_unavailable = Memo::new(move |_| {
@@ -676,9 +580,68 @@ fn NetworkAdminContent() -> impl IntoView {
     let vpn_summary_ready = Memo::new(move |_| {
         can_read_network.get() && !runner_unavailable.get() && status.data.with(Value::is_object)
     });
+    // Tile body while VPN data cannot be shown: a bare dash, or a dash that says
+    // why when the runner is down.
+    let unready_vpn_tile = move || {
+        if can_read_network.get() && runner_unavailable.get() {
+            runner_down_tile(context)
+        } else {
+            view! { <span class="af-v2-tile-value">{fmt_or_dash("")}</span> }.into_any()
+        }
+    };
+
+    let tab_defs = Memo::new(move |_| {
+        let mut tabs = vec![
+            ("wireguard".to_string(), "WireGuard".to_string()),
+            ("tailscale".to_string(), "Tailscale".to_string()),
+        ];
+        if !context.is_remote() {
+            tabs.push(("outline".to_string(), "Outline".to_string()));
+        }
+        tabs.push(("access".to_string(), "External access".to_string()));
+        tabs.push(("diagnostics".to_string(), "Diagnostics".to_string()));
+        tabs
+    });
+
+    let tab_counts = Signal::derive(move || {
+        let mut counts = Vec::new();
+        if vpn_summary_ready.get() {
+            if let Some(n) = status
+                .data
+                .with(|v| v["wireguard"]["peers"].as_array().map(Vec::len))
+            {
+                counts.push(("wireguard".to_string(), TabCount::neutral(n)));
+            }
+            let ts_warnings = status
+                .data
+                .with(|v| tailscale_warning_count(&v["tailscale"], now_ms()));
+            if ts_warnings > 0 {
+                counts.push(("tailscale".to_string(), TabCount::warn(ts_warnings)));
+            }
+        }
+        if !context.is_remote()
+            && can_read_outline.get()
+            && !runner_unavailable.get()
+            && outline.error.with(Option::is_none)
+        {
+            if let Some(n) = outline.data.with(|v| v["key_count"].as_u64()) {
+                counts.push(("outline".to_string(), TabCount::neutral(n)));
+            }
+        }
+        if can_read_network.get() && !configs.data.with(Value::is_null) {
+            let public = configs.data.with(|v| {
+                ingress_rows(v)
+                    .iter()
+                    .filter(|r| r["externalAccessEnabled"].as_bool() == Some(true))
+                    .count()
+            });
+            counts.push(("access".to_string(), TabCount::neutral(public)));
+        }
+        counts
+    });
 
     view! {
-        <section class="af-page af-network">
+        <section class="af-page af-network" data-ui="v2">
             <Show
                 when=move || context.is_admin()
                 fallback=move || {
@@ -687,22 +650,23 @@ fn NetworkAdminContent() -> impl IntoView {
                     }
                 }
             >
-                <header class="af-page-intro af-page-intro-plain">
+                <header class="af-v2-page-head">
                     <div class="min-w-0">
-                        <h2 class="af-page-title">
-                            {move || tt(context, "Tabs.networkHeading")}
+                        <h2 class="af-v2-page-title">
+                            {move || tt(context, "Network")}
                         </h2>
-                        <p
-                            class="af-page-lede"
+                        <div
+                            class="af-v2-lede"
                             title=move || status.data.with(|v| text(v, "checked_at"))
                         >
-                            {move || status.data.with(|v| intro_meta_text(context, v))}
-                        </p>
+                            {move || status.data.with(|v| render_lede(context, v))}
+                        </div>
                     </div>
-                    <div class="af-actions">
+                    <div class="af-v2-page-actions">
                         <button
                             type="button"
                             class="af-btn"
+                            data-variant="ghost"
                             disabled=move || status.loading.get() || !can_read_network.get()
                             title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
                             on:click=move |_| {
@@ -717,85 +681,122 @@ fn NetworkAdminContent() -> impl IntoView {
                             }
                             aria-label=move || tt(context, "Refresh network")
                         >
-                            {move || tt(context, "Common.refresh")}
+                            <Icon name=IconName::RefreshCw />
+                            <span>{move || tt(context, "Common.refresh")}</span>
                         </button>
                     </div>
                 </header>
                 <Show when=move || can_read_network.get() && !context.can_write_area(PeerArea::Network)>
-                    <p role="note" class="af-notice af-notice-info text-sm">
-                        {move || context.area_block_reason(PeerArea::Network, true).unwrap_or_default()}
-                    </p>
+                    <div role="note" class="af-v2-callout" data-tone="info">
+                        <Icon name=IconName::CircleAlert />
+                        <div class="af-v2-callout-body">
+                            {move || context.area_block_reason(PeerArea::Network, true).unwrap_or_default()}
+                        </div>
+                    </div>
                 </Show>
                 <ResourceFeedback resource=status />
                 <Show when=move || can_read_network.get() && runner_unavailable.get()>
-                    <p role="status" class="af-notice af-notice-warn text-sm">
-                        {move || {
-                            status.data.with(|v| {
-                                let message = runner_unavailable_message(v);
-                                if message.is_empty() {
-                                    tt(context, "Privileged VPN runner is unavailable.")
-                                } else {
-                                    message
-                                }
-                            })
-                        }}
-                    </p>
+                    <div
+                        role="status"
+                        class="af-v2-callout"
+                        data-tone="warn"
+                        data-testid="net-runner-unavailable"
+                    >
+                        <Icon name=IconName::TriangleAlert />
+                        <div class="min-w-0">
+                            <p class="af-v2-callout-title">
+                                {move || tt(context, "VPN runner unavailable")}
+                            </p>
+                            <p class="af-v2-callout-body">
+                                {move || {
+                                    let message = status.data.with(runner_unavailable_message);
+                                    let message = if message.is_empty() {
+                                        tt(context, "Privileged VPN runner is unavailable.")
+                                    } else {
+                                        message
+                                    };
+                                    split_path_runs(&message)
+                                        .into_iter()
+                                        .map(|(run, is_path)| {
+                                            if is_path {
+                                                view! { <span class="af-v2-mono">{run}</span> }
+                                                    .into_any()
+                                            } else {
+                                                run.into_any()
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </p>
+                        </div>
+                    </div>
                 </Show>
                 <section
                     role="region"
                     aria-label=move || tt(context, "Network summary")
-                    class=move || {
-                        if context.is_remote() {
-                            "af-hairline-grid af-net-summary-grid af-net-summary-grid-remote"
-                        } else {
-                            "af-hairline-grid af-net-summary-grid"
-                        }
-                    }
+                    class="af-v2-strip"
+                    data-cols=move || context.is_remote().then_some("5")
                 >
-                    <div class="af-tile af-net-summary-tile" data-testid="net-summary-wireguard">
-                        <p class="af-caps">{move || tt(context, "WireGuard")}</p>
+                    <button
+                        type="button"
+                        class="af-v2-tile"
+                        data-testid="net-summary-wireguard"
+                        aria-current=move || (active.get() == "wireguard").then_some("true")
+                        on:click=move |_| active.set("wireguard".to_string())
+                    >
+                        <span class="af-v2-tile-label">
+                            <Icon name=IconName::Shield />
+                            <span>{move || tt(context, "WireGuard")}</span>
+                        </span>
                         {move || {
                             if !vpn_summary_ready.get() {
-                                return view! {
-                                    <p class="af-net-tile-value">{fmt_or_dash("")}</p>
-                                }
-                                .into_any();
+                                return unready_vpn_tile();
                             }
-                            let (label, tone_cls, segments) = status.data.with(|v| {
+                            let (label, tone, meta) = status.data.with(|v| {
                                 let wg = crate::tabs::contracts::decode::<
                                     crate::tabs::contracts::WireGuardStatus,
                                 >(&v["wireguard"]);
-                                let (label, tone_cls) = wireguard_state_meta(&wg.state);
+                                let (label, tone) = wireguard_state_v2_meta(&wg.state);
                                 let mut parts = Vec::new();
                                 if !wg.interface.trim().is_empty() {
-                                    parts.push((wg.interface.trim().to_string(), true));
+                                    parts.push(wg.interface.trim().to_string());
                                 }
                                 let port = wg.listen_port.trim();
                                 if !port.is_empty() && port != "0" {
-                                    parts.push((
-                                        tt_with(context, "{port}/UDP", &[("port", port)]),
-                                        true,
-                                    ));
+                                    parts.push(tt_with(context, "{port}/UDP", &[("port", port)]));
                                 }
-                                (label, tone_cls, parts)
+                                (label, tone.unwrap_or("idle"), parts.join(" · "))
                             });
                             view! {
-                                <p class="af-net-tile-value">
-                                    <span class=tone_cls>{tt(context, label)}</span>
-                                </p>
-                                {(!segments.is_empty()).then(|| render_subline_segments(segments, false))}
+                                <span class="af-v2-tile-value">
+                                    <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                    <span>{tt(context, label)}</span>
+                                </span>
+                                {(!meta.is_empty()).then(|| {
+                                    let meta_title = meta.clone();
+                                    view! {
+                                        <span class="af-v2-tile-meta af-v2-mono" title=meta_title>
+                                            {meta}
+                                        </span>
+                                    }
+                                })}
                             }
                             .into_any()
                         }}
-                    </div>
-                    <div class="af-tile af-net-summary-tile" data-testid="net-summary-wg-peers">
-                        <p class="af-caps">{move || tt(context, "WG peers")}</p>
+                    </button>
+                    <button
+                        type="button"
+                        class="af-v2-tile"
+                        data-testid="net-summary-wg-peers"
+                        on:click=move |_| active.set("wireguard".to_string())
+                    >
+                        <span class="af-v2-tile-label">
+                            <Icon name=IconName::Laptop />
+                            <span>{move || tt(context, "WireGuard peers")}</span>
+                        </span>
                         {move || {
                             if !vpn_summary_ready.get() {
-                                return view! {
-                                    <p class="af-net-tile-value">{fmt_or_dash("")}</p>
-                                }
-                                .into_any();
+                                return unready_vpn_tile();
                             }
                             let (value_text, sub_text) = status.data.with(|v| {
                                 let now = now_ms();
@@ -814,7 +815,7 @@ fn NetworkAdminContent() -> impl IntoView {
                                     .count();
                                 let value = tt_with(
                                     context,
-                                    "{connected} / {total} connected",
+                                    "NetworkSummary.connectedOfTotal",
                                     &[
                                         ("connected", &connected.to_string()),
                                         ("total", &total.to_string()),
@@ -844,64 +845,95 @@ fn NetworkAdminContent() -> impl IntoView {
                                 };
                                 (value, sub)
                             });
+                            let sub_title = sub_text.clone();
                             view! {
-                                <p class="af-net-tile-value tabular-nums">{value_text}</p>
-                                <p class="af-net-tile-sub tabular-nums">{sub_text}</p>
+                                {render_metric_value(value_text)}
+                                <span class="af-v2-tile-meta tabular-nums" title=sub_title>
+                                    {sub_text}
+                                </span>
                             }
                             .into_any()
                         }}
-                    </div>
-                    <div class="af-tile af-net-summary-tile" data-testid="net-summary-tailscale">
-                        <p class="af-caps">{move || tt(context, "Tailscale")}</p>
+                    </button>
+                    <button
+                        type="button"
+                        class="af-v2-tile"
+                        data-testid="net-summary-tailscale"
+                        aria-current=move || (active.get() == "tailscale").then_some("true")
+                        on:click=move |_| active.set("tailscale".to_string())
+                    >
+                        <span class="af-v2-tile-label">
+                            <Icon name=IconName::Network />
+                            <span>{move || tt(context, "Tailscale")}</span>
+                        </span>
                         {move || {
                             if !vpn_summary_ready.get() {
-                                return view! {
-                                    <p class="af-net-tile-value">{fmt_or_dash("")}</p>
-                                }
-                                .into_any();
+                                return unready_vpn_tile();
                             }
-                            let (label, tone_cls, segments, expiry_alert) = status.data.with(|v| {
+                            let (label, tone, meta, expiry_alert) = status.data.with(|v| {
                                 let ts_val = &v["tailscale"];
                                 let ts = crate::tabs::contracts::decode::<
                                     crate::tabs::contracts::TailscaleStatus,
                                 >(ts_val);
-                                let (label, tone_cls) = tailscale_state_meta(&ts.state);
-                                let segments: Vec<(String, bool)> = tailscale_self_parts(ts_val)
-                                    .into_iter()
-                                    .map(|part| (part, true))
-                                    .collect();
-                                let alert = tailscale_key_expiry_alert(&ts_val["self"], now_ms())
-                                    .map(|(cls, key, count)| {
-                                        let text = match count {
-                                            Some(n) => tt_with(context, key, &[("n", &n.to_string())]),
-                                            None => tt(context, key),
-                                        };
-                                        (cls, text)
+                                let (label, tone) = tailscale_state_v2_meta(&ts.state);
+                                let meta = tailscale_self_parts(ts_val).join(" · ");
+                                let alert = tailscale_key_expiry_status(&ts_val["self"], now_ms())
+                                    .filter(|expiry| expiry.is_warn)
+                                    .map(|expiry| {
+                                        (
+                                            expiry.v2_tone().unwrap_or("warn"),
+                                            expiry.render_summary(context),
+                                        )
                                     });
-                                (label, tone_cls, segments, alert)
+                                (label, tone, meta, alert)
                             });
+                            let has_alert = expiry_alert.is_some();
+                            let displaced_meta = (has_alert && !meta.is_empty()).then(|| meta.clone());
+                            let visible_meta = (!has_alert && !meta.is_empty()).then_some(meta);
                             view! {
-                                <p class="af-net-tile-value">
-                                    <span class=tone_cls>{tt(context, label)}</span>
-                                </p>
-                                {(!segments.is_empty()).then(|| render_subline_segments(segments, false))}
-                                {expiry_alert.map(|(cls, text)| view! {
-                                    <p class=cls>{text}</p>
+                                <span class="af-v2-tile-value">
+                                    <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                    <span>{tt(context, label)}</span>
+                                </span>
+                                {displaced_meta.map(|hidden_meta| view! {
+                                    <span class="sr-only">{" "}{hidden_meta}{" "}</span>
+                                })}
+                                {visible_meta.map(|meta| {
+                                    let meta_title = meta.clone();
+                                    view! {
+                                        <span class="af-v2-tile-meta af-v2-mono" title=meta_title>
+                                            {meta}
+                                        </span>
+                                    }
+                                })}
+                                {expiry_alert.map(|(alert_tone, text)| {
+                                    let alert_title = text.clone();
+                                    view! {
+                                        <span class="af-v2-tile-note" data-tone=alert_tone title=alert_title>
+                                            <Icon name=IconName::Clock />
+                                            <span>{text}</span>
+                                        </span>
+                                    }
                                 })}
                             }
                             .into_any()
                         }}
-                    </div>
-                    <div class="af-tile af-net-summary-tile" data-testid="net-summary-tailnet">
-                        <p class="af-caps">{move || tt(context, "Tailnet")}</p>
+                    </button>
+                    <button
+                        type="button"
+                        class="af-v2-tile"
+                        data-testid="net-summary-tailnet"
+                        on:click=move |_| active.set("tailscale".to_string())
+                    >
+                        <span class="af-v2-tile-label">
+                            <Icon name=IconName::Route />
+                            <span>{move || tt(context, "Tailnet")}</span>
+                        </span>
                         {move || {
                             if !vpn_summary_ready.get() {
-                                return view! {
-                                    <p class="af-net-tile-value">{fmt_or_dash("")}</p>
-                                }
-                                .into_any();
+                                return unready_vpn_tile();
                             }
-                            let (value_text, segments, pending_alert) = status.data.with(|v| {
+                            let (value_text, meta, pending_alert) = status.data.with(|v| {
                                 let ts_val = &v["tailscale"];
                                 let ts = crate::tabs::contracts::decode::<
                                     crate::tabs::contracts::TailscaleStatus,
@@ -917,7 +949,7 @@ fn NetworkAdminContent() -> impl IntoView {
                                     .count();
                                 let value = tt_with(
                                     context,
-                                    "{online} / {total} online",
+                                    "{online} of {total} online",
                                     &[
                                         ("online", &online.to_string()),
                                         ("total", &total.to_string()),
@@ -929,9 +961,9 @@ fn NetworkAdminContent() -> impl IntoView {
                                 } else {
                                     tt(context, "Direct routing")
                                 };
-                                let mut parts = vec![(routing, false)];
+                                let mut parts = vec![routing];
                                 if ts.advertise_exit_node {
-                                    parts.push((tt(context, "Offers exit node"), false));
+                                    parts.push(tt(context, "Offers exit node"));
                                 }
                                 let pending = tailscale_pending_route_count(ts_val);
                                 let pending_alert = (pending > 0).then(|| {
@@ -942,92 +974,139 @@ fn NetworkAdminContent() -> impl IntoView {
                                         tt_with(context, key, &[("n", &pending.to_string())])
                                     }
                                 });
-                                (value, parts, pending_alert)
+                                (value, parts.join(" · "), pending_alert)
                             });
+                            let has_alert = pending_alert.is_some();
+                            let displaced_meta = (has_alert && !meta.is_empty()).then(|| meta.clone());
+                            let visible_meta = (!has_alert && !meta.is_empty()).then_some(meta);
                             view! {
-                                <p class="af-net-tile-value tabular-nums">{value_text}</p>
-                                {render_subline_segments(segments, false)}
-                                {pending_alert.map(|text| view! {
-                                    <p class="af-net-tile-sub af-net-tile-warn">{text}</p>
+                                {render_metric_value(value_text)}
+                                {displaced_meta.map(|hidden_meta| view! {
+                                    <span class="sr-only">{" "}{hidden_meta}{" "}</span>
+                                })}
+                                {visible_meta.map(|meta| {
+                                    let meta_title = meta.clone();
+                                    view! {
+                                        <span class="af-v2-tile-meta" title=meta_title>{meta}</span>
+                                    }
+                                })}
+                                {pending_alert.map(|text| {
+                                    let alert_title = text.clone();
+                                    view! {
+                                        <span class="af-v2-tile-note" data-tone="warn" title=alert_title>
+                                            <Icon name=IconName::TriangleAlert />
+                                            <span>{text}</span>
+                                        </span>
+                                    }
                                 })}
                             }
                             .into_any()
                         }}
-                    </div>
+                    </button>
                     <Show when=move || !context.is_remote()>
-                        <div class="af-tile af-net-summary-tile" data-testid="net-summary-outline">
-                            <p class="af-caps">{move || tt(context, "Outline")}</p>
+                        <button
+                            type="button"
+                            class="af-v2-tile"
+                            data-testid="net-summary-outline"
+                            aria-current=move || (active.get() == "outline").then_some("true")
+                            on:click=move |_| active.set("outline".to_string())
+                        >
+                            <span class="af-v2-tile-label">
+                                <Icon name=IconName::KeyRounded />
+                                <span>{move || tt(context, "Outline")}</span>
+                            </span>
                             {move || {
-                                if !can_read_outline.get() || runner_unavailable.get() {
+                                if !can_read_outline.get() {
                                     return view! {
-                                        <p class="af-net-tile-value">{fmt_or_dash("")}</p>
+                                        <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
                                     }
                                     .into_any();
+                                }
+                                if runner_unavailable.get() {
+                                    return runner_down_tile(context);
                                 }
                                 if let Some(error_status) = outline
                                     .error
                                     .with(|err| err.as_ref().map(|e| e.status))
                                 {
-                                    let (label, tone_cls) = outline_error_tile_meta(error_status);
+                                    let (label, tone) = outline_error_tile_meta(error_status);
                                     return view! {
-                                        <p class="af-net-tile-value">
-                                            <span class=tone_cls>{tt(context, label)}</span>
-                                        </p>
+                                        <span class="af-v2-tile-value">
+                                            <span
+                                                class="af-v2-dot"
+                                                data-tone=tone
+                                                aria-hidden="true"
+                                            ></span>
+                                            <span>{tt(context, label)}</span>
+                                        </span>
                                     }
                                     .into_any();
                                 }
                                 if outline.data.with(Value::is_null) {
                                     return view! {
-                                        <p class="af-net-tile-value">{fmt_or_dash("")}</p>
+                                        <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
                                     }
                                     .into_any();
                                 }
-                                let (label, tone_cls, segments) = outline.data.with(|v| {
+                                let (label, tone, parts) = outline.data.with(|v| {
                                     let state = classify_outline_status(v);
                                     let (label, tone_cls) = outline_state_meta(state);
+                                    let tone = v2_tone_from_badge_class(tone_cls);
+                                    if state == OutlineState::NotInstalled {
+                                        let hint = tt(context, "Available in Marketplace");
+                                        return (label, tone, vec![hint]);
+                                    }
                                     let mut parts = Vec::new();
                                     if let Some(count) = v["key_count"].as_u64() {
                                         let key = outline_key_count_key(count);
-                                        parts.push((
-                                            if count == 1 {
-                                                tt(context, key)
-                                            } else {
-                                                tt_with(context, key, &[("n", &count.to_string())])
-                                            },
-                                            false,
-                                        ));
+                                        parts.push(if count == 1 {
+                                            tt(context, key)
+                                        } else {
+                                            tt_with(context, key, &[("n", &count.to_string())])
+                                        });
                                     }
                                     if let Some(bytes) = v["transfer_30d_bytes"].as_u64() {
-                                        parts.push((
-                                            tt_with(
-                                                context,
-                                                "{bytes} in 30 days",
-                                                &[(
-                                                    "bytes",
-                                                    &fmt_decimal_bytes(context, bytes as f64),
-                                                )],
-                                            ),
-                                            false,
+                                        parts.push(tt_with(
+                                            context,
+                                            "{bytes} / 30 d",
+                                            &[(
+                                                "bytes",
+                                                &fmt_decimal_bytes(context, bytes as f64),
+                                            )],
                                         ));
                                     }
-                                    (label, tone_cls, parts)
+                                    (label, tone, parts)
                                 });
                                 view! {
-                                    <p class="af-net-tile-value">
-                                        <span class=tone_cls>{tt(context, label)}</span>
-                                    </p>
-                                    {(!segments.is_empty()).then(|| render_subline_segments(segments, true))}
+                                    <span class="af-v2-tile-value">
+                                        <span
+                                            class="af-v2-dot"
+                                            data-tone=tone
+                                            aria-hidden="true"
+                                        ></span>
+                                        <span>{tt(context, label)}</span>
+                                    </span>
+                                    {(!parts.is_empty()).then(|| render_tile_meta_parts(parts))}
                                 }
                                 .into_any()
                             }}
-                        </div>
+                        </button>
                     </Show>
-                    <div class="af-tile af-net-summary-tile" data-testid="net-summary-access">
-                        <p class="af-caps">{move || tt(context, "External access")}</p>
+                    <button
+                        type="button"
+                        class="af-v2-tile"
+                        data-testid="net-summary-access"
+                        aria-current=move || (active.get() == "access").then_some("true")
+                        on:click=move |_| active.set("access".to_string())
+                    >
+                        <span class="af-v2-tile-label">
+                            <Icon name=IconName::GlobeArc />
+                            <span>{move || tt(context, "External access")}</span>
+                        </span>
                         {move || {
                             if !can_read_network.get() || configs.data.with(Value::is_null) {
                                 return view! {
-                                    <p class="af-net-tile-value">{fmt_or_dash("")}</p>
+                                    <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
                                 }
                                 .into_any();
                             }
@@ -1058,37 +1137,27 @@ fn NetworkAdminContent() -> impl IntoView {
                                     ),
                                 )
                             });
+                            let sub_title = sub_text.clone();
                             view! {
-                                <p class="af-net-tile-value tabular-nums">{value_text}</p>
-                                <p class="af-net-tile-sub tabular-nums">{sub_text}</p>
+                                {render_metric_value(value_text)}
+                                <span class="af-v2-tile-meta tabular-nums" title=sub_title>
+                                    {sub_text}
+                                </span>
                             }
                             .into_any()
                         }}
-                    </div>
+                    </button>
                 </section>
-                <div
-                    class="af-tabs-scroll"
-                    node_ref=tabs_wrap
-                    data-overflow=move || if tabs_overflow.get() { "true" } else { "false" }
-                    data-overflow-start=move || if tabs_overflow_start.get() { "true" } else { "false" }
-                >
-                    <TabsBar
-                        id_prefix="network"
-                        active
-                        tabs=Signal::derive(move || {
-                            let mut tabs = vec![
-                                ("wireguard".into(), tt(context, "WireGuard")),
-                                ("tailscale".into(), tt(context, "Tailscale")),
-                            ];
-                            if !context.is_remote() {
-                                tabs.push(("outline".into(), tt(context, "Outline")));
-                            }
-                            tabs.push(("access".into(), tt(context, "External access")));
-                            tabs.push(("diagnostics".into(), tt(context, "Diagnostics")));
-                            tabs
-                        })
-                    />
-                </div>
+                <TabsBar
+                    id_prefix="network"
+                    active=active
+                    v2=true
+                    // `TabsBar` translates the catalog key itself.
+                    aria_label=Signal::derive(|| "Network sections".to_string())
+                    tabs=tab_defs
+                    tab_counts=tab_counts
+                    tablist_ref=tablist_ref
+                />
                 <TabPanel id_prefix="network" id=Signal::derive(move || active.get())>
                     <Show when=move || active.get() == "wireguard">
                         <div class="min-w-0 max-w-full">
@@ -1227,18 +1296,17 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             .with(|v| v["checks"].as_array().cloned().unwrap_or_default())
     });
     view! {
-        <Section title="Diagnostics">
-            <div class="af-net-diag-toolbar mb-5">
-                <div class="af-net-diag-provider">
-                    <span class="af-caps">{move || tt(context, "Provider")}</span>
+        <div class="min-w-0 max-w-full">
+            <section class="af-v2-section min-w-0 max-w-full">
+                <div class="af-v2-section-head">
+                    <h3>{move || tt(context, "Diagnostics")}</h3>
                     <div
                         role="group"
                         aria-label=move || tt(context, "VPN diagnostic provider")
-                        class="af-segmented"
+                        class="af-v2-seg"
                     >
                         <button
                             type="button"
-                            class="af-tab"
                             aria-pressed=move || (provider.get() == "wireguard").to_string()
                             on:click=move |_| provider.set("wireguard".to_string())
                         >
@@ -1246,40 +1314,40 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-tab"
                             aria-pressed=move || (provider.get() == "tailscale").to_string()
                             on:click=move |_| provider.set("tailscale".to_string())
                         >
                             {move || tt(context, "Tailscale")}
                         </button>
                     </div>
-                </div>
-                <div class="af-actions af-actions-end">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        data-tone="accent"
-                        disabled=move || diagnostics.loading.get() || !context.can_read_area(PeerArea::Network)
-                        title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
-                        on:click=move |_| {
-                            if !context.can_read_area_untracked(PeerArea::Network) {
-                                return;
+                    <div class="af-v2-section-actions">
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || diagnostics.loading.get() || !context.can_read_area(PeerArea::Network)
+                            title=move || context.area_block_reason(PeerArea::Network, false).unwrap_or_default()
+                            on:click=move |_| {
+                                if !context.can_read_area_untracked(PeerArea::Network) {
+                                    return;
+                                }
+                                diagnostics.refresh();
+                                hardware.refresh();
                             }
-                            diagnostics.refresh();
-                            hardware.refresh();
-                        }
-                    >
-                        {move || tt(context, "Run diagnostics")}
-                    </button>
+                        >
+                            <Icon name=IconName::RefreshCw />
+                            <span>{move || tt(context, "Run diagnostics")}</span>
+                        </button>
+                    </div>
                 </div>
-            </div>
-            <ResourceFeedback resource=hardware />
-            <ResourceFeedback resource=diagnostics />
-            <div class="space-y-6">
-                <div>
-                    <h3 class="af-caps mb-2">
-                        {move || tt(context, "Firewall and connectivity checks")}
-                    </h3>
+                <ResourceFeedback resource=hardware />
+                <ResourceFeedback resource=diagnostics />
+            </section>
+
+            <section class="af-v2-section min-w-0 max-w-full">
+                <div class="af-v2-section-head">
+                    <h3>{move || tt(context, "Firewall and connectivity checks")}</h3>
+                </div>
+                <div class="af-v2-panel">
                     {move || {
                         let list = checks.get();
                         if list.is_empty() {
@@ -1290,18 +1358,18 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                                 .runner_available
                             });
                             return view! {
-                                <p class="text-sm text-slate-400">
+                                <div class="af-v2-empty">
                                     {tt(context, diagnostics_empty_checks_key(runner_available))}
-                                </p>
+                                </div>
                             }
                             .into_any();
                         }
                         view! {
-                            <div class="af-net-checks">
+                            <div class="af-v2-rows af-net-checks">
                                 {list
                                     .into_iter()
                                     .map(|check| {
-                                        let (tone_cls, status_key) = diagnostic_check_meta(&check);
+                                        let (tone, status_key) = diagnostic_check_meta(&check);
                                         let status_label = tt(context, status_key);
                                         let name = fmt_or_dash(&text(&check, "name"));
                                         let detail = text(&check, "detail");
@@ -1311,18 +1379,23 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                                             fmt_time(context, detail.trim())
                                         };
                                         view! {
-                                            <div class="af-row af-net-check-row">
-                                                <span class=format!("{tone_cls} af-net-check-status")>
-                                                    {status_label}
-                                                </span>
-                                                <div class="min-w-0 flex-1">
-                                                    <p class="af-item-title">{name}</p>
+                                            <div class="af-v2-row af-net-check-row">
+                                                <div class="min-w-0">
+                                                    <div class="af-v2-row-title">{name}</div>
                                                     {(!detail_display.is_empty()).then(|| view! {
-                                                        <p class="text-xs text-slate-400 break-words mt-0.5">
+                                                        <div class="af-v2-row-desc break-words">
                                                             {detail_display}
-                                                        </p>
+                                                        </div>
                                                     })}
                                                 </div>
+                                                <span class="af-v2-status af-net-check-status" data-tone=tone>
+                                                    <span
+                                                        class="af-v2-dot"
+                                                        data-tone=tone
+                                                        aria-hidden="true"
+                                                    ></span>
+                                                    <span>{status_label}</span>
+                                                </span>
                                             </div>
                                         }
                                     })
@@ -1332,33 +1405,46 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                         .into_any()
                     }}
                 </div>
-                <div>
-                    <h3 class="af-caps mb-2">
-                        {move || tt(context, "Host network adapters")}
-                    </h3>
+            </section>
+
+            <section class="af-v2-section min-w-0 max-w-full">
+                <div class="af-v2-section-head">
+                    <h3>{move || tt(context, "Host network adapters")}</h3>
+                </div>
+                <div class="af-v2-panel">
                     <DataGrid
+                        v2=true
                         label="Host network adapters"
                         rows=interfaces
+                        count_label=GridCountLabel::new("1 adapter", "{n} adapters")
+                        search_placeholder="Filter adapters"
                         columns=vec![
-                            GridColumn::new("name", "Interface"),
-                            GridColumn::new("mac", "MAC"),
+                            GridColumn::new("name", "Interface").primary().with_class("af-net-iface-col"),
+                            GridColumn::new("mac", "MAC").with_class("af-v2-mono af-net-mac-col"),
                             GridColumn::new("vendor", "Vendor").medium(),
                             GridColumn::new("product", "Adapter").wide(),
                         ]
                     />
                 </div>
-            </div>
+            </section>
+
             <Show when=move || diagnostics.data.with(|v| !text(v, "logs").trim().is_empty())>
-                <details class="mt-5">
-                    <summary class="af-disclosure">
-                        {move || tt(context, "Daemon log")}
-                    </summary>
-                    <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto mt-2">
-                        {move || diagnostics.data.with(|v| text(v, "logs"))}
-                    </pre>
-                </details>
+                <section class="af-v2-section min-w-0 max-w-full">
+                    <div class="af-v2-panel af-net-log-panel">
+                        <details class="af-v2-disclosure af-net-log-details">
+                            <summary class="af-disclosure">
+                                <Icon name=IconName::ChevronRight class="af-v2-disclosure-chevron" />
+                                <span>{move || tt(context, "Daemon log")}</span>
+                            </summary>
+                            <pre class="af-code af-v2-scroll af-net-log-pre">
+                                {move || diagnostics.data.with(|v| text(v, "logs"))}
+                            </pre>
+                        </details>
+                    </div>
+                </section>
             </Show>
-            <p class="text-xs text-slate-400 mt-4">
+
+            <p class="af-net-diag-footnote">
                 {move || {
                     status.data.with(|v| {
                         let port = text(&v["wireguard"], "listen_port");
@@ -1378,7 +1464,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     })
                 }}
             </p>
-        </Section>
+        </div>
     }
 }
 
@@ -1402,15 +1488,18 @@ mod tests {
             json!({"listen_port":0,"address":[],"public_key":" "}),
         ] {
             assert_eq!(wireguard_listen(&value), "Not configured");
-            assert_eq!(wireguard_addresses(&value), "None assigned");
+            assert!(wireguard_address_items(&value).is_empty());
             assert_eq!(wireguard_public_key(&value), "Not generated");
         }
         let configured = json!({"listen_port":51820,"addresses":["10.0.0.1/24","fd00::1/64"],"public_key":"server-key"});
         assert_eq!(wireguard_listen(&configured), "51820 / UDP");
-        assert_eq!(wireguard_addresses(&configured), "10.0.0.1/24, fd00::1/64");
         assert_eq!(
-            wireguard_addresses(&json!({"address":"10.1.0.1/24"})),
-            "10.1.0.1/24"
+            wireguard_address_items(&configured),
+            vec!["10.0.0.1/24", "fd00::1/64"]
+        );
+        assert_eq!(
+            wireguard_address_items(&json!({"address":"10.1.0.1/24"})),
+            vec!["10.1.0.1/24"]
         );
         assert_eq!(wireguard_public_key(&configured), "server-key");
     }
@@ -1580,19 +1669,15 @@ mod tests {
         assert_eq!(outline_key_count_key(2), "{n} access keys");
         assert_eq!(outline_key_count_key(42), "{n} access keys");
 
-        assert_eq!(outline_error_tile_meta(404), ("Unavailable", "af-tag"));
-        assert_eq!(
-            outline_error_tile_meta(503),
-            ("Error", "af-status af-status-bad")
-        );
-        assert_eq!(
-            outline_error_tile_meta(500),
-            ("Error", "af-status af-status-bad")
-        );
-        assert_eq!(
-            outline_error_tile_meta(0),
-            ("Error", "af-status af-status-bad")
-        );
+        assert_eq!(outline_error_tile_meta(404), ("Unavailable", "idle"));
+        assert_eq!(outline_error_tile_meta(503), ("Error", "bad"));
+        assert_eq!(outline_error_tile_meta(500), ("Error", "bad"));
+        assert_eq!(outline_error_tile_meta(0), ("Error", "bad"));
+
+        assert_eq!(v2_tone_from_badge_class("af-status af-status-ok"), "ok");
+        assert_eq!(v2_tone_from_badge_class("af-status af-status-warn"), "warn");
+        assert_eq!(v2_tone_from_badge_class("af-status af-status-bad"), "bad");
+        assert_eq!(v2_tone_from_badge_class("af-tag"), "idle");
 
         assert!(should_poll_outline(true, false, true, None));
         assert!(should_poll_outline(true, false, true, Some(503)));
@@ -1623,30 +1708,57 @@ mod tests {
 
         let now_ms = af_web_core::charts::parse_utc_timestamp_str_ms("2026-12-02T12:00:00Z")
             .expect("valid timestamp");
-        assert_eq!(tailscale_key_expiry_alert(&Value::Null, now_ms), None);
+        assert_eq!(tailscale_key_expiry_status(&Value::Null, now_ms), None);
         assert_eq!(
-            tailscale_key_expiry_alert(&json!({"key_expired": true}), now_ms),
-            Some(("af-net-tile-sub af-net-tile-bad", "Key expired", None))
+            tailscale_key_expiry_status(&json!({"key_expired": true}), now_ms)
+                .map(|s| (s.v2_tone(), s.summary_key())),
+            Some((Some("bad"), ("Key expired", None)))
         );
         assert_eq!(
-            tailscale_key_expiry_alert(&json!({"key_expiry": "2026-12-11T12:00:00Z"}), now_ms),
-            Some((
-                "af-net-tile-sub af-net-tile-warn",
-                "Key expires in {n}d",
-                Some(9)
-            ))
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-11T12:00:00Z"}), now_ms)
+                .map(|s| (s.is_warn, s.v2_tone(), s.summary_key())),
+            Some((true, Some("warn"), ("Key expires in {n} days", Some(9))))
         );
         assert_eq!(
-            tailscale_key_expiry_alert(&json!({"key_expiry": "2026-12-02T18:00:00Z"}), now_ms),
-            Some((
-                "af-net-tile-sub af-net-tile-warn",
-                "Key expires in {n}h",
-                Some(6)
-            ))
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-02T18:00:00Z"}), now_ms)
+                .map(|s| (s.is_warn, s.v2_tone(), s.summary_key())),
+            Some((true, Some("warn"), ("Key expires today", None)))
         );
         assert_eq!(
-            tailscale_key_expiry_alert(&json!({"key_expiry": "2026-12-20T12:00:00Z"}), now_ms),
-            None
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-20T12:00:00Z"}), now_ms)
+                .map(|s| s.is_warn),
+            Some(false)
+        );
+
+        assert_eq!(
+            tailscale_warning_count(
+                &json!({
+                    "state": "running",
+                    "advertised_routes": ["10.66.66.0/24", "198.51.100.0/24"],
+                    "approved_routes": ["10.66.66.0/24"],
+                    "self": {"key_expiry": "2026-12-11T12:00:00Z"}
+                }),
+                now_ms
+            ),
+            2
+        );
+        assert_eq!(
+            tailscale_warning_count(
+                &json!({
+                    "state": "running",
+                    "self": {"key_expiry": "2026-12-20T12:00:00Z"}
+                }),
+                now_ms
+            ),
+            0
+        );
+        assert_eq!(
+            tailscale_warning_count(&json!({"state": "needs_login"}), now_ms),
+            1
+        );
+        assert_eq!(
+            tailscale_warning_count(&json!({"state": "running"}), now_ms),
+            0
         );
     }
 
@@ -1654,43 +1766,43 @@ mod tests {
     fn diagnostic_check_meta_classifies_pass_fail_pending_warn_and_info() {
         assert_eq!(
             diagnostic_check_meta(&json!({"name": "Service", "ok": true})),
-            ("af-status af-status-ok", "Passed")
+            ("ok", "Passed")
         );
         assert_eq!(
             diagnostic_check_meta(&json!({"name": "Service", "ok": false})),
-            ("af-status af-status-bad", "Failed")
+            ("bad", "Failed")
         );
         assert_eq!(
             diagnostic_check_meta(&json!({
                 "name": "Subnet route approval",
                 "detail": "198.51.100.0/24 awaiting approval in the Tailscale admin console"
             })),
-            ("af-status af-status-warn", "Pending")
+            ("warn", "Pending")
         );
         assert_eq!(
             diagnostic_check_meta(&json!({
                 "name": "Subnet route approval",
                 "detail": "198.51.100.0/24 pending in admin console"
             })),
-            ("af-status af-status-warn", "Pending")
+            ("warn", "Pending")
         );
         assert_eq!(
             diagnostic_check_meta(&json!({
                 "name": "Tailscale connectivity",
                 "detail": "Connectivity check unavailable: timeout"
             })),
-            ("af-status af-status-warn", "Warning")
+            ("warn", "Warning")
         );
         assert_eq!(
             diagnostic_check_meta(&json!({"name": "Custom", "status": "warn"})),
-            ("af-status af-status-warn", "Warning")
+            ("warn", "Warning")
         );
         assert_eq!(
             diagnostic_check_meta(&json!({
                 "name": "UDP reachability",
                 "detail": "Allow the configured WireGuard UDP port through the host and upstream firewall."
             })),
-            ("af-tag", "Info")
+            ("idle", "Info")
         );
     }
 
@@ -1732,47 +1844,31 @@ mod tests {
     }
 
     #[test]
-    fn network_tabs_trailing_overflow_tracks_scroll_position() {
-        assert!(!has_leading_overflow(0));
-        assert!(!has_leading_overflow(1));
-        assert!(has_leading_overflow(2));
-        assert!(has_leading_overflow(60));
-
-        assert!(!has_trailing_overflow(0, 0, 0));
-        assert!(!has_trailing_overflow(400, 400, 0));
-        assert!(!has_trailing_overflow(401, 400, 0));
-        assert!(has_trailing_overflow(520, 400, 0));
-        assert!(has_trailing_overflow(520, 400, 60));
-        assert!(!has_trailing_overflow(520, 400, 119));
-        assert!(!has_trailing_overflow(520, 400, 120));
-    }
-
-    #[test]
-    fn active_tab_scroll_delta_clears_the_trailing_fade() {
-        // Fully visible and clear of both the 24px leading and 40px trailing fades: no scroll.
+    fn active_tab_scroll_delta_clears_the_padding() {
+        // Fully visible and clear of both 8px pads: no scroll.
         assert_eq!(
-            active_tab_scroll_delta(16.0, 374.0, 100.0, 200.0, TAB_FADE_START_PX, TAB_FADE_PX),
+            active_tab_scroll_delta(16.0, 374.0, 100.0, 200.0, 8.0, 8.0),
             0.0
         );
-        // Last tab ends under the trailing fade: scroll right until it clears it.
+        // Last tab ends under the trailing pad: scroll right until it clears it.
         assert_eq!(
-            active_tab_scroll_delta(16.0, 374.0, 290.0, 370.0, TAB_FADE_START_PX, TAB_FADE_PX),
-            36.0
+            active_tab_scroll_delta(16.0, 374.0, 290.0, 370.0, 8.0, 8.0),
+            4.0
         );
-        // Partly off the right edge: scroll right by the hidden part plus the trailing fade.
+        // Partly off the right edge: scroll right by the hidden part plus the trailing pad.
         assert_eq!(
-            active_tab_scroll_delta(16.0, 374.0, 340.0, 420.0, TAB_FADE_START_PX, TAB_FADE_PX),
-            86.0
+            active_tab_scroll_delta(16.0, 374.0, 340.0, 420.0, 8.0, 8.0),
+            54.0
         );
-        // Starts under the leading fade: scroll left until it clears the 24px leading fade.
+        // Starts under the leading pad: scroll left until it clears the 8px leading pad.
         assert_eq!(
-            active_tab_scroll_delta(16.0, 374.0, 24.0, 110.0, TAB_FADE_START_PX, TAB_FADE_PX),
-            -16.0
+            active_tab_scroll_delta(16.0, 374.0, 20.0, 110.0, 8.0, 8.0),
+            -4.0
         );
-        // Scrolled past on the left: scroll back left by the hidden part plus the leading fade.
+        // Scrolled past on the left: scroll back left by the hidden part plus the leading pad.
         assert_eq!(
-            active_tab_scroll_delta(16.0, 374.0, -20.0, 60.0, TAB_FADE_START_PX, TAB_FADE_PX),
-            -60.0
+            active_tab_scroll_delta(16.0, 374.0, -20.0, 60.0, 8.0, 8.0),
+            -44.0
         );
     }
 

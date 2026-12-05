@@ -82,11 +82,27 @@ pub enum IconName {
     Store,
     Eye,
     EyeOff,
+    // Network & Cluster v2 additions
+    Filter,
+    GlobeArc,
+    KeyRounded,
+    Laptop,
+    LayersRounded,
+    Link,
+    ListChecks,
+    Network,
+    Pencil,
+    QrCode,
+    Route,
+    Shield,
+    Smartphone,
+    Stethoscope,
+    TriangleAlert,
 }
 
 impl IconName {
     /// Every icon, for tests and catalogs.
-    pub const ALL: [IconName; 72] = [
+    pub const ALL: [IconName; 87] = [
         IconName::Activity,
         IconName::Archive,
         IconName::ArrowDownUp,
@@ -160,6 +176,22 @@ impl IconName {
         IconName::Store,
         IconName::Eye,
         IconName::EyeOff,
+        // Network & Cluster v2 additions
+        IconName::Filter,
+        IconName::GlobeArc,
+        IconName::KeyRounded,
+        IconName::Laptop,
+        IconName::LayersRounded,
+        IconName::Link,
+        IconName::ListChecks,
+        IconName::Network,
+        IconName::Pencil,
+        IconName::QrCode,
+        IconName::Route,
+        IconName::Shield,
+        IconName::Smartphone,
+        IconName::Stethoscope,
+        IconName::TriangleAlert,
     ];
 
     /// The icon's outline as SVG path data on a 24×24 grid. Circles and
@@ -472,6 +504,86 @@ impl IconName {
                 "M14.084 14.158a3 3 0 0 1-4.242-4.242",
                 "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143",
                 "m2 2 20 20",
+            ],
+            // Network & Cluster v2 additions
+            IconName::Filter => &["M22 3H2l8 9.46V19l4 2v-8.54L22 3z"],
+            IconName::GlobeArc => &[
+                "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0",
+                "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20",
+                "M2 12h20",
+            ],
+            IconName::KeyRounded => &[
+                "m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4",
+                "m21 2-9.6 9.6",
+                "M2 15.5a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0",
+            ],
+            IconName::Laptop => &[
+                "M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16",
+            ],
+            IconName::LayersRounded => &[
+                "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z",
+                "M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12",
+                "M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17",
+            ],
+            IconName::Link => &[
+                "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",
+                "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
+            ],
+            IconName::ListChecks => &[
+                "m3 17 2 2 4-4",
+                "m3 7 2 2 4-4",
+                "M13 6h8",
+                "M13 12h8",
+                "M13 18h8",
+            ],
+            IconName::Network => &[
+                "M17 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z",
+                "M3 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z",
+                "M10 2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z",
+                "M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3",
+                "M12 12V8",
+            ],
+            IconName::Pencil => &[
+                "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
+                "m15 5 4 4",
+            ],
+            IconName::QrCode => &[
+                "M4 3h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
+                "M17 3h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
+                "M4 16h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z",
+                "M21 16h-3a2 2 0 0 0-2 2v3",
+                "M21 21v.01",
+                "M12 7v3a2 2 0 0 1-2 2H7",
+                "M3 12h.01",
+                "M12 3h.01",
+                "M12 16v.01",
+                "M16 12h1",
+                "M21 12v.01",
+                "M12 21v-1",
+            ],
+            IconName::Route => &[
+                "M3 19a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+                "M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15",
+                "M15 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+            ],
+            IconName::Shield => &[
+                "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
+            ],
+            IconName::Smartphone => &[
+                "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z",
+                "M12 18h.01",
+            ],
+            IconName::Stethoscope => &[
+                "M11 2v2",
+                "M5 2v2",
+                "M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1",
+                "M8 15a6 6 0 0 0 12 0v-3",
+                "M18 10a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
+            ],
+            IconName::TriangleAlert => &[
+                "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3",
+                "M12 9v4",
+                "M12 17h.01",
             ],
         }
     }

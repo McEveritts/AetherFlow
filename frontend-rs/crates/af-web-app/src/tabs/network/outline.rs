@@ -1,4 +1,9 @@
 use super::*;
+use af_web_ui::{Icon, IconName};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_OUTLINE_GRID: AtomicUsize = AtomicUsize::new(1);
 
 pub(super) const OUTLINE_BYTES_PER_GB: f64 = 1_000_000_000.0;
 pub(super) const OUTLINE_BYTES_PER_GB_U64: u64 = 1_000_000_000;
@@ -53,6 +58,32 @@ pub(super) fn outline_state_meta(state: OutlineState) -> (&'static str, &'static
         OutlineState::Unavailable => ("Unavailable", "af-tag"),
         OutlineState::Error => ("Error", "af-status af-status-bad"),
     }
+}
+
+pub(super) fn outline_state_v2_chip(state: OutlineState) -> (&'static str, Option<&'static str>) {
+    match state {
+        OutlineState::Running => ("Running", Some("ok")),
+        OutlineState::Inactive => ("Stopped", None),
+        OutlineState::NotInstalled => ("Not installed", None),
+        OutlineState::Unconfigured => ("Not configured", Some("warn")),
+        OutlineState::Unavailable => ("Unavailable", None),
+        OutlineState::Error => ("Error", Some("bad")),
+    }
+}
+
+pub(super) fn outline_usage_meter(
+    used_bytes: Option<u64>,
+    limit_bytes: Option<u64>,
+) -> Option<(f64, Option<&'static str>)> {
+    let limit = limit_bytes?;
+    if limit == 0 {
+        return None;
+    }
+    let used = used_bytes.unwrap_or(0) as f64;
+    let pct = ((used / limit as f64) * 100.0).clamp(0.0, 100.0);
+    // Usage is not a health state: accent below the limit, warn near or at it.
+    let tone = (pct >= 85.0).then_some("warn");
+    Some((pct, tone))
 }
 
 pub(super) fn is_outline_runner_unavailable_error(err: &af_web_core::api::ApiError) -> bool {
@@ -281,10 +312,24 @@ pub(super) fn is_safe_outline_access_url(raw: &str) -> bool {
 }
 
 pub(super) fn outline_key_sort_key(key: &Value) -> (bool, String, String) {
-    let name = text(key, "name").trim().to_ascii_lowercase();
+    let name = text(key, "name").trim().to_lowercase();
     let unnamed = name.is_empty();
     let id = text(key, "id");
     (unnamed, name, id)
+}
+
+pub(super) fn outline_row_matches(row: &Value, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty()
+        || [
+            text(row, "display_name"),
+            text(row, "id"),
+            text(row, "transfer_30d_label"),
+            text(row, "data_limit_label"),
+            text(row, "port"),
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(&q))
 }
 
 /// Merges a `PUT /api/v1/admin/network/outline/keys/:id` response into an existing key row.
@@ -354,6 +399,28 @@ fn localize_outline_warning(context: crate::state::AppContext, code: &str) -> St
 }
 
 #[component]
+fn OutlineStateChip(state: OutlineState) -> impl IntoView {
+    let context = app();
+    let (label, tone) = outline_state_v2_chip(state);
+    if let Some(tone_val) = tone {
+        view! {
+            <span class="af-v2-chip" data-tone=tone_val>
+                <span class="af-v2-dot" data-tone=tone_val aria-hidden="true"></span>
+                {move || tt(context, label)}
+            </span>
+        }
+        .into_any()
+    } else {
+        view! {
+            <span class="af-v2-chip af-tag">
+                {move || tt(context, label)}
+            </span>
+        }
+        .into_any()
+    }
+}
+
+#[component]
 fn OutlineResourceFeedback(
     resource: ApiResource,
     #[prop(optional, into)] suppress_error: Signal<bool>,
@@ -366,19 +433,30 @@ fn OutlineResourceFeedback(
             </p>
         </Show>
         <Show when=move || !suppress_error.get() && resource.error.with(Option::is_some)>
-            <div role="alert" class="af-notice af-notice-danger text-sm my-3 flex flex-wrap items-center gap-3">
-                {move || {
-                    resource
-                        .error
-                        .with(|err| err.as_ref().map(|e| localize_outline_error(context, &e.message)))
-                }}
-                <button
-                    type="button"
-                    class="af-btn"
-                    on:click=move |_| resource.refresh()
-                >
-                    {move || tt(context, "Common.retry")}
-                </button>
+            <div role="alert" class="af-v2-callout" data-tone="bad">
+                <Icon name=IconName::CircleAlert />
+                <div class="min-w-0">
+                    <p class="af-v2-callout-body">
+                        {move || {
+                            resource
+                                .error
+                                .with(|err| {
+                                    err.as_ref()
+                                        .map(|e| localize_outline_error(context, &e.message))
+                                })
+                        }}
+                    </p>
+                </div>
+                <div class="af-v2-callout-actions">
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--xs"
+                        data-tone="danger"
+                        on:click=move |_| resource.refresh()
+                    >
+                        {move || tt(context, "Common.retry")}
+                    </button>
+                </div>
             </div>
         </Show>
     }
@@ -390,26 +468,28 @@ fn OutlineOneTimeAccessUrl(url: Signal<String>, input_id: &'static str) -> impl 
     let input_ref = NodeRef::<leptos::html::Input>::new();
     view! {
         <div class="space-y-4">
-            <p class="af-notice af-notice-warn text-sm">
-                {move || tt(
-                    context,
-                    "Anyone with this access URL can connect to this VPN. Later reveals are recorded in the audit log.",
-                )}
-            </p>
-            <div class="bg-white inline-block p-3 rounded-sm">
+            <div class="af-v2-callout" data-tone="warn">
+                <Icon name=IconName::TriangleAlert />
+                <div class="min-w-0">
+                    <p class="af-v2-callout-body">
+                        {move || tt(
+                            context,
+                            "Anyone with this access URL can connect to this VPN. Later reveals are recorded in the audit log.",
+                        )}
+                    </p>
+                </div>
+            </div>
+            <div class="af-net-qr-tile">
                 <QrCodeSvg
                     payload=url
                     label="Outline access key QR code"
                 />
             </div>
-            <div class="space-y-1.5">
-                <label
-                    for=input_id
-                    class="block text-xs text-[var(--af-fg-muted)]"
-                >
+            <div class="af-v2-field">
+                <label for=input_id>
                     {move || tt(context, "Access URL")}
                 </label>
-                <div class="flex flex-wrap items-center gap-2">
+                <div class="af-net-url-row">
                     <input
                         id=input_id
                         node_ref=input_ref
@@ -417,7 +497,7 @@ fn OutlineOneTimeAccessUrl(url: Signal<String>, input_id: &'static str) -> impl 
                         readonly
                         spellcheck="false"
                         autocomplete="off"
-                        class="af-input flex-1 min-w-0 font-mono text-xs"
+                        class="af-v2-input af-v2-input--mono af-input af-net-secret-field min-w-0"
                         prop:value=move || url.get()
                         on:focus=move |_| {
                             if let Some(el) = input_ref.get_untracked() {
@@ -427,16 +507,601 @@ fn OutlineOneTimeAccessUrl(url: Signal<String>, input_id: &'static str) -> impl 
                     />
                     <button
                         type="button"
-                        class="af-btn af-net-copy-btn"
+                        class="af-btn"
                         on:click=move |_| {
                             let val = url.get_untracked();
                             copy_to_clipboard(context, val);
                         }
                     >
+                        <Icon name=IconName::Copy />
                         {move || tt(context, "Copy access URL")}
                     </button>
                 </div>
             </div>
+        </div>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlineSortCol {
+    Default,
+    Name,
+    Id,
+    Used,
+    Limit,
+    Port,
+}
+
+/// One key per row of the unfiltered source data. A row without an `id` is keyed
+/// by fields that don't change between polls, and duplicates are numbered in
+/// source order, so no key depends on the filtered or sorted position.
+pub(super) fn outline_row_keys(rows: &[Value]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
+    rows.iter()
+        .map(|row| {
+            let raw = text(row, "id");
+            let trimmed = raw.trim();
+            let base = if trimmed.is_empty() {
+                format!(
+                    "__row_{}_{}_{}",
+                    text(row, "name"),
+                    text(row, "port"),
+                    text(row, "method")
+                )
+            } else {
+                trimmed.to_string()
+            };
+            if seen.insert(base.clone()) {
+                base
+            } else {
+                let mut suffix = 1usize;
+                loop {
+                    let candidate = format!("{base}#{suffix}");
+                    if seen.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            }
+        })
+        .collect()
+}
+
+pub(super) fn outline_row_dom_id(grid_id: usize, row_key: &str) -> String {
+    stable_row_dom_id(&format!("af-outline-grid-{grid_id}-row"), row_key)
+}
+
+#[component]
+fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl IntoView {
+    let context = app();
+    let query = RwSignal::new(String::new());
+    let sort = RwSignal::new((OutlineSortCol::Default, false));
+    let focused_key = RwSignal::new(None::<String>);
+    let grid_id = NEXT_OUTLINE_GRID.fetch_add(1, Ordering::Relaxed);
+    let table_ref = NodeRef::<leptos::html::Table>::new();
+    let tbody_ref = NodeRef::<leptos::html::Tbody>::new();
+    let engagement = use_table_engagement(table_ref, tbody_ref);
+
+    Effect::new(move |_| {
+        context.server_epoch.track();
+        query.set(String::new());
+        sort.set((OutlineSortCol::Default, false));
+        focused_key.set(None);
+        engagement.reset();
+    });
+
+    // Every row, keyed from the unfiltered source data. Row cells read from this
+    // map, so a row stays renderable however the filtered list is ordered.
+    let keyed_rows = Memo::new(move |_| {
+        rows.with(|all| {
+            let keys = outline_row_keys(all);
+            let by_key: HashMap<String, Value> =
+                keys.iter().cloned().zip(all.iter().cloned()).collect();
+            (keys, by_key)
+        })
+    });
+    let has_rows = Memo::new(move |_| keyed_rows.with(|(keys, _)| !keys.is_empty()));
+    let row_for_key = move |key: &str| keyed_rows.with(|(_, by_key)| by_key.get(key).cloned());
+    let row_for_key_untracked =
+        move |key: &str| keyed_rows.with_untracked(|(_, by_key)| by_key.get(key).cloned());
+    let live_keys = Memo::new(move |_| {
+        let q = query.get();
+        let (col, desc) = sort.get();
+        keyed_rows.with(|(keys, by_key)| {
+            let mut items: Vec<(&String, &Value)> = keys
+                .iter()
+                .filter_map(|key| by_key.get(key).map(|row| (key, row)))
+                .filter(|(_, row)| outline_row_matches(row, &q))
+                .collect();
+            if col != OutlineSortCol::Default {
+                items.sort_by(|(_, a), (_, b)| {
+                    let ord = match col {
+                        OutlineSortCol::Default => std::cmp::Ordering::Equal,
+                        OutlineSortCol::Name => text(a, "display_name")
+                            .to_lowercase()
+                            .cmp(&text(b, "display_name").to_lowercase()),
+                        OutlineSortCol::Id => {
+                            let a_num = text(a, "id").parse::<u64>().ok();
+                            let b_num = text(b, "id").parse::<u64>().ok();
+                            match (a_num, b_num) {
+                                (Some(x), Some(y)) => x.cmp(&y),
+                                _ => text(a, "id").cmp(&text(b, "id")),
+                            }
+                        }
+                        OutlineSortCol::Used => a["transfer_30d_bytes"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&b["transfer_30d_bytes"].as_u64().unwrap_or(0)),
+                        OutlineSortCol::Limit => a["data_limit_bytes"]
+                            .as_u64()
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b["data_limit_bytes"].as_u64().unwrap_or(u64::MAX)),
+                        OutlineSortCol::Port => a["port"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&b["port"].as_u64().unwrap_or(0)),
+                    };
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+            }
+            items
+                .into_iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let order_reset = Memo::new(move |_| (query.get(), sort.get(), context.server_epoch.get()));
+    // While the table is engaged, a row that stops matching the query stays put
+    // until release; only a key gone from the unfiltered data drops out.
+    let present_keys = Memo::new(move |_| keyed_rows.with(|(keys, _)| keys.clone()));
+    let displayed_keys = use_held_order(
+        live_keys.into(),
+        present_keys.into(),
+        engagement.engaged,
+        order_reset,
+    );
+    engagement.watch_keys(displayed_keys);
+    let key_indices = Memo::new(move |_| {
+        displayed_keys.with(|keys| {
+            keys.iter()
+                .enumerate()
+                .map(|(idx, key)| (key.clone(), idx))
+                .collect::<HashMap<String, usize>>()
+        })
+    });
+    let effective_focused_key = Memo::new(move |_| {
+        let wanted = focused_key.get();
+        displayed_keys.with(|keys| {
+            if keys.is_empty() {
+                return None;
+            }
+            if let Some(ref cur) = wanted {
+                if keys.iter().any(|k| k == cur) {
+                    return Some(cur.clone());
+                }
+            }
+            keys.first().cloned()
+        })
+    });
+
+    Effect::new(move |_| {
+        let next = effective_focused_key.get();
+        if focused_key.get_untracked() != next {
+            focused_key.set(next);
+        }
+    });
+
+    let toggle_sort = move |target: OutlineSortCol| {
+        sort.update(|(current, desc)| {
+            if *current == target {
+                *desc = !*desc;
+            } else {
+                *current = target;
+                *desc = false;
+            }
+        });
+    };
+
+    let aria_sort_for = move |target: OutlineSortCol| {
+        let (current, desc) = sort.get();
+        if current != target {
+            "none"
+        } else if desc {
+            "descending"
+        } else {
+            "ascending"
+        }
+    };
+
+    let sort_arrow = move |target: OutlineSortCol| {
+        let (current, desc) = sort.get();
+        if current != target {
+            "↕"
+        } else if desc {
+            "↓"
+        } else {
+            "↑"
+        }
+    };
+
+    view! {
+        <div class="af-v2-panel">
+            <Show when=move || has_rows.get()>
+                <div class="af-v2-toolbar">
+                    <div class="af-v2-input-wrap af-net-toolbar-search">
+                        <Icon name=IconName::Search />
+                        <input
+                            type="search"
+                            aria-label=move || tt(context, "Filter keys")
+                            placeholder=move || tt(context, "Filter keys")
+                            prop:value=move || query.get()
+                            on:input=move |event| query.set(event_target_value(&event))
+                        />
+                    </div>
+                    <span class="af-v2-toolbar-count tabular-nums">
+                        {move || {
+                            let count = displayed_keys.with(Vec::len);
+                            if count == 1 {
+                                tt(context, "1 access key")
+                            } else {
+                                tt_with(
+                                    context,
+                                    "{n} access keys",
+                                    &[("n", &count.to_string())],
+                                )
+                            }
+                        }}
+                    </span>
+                </div>
+            </Show>
+            <div class="af-v2-table-wrap af-v2-scroll">
+                <table
+                    node_ref=table_ref
+                    class="af-v2-table af-net-outline-table"
+                    role="grid"
+                    aria-label=move || tt(context, "Outline access keys")
+                    aria-rowcount=move || displayed_keys.with(Vec::len) + 1
+                    aria-activedescendant=move || {
+                        effective_focused_key
+                            .get()
+                            .map(|key| outline_row_dom_id(grid_id, &key))
+                    }
+                    tabindex="0"
+                    on:keydown=move |event| {
+                        let Some(target) = event.target() else {
+                            return;
+                        };
+                        let Some(table) = table_ref.get() else {
+                            return;
+                        };
+                        if &target != table.unchecked_ref::<web_sys::EventTarget>() {
+                            return;
+                        }
+                        let keys = displayed_keys.get_untracked();
+                        if keys.is_empty() {
+                            return;
+                        }
+                        let current = effective_focused_key
+                            .with_untracked(|cur| {
+                                cur.as_ref()
+                                    .and_then(|k| keys.iter().position(|x| x == k))
+                            })
+                            .unwrap_or(0);
+                        let next_idx = match event.key().as_str() {
+                            "ArrowDown" => (current + 1).min(keys.len() - 1),
+                            "ArrowUp" => current.saturating_sub(1),
+                            "Home" => 0,
+                            "End" => keys.len() - 1,
+                            "Enter" => {
+                                if event.cancelable() {
+                                    event.prevent_default();
+                                }
+                                let key = &keys[current];
+                                if let Some(row) = row_for_key_untracked(key) {
+                                    on_select.run(row);
+                                }
+                                return;
+                            }
+                            _ => return,
+                        };
+                        if event.cancelable() {
+                            event.prevent_default();
+                        }
+                        focused_key.set(Some(keys[next_idx].clone()));
+                    }
+                >
+                    <thead>
+                        <tr role="row">
+                            <th
+                                role="columnheader"
+                                scope="col"
+                                aria-sort=move || aria_sort_for(OutlineSortCol::Name)
+                            >
+                                <button
+                                    type="button"
+                                    class="af-net-sort-btn"
+                                    on:click=move |_| toggle_sort(OutlineSortCol::Name)
+                                >
+                                    <span>{move || tt(context, "Name")}</span>
+                                    <span class="af-grid-sort" aria-hidden="true">
+                                        {move || sort_arrow(OutlineSortCol::Name)}
+                                    </span>
+                                </button>
+                            </th>
+                            <th
+                                role="columnheader"
+                                scope="col"
+                                class="af-v2-num af-net-outline-col-id" data-align="right"
+                                aria-sort=move || aria_sort_for(OutlineSortCol::Id)
+                            >
+                                <button
+                                    type="button"
+                                    class="af-net-sort-btn af-net-sort-btn--end"
+                                    on:click=move |_| toggle_sort(OutlineSortCol::Id)
+                                >
+                                    <span>{move || tt(context, "ID")}</span>
+                                    <span class="af-grid-sort" aria-hidden="true">
+                                        {move || sort_arrow(OutlineSortCol::Id)}
+                                    </span>
+                                </button>
+                            </th>
+                            <th
+                                role="columnheader"
+                                scope="col"
+                                class="af-net-outline-col-used"
+                                aria-sort=move || aria_sort_for(OutlineSortCol::Used)
+                            >
+                                <button
+                                    type="button"
+                                    class="af-net-sort-btn"
+                                    on:click=move |_| toggle_sort(OutlineSortCol::Used)
+                                >
+                                    <span>{move || tt(context, "Data used (30 days)")}</span>
+                                    <span class="af-grid-sort" aria-hidden="true">
+                                        {move || sort_arrow(OutlineSortCol::Used)}
+                                    </span>
+                                </button>
+                            </th>
+                            <th
+                                role="columnheader"
+                                scope="col"
+                                class="af-v2-num af-net-outline-col-limit" data-align="right"
+                                aria-sort=move || aria_sort_for(OutlineSortCol::Limit)
+                            >
+                                <button
+                                    type="button"
+                                    class="af-net-sort-btn af-net-sort-btn--end"
+                                    on:click=move |_| toggle_sort(OutlineSortCol::Limit)
+                                >
+                                    <span>{move || tt(context, "Data limit")}</span>
+                                    <span class="af-grid-sort" aria-hidden="true">
+                                        {move || sort_arrow(OutlineSortCol::Limit)}
+                                    </span>
+                                </button>
+                            </th>
+                            <th
+                                role="columnheader"
+                                scope="col"
+                                class="af-v2-num af-net-outline-col-port" data-align="right"
+                                aria-sort=move || aria_sort_for(OutlineSortCol::Port)
+                            >
+                                <button
+                                    type="button"
+                                    class="af-net-sort-btn af-net-sort-btn--end"
+                                    on:click=move |_| toggle_sort(OutlineSortCol::Port)
+                                >
+                                    <span>{move || tt(context, "Port")}</span>
+                                    <span class="af-grid-sort" aria-hidden="true">
+                                        {move || sort_arrow(OutlineSortCol::Port)}
+                                    </span>
+                                </button>
+                            </th>
+                            <th role="columnheader" scope="col" class="af-net-outline-col-chev">
+                                <span class="sr-only">{move || tt(context, "Details")}</span>
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody node_ref=tbody_ref>
+                        <For
+                            each=move || displayed_keys.get()
+                            key=|row_key| row_key.clone()
+                            children=move |row_key| {
+                                let row_dom_id = outline_row_dom_id(grid_id, &row_key);
+                                let key_stored = StoredValue::new(row_key);
+                                let row_val = Memo::new(move |_| {
+                                    key_stored.with_value(|k| row_for_key(k))
+                                });
+                                let row_index = Memo::new(move |_| {
+                                    key_indices.with(|map| {
+                                        key_stored
+                                            .with_value(|k| map.get(k).copied())
+                                            .unwrap_or(0)
+                                    })
+                                });
+                                let row_display_name = Memo::new(move |_| {
+                                    row_val.with(|entry| {
+                                        entry
+                                            .as_ref()
+                                            .map(|row| text(row, "display_name"))
+                                            .unwrap_or_default()
+                                    })
+                                });
+                                let row_id_text = Memo::new(move |_| {
+                                    row_val.with(|entry| {
+                                        entry
+                                            .as_ref()
+                                            .map(|row| text(row, "id"))
+                                            .unwrap_or_default()
+                                    })
+                                });
+                                let row_used_label = Memo::new(move |_| {
+                                    row_val.with(|entry| {
+                                        let raw = entry
+                                            .as_ref()
+                                            .map(|row| text(row, "transfer_30d_label"))
+                                            .unwrap_or_default();
+                                        if raw.is_empty() {
+                                            fmt_or_dash("")
+                                        } else {
+                                            raw
+                                        }
+                                    })
+                                });
+                                let row_meter = Memo::new(move |_| {
+                                    row_val.with(|entry| {
+                                        entry.as_ref().and_then(|row| {
+                                            outline_usage_meter(
+                                                row["transfer_30d_bytes"].as_u64(),
+                                                row["data_limit_bytes"].as_u64(),
+                                            )
+                                        })
+                                    })
+                                });
+                                let row_limit_label = Memo::new(move |_| {
+                                    row_val.with(|entry| {
+                                        entry
+                                            .as_ref()
+                                            .map(|row| text(row, "data_limit_label"))
+                                            .unwrap_or_default()
+                                    })
+                                });
+                                let row_port_text = Memo::new(move |_| {
+                                    row_val.with(|entry| {
+                                        let p = entry
+                                            .as_ref()
+                                            .and_then(|row| row["port"].as_u64())
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        if p.is_empty() {
+                                            fmt_or_dash("")
+                                        } else {
+                                            p
+                                        }
+                                    })
+                                });
+                                let row_detail_aria = Memo::new(move |_| {
+                                    format!(
+                                        "{} · {}",
+                                        tt(context, "Details"),
+                                        row_display_name.get()
+                                    )
+                                });
+                                view! {
+                                    <tr
+                                        role="row"
+                                        id=row_dom_id
+                                        aria-rowindex=move || row_index.get() + 2
+                                        aria-selected=move || {
+                                            effective_focused_key
+                                                .with(|cur| {
+                                                    key_stored.with_value(|k| {
+                                                        cur.as_deref() == Some(k.as_str())
+                                                    })
+                                                })
+                                                .to_string()
+                                        }
+                                        class="af-net-outline-row"
+                                        on:click=move |_| {
+                                            let key = key_stored.get_value();
+                                            focused_key.set(Some(key.clone()));
+                                            if let Some(row) = row_for_key_untracked(&key) {
+                                                on_select.run(row);
+                                            }
+                                        }
+                                    >
+                                        <td role="gridcell">
+                                            <button
+                                                type="button"
+                                                tabindex="-1"
+                                                class="af-net-key-name-btn"
+                                                aria-label=move || row_detail_aria.get()
+                                                on:focus=move |_| {
+                                                    focused_key.set(Some(key_stored.get_value()));
+                                                }
+                                            >
+                                                <span class="af-v2-name">
+                                                    <Icon name=IconName::KeyRounded />
+                                                    <span class="truncate">
+                                                        {move || row_display_name.get()}
+                                                    </span>
+                                                </span>
+                                            </button>
+                                        </td>
+                                        <td role="gridcell" class="af-v2-num af-v2-mono" data-align="right">
+                                            {move || row_id_text.get()}
+                                        </td>
+                                        <td role="gridcell">
+                                            <div class="af-net-usage-cell">
+                                                <span class="af-net-usage-value tabular-nums">
+                                                    {move || row_used_label.get()}
+                                                </span>
+                                                <Show when=move || row_meter.get().is_some()>
+                                                    <span
+                                                        class="af-v2-meter"
+                                                        data-tone=move || {
+                                                            row_meter.get().and_then(|(_, tone)| tone)
+                                                        }
+                                                        aria-hidden="true"
+                                                    >
+                                                        <i style:width=move || {
+                                                            row_meter
+                                                                .get()
+                                                                .map(|(pct, _)| {
+                                                                    format!("{pct:.1}%")
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    "0.0%".to_string()
+                                                                })
+                                                        }></i>
+                                                    </span>
+                                                </Show>
+                                            </div>
+                                        </td>
+                                        <td role="gridcell" class="af-v2-num" data-align="right">
+                                            {move || row_limit_label.get()}
+                                        </td>
+                                        <td role="gridcell" class="af-v2-num af-v2-mono" data-align="right">
+                                            {move || row_port_text.get()}
+                                        </td>
+                                        <td role="gridcell" class="af-net-outline-col-chev">
+                                            <Icon
+                                                name=IconName::ChevronRight
+                                                class="af-net-row-chev"
+                                            />
+                                        </td>
+                                    </tr>
+                                }
+                            }
+                        />
+                    </tbody>
+                </table>
+            </div>
+            <Show when=move || displayed_keys.with(Vec::is_empty)>
+                <div class="af-v2-empty">
+                    <EmptyState title=Signal::derive(move || {
+                        if has_rows.get() {
+                            "Grid.noMatchingRows"
+                        } else {
+                            "Grid.noRows"
+                        }
+                        .to_string()
+                    }) />
+                </div>
+            </Show>
+            <Show when=move || !displayed_keys.with(Vec::is_empty)>
+                <div class="af-v2-table-foot af-net-outline-foot">
+                    {move || {
+                        let template =
+                            tt(context, "Use {arrows} and {enter} to open a key");
+                        render_kbd_hint(&template)
+                    }}
+                </div>
+            </Show>
         </div>
     }
 }
@@ -960,97 +1625,110 @@ pub(super) fn OutlineSettings(
             when=move || is_local_admin.get()
             fallback=move || {
                 view! {
-                    <EmptyState title="Outline VPN is managed locally" />
+                    <div class="af-v2-panel af-v2-empty">
+                        <EmptyState title="Outline VPN is managed locally" />
+                    </div>
                 }
             }
         >
-            <div>
+            <div class="min-w-0 max-w-full">
                 <OutlineResourceFeedback
                     resource=status
                     suppress_error=Signal::derive(move || runner_down.get() || not_supported.get())
                 />
                 {move || {
                     if runner_down.get() {
-                        let (label, tone_cls) = outline_state_meta(OutlineState::Unavailable);
                         return view! {
-                            <section class="af-section min-w-0 max-w-full">
-                                <div class="af-section-head">
-                                    <div class="af-net-section-title">
-                                        <h2>{move || tt(context, "Outline")}</h2>
-                                        <span class=tone_cls>{move || tt(context, label)}</span>
-                                    </div>
-                                    <div class="flex flex-wrap items-center gap-3">
-                                        <div class="af-actions">
+                            <div class="min-w-0 max-w-full">
+                                <section class="af-v2-section min-w-0 max-w-full">
+                                    <div class="af-v2-section-head af-section-head">
+                                        <h3>{move || tt(context, "Outline")}</h3>
+                                        <OutlineStateChip state=OutlineState::Unavailable />
+                                        <div class="af-v2-section-actions">
                                             <button
                                                 type="button"
                                                 class="af-btn"
+                                                data-variant="ghost"
                                                 disabled=true
                                                 title=move || tt(context, "Privileged VPN runner is unavailable.")
                                             >
                                                 {move || tt(context, "Outline Manager access")}
                                             </button>
+                                            <button
+                                                type="button"
+                                                class="af-btn-primary"
+                                                disabled=true
+                                                title=move || tt(context, "Privileged VPN runner is unavailable.")
+                                            >
+                                                <Icon name=IconName::Plus />
+                                                {move || tt(context, "Create access key")}
+                                            </button>
                                         </div>
-                                        <button
-                                            type="button"
-                                            class="af-btn-primary"
-                                            disabled=true
-                                            title=move || tt(context, "Privileged VPN runner is unavailable.")
-                                        >
-                                            {move || tt(context, "Create access key")}
-                                        </button>
                                     </div>
-                                </div>
-                                <dl class="af-net-facts mb-6">
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Server name")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
+                                    <div class="af-v2-panel">
+                                        <dl class="af-v2-facts" data-cols="4">
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Server name")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Version")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Access key host")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Default data limit")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                        </dl>
+                                        <dl class="af-v2-facts" data-cols="4">
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Metrics sharing")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Created")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                            <div class="af-v2-fact af-v2-fact--wide">
+                                                <dt class="af-v2-fact-label">{move || tt(context, "Daemon")}</dt>
+                                                <dd class="af-v2-fact-value">{fmt_or_dash("")}</dd>
+                                            </div>
+                                        </dl>
                                     </div>
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Version")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
+                                </section>
+                                <section class="af-v2-section min-w-0 max-w-full">
+                                    <div class="af-v2-section-head">
+                                        <h3>{move || tt(context, "Access keys")}</h3>
                                     </div>
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Access key host")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
+                                    <div class="af-v2-panel">
+                                        <div class="af-v2-empty">
+                                            {move || tt(context, "Unavailable while the runner is down")}
+                                        </div>
                                     </div>
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Default data limit")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
-                                    </div>
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Metrics sharing")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
-                                    </div>
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Created")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
-                                    </div>
-                                    <div class="af-net-fact">
-                                        <dt class="af-caps">{move || tt(context, "Daemon")}</dt>
-                                        <dd class="af-net-fact-val">{fmt_or_dash("")}</dd>
-                                    </div>
-                                </dl>
-                                <EmptyState title="Unavailable while the runner is down" />
-                            </section>
+                                </section>
+                            </div>
                         }
                         .into_any();
                     }
                     if not_supported.get() {
-                        let (label, tone_cls) = outline_state_meta(OutlineState::Unavailable);
                         return view! {
-                            <section class="af-section min-w-0 max-w-full">
-                                <div class="af-section-head">
-                                    <div class="af-net-section-title">
-                                        <h2>{move || tt(context, "Outline")}</h2>
-                                        <span class=tone_cls>{move || tt(context, label)}</span>
-                                    </div>
+                            <section class="af-v2-section min-w-0 max-w-full">
+                                <div class="af-v2-section-head af-section-head">
+                                    <h3>{move || tt(context, "Outline")}</h3>
+                                    <OutlineStateChip state=OutlineState::Unavailable />
                                 </div>
-                                <p class="text-sm text-[var(--af-fg-muted)]">
-                                    {move || tt(
-                                        context,
-                                        "Outline management is not available on this server. Update AetherFlow to manage access keys.",
-                                    )}
-                                </p>
+                                <div class="af-v2-panel af-v2-empty">
+                                    <p class="text-sm text-[var(--af-fg-muted)]">
+                                        {move || tt(
+                                            context,
+                                            "Outline management is not available on this server. Update AetherFlow to manage access keys.",
+                                        )}
+                                    </p>
+                                </div>
                             </section>
                         }
                         .into_any();
@@ -1061,84 +1739,92 @@ pub(super) fn OutlineSettings(
                     match state {
                         OutlineState::Unavailable => ().into_any(),
                         OutlineState::NotInstalled => view! {
-                            <section class="af-section min-w-0 max-w-full">
-                                <EmptyState
-                                    title="Outline VPN isn't installed"
-                                    description="Install Outline VPN from Marketplace to create and manage Shadowsocks access keys."
-                                />
-                                <div class="af-actions">
-                                    <button
-                                        type="button"
-                                        class="af-btn"
-                                        data-tone="accent"
-                                        on:click=move |_| context.select_tab(TabId::Marketplace)
-                                    >
-                                        {move || tt(context, "Install from Marketplace")}
-                                    </button>
+                            <section class="af-v2-section min-w-0 max-w-full">
+                                <div class="af-v2-panel af-v2-empty">
+                                    <EmptyState
+                                        title="Outline VPN isn't installed"
+                                        description="Install Outline VPN from Marketplace to create and manage Shadowsocks access keys."
+                                    />
+                                    <div class="af-v2-empty-actions">
+                                        <button
+                                            type="button"
+                                            class="af-btn"
+                                            on:click=move |_| context.select_tab(TabId::Marketplace)
+                                        >
+                                            {move || tt(context, "Install from Marketplace")}
+                                        </button>
+                                    </div>
                                 </div>
                             </section>
                         }
                         .into_any(),
                         OutlineState::Unconfigured | OutlineState::Inactive => {
-                            let (label, tone_cls) = outline_state_meta(state);
                             view! {
-                                <section class="af-section min-w-0 max-w-full">
-                                    <div class="af-section-head">
-                                        <div class="af-net-section-title">
-                                            <h2>{move || tt(context, "Outline")}</h2>
-                                            <span class=tone_cls>{move || tt(context, label)}</span>
+                                <section class="af-v2-section min-w-0 max-w-full">
+                                    <div class="af-v2-section-head af-section-head">
+                                        <h3>{move || tt(context, "Outline")}</h3>
+                                        <OutlineStateChip state=state />
+                                    </div>
+                                    <div role="status" class="af-v2-callout" data-tone="warn">
+                                        <Icon name=IconName::TriangleAlert />
+                                        <div class="min-w-0">
+                                            <p class="af-v2-callout-body">
+                                                {move || {
+                                                    if state == OutlineState::Unconfigured {
+                                                        tt(
+                                                            context,
+                                                            "Outline VPN is installed, but its Manager configuration is missing or invalid. Open Services or reinstall Outline VPN in Marketplace.",
+                                                        )
+                                                    } else {
+                                                        let raw_svc = status
+                                                            .data
+                                                            .with(|v| text(v, "service_state"));
+                                                        tt(context, outline_service_notice_key(&raw_svc))
+                                                    }
+                                                }}
+                                            </p>
+                                        </div>
+                                        <div class="af-v2-callout-actions">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--xs"
+                                                data-tone="warn"
+                                                on:click=move |_| context.select_tab(TabId::Services)
+                                            >
+                                                {move || tt(context, "Open in Services")}
+                                            </button>
                                         </div>
                                     </div>
-                                    <p role="status" class="af-notice af-notice-warn text-sm mb-4">
-                                        {move || {
-                                            if state == OutlineState::Unconfigured {
-                                                tt(
-                                                    context,
-                                                    "Outline VPN is installed, but its Manager configuration is missing or invalid. Open Services or reinstall Outline VPN in Marketplace.",
-                                                )
-                                            } else {
-                                                let raw_svc = status
-                                                    .data
-                                                    .with(|v| text(v, "service_state"));
-                                                tt(context, outline_service_notice_key(&raw_svc))
-                                            }
-                                        }}
-                                    </p>
                                     <Show when=move || {
                                         status.data.with(|v| !text(v, "error").trim().is_empty())
                                     }>
-                                        <p role="alert" class="af-notice af-notice-danger text-sm mb-4">
-                                            {move || {
-                                                status.data.with(|v| {
-                                                    localize_outline_error(context, &text(v, "error"))
-                                                })
-                                            }}
-                                        </p>
+                                        <div role="alert" class="af-v2-callout" data-tone="bad">
+                                            <Icon name=IconName::CircleAlert />
+                                            <div class="min-w-0">
+                                                <p class="af-v2-callout-body">
+                                                    {move || {
+                                                        status.data.with(|v| {
+                                                            localize_outline_error(
+                                                                context,
+                                                                &text(v, "error"),
+                                                            )
+                                                        })
+                                                    }}
+                                                </p>
+                                            </div>
+                                        </div>
                                     </Show>
-                                    <div class="af-actions">
-                                        <button
-                                            type="button"
-                                            class="af-btn"
-                                            data-tone="accent"
-                                            on:click=move |_| context.select_tab(TabId::Services)
-                                        >
-                                            {move || tt(context, "Open in Services")}
-                                        </button>
-                                    </div>
                                 </section>
                             }
                             .into_any()
                         }
                         OutlineState::Error => {
-                            let (label, tone_cls) = outline_state_meta(OutlineState::Error);
                             view! {
-                                <section class="af-section min-w-0 max-w-full">
-                                    <div class="af-section-head">
-                                        <div class="af-net-section-title">
-                                            <h2>{move || tt(context, "Outline")}</h2>
-                                            <span class=tone_cls>{move || tt(context, label)}</span>
-                                        </div>
-                                        <div class="af-actions">
+                                <section class="af-v2-section min-w-0 max-w-full">
+                                    <div class="af-v2-section-head af-section-head">
+                                        <h3>{move || tt(context, "Outline")}</h3>
+                                        <OutlineStateChip state=OutlineState::Error />
+                                        <div class="af-v2-section-actions">
                                             <button
                                                 type="button"
                                                 class="af-btn"
@@ -1148,216 +1834,268 @@ pub(super) fn OutlineSettings(
                                             </button>
                                         </div>
                                     </div>
-                                    <p role="alert" class="af-notice af-notice-danger text-sm mb-4">
-                                        {move || {
-                                            let err = status.data.with(|v| text(v, "error"));
-                                            if err.trim().is_empty() {
-                                                let raw_svc = status
-                                                    .data
-                                                    .with(|v| text(v, "service_state"));
-                                                tt(context, outline_service_notice_key(&raw_svc))
-                                            } else {
-                                                localize_outline_error(context, &err)
-                                            }
-                                        }}
-                                    </p>
-                                    <div class="af-actions">
-                                        <button
-                                            type="button"
-                                            class="af-btn"
-                                            data-tone="accent"
-                                            on:click=move |_| context.select_tab(TabId::Services)
-                                        >
-                                            {move || tt(context, "Open in Services")}
-                                        </button>
+                                    <div role="alert" class="af-v2-callout" data-tone="bad">
+                                        <Icon name=IconName::CircleAlert />
+                                        <div class="min-w-0">
+                                            <p class="af-v2-callout-body">
+                                                {move || {
+                                                    let err = status.data.with(|v| text(v, "error"));
+                                                    if err.trim().is_empty() {
+                                                        let raw_svc = status
+                                                            .data
+                                                            .with(|v| text(v, "service_state"));
+                                                        tt(context, outline_service_notice_key(&raw_svc))
+                                                    } else {
+                                                        localize_outline_error(context, &err)
+                                                    }
+                                                }}
+                                            </p>
+                                        </div>
+                                        <div class="af-v2-callout-actions">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--xs"
+                                                data-tone="danger"
+                                                on:click=move |_| context.select_tab(TabId::Services)
+                                            >
+                                                {move || tt(context, "Open in Services")}
+                                            </button>
+                                        </div>
                                     </div>
                                 </section>
                             }
                             .into_any()
                         }
                         OutlineState::Running => {
-                            let (label, tone_cls) = outline_state_meta(OutlineState::Running);
                             view! {
-                                <section class="af-section min-w-0 max-w-full">
-                                    <div class="af-section-head">
-                                        <div class="af-net-section-title">
-                                            <h2>{move || tt(context, "Outline")}</h2>
-                                            <span class=tone_cls>{move || tt(context, label)}</span>
-                                        </div>
-                                        <div class="flex flex-wrap items-center gap-3">
-                                            <div class="af-actions">
+                                <div class="min-w-0 max-w-full">
+                                    <section class="af-v2-section min-w-0 max-w-full">
+                                        <div class="af-v2-section-head af-section-head">
+                                            <h3>{move || tt(context, "Outline")}</h3>
+                                            <OutlineStateChip state=OutlineState::Running />
+                                            <div class="af-v2-section-actions">
                                                 <button
                                                     type="button"
                                                     class="af-btn"
+                                                    data-variant="ghost"
                                                     on:click=move |_| manager_open.set(true)
                                                 >
                                                     {move || tt(context, "Outline Manager access")}
                                                 </button>
+                                                <button
+                                                    type="button"
+                                                    class="af-btn-primary"
+                                                    disabled=move || {
+                                                        creating.get()
+                                                            || runner_down.get()
+                                                            || !context.can_write_area(PeerArea::Network)
+                                                    }
+                                                    title=write_disabled_title
+                                                    on:click=move |_| {
+                                                        if runner_down.get_untracked() {
+                                                            return;
+                                                        }
+                                                        create_ticket.update(|ticket| {
+                                                            *ticket = ticket.wrapping_add(1)
+                                                        });
+                                                        creating.set(false);
+                                                        create_name.set(String::new());
+                                                        created_url.set(None);
+                                                        created_key_meta.set(None);
+                                                        created_warning.set(None);
+                                                        create_open.set(true);
+                                                    }
+                                                >
+                                                    <Icon name=IconName::Plus />
+                                                    {move || tt(context, "Create access key")}
+                                                </button>
                                             </div>
-                                            <button
-                                                type="button"
-                                                class="af-btn-primary"
-                                                disabled=move || {
-                                                    creating.get()
-                                                        || runner_down.get()
-                                                        || !context.can_write_area(PeerArea::Network)
-                                                }
-                                                title=write_disabled_title
-                                                on:click=move |_| {
-                                                    if runner_down.get_untracked() {
-                                                        return;
-                                                    }
-                                                    create_ticket.update(|ticket| {
-                                                        *ticket = ticket.wrapping_add(1)
-                                                    });
-                                                    creating.set(false);
-                                                    create_name.set(String::new());
-                                                    created_url.set(None);
-                                                    created_key_meta.set(None);
-                                                    created_warning.set(None);
-                                                    create_open.set(true);
-                                                }
-                                            >
-                                                {move || tt(context, "Create access key")}
-                                            </button>
                                         </div>
-                                    </div>
-                                    <dl class="af-net-facts mb-6">
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Server name")}</dt>
-                                            <dd class="af-net-fact-val">
-                                                {move || status.data.with(|v| fmt_or_dash(&text(&v["server"], "name")))}
-                                            </dd>
-                                        </div>
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Version")}</dt>
-                                            <dd class="af-net-fact-val">
-                                                {move || {
-                                                    let val = status.data.with(|v| text(&v["server"], "version"));
-                                                    if val.trim().is_empty() {
-                                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
-                                                    } else {
-                                                        view! { <span class="font-mono">{val}</span> }.into_any()
-                                                    }
-                                                }}
-                                            </dd>
-                                        </div>
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Access key host")}</dt>
-                                            <dd class="af-net-fact-val">
-                                                {move || {
-                                                    let formatted = status.data.with(|v| {
-                                                        let host = text(&v["server"], "hostname_for_access_keys");
-                                                        let port = v["server"]["port_for_new_access_keys"]
-                                                            .as_u64()
-                                                            .unwrap_or(0);
-                                                        format_access_key_host(&host, port)
-                                                    });
-                                                    if formatted.trim().is_empty() {
-                                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
-                                                    } else {
-                                                        view! { <span class="font-mono break-all">{formatted}</span> }.into_any()
-                                                    }
-                                                }}
-                                            </dd>
-                                        </div>
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Default data limit")}</dt>
-                                            <dd class="af-net-fact-val tabular-nums">
-                                                {move || {
-                                                    status.data.with(|v| {
-                                                        match v["server"]["access_key_data_limit_bytes"].as_u64() {
-                                                            Some(bytes) => fmt_outline_bytes(context, bytes),
-                                                            None => tt(context, "No limit"),
+                                        <div class="af-v2-panel">
+                                            <dl class="af-v2-facts" data-cols="4">
+                                                <div class="af-v2-fact">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Server name")}
+                                                    </dt>
+                                                    <dd class="af-v2-fact-value af-net-fact-text">
+                                                        {move || {
+                                                            status.data.with(|v| {
+                                                                fmt_or_dash(&text(&v["server"], "name"))
+                                                            })
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                                <div class="af-v2-fact">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Version")}
+                                                    </dt>
+                                                    <dd class="af-v2-fact-value">
+                                                        {move || {
+                                                            let val = status
+                                                                .data
+                                                                .with(|v| text(&v["server"], "version"));
+                                                            if val.trim().is_empty() {
+                                                                view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                                            } else {
+                                                                let title = val.clone();
+                                                                view! {
+                                                                    <span class="af-v2-mono" title=title>{val}</span>
+                                                                }
+                                                                .into_any()
+                                                            }
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                                <div class="af-v2-fact">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Access key host")}
+                                                    </dt>
+                                                    <dd class="af-v2-fact-value">
+                                                        {move || {
+                                                            let formatted = status.data.with(|v| {
+                                                                let host = text(
+                                                                    &v["server"],
+                                                                    "hostname_for_access_keys",
+                                                                );
+                                                                let port = v["server"]["port_for_new_access_keys"]
+                                                                    .as_u64()
+                                                                    .unwrap_or(0);
+                                                                format_access_key_host(&host, port)
+                                                            });
+                                                            if formatted.trim().is_empty() {
+                                                                view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                                            } else {
+                                                                let title = formatted.clone();
+                                                                view! {
+                                                                    <span class="af-v2-mono" title=title>
+                                                                        {formatted}
+                                                                    </span>
+                                                                }
+                                                                .into_any()
+                                                            }
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                                <div class="af-v2-fact">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Default data limit")}
+                                                    </dt>
+                                                    <dd class="af-v2-fact-value tabular-nums">
+                                                        {move || {
+                                                            status.data.with(|v| {
+                                                                match v["server"]["access_key_data_limit_bytes"]
+                                                                    .as_u64()
+                                                                {
+                                                                    Some(bytes) => fmt_outline_bytes(context, bytes),
+                                                                    None => tt(context, "No limit"),
+                                                                }
+                                                            })
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                            </dl>
+                                            <dl class="af-v2-facts" data-cols="4">
+                                                <div class="af-v2-fact">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Metrics sharing")}
+                                                    </dt>
+                                                    <dd class="af-v2-fact-value">
+                                                        {move || {
+                                                            status.data.with(|v| {
+                                                                if v["server"]["metrics_enabled"].as_bool()
+                                                                    == Some(true)
+                                                                {
+                                                                    tt(context, "On")
+                                                                } else {
+                                                                    tt(context, "Off")
+                                                                }
+                                                            })
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                                <div class="af-v2-fact">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Created")}
+                                                    </dt>
+                                                    <dd
+                                                        class="af-v2-fact-value tabular-nums"
+                                                        title=move || {
+                                                            status.data.with(|v| text(&v["server"], "created_at"))
                                                         }
-                                                    })
-                                                }}
-                                            </dd>
+                                                    >
+                                                        {move || {
+                                                            let loc = crate::tabs::l10n::locale(context);
+                                                            status.data.with(|v| {
+                                                                format_outline_created_date(
+                                                                    &text(&v["server"], "created_at"),
+                                                                    &loc,
+                                                                )
+                                                            })
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                                <div class="af-v2-fact af-v2-fact--wide">
+                                                    <dt class="af-v2-fact-label">
+                                                        {move || tt(context, "Daemon")}
+                                                    </dt>
+                                                    <dd class="af-v2-fact-value">
+                                                        {move || {
+                                                            let raw = status
+                                                                .data
+                                                                .with(|v| text(v, "service_state"));
+                                                            let (label, tone) = service_state_v2_meta(&raw);
+                                                            view! {
+                                                                <span class="af-v2-status" data-tone=tone>
+                                                                    <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                                                    {tt(context, label)}
+                                                                </span>
+                                                            }
+                                                        }}
+                                                    </dd>
+                                                </div>
+                                            </dl>
                                         </div>
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Metrics sharing")}</dt>
-                                            <dd class="af-net-fact-val">
-                                                {move || {
-                                                    status.data.with(|v| {
-                                                        if v["server"]["metrics_enabled"].as_bool() == Some(true) {
-                                                            tt(context, "On")
-                                                        } else {
-                                                            tt(context, "Off")
-                                                        }
-                                                    })
-                                                }}
-                                            </dd>
+                                    </section>
+
+                                    <section class="af-v2-section min-w-0 max-w-full">
+                                        <div class="af-v2-section-head">
+                                            <h3>{move || tt(context, "Access keys")}</h3>
                                         </div>
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Created")}</dt>
-                                            <dd
-                                                class="af-net-fact-val tabular-nums"
-                                                title=move || status.data.with(|v| text(&v["server"], "created_at"))
-                                            >
-                                                {move || {
-                                                    let loc = crate::tabs::l10n::locale(context);
-                                                    status.data.with(|v| {
-                                                        format_outline_created_date(
-                                                            &text(&v["server"], "created_at"),
-                                                            &loc,
-                                                        )
-                                                    })
-                                                }}
-                                            </dd>
-                                        </div>
-                                        <div class="af-net-fact">
-                                            <dt class="af-caps">{move || tt(context, "Daemon")}</dt>
-                                            <dd class="af-net-fact-val">
-                                                {move || {
-                                                    let raw = status
-                                                        .data
-                                                        .with(|v| text(v, "service_state"));
-                                                    let (label, tone_cls) = service_state_meta(&raw);
-                                                    view! { <span class=tone_cls>{tt(context, label)}</span> }
-                                                }}
-                                            </dd>
-                                        </div>
-                                    </dl>
-                                    <OutlineResourceFeedback
-                                        resource=keys
-                                        suppress_error=Signal::derive(move || runner_down.get())
-                                    />
-                                    <DataGrid
-                                        label="Outline access keys"
-                                        rows=key_rows
-                                        columns=vec![
-                                            GridColumn::new("display_name", "Name").medium(),
-                                            GridColumn::new("id", "ID").narrow(),
-                                            GridColumn::new("transfer_30d_label", "Data used (30 days)").medium(),
-                                            GridColumn::new("data_limit_label", "Data limit").medium(),
-                                            GridColumn::numeric("port", "Port").narrow(),
-                                        ]
-                                        on_select=Callback::new(move |key: Value| {
-                                            if edit_busy.get_untracked() || runner_down.get_untracked() {
-                                                return;
-                                            }
-                                            edit_ticket.update(|ticket| {
-                                                *ticket = ticket.wrapping_add(1)
-                                            });
-                                            reveal_ticket.update(|ticket| {
-                                                *ticket = ticket.wrapping_add(1)
-                                            });
-                                            let name = text(&key, "name");
-                                            let limit_gb = bytes_to_gb_input(key["data_limit_bytes"].as_u64());
-                                            edit_form.update(|draft| {
-                                                draft.mark_saved(json!({
-                                                    "name": name,
-                                                    "limit_gb": limit_gb,
-                                                }));
-                                            });
-                                            edit_warning.set(None);
-                                            revealed_url.set(None);
-                                            revealing.set(false);
-                                            selected.set(key);
-                                            edit_open.set(true);
-                                        })
-                                    />
-                                </section>
+                                        <OutlineResourceFeedback
+                                            resource=keys
+                                            suppress_error=Signal::derive(move || runner_down.get())
+                                        />
+                                        <OutlineKeysGrid
+                                            rows=key_rows
+                                            on_select=Callback::new(move |key: Value| {
+                                                if edit_busy.get_untracked() || runner_down.get_untracked() {
+                                                    return;
+                                                }
+                                                edit_ticket.update(|ticket| {
+                                                    *ticket = ticket.wrapping_add(1)
+                                                });
+                                                reveal_ticket.update(|ticket| {
+                                                    *ticket = ticket.wrapping_add(1)
+                                                });
+                                                let name = text(&key, "name");
+                                                let limit_gb = bytes_to_gb_input(
+                                                    key["data_limit_bytes"].as_u64(),
+                                                );
+                                                edit_form.update(|draft| {
+                                                    draft.mark_saved(json!({
+                                                        "name": name,
+                                                        "limit_gb": limit_gb,
+                                                    }));
+                                                });
+                                                edit_warning.set(None);
+                                                revealed_url.set(None);
+                                                revealing.set(false);
+                                                selected.set(key);
+                                                edit_open.set(true);
+                                            })
+                                        />
+                                    </section>
+                                </div>
                             }
                             .into_any()
                         }
@@ -1370,7 +2108,9 @@ pub(super) fn OutlineSettings(
                             open=manager_open
                             title=Signal::derive(move || tt(context, "Outline Manager access"))
                         >
-                            <crate::tabs::services::OutlineManagerAccess />
+                            <div class="af-net-outline-manager">
+                                <crate::tabs::services::OutlineManagerAccess />
+                            </div>
                         </Modal>
                     </Show>
 
@@ -1401,9 +2141,14 @@ pub(super) fn OutlineSettings(
                                     })}
                                     {warn.map(|code| {
                                         view! {
-                                            <p role="status" class="af-notice af-notice-warn text-sm mb-3">
-                                                {localize_outline_warning(context, &code)}
-                                            </p>
+                                            <div role="status" class="af-v2-callout mb-3" data-tone="warn">
+                                                <Icon name=IconName::TriangleAlert />
+                                                <div class="min-w-0">
+                                                    <p class="af-v2-callout-body">
+                                                        {localize_outline_warning(context, &code)}
+                                                    </p>
+                                                </div>
+                                            </div>
                                         }
                                     })}
                                     <OutlineOneTimeAccessUrl
@@ -1424,13 +2169,11 @@ pub(super) fn OutlineSettings(
                             } else {
                                 view! {
                                     <div class="space-y-4">
-                                        <label class="block min-w-0">
-                                            <span class="block text-xs text-[var(--af-fg-muted)] mb-1.5">
-                                                {move || tt(context, "Key name (optional)")}
-                                            </span>
+                                        <label class="af-v2-field min-w-0">
+                                            <span>{move || tt(context, "Key name (optional)")}</span>
                                             <input
                                                 type="text"
-                                                class="af-input w-full min-w-0"
+                                                class="af-v2-input af-input w-full min-w-0"
                                                 autocomplete="off"
                                                 disabled=move || creating.get()
                                                 placeholder=move || tt(context, "e.g. Laptop or Phone")
@@ -1491,7 +2234,7 @@ pub(super) fn OutlineSettings(
                                     <input
                                         type="text"
                                         inputmode="decimal"
-                                        class="af-input w-full min-w-0"
+                                        class="af-v2-input af-input w-full min-w-0"
                                         autocomplete="off"
                                         placeholder=move || tt(context, "No limit")
                                         disabled=move || edit_busy.get()
@@ -1510,7 +2253,7 @@ pub(super) fn OutlineSettings(
                                 </p>
                             </div>
                         </div>
-                        <div class="mt-3">
+                        <div class="mt-4">
                             <Show
                                 when=move || revealed_url.with(Option::is_some)
                                 fallback=move || {
@@ -1527,6 +2270,7 @@ pub(super) fn OutlineSettings(
                                                 title=write_disabled_title
                                                 on:click=move |_| reveal_access_url()
                                             >
+                                                <Icon name=IconName::Eye />
                                                 {move || {
                                                     if revealing.get() {
                                                         tt(context, "Loading access URL…")
@@ -1546,7 +2290,7 @@ pub(super) fn OutlineSettings(
                                                 url=Signal::derive(move || url.clone())
                                                 input_id="outline-revealed-access-url"
                                             />
-                                            <div class="af-actions mt-2">
+                                            <div class="af-actions mt-3">
                                                 <button
                                                     type="button"
                                                     class="af-btn"
@@ -1570,9 +2314,14 @@ pub(super) fn OutlineSettings(
                             {move || {
                                 edit_warning.get().map(|code| {
                                     view! {
-                                        <p role="status" class="af-notice af-notice-warn text-sm mt-3">
-                                            {localize_outline_warning(context, &code)}
-                                        </p>
+                                        <div role="status" class="af-v2-callout mt-3" data-tone="warn">
+                                            <Icon name=IconName::TriangleAlert />
+                                            <div class="min-w-0">
+                                                <p class="af-v2-callout-body">
+                                                    {localize_outline_warning(context, &code)}
+                                                </p>
+                                            </div>
+                                        </div>
                                     }
                                 })
                             }}
@@ -1599,23 +2348,18 @@ pub(super) fn OutlineSettings(
                                 </button>
                             </div>
                             <div class="af-actions af-actions-end">
+                                // A clean dialog form says nothing: the disabled primary is enough.
+                                // The live region stays mounted (off-screen) so edits are announced.
                                 <span
                                     role="status"
                                     data-testid="outline-edit-status"
-                                    class=move || {
-                                        if edit_form.with(FormDraft::is_dirty) {
-                                            "text-xs text-[var(--af-status-warn)] basis-full text-end me-3 sm:basis-auto sm:me-2"
-                                        } else {
-                                            "text-xs text-[var(--af-fg-muted)] basis-full text-end me-3 sm:basis-auto sm:me-2"
-                                        }
-                                    }
+                                    class="text-xs text-slate-400 basis-full text-end me-3 sm:basis-auto sm:me-2"
+                                    class:sr-only=move || !edit_form.with(FormDraft::is_dirty)
                                 >
                                     {move || {
-                                        if edit_form.with(FormDraft::is_dirty) {
-                                            tt(context, "Common.unsavedChanges")
-                                        } else {
-                                            tt(context, "Common.upToDate")
-                                        }
+                                        edit_form
+                                            .with(FormDraft::is_dirty)
+                                            .then(|| tt(context, "Common.unsavedChanges"))
                                     }}
                                 </span>
                                 <button
@@ -1954,5 +2698,108 @@ mod tests {
         rows.sort_by_key(outline_key_sort_key);
         let ids: Vec<_> = rows.iter().map(|r| text(r, "id")).collect();
         assert_eq!(ids, vec!["1", "2", "0", "3"]);
+    }
+
+    #[test]
+    fn outline_v2_meter_and_chip_helpers_classify_usage_and_states() {
+        assert_eq!(outline_usage_meter(Some(500), None), None);
+        assert_eq!(outline_usage_meter(Some(500), Some(0)), None);
+        let (pct_ok, tone_ok) = outline_usage_meter(Some(8_400_000_000), Some(25_000_000_000))
+            .expect("meter under threshold");
+        assert!((pct_ok - 33.6).abs() < 0.01);
+        assert_eq!(tone_ok, None);
+
+        let (pct_warn, tone_warn) = outline_usage_meter(Some(46_200_000_000), Some(50_000_000_000))
+            .expect("meter over threshold");
+        assert!((pct_warn - 92.4).abs() < 0.01);
+        assert_eq!(tone_warn, Some("warn"));
+
+        let (pct_clamped, tone_clamped) =
+            outline_usage_meter(Some(90_000_000_000), Some(50_000_000_000)).expect("meter clamped");
+        assert_eq!(pct_clamped, 100.0);
+        assert_eq!(tone_clamped, Some("warn"));
+
+        assert_eq!(
+            outline_state_v2_chip(OutlineState::Running),
+            ("Running", Some("ok"))
+        );
+        assert_eq!(
+            outline_state_v2_chip(OutlineState::Unconfigured),
+            ("Not configured", Some("warn"))
+        );
+        assert_eq!(
+            outline_state_v2_chip(OutlineState::Error),
+            ("Error", Some("bad"))
+        );
+        assert_eq!(
+            outline_state_v2_chip(OutlineState::Unavailable),
+            ("Unavailable", None)
+        );
+        assert_eq!(service_state_v2_meta("active"), ("Active", "ok"));
+        assert_eq!(service_state_v2_meta("failed"), ("Failed", "bad"));
+    }
+
+    #[test]
+    fn outline_row_matches_folds_unicode_case_insensitively() {
+        let rows = [
+            json!({
+                "display_name": "Übersee-Laptop",
+                "id": "0",
+                "transfer_30d_label": "4.2 GB",
+                "data_limit_label": "No limit",
+                "port": 28442
+            }),
+            json!({
+                "display_name": "École-Phone",
+                "id": "1",
+                "transfer_30d_label": "1.0 GB",
+                "data_limit_label": "25.0 GB",
+                "port": 28442
+            }),
+        ];
+        let matched = |query: &str| {
+            rows.iter()
+                .filter(|row| outline_row_matches(row, query))
+                .collect::<Vec<_>>()
+        };
+        let matched_u = matched("ü");
+        assert_eq!(matched_u.len(), 1);
+        assert_eq!(text(matched_u[0], "id"), "0");
+
+        let matched_upper_u = matched("ÜBER");
+        assert_eq!(matched_upper_u.len(), 1);
+        assert_eq!(text(matched_upper_u[0], "id"), "0");
+
+        let matched_e = matched("école");
+        assert_eq!(matched_e.len(), 1);
+        assert_eq!(text(matched_e[0], "id"), "1");
+    }
+
+    #[test]
+    fn outline_row_keys_and_dom_ids_are_stable_unique_and_key_based() {
+        let rows = [
+            json!({ "id": "1", "display_name": "maya-phone" }),
+            json!({ "id": "9", "display_name": "bob-phone" }),
+            json!({ "id": "", "display_name": "unnamed" }),
+            json!({ "id": "1", "display_name": "dup-id" }),
+        ];
+        assert_eq!(outline_row_keys(&rows), vec!["1", "9", "__row___", "1#1"]);
+        // A row without an id keeps its key wherever it sorts, and usage polls
+        // don't change it.
+        let named = json!({ "id": "", "name": "guest", "port": 28442, "method": "aead" });
+        let polled = json!({
+            "id": "", "name": "guest", "port": 28442, "method": "aead",
+            "transfer_30d_bytes": 42
+        });
+        let other = json!({ "id": "7" });
+        assert_eq!(
+            outline_row_keys(&[named, other.clone()])[0],
+            outline_row_keys(&[other, polled])[1]
+        );
+        assert_eq!(outline_row_dom_id(3, "9"), "af-outline-grid-3-row-9");
+        assert_eq!(
+            outline_row_dom_id(3, "key/a b"),
+            "af-outline-grid-3-row-key_2fa_20b"
+        );
     }
 }

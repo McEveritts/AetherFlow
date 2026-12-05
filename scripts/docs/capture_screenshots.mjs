@@ -916,7 +916,7 @@ function buildFixtures(options = {}) {
     },
     peer_protocol: 1,
     capabilities: ['links', 'grants', 'proxy', 'storage', 'transcode'],
-    rtt_warn_ms: 120,
+    rtt_warn_ms: 25,
     peers: [
       {
         id: 'peer-nova',
@@ -3195,6 +3195,146 @@ function buildFixtures(options = {}) {
   };
 }
 
+function buildNetworkClusterFixtureVariants(nowMs = CAPTURE_NOW_MS) {
+  const makeBase = () => buildFixtures({ streamingVariant: 'default', nowMs });
+
+  // 1. Network — runner unavailable (matches real af-api/src/network.rs D3 shape)
+  const networkRunnerUnavailable = makeBase();
+  {
+    const msg = 'Privileged VPN runner is unavailable: connect /run/aetherflow/runner.sock: no such file or directory. Check aetherflow-runner in Services.';
+    networkRunnerUnavailable.networkStatus = {
+      platform: 'linux',
+      runner_available: false,
+      checked_at: networkRunnerUnavailable.isoAgo(5_000),
+      wireguard_available: false,
+      tailscale_available: false,
+      wireguard: {
+        installed: false,
+        state: 'error',
+        error: msg,
+        interface: 'wg0',
+        public_key: '',
+        listen_port: '',
+        address: [],
+        peers: [],
+        service_state: 'unknown',
+        config_available: false,
+      },
+      tailscale: {
+        installed: false,
+        state: 'error',
+        error: msg,
+        backend_state: 'Unknown',
+        self: null,
+        peers: [],
+        health: [],
+        advertised_routes: [],
+        accept_routes: false,
+        advertise_exit_node: false,
+        exit_node: '',
+        exit_node_allow_lan_access: false,
+        magic_dns: false,
+        route_approval: 'managed_in_admin_console',
+        service_state: 'unknown',
+      },
+    };
+    networkRunnerUnavailable.outlineKeys = { keys: [] };
+  }
+
+  // 2. Network — Tailscale with route awaiting approval + key-expiry warning (9 days)
+  //    plus in-use & available exit nodes and a key-expired peer
+  const networkTailscaleWarnings = makeBase();
+  {
+    const ts = networkTailscaleWarnings.networkStatus.tailscale;
+    ts.health = [
+      'Subnet route 198.51.100.0/24 is awaiting approval in the Tailscale admin console.',
+      'This node key expires in 9 days; reauthenticate to avoid losing tailnet access.',
+    ];
+    ts.exit_node = '100.64.0.21';
+    ts.exit_node_allow_lan_access = true;
+    if (ts.self) {
+      ts.self.key_expiry = new Date(nowMs + 9 * 86_400_000 + 43_200_000).toISOString();
+      ts.self.key_expired = false;
+    }
+    const nova = ts.peers.find((p) => p.hostname === 'nova');
+    if (nova) {
+      nova.exit_node = true;
+      nova.exit_node_option = true;
+    }
+  }
+
+  // 3. Network — Outline not installed
+  const networkOutlineNotInstalled = makeBase();
+  networkOutlineNotInstalled.outlineStatus = {
+    installed: false,
+    service_state: 'not_installed',
+    configured: false,
+    server: null,
+    key_count: null,
+    transfer_30d_bytes: null,
+  };
+  networkOutlineNotInstalled.outlineKeys = { keys: [] };
+
+  // 4. Cluster — Peers with a pending incoming pairing attempt & active pairing window
+  const clusterPendingPairing = makeBase();
+  {
+    const expiresAt = Math.floor(nowMs / 1000) + 252; // 4m 12s
+    const fakeKey = crypto.createHash('sha256').update('aetherflow-example-wg-key-pending-24').digest('base64');
+    clusterPendingPairing.peersSnapshot.pairing_windows = [
+      {
+        id: 'win-atlas-01',
+        expires_at: expiresAt + 120,
+      },
+    ];
+    clusterPendingPairing.peersSnapshot.pairing_attempts = [
+      {
+        id: 'attempt-staging-01',
+        window_id: 'win-atlas-01',
+        remote_name: 'vega-staging.example.com',
+        remote_pubkey: fakeKey,
+        remote_tunnel_ip: '10.231.0.24',
+        remote_endpoint: '203.0.113.48:51821',
+        source_ip: '203.0.113.48',
+        status: 'pending',
+        comparison_code: '482177',
+        expires_at: expiresAt,
+        created_at: clusterPendingPairing.isoAgo(48_000),
+      },
+    ];
+  }
+
+  // 5. Cluster — standalone / empty (no linked peers, no pairing)
+  const clusterStandalone = makeBase();
+  clusterStandalone.peersSnapshot.peers = [];
+  clusterStandalone.peersSnapshot.pairing_windows = [];
+  clusterStandalone.peersSnapshot.pairing_attempts = [];
+  clusterStandalone.transcodeConfig.enabled = false;
+  clusterStandalone.transcodeConfig.dispatcher_active = false;
+  clusterStandalone.transcodeConfig.workers = [];
+  clusterStandalone.transcodeConfig.recent_jobs = [];
+
+  // 6. Cluster — high-latency peer (shared rtt_warn_ms=25 threshold matching default & mockup, orion at 48.6 ms)
+  const clusterHighLatency = makeBase();
+  {
+    clusterHighLatency.peersSnapshot.rtt_warn_ms = 25;
+    const orion = clusterHighLatency.peersSnapshot.peers.find((p) => p.id === 'peer-orion');
+    if (orion) {
+      orion.rtt_ms = 48.6;
+      orion.high_latency = true;
+    }
+  }
+
+  return {
+    default: makeBase(),
+    networkRunnerUnavailable,
+    networkTailscaleWarnings,
+    networkOutlineNotInstalled,
+    clusterPendingPairing,
+    clusterStandalone,
+    clusterHighLatency,
+  };
+}
+
 async function installMocks(page, fixtures, unmockedLog, options = {}) {
   const theme = options.theme === 'light' ? 'light' : 'dark';
   const json = (route, payload, status = 200) =>
@@ -3477,6 +3617,31 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api\/v1\/admin\/peers\/transcode(?:\?.*)?$/, (route) =>
     json(route, fixtures.transcodeConfig),
   );
+  await page.route(/\/api\/v1\/admin\/peers\/([^/?]+)\/grant(?:\?.*)?$/, (route) => {
+    const m = new URL(route.request().url()).pathname.match(/\/peers\/([^/]+)\/grant$/);
+    const peerId = m ? decodeURIComponent(m[1]) : '';
+    const peer = (fixtures.peersSnapshot?.peers ?? []).find((p) => p.id === peerId);
+    return json(route, peer?.grants ?? { inbound: null, outbound: null });
+  });
+  await page.route(/\/api\/v1\/admin\/peers\/([^/?]+)\/exports(?:\?.*)?$/, (route) => {
+    const m = new URL(route.request().url()).pathname.match(/\/peers\/([^/]+)\/exports$/);
+    const peerId = m ? decodeURIComponent(m[1]) : '';
+    const peer = (fixtures.peersSnapshot?.peers ?? []).find((p) => p.id === peerId);
+    return json(route, { exports: peer?.exports ?? [] });
+  });
+  await page.route(/\/api\/v1\/admin\/peers\/([^/?]+)\/mounts(?:\?.*)?$/, (route) => {
+    const m = new URL(route.request().url()).pathname.match(/\/peers\/([^/]+)\/mounts$/);
+    const peerId = m ? decodeURIComponent(m[1]) : '';
+    const peer = (fixtures.peersSnapshot?.peers ?? []).find((p) => p.id === peerId);
+    return json(route, {
+      mounts: peer?.mounts ?? [],
+      available_exports: [
+        { id: 'rem-exp-archive', link_id: peerId || 'peer-nova', path: '/srv/media/archive', writable: false, created_at: fixtures.isoAgo(20 * 86_400_000) },
+        { id: 'rem-exp-4k', link_id: peerId || 'peer-nova', path: '/srv/media/4k-remux', writable: true, created_at: fixtures.isoAgo(5 * 86_400_000) },
+      ],
+      exports_error: null,
+    });
+  });
   await page.route(/\/api\/v1\/admin\/peers(?:\?.*)?$/, (route) =>
     json(route, fixtures.peersSnapshot),
   );
@@ -3563,6 +3728,12 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   // Network & Ingress & Diagnostics
   await page.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, (route) =>
     json(route, fixtures.networkStatus),
+  );
+  await page.route(/\/api\/v1\/admin\/network\/wireguard\/keygen(?:\?.*)?$/, (route) =>
+    json(route, {
+      private_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      public_key: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+    }),
   );
   const outlineKeysState = (fixtures.outlineKeys?.keys ?? []).map((key) => ({ ...key }));
   let outlineNextId = outlineKeysState.reduce(
@@ -4038,24 +4209,31 @@ const SHOTS = [
     url: '/?tab=cluster',
     preserveScroll: true,
     ready: async (page) => {
+      await page.getByRole('button', { name: 'Pair with a server', exact: true }).waitFor({ state: 'visible', timeout: 20_000 });
+      const tcTab = page.getByRole('tab', { name: /^Transcoding(?:\s+\d+)?$/ }).first();
+      if (await tcTab.isVisible().catch(() => false)) {
+        await tcTab.click();
+      }
       const section = page.locator('[data-testid="cluster-transcode-section"]').first();
       await section.waitFor({ state: 'visible', timeout: 20_000 });
       await page.locator('[data-testid="transcode-version-alignment"]').waitFor({ state: 'visible', timeout: 15_000 });
       await page.locator('[data-testid="transcode-workers-list"]').waitFor({ state: 'visible', timeout: 15_000 });
       await page.locator('[data-testid="transcode-recent-jobs"]').waitFor({ state: 'visible', timeout: 15_000 });
       await waitForSettle(page);
-      await page.evaluate(() => {
-        const main = document.querySelector('#main-content');
-        const sectionEl = document.querySelector('[data-testid="cluster-transcode-section"]');
-        const card = sectionEl?.closest('.af-section') || sectionEl;
-        const header = document.querySelector('header.af-header');
-        if (main && card) {
-          const headerHeight = header ? header.getBoundingClientRect().height : 80;
-          const mainRect = main.getBoundingClientRect();
-          const cardRect = card.getBoundingClientRect();
-          main.scrollTop += (cardRect.top - mainRect.top) - headerHeight - 16;
-        }
-      });
+      if (!(await tcTab.isVisible().catch(() => false))) {
+        await page.evaluate(() => {
+          const main = document.querySelector('#main-content');
+          const sectionEl = document.querySelector('[data-testid="cluster-transcode-section"]');
+          const card = sectionEl?.closest('.af-section') || sectionEl;
+          const header = document.querySelector('header.af-header');
+          if (main && card) {
+            const headerHeight = header ? header.getBoundingClientRect().height : 80;
+            const mainRect = main.getBoundingClientRect();
+            const cardRect = card.getBoundingClientRect();
+            main.scrollTop += (cardRect.top - mainRect.top) - headerHeight - 16;
+          }
+        });
+      }
     },
   },
 ];
@@ -4633,6 +4811,7 @@ export {
   resolveWebDist,
   startStaticServer,
   buildFixtures,
+  buildNetworkClusterFixtureVariants,
   installMocks,
   waitForSettle,
   waitForMarkdownRendered,

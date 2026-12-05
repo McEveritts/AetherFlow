@@ -5,7 +5,10 @@ use af_web_core::{
 };
 use leptos::prelude::*;
 use serde_json::Value;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -134,6 +137,26 @@ impl GridWidth {
     }
 }
 
+/// Localized singular/plural catalog keys for a UI v2 [`DataGrid`] toolbar count.
+///
+/// Keys may include `{count}` or `{n}` placeholders (both are provided to `ui_t_with`),
+/// e.g. `GridCountLabel::new("1 device", "{n} devices")` or
+/// `GridCountLabel::new("1 adapter", "{n} adapters")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridCountLabel {
+    pub singular: String,
+    pub plural: String,
+}
+
+impl GridCountLabel {
+    pub fn new(singular: impl Into<String>, plural: impl Into<String>) -> Self {
+        Self {
+            singular: singular.into(),
+            plural: plural.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GridColumn {
     pub key: String,
@@ -141,6 +164,19 @@ pub struct GridColumn {
     pub numeric: bool,
     pub format: GridFormat,
     pub width: GridWidth,
+    /// Optional row field holding a v2 status tone (`"ok"`, `"warn"`, `"bad"`, `"idle"`, `"accent"`).
+    /// Rendered in UI v2 `DataGrid` as `.af-v2-status[data-tone]` with a `.af-v2-dot`.
+    pub status_tone_key: Option<String>,
+    /// Optional row field holding muted secondary text shown beside a status label (e.g. `"· 3h ago"`).
+    pub status_meta_key: Option<String>,
+    /// When true in UI v2 `DataGrid`, renders the cell with `.af-v2-name` (weight 500, primary fg).
+    pub primary: bool,
+    /// Optional row field holding a device/icon hint (`"server"`, `"laptop"`, `"smartphone"`, `"monitor"`, …).
+    pub icon_key: Option<String>,
+    /// Optional static icon rendered inside `.af-v2-name` when `icon_key` does not resolve one.
+    pub icon: Option<crate::IconName>,
+    /// Optional extra CSS class(es) applied to `<th>` and `<td>` (and `<col>` in v1) for responsive styling.
+    pub cell_class: Option<String>,
 }
 impl GridColumn {
     pub fn new(key: &str, label: &str) -> Self {
@@ -150,6 +186,12 @@ impl GridColumn {
             numeric: false,
             format: GridFormat::Text,
             width: GridWidth::Regular,
+            status_tone_key: None,
+            status_meta_key: None,
+            primary: false,
+            icon_key: None,
+            icon: None,
+            cell_class: None,
         }
     }
     pub fn numeric(key: &str, label: &str) -> Self {
@@ -193,6 +235,163 @@ impl GridColumn {
         self.width = GridWidth::Wide;
         self
     }
+    /// Renders this column in UI v2 `DataGrid` as `.af-v2-status[data-tone]` reading its tone from `tone_key`.
+    pub fn status_tone(mut self, tone_key: &str) -> Self {
+        self.status_tone_key = Some(tone_key.into());
+        self
+    }
+    /// Renders muted secondary text from `meta_key` beside the status label in UI v2 `DataGrid`.
+    pub fn status_meta(mut self, meta_key: &str) -> Self {
+        self.status_meta_key = Some(meta_key.into());
+        self
+    }
+    /// Renders this column in UI v2 `DataGrid` with `.af-v2-name` (500 weight, `--af-fg-primary`).
+    pub fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+    /// Renders a 16px muted icon inside `.af-v2-name` from a per-row string field (e.g. `"server"`, `"laptop"`, `"smartphone"`, `"monitor"`).
+    pub fn icon_from(mut self, icon_key: &str) -> Self {
+        self.icon_key = Some(icon_key.into());
+        self
+    }
+    /// Renders a static 16px muted icon inside `.af-v2-name`.
+    pub fn icon(mut self, icon: crate::IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    /// Adds extra CSS class(es) to this column's header and body cells (for example responsive hide classes).
+    pub fn with_class(mut self, class: &str) -> Self {
+        let trimmed = class.trim();
+        self.cell_class = (!trimmed.is_empty()).then(|| trimmed.into());
+        self
+    }
+}
+
+fn normalize_v2_status_tone(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "ok" | "success" | "emerald" | "green" | "af-status af-status-ok" => Some("ok"),
+        "warn" | "warning" | "amber" | "af-status af-status-warn" => Some("warn"),
+        "bad" | "danger" | "error" | "rose" | "red" | "af-status af-status-bad" => Some("bad"),
+        "idle" | "muted" | "neutral" | "offline" | "af-status af-status-idle" | "af-tag" => {
+            Some("idle")
+        }
+        "accent" | "info" | "indigo" | "af-tag af-tag-accent" => Some("accent"),
+        _ => None,
+    }
+}
+
+fn resolve_grid_icon(raw: &str) -> Option<crate::IconName> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "server" => Some(crate::IconName::Server),
+        "laptop" => Some(crate::IconName::Laptop),
+        "smartphone" | "phone" | "mobile" => Some(crate::IconName::Smartphone),
+        "monitor" | "desktop" | "workstation" => Some(crate::IconName::Monitor),
+        "network" | "interface" | "nic" => Some(crate::IconName::Network),
+        "wifi" => Some(crate::IconName::Wifi),
+        "globe" => Some(crate::IconName::GlobeArc),
+        "key" => Some(crate::IconName::KeyRounded),
+        "shield" => Some(crate::IconName::Shield),
+        "hard-drive" | "harddrive" | "storage" => Some(crate::IconName::HardDrive),
+        "cpu" => Some(crate::IconName::Cpu),
+        "cloud" => Some(crate::IconName::Cloud),
+        _ => None,
+    }
+}
+
+fn v2_grid_count_text(count: usize, label: Option<&GridCountLabel>) -> String {
+    let count_str = count.to_string();
+    if let Some(custom) = label {
+        let key = if count == 1 {
+            &custom.singular
+        } else {
+            &custom.plural
+        };
+        ui_t_with(key, &[("count", &count_str), ("n", &count_str)])
+    } else {
+        ui_t_with(v2_grid_default_count_key(count), &[("count", &count_str)])
+    }
+}
+
+/// Catalog key of the default UI v2 toolbar count (no `count_label`).
+fn v2_grid_default_count_key(count: usize) -> &'static str {
+    if count == 1 {
+        "1 row"
+    } else {
+        "{count} rows"
+    }
+}
+
+/// Catalog key of the UI v2 `DataGrid` footer hint for selectable rows.
+const KBD_HINT_SELECT: &str = "Use {arrows} and {enter} to navigate";
+/// Catalog key of the UI v2 `DataGrid` footer hint for read-only rows.
+const KBD_HINT_READ_ONLY: &str = "Use {arrows} to navigate";
+
+fn v2_grid_kbd_hint_template(on_select: bool, custom: Option<&str>) -> String {
+    let fallback = if on_select {
+        KBD_HINT_SELECT
+    } else {
+        KBD_HINT_READ_ONLY
+    };
+    ui_t(
+        custom
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .unwrap_or(fallback),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HintToken {
+    Text(String),
+    Arrows,
+    Enter,
+}
+
+fn tokenize_kbd_hint(template: &str) -> Vec<HintToken> {
+    const MARKERS: [(&str, HintToken); 2] = [
+        ("{arrows}", HintToken::Arrows),
+        ("{enter}", HintToken::Enter),
+    ];
+    let mut tokens = Vec::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next = MARKERS
+            .iter()
+            .filter_map(|(marker, token)| rest.find(marker).map(|pos| (pos, *marker, token)))
+            .min_by_key(|(pos, _, _)| *pos);
+        let Some((pos, marker, token)) = next else {
+            tokens.push(HintToken::Text(rest.to_string()));
+            break;
+        };
+        if pos > 0 {
+            tokens.push(HintToken::Text(rest[..pos].to_string()));
+        }
+        tokens.push(token.clone());
+        rest = &rest[pos + marker.len()..];
+    }
+    tokens
+}
+
+/// Renders a localized keyboard-hint template as text with `.af-v2-kbd` keycaps:
+/// `{arrows}` becomes the up and down keycaps and `{enter}` the Enter keycap.
+/// Pass the translated string, not the catalog key.
+pub fn render_kbd_hint(template: &str) -> AnyView {
+    let parts: Vec<AnyView> = tokenize_kbd_hint(template)
+        .into_iter()
+        .map(|token| match token {
+            HintToken::Text(text) => text.into_any(),
+            HintToken::Arrows => view! {
+                <kbd class="af-v2-kbd">"↑"</kbd>
+                " "
+                <kbd class="af-v2-kbd">"↓"</kbd>
+            }
+            .into_any(),
+            HintToken::Enter => view! { <kbd class="af-v2-kbd">"Enter"</kbd> }.into_any(),
+        })
+        .collect();
+    view! { <span>{parts}</span> }.into_any()
 }
 
 /// Each column's width as a percentage of the table, from its relative weight.
@@ -294,6 +493,12 @@ fn grid_search_text(row: &Value, columns: &[GridColumn], locale: &str) -> String
             terms.push(display);
         }
         terms.push(raw);
+        if let Some(meta_key) = &column.status_meta_key {
+            let meta = cell_text(row, meta_key);
+            if !meta.is_empty() {
+                terms.push(meta);
+            }
+        }
         if let Some(key) = column.key.strip_suffix("_label") {
             if row.get(key).is_some() {
                 terms.push(cell_text(row, key));
@@ -301,6 +506,162 @@ fn grid_search_text(row: &Value, columns: &[GridColumn], locale: &str) -> String
         }
     }
     terms.join(" ")
+}
+
+/// The row's identity under `field`: its trimmed text, or `None` when the row
+/// has no usable value there.
+fn grid_row_key_value(row: &Value, field: &str) -> Option<String> {
+    let text = cell_text(row, field);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// One unique key per row, in row order. A row without a value under `field`
+/// falls back to its position (`idx:3`), which behaves like an unkeyed grid for
+/// that row; a repeated value gets an occurrence suffix.
+fn grid_row_keys(rows: &[Value], field: &str) -> Vec<String> {
+    let mut used = HashSet::with_capacity(rows.len());
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let base = grid_row_key_value(row, field).unwrap_or_else(|| format!("idx:{index}"));
+            let mut key = base.clone();
+            let mut occurrence = 1usize;
+            while !used.insert(key.clone()) {
+                occurrence += 1;
+                key = format!("{base}#{occurrence}");
+            }
+            key
+        })
+        .collect()
+}
+
+/// Where the active row of a keyed grid is: the tracked key while it is still
+/// listed, otherwise whatever now sits at its last position.
+fn resolve_active_row(
+    keys: &[String],
+    tracked: Option<&str>,
+    last_index: usize,
+) -> Option<(usize, String)> {
+    let last = keys.len().checked_sub(1)?;
+    let index = tracked
+        .and_then(|tracked| keys.iter().position(|key| key == tracked))
+        .unwrap_or_else(|| last_index.min(last));
+    Some((index, keys[index].clone()))
+}
+
+/// The DOM id of a keyed row. Every byte outside `[A-Za-z0-9-]` is written as
+/// `_xx_`, so distinct keys never share an id.
+fn keyed_row_dom_id(grid_id: usize, key: &str) -> String {
+    let mut id = format!("af-grid-{grid_id}-row-k-");
+    for byte in key.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            id.push(char::from(byte));
+        } else {
+            id.push_str(&format!("_{byte:02x}_"));
+        }
+    }
+    id
+}
+
+/// The body cells of one UI v2 `DataGrid` row.
+fn v2_grid_cells(
+    row: &Value,
+    columns: Vec<GridColumn>,
+    locale: &str,
+    selectable: bool,
+    cell_detail: RwSignal<(String, String)>,
+    cell_open: RwSignal<bool>,
+) -> Vec<AnyView> {
+    columns
+        .into_iter()
+        .enumerate()
+        .map(|(col_index, column)| {
+            let shown = cell_display(row, &column, locale);
+            let empty = shown.is_empty();
+            let value = if empty {
+                af_web_core::format::EMPTY_VALUE.to_owned()
+            } else {
+                shown
+            };
+            let resolved_icon = column
+                .icon_key
+                .as_deref()
+                .and_then(|k| resolve_grid_icon(&cell_text(row, k)))
+                .or(column.icon);
+            let status_tone = (!empty)
+                .then_some(column.status_tone_key.as_deref())
+                .flatten()
+                .and_then(|k| normalize_v2_status_tone(&cell_text(row, k)));
+            let status_meta = column
+                .status_meta_key
+                .as_deref()
+                .map(|k| cell_text(row, k))
+                .filter(|m| !m.trim().is_empty());
+
+            let mut td_class = String::from("af-v2-grid-td");
+            if column.numeric {
+                td_class.push_str(" af-v2-num");
+            }
+            if empty {
+                td_class.push_str(" af-grid-empty-cell");
+            }
+            if let Some(extra) = &column.cell_class {
+                td_class.push(' ');
+                td_class.push_str(extra);
+            }
+
+            let body = if col_index == 0 && selectable {
+                let name = format!("{} · {}", ui_t("Details"), value);
+                view! {
+                    <button type="button" class="af-grid-detail" aria-label=name>
+                        {resolved_icon.map(|icon_name| view! { <crate::Icon name=icon_name /> })}
+                        <span class="truncate">{value}</span>
+                        <span aria-hidden="true">"›"</span>
+                    </button>
+                }
+                .into_any()
+            } else if let Some(tone) = status_tone {
+                view! {
+                    <span class="af-v2-status" data-tone=tone>
+                        <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                        <span class="min-w-0 truncate">{value}</span>
+                        {status_meta.map(|meta| view! {
+                            <span class="af-v2-status-meta">{meta}</span>
+                        })}
+                    </span>
+                }
+                .into_any()
+            } else if !empty && (column.primary || resolved_icon.is_some()) {
+                view! {
+                    <span class="af-v2-name">
+                        {resolved_icon.map(|icon_name| view! { <crate::Icon name=icon_name /> })}
+                        <span class="min-w-0 truncate">{value}</span>
+                    </span>
+                }
+                .into_any()
+            } else if !selectable && !empty && column.width == GridWidth::Wide {
+                let detail = (column.label.clone(), value.clone());
+                view! {
+                    <button
+                        type="button"
+                        class="af-grid-value truncate"
+                        aria-haspopup="dialog"
+                        on:click=move |_| { cell_detail.set(detail.clone()); cell_open.set(true); }
+                    >{value}</button>
+                }
+                .into_any()
+            } else {
+                value.into_any()
+            };
+            view! {
+                <td role="gridcell" class=td_class title=cell_text(row, &column.key)>
+                    {body}
+                </td>
+            }
+            .into_any()
+        })
+        .collect()
 }
 
 /// The width a regular column is designed for, in pixels.
@@ -570,6 +931,211 @@ mod tests {
             false
         ));
     }
+
+    #[test]
+    fn v2_grid_helpers_normalize_tones_icons_counts_and_kbd_hints() {
+        assert_eq!(normalize_v2_status_tone("ok"), Some("ok"));
+        assert_eq!(
+            normalize_v2_status_tone("af-status af-status-ok"),
+            Some("ok")
+        );
+        assert_eq!(normalize_v2_status_tone("warn"), Some("warn"));
+        assert_eq!(
+            normalize_v2_status_tone("af-status af-status-bad"),
+            Some("bad")
+        );
+        assert_eq!(normalize_v2_status_tone("idle"), Some("idle"));
+        assert_eq!(normalize_v2_status_tone("af-tag"), Some("idle"));
+        assert_eq!(normalize_v2_status_tone("accent"), Some("accent"));
+        assert_eq!(normalize_v2_status_tone(""), None);
+
+        assert_eq!(resolve_grid_icon("server"), Some(crate::IconName::Server));
+        assert_eq!(resolve_grid_icon("laptop"), Some(crate::IconName::Laptop));
+        assert_eq!(
+            resolve_grid_icon("phone"),
+            Some(crate::IconName::Smartphone)
+        );
+        assert_eq!(resolve_grid_icon("unknown"), None);
+
+        Owner::new().with(|| {
+            assert_eq!(v2_grid_default_count_key(1), "1 row");
+            assert_eq!(v2_grid_default_count_key(0), "{count} rows");
+            assert_eq!(v2_grid_default_count_key(4), "{count} rows");
+            assert_eq!(v2_grid_count_text(1, None), "1 row");
+            assert_eq!(v2_grid_count_text(4, None), "4 rows");
+            let devices = GridCountLabel::new("1 device", "{n} devices");
+            assert_eq!(v2_grid_count_text(1, Some(&devices)), "1 device");
+            assert_eq!(v2_grid_count_text(4, Some(&devices)), "4 devices");
+            let adapters = GridCountLabel::new("1 adapter", "{count} adapters");
+            assert_eq!(v2_grid_count_text(3, Some(&adapters)), "3 adapters");
+
+            assert_eq!(
+                v2_grid_kbd_hint_template(false, None),
+                "Use {arrows} to navigate"
+            );
+            assert_eq!(
+                v2_grid_kbd_hint_template(true, Some("  ")),
+                "Use {arrows} and {enter} to navigate"
+            );
+        });
+
+        assert_eq!(
+            tokenize_kbd_hint("Use {arrows} and {enter} on Enterprise"),
+            vec![
+                HintToken::Text("Use ".into()),
+                HintToken::Arrows,
+                HintToken::Text(" and ".into()),
+                HintToken::Enter,
+                HintToken::Text(" on Enterprise".into()),
+            ]
+        );
+        // Keycaps come from the tokens alone, never from words in a translation.
+        assert_eq!(
+            tokenize_kbd_hint("{enter}: Eingabe"),
+            vec![HintToken::Enter, HintToken::Text(": Eingabe".into())]
+        );
+        assert_eq!(tokenize_kbd_hint(""), Vec::new());
+    }
+
+    fn named_rows(names: &[&str]) -> Vec<Value> {
+        names
+            .iter()
+            .map(|name| serde_json::json!({ "id": name }))
+            .collect()
+    }
+
+    #[test]
+    fn row_keys_are_unique_and_fall_back_to_position() {
+        let rows = vec![
+            serde_json::json!({"id": " nova "}),
+            serde_json::json!({"id": ""}),
+            serde_json::json!({"other": 1}),
+            serde_json::json!({"id": "nova"}),
+            serde_json::json!({"id": 7}),
+            serde_json::json!({"id": "nova#2"}),
+        ];
+        assert_eq!(
+            grid_row_keys(&rows, "id"),
+            ["nova", "idx:1", "idx:2", "nova#2", "7", "nova#2#2"]
+        );
+        assert!(grid_row_keys(&[], "id").is_empty());
+    }
+
+    #[test]
+    fn the_active_row_follows_its_key_across_reorders_inserts_and_removals() {
+        let before = grid_row_keys(&named_rows(&["nova", "vega", "lyra"]), "id");
+        // Nothing reached yet: the first row is active.
+        assert_eq!(
+            resolve_active_row(&before, None, 0),
+            Some((0, "nova".into()))
+        );
+        // A reorder moves the index, not the record.
+        let after = grid_row_keys(&named_rows(&["vega", "nova", "lyra"]), "id");
+        assert_eq!(
+            resolve_active_row(&after, Some("nova"), 0),
+            Some((1, "nova".into()))
+        );
+        let inserted = grid_row_keys(&named_rows(&["atlas", "vega", "nova"]), "id");
+        assert_eq!(
+            resolve_active_row(&inserted, Some("nova"), 1),
+            Some((2, "nova".into()))
+        );
+        // A removed record hands over to whatever now sits at its position.
+        let removed = grid_row_keys(&named_rows(&["vega", "lyra"]), "id");
+        assert_eq!(
+            resolve_active_row(&removed, Some("nova"), 1),
+            Some((1, "lyra".into()))
+        );
+        assert_eq!(
+            resolve_active_row(&removed, Some("nova"), 9),
+            Some((1, "lyra".into()))
+        );
+        assert_eq!(resolve_active_row(&[], Some("nova"), 1), None);
+    }
+
+    #[test]
+    fn keyed_row_ids_are_safe_and_never_collide() {
+        assert_eq!(keyed_row_dom_id(3, "n1-abc"), "af-grid-3-row-k-n1-abc");
+        let keys = ["a b", "a_b", "a:b", "a_20_b", "idx:1", "nodekey:+/=", "é"];
+        let ids: HashSet<_> = keys.iter().map(|key| keyed_row_dom_id(1, key)).collect();
+        assert_eq!(ids.len(), keys.len());
+        assert!(ids.iter().all(|id| id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')));
+    }
+
+    #[test]
+    fn data_grid_v1_defaults_stay_off_and_v2_column_builders_and_search_index_compose() {
+        let col = GridColumn::new("node", "Node")
+            .medium()
+            .primary()
+            .icon_from("device_icon")
+            .icon(crate::IconName::Server)
+            .with_class("af-net-ts-col-node");
+        assert!(col.primary);
+        assert_eq!(col.icon_key.as_deref(), Some("device_icon"));
+        assert_eq!(col.icon, Some(crate::IconName::Server));
+        assert_eq!(col.cell_class.as_deref(), Some("af-net-ts-col-node"));
+        assert_eq!(col.status_tone_key, None);
+        assert_eq!(col.status_meta_key, None);
+
+        let status_col = GridColumn::new("status", "Status")
+            .status_tone("tone")
+            .status_meta("status_meta");
+        assert_eq!(status_col.status_tone_key.as_deref(), Some("tone"));
+        assert_eq!(status_col.status_meta_key.as_deref(), Some("status_meta"));
+
+        let row = serde_json::json!({
+            "node": "alex-laptop",
+            "status": "Offline",
+            "tone": "idle",
+            "status_meta": "· 3h ago",
+        });
+        let indexed = grid_search_text(&row, &[col.clone(), status_col.clone()], "en");
+        assert!(indexed.contains("alex-laptop"), "{indexed}");
+        assert!(indexed.contains("Offline"), "{indexed}");
+        assert!(indexed.contains("3h ago"), "{indexed}");
+
+        Owner::new().with(|| {
+            let v1_props = DataGridProps::builder()
+                .columns(vec![col.clone(), status_col.clone()])
+                .rows(vec![row.clone()])
+                .label("Tailscale mesh peers")
+                .build();
+            assert!(!v1_props.v2);
+            assert!(v1_props.searchable);
+            assert!(v1_props.count_label.is_none());
+            assert!(v1_props.search_placeholder.is_none());
+            assert!(v1_props.show_kbd_footer);
+            assert!(v1_props.kbd_hint.is_none());
+            assert!(v1_props.row_key.is_none());
+
+            let v2_props = DataGridProps::builder()
+                .columns(vec![col, status_col])
+                .rows(vec![row])
+                .label("Tailscale mesh peers")
+                .v2(true)
+                .count_label(GridCountLabel::new("1 device", "{n} devices"))
+                .search_placeholder("Filter devices")
+                .kbd_hint("Use {arrows} to navigate")
+                .row_key("row_key")
+                .build();
+            assert_eq!(v2_props.row_key.as_deref(), Some("row_key"));
+            assert!(v2_props.v2);
+            assert_eq!(
+                v2_props.count_label.map(|s| s.get_untracked()),
+                Some(GridCountLabel::new("1 device", "{n} devices"))
+            );
+            assert_eq!(
+                v2_props.search_placeholder.map(|s| s.get_untracked()),
+                Some("Filter devices".to_string())
+            );
+            assert_eq!(
+                v2_props.kbd_hint.map(|s| s.get_untracked()),
+                Some("Use {arrows} to navigate".to_string())
+            );
+        });
+    }
 }
 #[component]
 pub fn DataGrid(
@@ -578,6 +1144,17 @@ pub fn DataGrid(
     #[prop(optional)] on_select: Option<Callback<Value>>,
     #[prop(optional, into)] label: Signal<String>,
     #[prop(optional, default = true)] searchable: bool,
+    #[prop(optional)] v2: bool,
+    #[prop(optional, into)] count_label: Option<Signal<GridCountLabel>>,
+    #[prop(optional, into)] search_placeholder: Option<Signal<String>>,
+    #[prop(optional, default = true)] show_kbd_footer: bool,
+    #[prop(optional, into)] kbd_hint: Option<Signal<String>>,
+    /// UI v2 only: the row field that identifies a record across refreshes.
+    /// Rows are then keyed by it, and the active row, its DOM id,
+    /// `aria-activedescendant` and `aria-selected` follow the record rather
+    /// than the position.
+    #[prop(optional, into)]
+    row_key: Option<String>,
 ) -> impl IntoView {
     let scroll = RwSignal::new(0.0f64);
     let sort = RwSignal::new((String::new(), false));
@@ -622,7 +1199,41 @@ pub fn DataGrid(
         }
         data
     });
+    let row_key = StoredValue::new(
+        row_key
+            .map(|field| field.trim().to_owned())
+            .filter(|field| v2 && !field.is_empty()),
+    );
+    let keyed = row_key.with_value(Option::is_some);
+    // One key per sorted row; empty for an unkeyed grid.
+    let keys = Memo::new(move |_| {
+        row_key.with_value(|field| match field {
+            Some(field) => sorted.with(|rows| grid_row_keys(rows, field)),
+            None => Vec::new(),
+        })
+    });
+    // Set once the user reaches a row (focus, arrows or click). Until then the
+    // first row stays active, as in an unkeyed grid.
+    let tracked_key = RwSignal::new(None::<String>);
+    let active_row = Memo::new(move |_| {
+        let tracked = tracked_key.get();
+        let last_index = focused.get();
+        keys.with(|keys| resolve_active_row(keys, tracked.as_deref(), last_index))
+    });
     Effect::new(move |_| {
+        if keyed {
+            // Remember where the tracked row is, so that if it goes away the
+            // row taking its place becomes active.
+            if let Some((index, key)) = active_row.get() {
+                if focused.get_untracked() != index {
+                    focused.set(index);
+                }
+                if tracked_key.with_untracked(|t| t.as_ref().is_some_and(|t| *t != key)) {
+                    tracked_key.set(Some(key));
+                }
+            }
+            return;
+        }
         let len = sorted.with(Vec::len);
         if len == 0 {
             focused.set(0);
@@ -638,6 +1249,312 @@ pub fn DataGrid(
         let end = (start + (size.get().1 / 44.0).ceil() as usize + 12).min(len);
         (start, end)
     });
+    let handle_keydown = move |event: web_sys::KeyboardEvent| {
+        let Some(target) = event.target() else {
+            return;
+        };
+        let Some(table) = keyboard_target.get() else {
+            return;
+        };
+        // Delegation is off in this build, so the listener sits on the table;
+        // `target` still tells keys on the table from keys on its descendants.
+        if &target != table.unchecked_ref::<web_sys::EventTarget>() {
+            return;
+        }
+        let len = sorted.with(Vec::len);
+        if len == 0 {
+            return;
+        }
+        let current = if keyed {
+            active_row.get_untracked().map_or(0, |(index, _)| index)
+        } else {
+            focused.get_untracked()
+        }
+        .min(len - 1);
+        let next = match event.key().as_str() {
+            "ArrowDown" => (current + 1).min(len - 1),
+            "ArrowUp" => current.saturating_sub(1),
+            "Home" => 0,
+            "End" => len - 1,
+            "Enter" if on_select.is_some() => {
+                if event.cancelable() {
+                    event.prevent_default();
+                }
+                if let Some(callback) = on_select {
+                    if let Some(row) = sorted.with(|rows| rows.get(current).cloned()) {
+                        callback.run(row);
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        if event.cancelable() {
+            event.prevent_default();
+        }
+        focused.set(next);
+        if keyed {
+            tracked_key.set(keys.with_untracked(|keys| keys.get(next).cloned()));
+        }
+        if let Some(node) = viewport.get() {
+            let y = next as i32 * 44;
+            if y < node.scroll_top() {
+                node.set_scroll_top(y);
+            } else if y + 88 > node.scroll_top() + node.client_height() {
+                node.set_scroll_top(y + 88 - node.client_height());
+            }
+        }
+    };
+
+    if v2 {
+        let search_ph = Signal::derive(move || {
+            search_placeholder
+                .map(|p| p.get())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Grid.filterRows".to_string())
+        });
+        let row_index_by_key = Memo::new(move |_| {
+            keys.with(|keys| {
+                keys.iter()
+                    .enumerate()
+                    .map(|(index, key)| (key.clone(), index))
+                    .collect::<HashMap<_, _>>()
+            })
+        });
+        let window_keys = Memo::new(move |_| {
+            let (start, end) = window.get();
+            keys.with(|keys| {
+                keys.get(start..end)
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default()
+            })
+        });
+        // A keyed row keeps its `<tr>` while its record is listed; the position
+        // and the cells update in place.
+        let keyed_row = move |key: String| {
+            let dom_id = keyed_row_dom_id(grid_id, &key);
+            let index = {
+                let key = key.clone();
+                Memo::new(move |_| row_index_by_key.with(|map| map.get(&key).copied()))
+            };
+            let data = Memo::new(move |_| {
+                index
+                    .get()
+                    .and_then(|index| sorted.with(|rows| rows.get(index).cloned()))
+            });
+            let selected_key = key.clone();
+            view! {
+                <tr
+                    role="row"
+                    id=dom_id
+                    class="h-11"
+                    class:cursor-pointer=on_select.is_some()
+                    aria-rowindex=move || index.get().map(|index| index + 2)
+                    aria-selected=move || {
+                        active_row
+                            .with(|active| active.as_ref().is_some_and(|(_, k)| *k == selected_key))
+                            .to_string()
+                    }
+                    on:click=move |_| {
+                        if let Some(index) = index.get_untracked() {
+                            focused.set(index);
+                        }
+                        tracked_key.set(Some(key.clone()));
+                        if let (Some(callback), Some(row)) = (on_select, data.get_untracked()) {
+                            callback.run(row);
+                        }
+                    }
+                >
+                    {move || {
+                        data.get().map(|row| {
+                            v2_grid_cells(
+                                &row,
+                                columns.get(),
+                                &locale.get(),
+                                on_select.is_some(),
+                                cell_detail,
+                                cell_open,
+                            )
+                        })
+                    }}
+                </tr>
+            }
+        };
+        let positional_rows = move || {
+            let (start, end) = window.get();
+            sorted.with(|data| {
+                data[start..end]
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(offset, row)| {
+                        let index = start + offset;
+                        let selected = row.clone();
+                        view! {
+                            <tr
+                                role="row"
+                                id=format!("af-grid-{grid_id}-row-{index}")
+                                class="h-11"
+                                aria-rowindex=index + 2
+                                aria-selected=move || (focused.get() == index).to_string()
+                                class:cursor-pointer=on_select.is_some()
+                                on:click=move |_| {
+                                    focused.set(index);
+                                    if let Some(callback) = on_select { callback.run(selected.clone()); }
+                                }
+                            >
+                                {v2_grid_cells(
+                                    &row,
+                                    columns.get(),
+                                    &locale.get(),
+                                    on_select.is_some(),
+                                    cell_detail,
+                                    cell_open,
+                                )}
+                            </tr>
+                        }
+                    })
+                    .collect_view()
+            })
+        };
+        let body_rows = if keyed {
+            view! { <For each=move || window_keys.get() key=String::clone children=keyed_row /> }
+                .into_any()
+        } else {
+            positional_rows.into_any()
+        };
+        return view! {
+            <div class="af-grid-host af-v2-grid-host">
+                <Show when=move || has_rows.get()>
+                    <div class="af-v2-toolbar">
+                        <Show when=move || searchable>
+                            <SearchInput value=query placeholder=search_ph v2=true />
+                        </Show>
+                        <span class="af-v2-toolbar-count">
+                            {move || {
+                                let count = sorted.with(Vec::len);
+                                let custom = count_label.map(|l| l.get());
+                                v2_grid_count_text(count, custom.as_ref())
+                            }}
+                        </span>
+                    </div>
+                </Show>
+                <div
+                    node_ref=viewport
+                    class="af-grid af-v2-grid-scroll obs-scroller max-h-[440px] overflow-auto"
+                    on:scroll=move |_| {
+                        if let Some(node) = viewport.get() { scroll.set(node.scroll_top() as f64); }
+                    }
+                >
+                    <table
+                        node_ref=keyboard_target
+                        class="af-v2-grid-table w-full border-separate border-spacing-0"
+                        role="grid"
+                        aria-label=move || ui_t(&label.get())
+                        aria-rowcount=move || sorted.with(Vec::len) + 1
+                        aria-activedescendant=move || {
+                            let (start, end) = window.get();
+                            let in_window = |index: usize| index >= start && index < end;
+                            if keyed {
+                                return active_row
+                                    .get()
+                                    .filter(|(index, _)| in_window(*index))
+                                    .map(|(_, key)| keyed_row_dom_id(grid_id, &key));
+                            }
+                            let total = sorted.with(Vec::len);
+                            let idx = focused.get();
+                            (total > 0 && in_window(idx))
+                                .then(|| format!("af-grid-{grid_id}-row-{idx}"))
+                        }
+                        tabindex="0"
+                        on:focus=move |_| {
+                            if keyed && tracked_key.with_untracked(Option::is_none) {
+                                tracked_key.set(active_row.get_untracked().map(|(_, key)| key));
+                            }
+                        }
+                        on:keydown=handle_keydown
+                    >
+                        <thead class="sticky top-0 z-10">
+                            <tr role="row">{move || columns.get().into_iter().map(|column| {
+                                let key = column.key.clone();
+                                let sort_key = column.key.clone();
+                                let indicator_key = column.key.clone();
+                                let mut th_class = String::from("af-v2-grid-th");
+                                if column.numeric {
+                                    th_class.push_str(" af-v2-num");
+                                }
+                                if let Some(extra) = &column.cell_class {
+                                    th_class.push(' ');
+                                    th_class.push_str(extra);
+                                }
+                                view! {
+                                    <th
+                                        role="columnheader"
+                                        scope="col"
+                                        class=th_class
+                                        aria-sort=move || {
+                                            let (current, descending) = sort.get();
+                                            if current != key { "none" } else if descending { "descending" } else { "ascending" }
+                                        }
+                                    >
+                                        <button
+                                            type="button"
+                                            class="af-v2-grid-sort-btn"
+                                            on:click=move |_| sort.update(|(current, descending)| {
+                                                if *current == sort_key { *descending = !*descending; }
+                                                else { *current = sort_key.clone(); *descending = false; }
+                                            })
+                                        >
+                                            <span class="truncate">{move || ui_t(&column.label)}</span>
+                                            <span class="af-grid-sort shrink-0" aria-hidden="true">{move || {
+                                                let (current, descending) = sort.get();
+                                                if current != indicator_key { "↕" } else if descending { "↓" } else { "↑" }
+                                            }}</span>
+                                        </button>
+                                    </th>
+                                }
+                            }).collect_view()}</tr>
+                        </thead>
+                        <tbody>
+                            <tr role="row" aria-hidden="true" data-grid-spacer="true">
+                                <td role="gridcell" colspan=move || columns.with(Vec::len) class="p-0 border-0">
+                                    <svg width="1" height=move || (window.get().0 * 44).to_string() class="block" aria-hidden="true"></svg>
+                                </td>
+                            </tr>
+                            {body_rows}
+                            <tr role="row" aria-hidden="true" data-grid-spacer="true">
+                                <td role="gridcell" colspan=move || columns.with(Vec::len) class="p-0 border-0">
+                                    <svg width="1" height=move || (sorted.with(Vec::len).saturating_sub(window.get().1) * 44).to_string() class="block" aria-hidden="true"></svg>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <Show when=move || sorted.with(Vec::is_empty)>
+                        <div class="af-grid-empty">
+                            <crate::EmptyState title=Signal::derive(move || {
+                                if has_rows.get() { "Grid.noMatchingRows" } else { "Grid.noRows" }.to_string()
+                            }) />
+                        </div>
+                    </Show>
+                </div>
+                <Show when=move || show_kbd_footer && has_rows.get() && !sorted.with(Vec::is_empty)>
+                    <div class="af-v2-table-foot af-v2-grid-foot">
+                        {move || {
+                            let custom = kbd_hint.map(|h| h.get());
+                            let template = v2_grid_kbd_hint_template(on_select.is_some(), custom.as_deref());
+                            render_kbd_hint(&template)
+                        }}
+                    </div>
+                </Show>
+                <Show when=move || on_select.is_none() && columns.with(|cols| cols.iter().any(|column| column.width == GridWidth::Wide))>
+                    <crate::Modal open=cell_open title=Signal::derive(move || cell_detail.with(|(label, _)| label.clone()))>
+                        <p class="whitespace-pre-wrap break-words">{move || cell_detail.with(|(_, text)| text.clone())}</p>
+                    </crate::Modal>
+                </Show>
+            </div>
+        }.into_any();
+    }
+
     view! {
         <div class="min-w-0 max-w-full space-y-3">
             <Show when=move || searchable && has_rows.get()>
@@ -667,41 +1584,7 @@ pub fn DataGrid(
                             .then(|| format!("af-grid-{grid_id}-row-{idx}"))
                     }
                     tabindex="0"
-                    on:keydown=move |event| {
-                        let Some(target) = event.target() else { return; };
-                        let Some(table) = keyboard_target.get() else { return; };
-                        // Delegation leaves currentTarget on the global listener.
-                        if &target != table.unchecked_ref::<web_sys::EventTarget>() { return; }
-                        let len = sorted.with(Vec::len);
-                        if len == 0 { return; }
-                        let current = focused.get_untracked().min(len - 1);
-                        let next = match event.key().as_str() {
-                            "ArrowDown" => (current + 1).min(len - 1),
-                            "ArrowUp" => current.saturating_sub(1),
-                            "Home" => 0,
-                            "End" => len - 1,
-                            "Enter" if on_select.is_some() => {
-                                if event.cancelable() { event.prevent_default(); }
-                                if let Some(callback) = on_select {
-                                    if let Some(row) = sorted.with(|rows| rows.get(current).cloned()) {
-                                        callback.run(row);
-                                    }
-                                }
-                                return;
-                            }
-                            _ => return,
-                        };
-                        if event.cancelable() { event.prevent_default(); }
-                        focused.set(next);
-                        if let Some(node) = viewport.get() {
-                            let y = next as i32 * 44;
-                            if y < node.scroll_top() {
-                                node.set_scroll_top(y);
-                            } else if y + 88 > node.scroll_top() + node.client_height() {
-                                node.set_scroll_top(y + 88 - node.client_height());
-                            }
-                        }
-                    }
+                    on:keydown=handle_keydown
                 >
                     <colgroup>{move || columns.with(|columns| {
                         column_width_percentages(columns)
@@ -857,5 +1740,5 @@ pub fn DataGrid(
                 </crate::Modal>
             </Show>
         </div>
-    }
+    }.into_any()
 }

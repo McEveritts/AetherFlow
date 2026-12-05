@@ -1,8 +1,9 @@
 use super::*;
 use crate::tabs::l10n::ActionMenu;
 use crate::tabs::settings::{next_setting_id, SettingRow};
+use af_web_ui::{DataGrid, GridCountLabel, Icon, IconName};
 
-use super::helpers::TAILSCALE_KEY_EXPIRY_WARN_SECS as KEY_EXPIRY_WARN_SECS;
+const TAILSCALE_ADMIN_MACHINES_URL: &str = "https://login.tailscale.com/admin/machines";
 
 pub(super) fn tailscale_logout_message(value: &Value) -> &str {
     value["message"]
@@ -44,17 +45,6 @@ pub(super) fn tailscale_health_lines(health: &Value) -> Vec<String> {
     }
 }
 
-/// Tailscale reports health as a list of warnings (older runners sent one
-/// string). Nothing reported renders nothing rather than `[]`.
-#[allow(dead_code)]
-pub(super) fn tailscale_health(context: crate::state::AppContext, health: &Value) -> String {
-    tailscale_health_lines(health)
-        .into_iter()
-        .map(|message| tt(context, &message))
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TailscalePrimaryAction {
     Connect,
@@ -80,23 +70,103 @@ pub(super) fn tailscale_primary_action(state: &str) -> TailscalePrimaryAction {
     }
 }
 
-pub(super) fn tailscale_state_badge(state: &str) -> (&'static str, &'static str) {
-    match state.trim() {
-        "running" => ("Running", "af-status af-status-ok"),
-        "needs_login" => ("Needs login", "af-status af-status-warn"),
-        "needs_approval" => ("Needs approval", "af-status af-status-warn"),
-        "stopped" => ("Stopped", "af-tag"),
-        "error" => ("Error", "af-status af-status-bad"),
-        "not_installed" => ("Not installed", "af-tag"),
-        _ => ("Unknown", "af-tag"),
+pub(super) fn tailscale_head_chip(status: &Value) -> (&'static str, Option<&'static str>) {
+    if status["runner_available"].as_bool() == Some(false) {
+        return ("Unavailable", None);
+    }
+    match text(&status["tailscale"], "state").trim() {
+        "running" => ("Running", Some("ok")),
+        "needs_login" => ("Needs login", Some("warn")),
+        "needs_approval" => ("Needs approval", Some("warn")),
+        "stopped" => ("Stopped", None),
+        "error" => ("Error", Some("bad")),
+        "not_installed" => ("Not installed", None),
+        _ => ("Unknown", None),
     }
 }
 
-pub(super) fn tailscale_head_badge(status: &Value) -> (&'static str, &'static str) {
-    if status["runner_available"].as_bool() == Some(false) {
-        ("Unavailable", "af-tag")
+pub(super) fn tailscale_self_short_name(self_node: &Value) -> String {
+    let dns = short_dns_label(&text(self_node, "dns_name"));
+    if !dns.is_empty() {
+        return dns;
+    }
+    text(self_node, "hostname").trim().to_string()
+}
+
+pub(super) fn tailscale_self_primary_ip(self_node: &Value) -> String {
+    let single = text(self_node, "tailscale_ip");
+    if !single.trim().is_empty() {
+        return single.trim().to_string();
+    }
+    self_node["tailscale_ips"]
+        .as_array()
+        .and_then(|ips| ips.iter().find_map(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(super) fn tailscale_pending_routes(ts: &Value) -> Vec<String> {
+    subnet_route_approvals(ts)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(route, approved)| (!approved).then_some(route))
+        .collect()
+}
+
+pub(super) fn tailscale_unclaimed_health_lines(
+    ts: &Value,
+    has_key_expiry_warning: bool,
+) -> Vec<String> {
+    let pending = tailscale_pending_routes(ts);
+    let pending_lower: Vec<String> = pending
+        .iter()
+        .map(|route| route.to_ascii_lowercase())
+        .collect();
+    tailscale_health_lines(&ts["health"])
+        .into_iter()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            if !pending_lower.is_empty() {
+                let mentions_approval =
+                    lower.contains("awaiting approval") || lower.contains("waiting for approval");
+                if mentions_approval
+                    && pending_lower
+                        .iter()
+                        .any(|route| lower.contains(route.as_str()))
+                {
+                    return false;
+                }
+            }
+            if has_key_expiry_warning {
+                let mentions_key_expiry = lower.contains("key expires")
+                    || lower.contains("key has expired")
+                    || lower.contains("key expired");
+                if mentions_key_expiry {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+pub(super) fn tailscale_routing_summary(context: crate::state::AppContext, ts: &Value) -> String {
+    let exit_node = text(ts, "exit_node");
+    let target = resolve_exit_node_label(ts, &exit_node);
+    let base = if target.is_empty() {
+        tt(context, "Direct routing")
     } else {
-        tailscale_state_badge(&text(&status["tailscale"], "state"))
+        tt_with(context, "Exit node: {target}", &[("target", &target)])
+    };
+    if ts["advertise_exit_node"].as_bool() == Some(true) {
+        tt_with(
+            context,
+            "{routing} · Offers exit node",
+            &[("routing", &base)],
+        )
+    } else {
+        base
     }
 }
 
@@ -123,88 +193,6 @@ pub(super) fn tailscale_self_ips(self_node: &Value) -> String {
         return from_array.join(", ");
     }
     text(self_node, "tailscale_ip").trim().to_string()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyExpiryTone {
-    Normal,
-    Warn,
-    Expired,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct KeyExpiryDisplay {
-    pub tone: KeyExpiryTone,
-    pub label_key: &'static str,
-    pub count: Option<u64>,
-    pub raw: String,
-}
-
-impl KeyExpiryDisplay {
-    fn render_label(&self, context: crate::state::AppContext) -> String {
-        match self.count {
-            Some(n) => tt_with(context, self.label_key, &[("n", &n.to_string())]),
-            None => tt(context, self.label_key),
-        }
-    }
-
-    fn css_class(&self) -> &'static str {
-        match self.tone {
-            KeyExpiryTone::Normal => "text-sm text-[var(--af-fg-primary)]",
-            KeyExpiryTone::Warn => "af-status af-status-warn",
-            KeyExpiryTone::Expired => "af-status af-status-bad",
-        }
-    }
-}
-
-pub(super) fn tailscale_key_expiry(self_node: &Value, now_ms: f64) -> Option<KeyExpiryDisplay> {
-    let raw = text(self_node, "key_expiry").trim().to_string();
-    let expired_flag = self_node["key_expired"].as_bool() == Some(true);
-    if expired_flag {
-        return Some(KeyExpiryDisplay {
-            tone: KeyExpiryTone::Expired,
-            label_key: "Expired",
-            count: None,
-            raw,
-        });
-    }
-    if raw.is_empty() || raw.starts_with("0001-01-01") || !now_ms.is_finite() {
-        return None;
-    }
-    let expiry_ms = af_web_core::charts::parse_utc_timestamp_str_ms(&raw)?;
-    if !expiry_ms.is_finite() || expiry_ms <= 0.0 {
-        return None;
-    }
-    let remaining_secs = (expiry_ms - now_ms) / 1000.0;
-    if remaining_secs <= 0.0 {
-        return Some(KeyExpiryDisplay {
-            tone: KeyExpiryTone::Expired,
-            label_key: "Expired",
-            count: None,
-            raw,
-        });
-    }
-    let tone = if remaining_secs < KEY_EXPIRY_WARN_SECS {
-        KeyExpiryTone::Warn
-    } else {
-        KeyExpiryTone::Normal
-    };
-    let total = remaining_secs.floor() as u64;
-    let (label_key, count) = if total < 60 {
-        ("In <1m", None)
-    } else if total < 3_600 {
-        ("In {n}m", Some(total / 60))
-    } else if total < 86_400 {
-        ("In {n}h", Some(total / 3_600))
-    } else {
-        ("In {n}d", Some(total / 86_400))
-    };
-    Some(KeyExpiryDisplay {
-        tone,
-        label_key,
-        count,
-        raw,
-    })
 }
 
 /// Returns deduplicated per-route approval pairs ONLY when `approved_routes`
@@ -390,13 +378,58 @@ pub(super) fn peer_status(peer: &Value, now_ms: f64) -> PeerStatus {
     }
 }
 
-pub(super) fn peer_status_tone_class(status: &PeerStatus) -> Option<&'static str> {
+pub(super) fn peer_status_v2_tone(status: &PeerStatus) -> &'static str {
     match status {
-        PeerStatus::Online => Some("af-status af-status-ok"),
-        // Plain muted tag, matching WireGuard's Idle / Never connected.
-        PeerStatus::Offline | PeerStatus::OfflineWithAge(_) => Some("af-tag"),
-        PeerStatus::KeyExpired => Some("af-status af-status-bad"),
+        PeerStatus::Online => "ok",
+        PeerStatus::Offline | PeerStatus::OfflineWithAge(_) => "idle",
+        PeerStatus::KeyExpired => "bad",
     }
+}
+
+pub(super) fn tailscale_peer_device_icon(peer: &Value) -> &'static str {
+    let name = peer_node_name(peer).to_ascii_lowercase();
+    let os = text(peer, "os").trim().to_ascii_lowercase();
+    if name.contains("phone")
+        || name.contains("iphone")
+        || name.contains("mobile")
+        || name.contains("pixel")
+        || name.contains("android")
+        || matches!(os.as_str(), "ios" | "android")
+    {
+        "smartphone"
+    } else if name.contains("laptop")
+        || name.contains("macbook")
+        || name.contains("notebook")
+        || name.contains("thinkpad")
+        || matches!(os.as_str(), "macos" | "darwin")
+    {
+        "laptop"
+    } else if name.contains("desktop")
+        || name.contains("workstation")
+        || name.ends_with("-pc")
+        || os == "windows"
+    {
+        "monitor"
+    } else if name.contains("archive")
+        || name.contains("backup")
+        || name.contains("nas")
+        || name.contains("storage")
+    {
+        "hard-drive"
+    } else {
+        "server"
+    }
+}
+
+/// Stable identity for a Tailnet devices row: the node's id, falling back to its
+/// public key or name. Never its position, which changes as polls re-sort.
+pub(super) fn tailscale_peer_row_key(peer: &Value) -> String {
+    ["id", "public_key", "dns_name"]
+        .into_iter()
+        .map(|field| text(peer, field).trim().to_string())
+        .chain([peer_node_name(peer), text(peer, "tailscale_ip")])
+        .find(|key| !key.is_empty())
+        .unwrap_or_default()
 }
 
 fn format_peer_status(context: crate::state::AppContext, status: &PeerStatus) -> String {
@@ -487,9 +520,23 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
     let other_mode = RwSignal::new(false);
     let exit_node_error = RwSignal::new(None::<&'static str>);
     let lan_title_id = next_setting_id("ts-lan-access-title");
+    let routes_input_id = next_setting_id("ts-advertised-routes");
+    let routes_input_for = routes_input_id.clone();
+    let routes_input_ref = NodeRef::<leptos::html::Input>::new();
     let exit_select_id = next_setting_id("ts-exit-node");
+    let exit_select_ref = NodeRef::<leptos::html::Select>::new();
     let exit_input_id = StoredValue::new(next_setting_id("ts-exit-node-ip"));
     let exit_error_id = StoredValue::new(next_setting_id("ts-exit-node-error"));
+    let focus_routes_input = move || {
+        if let Some(el) = routes_input_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
+    let focus_exit_select = move || {
+        if let Some(el) = exit_select_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
     let runner_unavailable = Memo::new(move |_| {
         status
             .data
@@ -624,7 +671,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
         });
     };
 
-    let save_routes = Callback::new(move |()| {
+    let save_routes = Callback::new(move |origin: Option<web_sys::Element>| {
         if busy.get_untracked()
             || runner_unavailable.get_untracked()
             || !context.is_admin_untracked()
@@ -674,6 +721,11 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                 .join(", ")
                         })
                         .unwrap_or_else(|| text(&sent, "routes"));
+                    if routes.with_untracked(|d| d.value().ok().as_ref() == Some(&sent))
+                        && save_may_move_focus(origin.as_ref())
+                    {
+                        focus_routes_input();
+                    }
                     routes.update(|d| {
                         let _ = d.acknowledge_saved(&sent, json!({"routes":saved}));
                     });
@@ -691,7 +743,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
         });
     });
 
-    let save_settings = Callback::new(move |()| {
+    let save_settings = Callback::new(move |origin: Option<web_sys::Element>| {
         if busy.get_untracked()
             || runner_unavailable.get_untracked()
             || !context.is_admin_untracked()
@@ -734,6 +786,11 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             busy_guard.release();
             match result {
                 Ok(_) => {
+                    if draft.with_untracked(|d| d.value().ok().as_ref() == Some(&sent))
+                        && save_may_move_focus(origin.as_ref())
+                    {
+                        focus_exit_select();
+                    }
                     draft.update(|d| {
                         let _ = d.acknowledge_saved(&sent, payload.clone());
                     });
@@ -747,7 +804,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
         });
     });
 
-    let peer_rows = Signal::derive(move || {
+    let peer_rows = Memo::new(move |_| {
         let now = now_ms();
         let mut peers = status.data.get()["tailscale"]["peers"]
             .as_array()
@@ -758,9 +815,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             .into_iter()
             .map(|mut peer| {
                 let node = peer_node_name(&peer);
+                let device_icon = tailscale_peer_device_icon(&peer);
                 let st_state = peer_status(&peer, now);
                 let st = format_peer_status(context, &st_state);
-                let st_tone = peer_status_tone_class(&st_state).unwrap_or("");
+                let st_tone = peer_status_v2_tone(&st_state);
                 let conn = format_peer_connection(context, peer_connection(&peer));
                 let exit_label = peer_exit_node_label(&peer);
                 let exit_display = if exit_label.is_empty() {
@@ -768,7 +826,9 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 } else {
                     tt(context, exit_label)
                 };
+                peer["row_key"] = json!(tailscale_peer_row_key(&peer));
                 peer["node_display"] = json!(node);
+                peer["device_icon"] = json!(device_icon);
                 peer["status_display"] = json!(st);
                 peer["status_tone"] = json!(st_tone);
                 peer["connection_display"] = json!(conn);
@@ -800,7 +860,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
         let now = now_ms();
         status
             .data
-            .with(|v| tailscale_key_expiry(&v["tailscale"]["self"], now))
+            .with(|v| tailscale_key_expiry_status(&v["tailscale"]["self"], now))
     });
 
     let route_approvals = Memo::new(move |_| {
@@ -809,601 +869,1025 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             .with(|v| subnet_route_approvals(&v["tailscale"]))
     });
 
+    let pending_routes = Memo::new(move |_| {
+        if runner_unavailable.get() {
+            return Vec::new();
+        }
+        status
+            .data
+            .with(|v| tailscale_pending_routes(&v["tailscale"]))
+    });
+
+    let extra_health_lines = Memo::new(move |_| {
+        if runner_unavailable.get() {
+            return Vec::new();
+        }
+        let has_expiry_warn = key_expiry.with(|info| info.as_ref().is_some_and(|e| e.is_warn));
+        status
+            .data
+            .with(|v| tailscale_unclaimed_health_lines(&v["tailscale"], has_expiry_warn))
+    });
+
     view! {
         <div class="min-w-0 max-w-full">
-        <section class="af-section min-w-0 max-w-full">
-            <div class="af-section-head">
-                <div class="af-net-title-group">
-                    <h2 class="af-net-section-heading">{move || tt(context, "Tailscale")}</h2>
+            <Show when=move || logout_error.get().is_some()>
+                <div role="alert" class="af-v2-callout" data-tone="bad">
+                    <Icon name=IconName::CircleAlert />
+                    <div class="min-w-0">
+                        <p class="af-v2-callout-title">
+                            {move || logout_error.get().map(|err| tt(context, &err))}
+                        </p>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || status.data.with(should_show_tailscale_error)>
+                <div role="alert" class="af-v2-callout" data-tone="bad">
+                    <Icon name=IconName::CircleAlert />
+                    <div class="min-w-0">
+                        <p class="af-v2-callout-title">
+                            {move || status.data.with(|v| tt(context, &text(&v["tailscale"], "error")))}
+                        </p>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || !auth_url.get().is_empty()>
+                <div class="af-v2-callout" data-tone="info">
+                    <Icon name=IconName::ExternalLink />
+                    <div class="min-w-0">
+                        <p class="af-v2-callout-title">
+                            {move || tt(context, "Complete Tailscale sign-in")}
+                        </p>
+                        <p class="af-v2-callout-body">
+                            {move || tt(
+                                context,
+                                "Finish authenticating this node in the Tailscale login page.",
+                            )}
+                        </p>
+                    </div>
+                    <div class="af-v2-callout-actions">
+                        <a
+                            class="af-v2-btn af-v2-btn--xs"
+                            href=move || auth_url.get()
+                            target="_blank"
+                            rel="noopener noreferrer"
+                        >
+                            {move || tt(context, "Continue at login.tailscale.com")}
+                        </a>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || !pending_routes.with(Vec::is_empty)>
+                {move || {
+                    let routes_list = pending_routes.get();
+                    if routes_list.is_empty() {
+                        return ().into_any();
+                    }
+                    let count = routes_list.len();
+                    let joined = routes_list.join(", ");
+                    let node_name = status
+                        .data
+                        .with(|v| tailscale_self_short_name(&v["tailscale"]["self"]));
+                    let title = if count == 1 {
+                        tt(context, "1 subnet route is waiting for approval")
+                    } else {
+                        tt_with(
+                            context,
+                            "{n} subnet routes are waiting for approval",
+                            &[("n", &count.to_string())],
+                        )
+                    };
+                    let desc = if node_name.is_empty() {
+                        tt(
+                            context,
+                            "Approve advertised subnet routes in the Tailscale admin console before tailnet devices can use them.",
+                        )
+                    } else {
+                        tt_with(
+                            context,
+                            "{node} advertises {routes}. Approve in the Tailscale admin console before tailnet devices can use it.",
+                            &[("node", &node_name), ("routes", &joined)],
+                        )
+                    };
+                    let route_label = if count == 1 {
+                        tt(context, "Route")
+                    } else {
+                        tt(context, "Subnet routes")
+                    };
+                    view! {
+                        <div class="af-v2-callout" data-tone="warn">
+                            <Icon name=IconName::TriangleAlert />
+                            <div class="min-w-0">
+                                <p class="af-v2-callout-title">{title}</p>
+                                <p class="af-v2-callout-body">{desc}</p>
+                                <div class="af-v2-callout-facts">
+                                    <div>
+                                        <div class="af-v2-fact-label">{route_label}</div>
+                                        <div class="af-v2-fact-value af-v2-mono">{joined}</div>
+                                    </div>
+                                    {(!node_name.is_empty()).then(|| view! {
+                                        <div>
+                                            <div class="af-v2-fact-label">
+                                                {tt(context, "Advertised by")}
+                                            </div>
+                                            <div class="af-v2-fact-value af-net-fact-text">{node_name}</div>
+                                        </div>
+                                    })}
+                                </div>
+                            </div>
+                            <div class="af-v2-callout-actions">
+                                <a
+                                    class="af-v2-btn af-v2-btn--xs"
+                                    data-tone="warn"
+                                    href=TAILSCALE_ADMIN_MACHINES_URL
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                >
+                                    {move || tt(context, "Open admin console")}
+                                </a>
+                            </div>
+                        </div>
+                    }
+                    .into_any()
+                }}
+            </Show>
+
+            <Show when=move || {
+                !runner_unavailable.get()
+                    && key_expiry
+                        .get()
+                        .is_some_and(|info| info.kind == TailscaleKeyExpiryKind::Expired)
+            }>
+                <div class="af-v2-callout" data-tone="warn">
+                    <Icon name=IconName::Clock />
+                    <div class="min-w-0">
+                        <p class="af-v2-callout-title">
+                            {move || tt(context, "Tailscale node key has expired")}
+                        </p>
+                        <p class="af-v2-callout-body">
+                            {move || tt(
+                                context,
+                                "Reauthenticate this node to restore tailnet connectivity.",
+                            )}
+                        </p>
+                    </div>
+                    <div class="af-v2-callout-actions">
+                        <button
+                            type="button"
+                            class="af-v2-btn af-v2-btn--xs"
+                            data-tone="warn"
+                            disabled=move || busy.get() || write_blocked.get()
+                            title=move || write_block_title.get()
+                            on:click=move |_| connect(true)
+                        >
+                            {move || tt(context, "Reauthenticate")}
+                        </button>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || {
+                !runner_unavailable.get()
+                    && auth_url.get().is_empty()
+                    && status.data.with(|v| {
+                        matches!(
+                            text(&v["tailscale"], "state").trim(),
+                            "needs_login" | "needs_approval"
+                        )
+                    })
+            }>
+                {move || {
+                    let state = status
+                        .data
+                        .with(|v| text(&v["tailscale"], "state").trim().to_string());
+                    let is_approval = state == "needs_approval";
+                    let title = if is_approval {
+                        tt(context, "This node is waiting for tailnet approval")
+                    } else {
+                        tt(context, "Tailscale is logged out")
+                    };
+                    let desc = if is_approval {
+                        tt(
+                            context,
+                            "Approve this machine in the Tailscale admin console or reauthenticate.",
+                        )
+                    } else {
+                        tt(
+                            context,
+                            "Connect with Tailscale's interactive login to join your tailnet.",
+                        )
+                    };
+                    let btn_label = if is_approval {
+                        tt(context, "Reauthenticate")
+                    } else {
+                        tt(context, "Connect")
+                    };
+                    view! {
+                        <div class="af-v2-callout" data-tone="warn">
+                            <Icon name=IconName::TriangleAlert />
+                            <div class="min-w-0">
+                                <p class="af-v2-callout-title">{title}</p>
+                                <p class="af-v2-callout-body">{desc}</p>
+                            </div>
+                            <div class="af-v2-callout-actions">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--xs"
+                                    data-tone="warn"
+                                    disabled=move || busy.get() || write_blocked.get()
+                                    title=move || write_block_title.get()
+                                    on:click=move |_| connect(is_approval)
+                                >
+                                    {btn_label}
+                                </button>
+                            </div>
+                        </div>
+                    }
+                }}
+            </Show>
+
+            <For
+                each=move || extra_health_lines.get()
+                key=|line| line.clone()
+                children=move |line| {
+                    let line = StoredValue::new(line);
+                    view! {
+                        <div class="af-v2-callout" data-tone="warn">
+                            <Icon name=IconName::TriangleAlert />
+                            <div class="min-w-0">
+                                <p class="af-v2-callout-body">
+                                    {move || tt(context, &line.get_value())}
+                                </p>
+                            </div>
+                        </div>
+                    }
+                }
+            />
+
+            <section class="af-v2-section min-w-0 max-w-full">
+                <div class="af-v2-section-head af-section-head">
+                    <h3>{move || tt(context, "Tailscale")}</h3>
                     <Show when=move || {
                         status.data.with(|v| {
                             v["runner_available"].as_bool() == Some(false)
                                 || v["tailscale"].is_object()
                         })
                     }>
-                        <span class=move || status.data.with(|v| tailscale_head_badge(v).1)>
-                            {move || status.data.with(|v| tt(context, tailscale_head_badge(v).0))}
-                        </span>
-                    </Show>
-                </div>
-                <div class="af-actions">
-                    <button
-                        type="button"
-                        class="af-btn"
-                        data-tone="accent"
-                        disabled=move || busy.get() || write_blocked.get()
-                        title=move || write_block_title.get()
-                        on:click=move |_| {
-                            if runner_unavailable.get_untracked() {
-                                return;
-                            }
-                            let state = status
-                                .data
-                                .with_untracked(|v| text(&v["tailscale"], "state"));
-                            match tailscale_primary_action(&state) {
-                                TailscalePrimaryAction::Connect => connect(false),
-                                TailscalePrimaryAction::Reauthenticate => connect(true),
-                                TailscalePrimaryAction::Disconnect => {
-                                    if context.is_admin_untracked()
-                                        && context.can_write_area_untracked(
-                                            crate::state::PeerArea::Network,
-                                        )
-                                    {
-                                        down.set(true);
-                                    }
-                                }
-                            }
-                        }
-                    >
                         {move || {
-                            let state = status.data.with(|v| text(&v["tailscale"], "state"));
-                            tt(context, tailscale_primary_action(&state).label())
-                        }}
-                    </button>
-                    <ActionMenu label="More Tailscale actions">
-                        <Show when=move || {
-                            let state = status.data.with(|v| text(&v["tailscale"], "state"));
-                            tailscale_primary_action(&state)
-                                != TailscalePrimaryAction::Reauthenticate
-                        }>
-                            <button
-                                type="button"
-                                class="af-btn"
-                                disabled=move || busy.get() || write_blocked.get()
-                                title=move || write_block_title.get()
-                                on:click=move |_| connect(true)
-                            >
-                                {move || tt(context, "Reauthenticate")}
-                            </button>
-                        </Show>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            data-tone="danger"
-                            disabled=move || busy.get() || write_blocked.get()
-                            title=move || write_block_title.get()
-                            on:click=move |_| {
-                                if !runner_unavailable.get_untracked()
-                                    && context.is_admin_untracked()
-                                    && context
-                                        .can_write_area_untracked(crate::state::PeerArea::Network)
-                                {
-                                    logout_error.set(None);
-                                    logout.set(true);
-                                }
-                            }
-                        >
-                            {move || tt(context, "Log out")}
-                        </button>
-                    </ActionMenu>
-                </div>
-            </div>
-
-            <Show when=move || logout_error.get().is_some()>
-                <p role="alert" class="af-notice af-notice-danger mb-4">
-                    {move || logout_error.get().map(|err| tt(context, &err))}
-                </p>
-            </Show>
-            <Show when=move || !auth_url.get().is_empty()>
-                <div class="af-notice af-notice-info mb-4 flex flex-wrap items-center justify-between gap-2">
-                    <a
-                        class="af-btn af-flush-start inline-flex"
-                        data-tone="accent"
-                        href=move || auth_url.get()
-                        target="_blank"
-                        rel="noopener noreferrer"
-                    >
-                        {move || tt(context, "Continue at login.tailscale.com")}
-                    </a>
-                </div>
-            </Show>
-            <Show when=move || status.data.with(should_show_tailscale_error)>
-                <p role="alert" class="af-notice af-notice-danger mb-4">
-                    {move || status.data.with(|v| tt(context, &text(&v["tailscale"], "error")))}
-                </p>
-            </Show>
-            <For
-                each=move || {
-                    status
-                        .data
-                        .with(|v| tailscale_health_lines(&v["tailscale"]["health"]))
-                }
-                key=|line| line.clone()
-                children=move |line| {
-                    let line = StoredValue::new(line);
-                    view! {
-                        <p class="af-notice af-notice-warn mb-3">
-                            {move || tt(context, &line.get_value())}
-                        </p>
-                    }
-                }
-            />
-
-            <dl class="af-net-facts mb-5">
-                <div class="min-w-0">
-                    <dt class="af-caps">{move || tt(context, "Node")}</dt>
-                    <dd class="text-sm mt-1">
-                        {move || {
-                            let dns = if runner_unavailable.get() {
-                                String::new()
-                            } else {
-                                status
-                                    .data
-                                    .with(|v| text(&v["tailscale"]["self"], "dns_name"))
-                            };
-                            if dns.trim().is_empty() {
-                                view! { <span>{fmt_or_dash("")}</span> }.into_any()
-                            } else {
-                                view! { <span class="font-mono break-all">{dns}</span> }.into_any()
-                            }
-                        }}
-                    </dd>
-                </div>
-                <div class="min-w-0">
-                    <dt class="af-caps">{move || tt(context, "Tailnet")}</dt>
-                    <dd class="text-sm break-words mt-1">
-                        {move || {
-                            if runner_unavailable.get() {
-                                fmt_or_dash("")
-                            } else {
-                                status
-                                    .data
-                                    .with(|v| fmt_or_dash(&text(&v["tailscale"], "tailnet_name")))
-                            }
-                        }}
-                    </dd>
-                </div>
-                <div class="min-w-0">
-                    <dt class="af-caps">{move || tt(context, "Tailscale IPs")}</dt>
-                    <dd class="text-sm mt-1">
-                        {move || {
-                            let ips = if runner_unavailable.get() {
-                                String::new()
-                            } else {
-                                status.data.with(|v| tailscale_self_ips(&v["tailscale"]["self"]))
-                            };
-                            if ips.trim().is_empty() {
-                                return view! { <span>{fmt_or_dash("")}</span> }.into_any();
-                            }
-                            // Wrap between addresses, never inside an IPv6 token.
-                            let items: Vec<String> = ips.split(", ").map(str::to_string).collect();
-                            let last = items.len().saturating_sub(1);
-                            items
-                                .into_iter()
-                                .enumerate()
-                                .map(move |(idx, ip)| {
-                                    let is_last = idx == last;
-                                    let token = if is_last { ip } else { format!("{ip},") };
-                                    view! {
-                                        <span class="font-mono inline-block max-w-full break-words">{token}</span>
-                                        {(!is_last).then_some(" ")}
-                                    }
-                                })
-                                .collect_view()
-                                .into_any()
-                        }}
-                    </dd>
-                </div>
-                <div class="min-w-0">
-                    <dt class="af-caps">{move || tt(context, "MagicDNS")}</dt>
-                    <dd class="text-sm break-words mt-1">
-                        {move || {
-                            if runner_unavailable.get() {
-                                return fmt_or_dash("");
-                            }
-                            status.data.with(|v| match v["tailscale"]["magic_dns"].as_bool() {
-                                Some(true) => {
-                                    let suffix = text(&v["tailscale"], "magic_dns_suffix");
-                                    let suffix = suffix.trim();
-                                    if suffix.is_empty() {
-                                        tt(context, "On")
-                                    } else {
-                                        tt_with(context, "On · {suffix}", &[("suffix", suffix)])
-                                    }
-                                }
-                                Some(false) => tt(context, "Off"),
-                                None => fmt_or_dash(""),
-                            })
-                        }}
-                    </dd>
-                </div>
-                <Show when=move || {
-                    !runner_unavailable.get()
-                        && status
-                            .data
-                            .with(|v| !text(&v["tailscale"], "version").trim().is_empty())
-                }>
-                    <div class="min-w-0">
-                        <dt class="af-caps">{move || tt(context, "Version")}</dt>
-                        <dd class="text-sm font-mono break-all mt-1">
-                            {move || status.data.with(|v| text(&v["tailscale"], "version"))}
-                        </dd>
-                    </div>
-                </Show>
-                <Show when=move || key_expiry.get().is_some()>
-                    <div class="min-w-0">
-                        <dt class="af-caps">{move || tt(context, "Key expiry")}</dt>
-                        <dd
-                            class="mt-1"
-                            title=move || {
-                                key_expiry
-                                    .get()
-                                    .map(|info| fmt_time(context, &info.raw))
-                                    .unwrap_or_default()
-                            }
-                        >
-                            {move || {
-                                key_expiry.get().map(|info| {
-                                    view! {
-                                        <span class=info.css_class()>
-                                            {info.render_label(context)}
-                                        </span>
-                                    }
-                                })
-                            }}
-                        </dd>
-                    </div>
-                </Show>
-                <div class="af-net-fact-wide min-w-0">
-                    <dt class="af-caps">{move || tt(context, "Daemon")}</dt>
-                    <dd class="af-net-daemon-dd mt-1">
-                        {move || {
-                            if runner_unavailable.get() {
+                            let (label, tone) = status.data.with(tailscale_head_chip);
+                            if let Some(tone_val) = tone {
                                 view! {
-                                    <span class="text-sm text-[var(--af-fg-primary)]">
-                                        {fmt_or_dash("")}
+                                    <span class="af-v2-chip" data-tone=tone_val>
+                                        <span class="af-v2-dot" data-tone=tone_val aria-hidden="true"></span>
+                                        {tt(context, label)}
                                     </span>
                                 }
                                 .into_any()
                             } else {
-                                let (label, tone_cls) = status.data.with(|v| {
-                                    service_state_meta(&text(&v["tailscale"], "service_state"))
-                                });
-                                view! { <span class=tone_cls>{tt(context, label)}</span> }
-                                    .into_any()
+                                view! {
+                                    <span class="af-v2-chip af-tag">
+                                        {tt(context, label)}
+                                    </span>
+                                }
+                                .into_any()
                             }
                         }}
-                        <ProviderControl provider="tailscale" status />
-                    </dd>
-                </div>
-            </dl>
-
-            <p class="text-xs text-[var(--af-fg-muted)] mb-6">
-                {move || {
-                    tt(
-                        context,
-                        "Authentication uses Tailscale's interactive login. This server does not accept auth keys.",
-                    )
-                }}
-            </p>
-
-            // D3: the saved routing settings cannot be read while the runner is down, so the
-            // form is hidden rather than showing unknown values as "off" / "Up to date". The
-            // runner-down message below covers the tab, as on WireGuard and Outline.
-            <div
-                class="mb-6 space-y-6 min-w-0 max-w-3xl"
-                class:hidden=move || runner_unavailable.get()
-                data-testid="tailscale-routing"
-            >
-                <h3 class="af-caps">{move || tt(context, "Routing")}</h3>
-
-                <div class="af-subsection space-y-3 min-w-0">
-                    <h4 class="af-item-title">{move || tt(context, "Subnet routes")}</h4>
-                    <DraftInput
-                        draft=routes
-                        field="routes"
-                        label="Advertised subnet routes"
-                        placeholder="192.168.1.0/24, 10.0.0.0/8"
-                    />
-                    <Show when=move || {
-                        !runner_unavailable.get()
-                            && route_approvals
-                                .get()
-                                .is_some_and(|items| !items.is_empty())
-                    }>
-                        <ul class="af-net-route-list">
-                            <For
-                                each=move || route_approvals.get().unwrap_or_default()
-                                key=|(route, approved)| format!("{route}:{approved}")
-                                children=move |(route, approved)| {
-                                    view! {
-                                        <li class="af-row flex flex-wrap items-center justify-between gap-2">
-                                            <span class="font-mono text-sm break-all">{route}</span>
-                                            <span class=if approved {
-                                                "af-status af-status-ok"
-                                            } else {
-                                                "af-status af-status-warn"
-                                            }>
-                                                {move || tt(
-                                                    context,
-                                                    if approved {
-                                                        "Approved"
-                                                    } else {
-                                                        "Awaiting approval in the admin console"
-                                                    },
-                                                )}
-                                            </span>
-                                        </li>
-                                    }
-                                }
-                            />
-                        </ul>
                     </Show>
-                    <DraftButtons
-                        draft=routes
-                        busy
-                        on_save=save_routes
-                        label="Save advertised routes"
-                        quiet=true
-                        disabled=write_blocked
-                        title=write_block_title
-                    />
-                    <p class="text-xs text-[var(--af-fg-muted)]">
+                    <Show when=move || {
+                        key_expiry.get().is_some_and(|info| {
+                            info.is_warn && info.kind != TailscaleKeyExpiryKind::Expired
+                        })
+                    }>
                         {move || {
-                            tt(
-                                context,
-                                "Routes require approval in the Tailscale admin console. Clear the field and save to withdraw all routes.",
-                            )
-                        }}
-                    </p>
-                </div>
-
-                <div class="af-subsection space-y-2 min-w-0">
-                    <h4 class="af-item-title mb-2">
-                        {move || tt(context, "Exit node and route acceptance")}
-                    </h4>
-                    <DraftCheck
-                        draft
-                        field="accept_routes"
-                        label="Accept routes from other nodes"
-                    />
-                    <DraftCheck
-                        draft
-                        field="advertise_exit_node"
-                        label="Advertise this host as an exit node"
-                    />
-                    <div class="af-row af-setting-row">
-                        <div class="af-setting-text">
-                            <label class="af-item-title" for=exit_select_id.clone()>
-                                {move || tt(context, "Use exit node")}
-                            </label>
-                        </div>
-                        <div class="af-setting-control">
-                            <select
-                                id=exit_select_id
-                                class="af-input w-full min-w-0"
-                                prop:value=move || {
-                                    let _ = exit_node_options.get();
-                                    selected_exit_node_option.get()
+                            key_expiry.get().and_then(|info| {
+                                if info.kind == TailscaleKeyExpiryKind::Expired {
+                                    return None;
                                 }
-                                on:change=move |event| {
-                                    let selected = event_target_value(&event);
-                                    if selected == EXIT_NODE_OTHER_VALUE {
-                                        other_mode.set(true);
-                                        exit_node_error.set(None);
-                                        return;
+                                let tone = info.v2_tone()?;
+                                let chip_text = info.render_summary(context);
+                                let title_str = fmt_time(context, &info.raw);
+                                Some(view! {
+                                    <span
+                                        class="af-v2-chip"
+                                        data-tone=tone
+                                        title=title_str
+                                    >
+                                        <Icon name=IconName::Clock />
+                                        {chip_text}
+                                    </span>
+                                })
+                            })
+                        }}
+                    </Show>
+                    <div class="af-v2-section-actions">
+                        <ProviderControl provider="tailscale" status />
+                        <button
+                            type="button"
+                            class="af-btn"
+                            disabled=move || busy.get() || write_blocked.get()
+                            title=move || write_block_title.get()
+                            on:click=move |_| {
+                                if runner_unavailable.get_untracked() {
+                                    return;
+                                }
+                                let state = status
+                                    .data
+                                    .with_untracked(|v| text(&v["tailscale"], "state"));
+                                match tailscale_primary_action(&state) {
+                                    TailscalePrimaryAction::Connect => connect(false),
+                                    TailscalePrimaryAction::Reauthenticate => connect(true),
+                                    TailscalePrimaryAction::Disconnect => {
+                                        if context.is_admin_untracked()
+                                            && context.can_write_area_untracked(
+                                                crate::state::PeerArea::Network,
+                                            )
+                                        {
+                                            down.set(true);
+                                        }
                                     }
-                                    other_mode.set(false);
-                                    exit_node_error.set(None);
-                                    let is_empty = selected.trim().is_empty();
-                                    edit(draft, "exit_node", json!(selected));
-                                    if is_empty {
-                                        edit(draft, "exit_node_allow_lan_access", json!(false));
+                                }
+                            }
+                        >
+                            {move || {
+                                let state = status.data.with(|v| text(&v["tailscale"], "state"));
+                                tt(context, tailscale_primary_action(&state).label())
+                            }}
+                        </button>
+                        <ActionMenu label="More Tailscale actions">
+                            <Show when=move || {
+                                let state = status.data.with(|v| text(&v["tailscale"], "state"));
+                                tailscale_primary_action(&state)
+                                    != TailscalePrimaryAction::Reauthenticate
+                            }>
+                                <button
+                                    type="button"
+                                    class="af-btn"
+                                    disabled=move || busy.get() || write_blocked.get()
+                                    title=move || write_block_title.get()
+                                    on:click=move |_| connect(true)
+                                >
+                                    {move || tt(context, "Reauthenticate")}
+                                </button>
+                            </Show>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                data-tone="danger"
+                                disabled=move || busy.get() || write_blocked.get()
+                                title=move || write_block_title.get()
+                                on:click=move |_| {
+                                    if !runner_unavailable.get_untracked()
+                                        && context.is_admin_untracked()
+                                        && context
+                                            .can_write_area_untracked(crate::state::PeerArea::Network)
+                                    {
+                                        logout_error.set(None);
+                                        logout.set(true);
                                     }
                                 }
                             >
-                                <For
-                                    each=move || exit_node_options.get()
-                                    key=|opt| opt.clone()
-                                    children=move |opt| {
-                                        let value = opt.value.clone();
-                                        let selected_value = opt.value.clone();
-                                        let opt_for_label = opt.clone();
-                                        view! {
-                                            <option
-                                                value=value
-                                                prop:selected=move || {
-                                                    selected_exit_node_option.get()
-                                                        == selected_value
-                                                }
-                                            >
-                                                {move || opt_for_label.render_label(context)}
-                                            </option>
-                                        }
-                                    }
-                                />
-                            </select>
-                        </div>
+                                {move || tt(context, "Log out")}
+                            </button>
+                        </ActionMenu>
                     </div>
-                    <Show when=move || selected_exit_node_option.get() == EXIT_NODE_OTHER_VALUE>
-                        <div class="pt-1 pb-2 min-w-0">
-                            <label class="block min-w-0" for=move || exit_input_id.get_value()>
+                </div>
+
+                <div class="af-v2-panel">
+                    <dl class="af-v2-facts" data-cols="4">
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "This device")}</dt>
+                            <dd class="af-v2-fact-value af-net-fact-text">
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                    }
+                                    let (short_name, dns, ip) = status.data.with(|v| {
+                                        let self_node = &v["tailscale"]["self"];
+                                        (
+                                            tailscale_self_short_name(self_node),
+                                            text(self_node, "dns_name"),
+                                            tailscale_self_primary_ip(self_node),
+                                        )
+                                    });
+                                    if short_name.is_empty() && ip.is_empty() {
+                                        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                    }
+                                    let title_val = if dns.trim().is_empty() {
+                                        short_name.clone()
+                                    } else {
+                                        dns
+                                    };
+                                    view! {
+                                        <span class="af-net-device-line" title=title_val>
+                                            {(!short_name.is_empty()).then(|| view! {
+                                                <span class="af-net-device-name">{short_name}</span>
+                                            })}
+                                            {(!ip.is_empty()).then(|| view! {
+                                                <span class="af-v2-mono af-net-device-ip">{ip}</span>
+                                            })}
+                                        </span>
+                                    }
+                                    .into_any()
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "Tailnet")}</dt>
+                            <dd class="af-v2-fact-value af-net-fact-text">
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                    }
+                                    let name = status
+                                        .data
+                                        .with(|v| text(&v["tailscale"], "tailnet_name"));
+                                    if name.trim().is_empty() {
+                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                    } else {
+                                        let title = name.clone();
+                                        view! {
+                                            <span class="af-v2-mono" title=title>{name}</span>
+                                        }
+                                        .into_any()
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "Routing")}</dt>
+                            <dd class="af-v2-fact-value af-net-fact-text">
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        fmt_or_dash("")
+                                    } else {
+                                        status
+                                            .data
+                                            .with(|v| tailscale_routing_summary(context, &v["tailscale"]))
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "Daemon")}</dt>
+                            <dd class="af-v2-fact-value">
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                    } else {
+                                        let (label, tone) = status.data.with(|v| {
+                                            service_state_v2_meta(&text(
+                                                &v["tailscale"],
+                                                "service_state",
+                                            ))
+                                        });
+                                        view! {
+                                            <span class="af-v2-status" data-tone=tone>
+                                                <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                                {tt(context, label)}
+                                            </span>
+                                        }
+                                        .into_any()
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                    </dl>
+                    <dl class="af-v2-facts" data-cols="4">
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "Tailscale IPs")}</dt>
+                            <dd class="af-v2-fact-value af-net-ip-list">
+                                {move || {
+                                    let ips = if runner_unavailable.get() {
+                                        String::new()
+                                    } else {
+                                        status.data.with(|v| tailscale_self_ips(&v["tailscale"]["self"]))
+                                    };
+                                    if ips.trim().is_empty() {
+                                        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                    }
+                                    let items: Vec<String> = ips.split(", ").map(str::to_string).collect();
+                                    let last = items.len().saturating_sub(1);
+                                    items
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(move |(idx, ip)| {
+                                            let is_last = idx == last;
+                                            let token = if is_last { ip } else { format!("{ip},") };
+                                            view! {
+                                                <span class="af-v2-mono af-net-ip-token">{token}</span>
+                                                {(!is_last).then_some(" ")}
+                                            }
+                                        })
+                                        .collect_view()
+                                        .into_any()
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "MagicDNS")}</dt>
+                            <dd class="af-v2-fact-value af-net-fact-text">
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        return fmt_or_dash("");
+                                    }
+                                    status.data.with(|v| match v["tailscale"]["magic_dns"].as_bool() {
+                                        Some(true) => {
+                                            let suffix = text(&v["tailscale"], "magic_dns_suffix");
+                                            let suffix = suffix.trim();
+                                            if suffix.is_empty() {
+                                                tt(context, "On")
+                                            } else {
+                                                tt_with(context, "On · {suffix}", &[("suffix", suffix)])
+                                            }
+                                        }
+                                        Some(false) => tt(context, "Off"),
+                                        None => fmt_or_dash(""),
+                                    })
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "Version")}</dt>
+                            <dd class="af-v2-fact-value">
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                    }
+                                    let ver = status.data.with(|v| text(&v["tailscale"], "version"));
+                                    if ver.trim().is_empty() {
+                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                    } else {
+                                        let title = ver.clone();
+                                        view! {
+                                            <span class="af-v2-mono" title=title>{ver}</span>
+                                        }
+                                        .into_any()
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">{move || tt(context, "Key expiry")}</dt>
+                            <dd
+                                class="af-v2-fact-value"
+                                title=move || {
+                                    key_expiry
+                                        .get()
+                                        .map(|info| fmt_time(context, &info.raw))
+                                        .unwrap_or_default()
+                                }
+                            >
+                                {move || {
+                                    if runner_unavailable.get() {
+                                        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                    }
+                                    match key_expiry.get() {
+                                        Some(info) => {
+                                            if let Some(tone) = info.v2_tone() {
+                                                view! {
+                                                    <span class="af-v2-status" data-tone=tone>
+                                                        <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                                        {info.render_fact(context)}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! { <span>{info.render_fact(context)}</span> }.into_any()
+                                            }
+                                        }
+                                        None => view! { <span>{tt(context, "No expiry")}</span> }.into_any(),
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                    </dl>
+                </div>
+
+                <p class="af-net-footnote">
+                    {move || {
+                        tt(
+                            context,
+                            "Authentication uses Tailscale's interactive login. This server does not accept auth keys.",
+                        )
+                    }}
+                </p>
+            </section>
+
+            // D3: the saved routing settings cannot be read while the runner is down, so the
+            // form is hidden rather than showing unknown values as "off" / "Up to date". The
+            // runner-down message above covers the tab, as on WireGuard and Outline.
+            <section
+                class="af-v2-section min-w-0 max-w-full"
+                class:hidden=move || runner_unavailable.get()
+                data-testid="tailscale-routing"
+            >
+                <div class="af-v2-section-head">
+                    <h3>{move || tt(context, "Routing")}</h3>
+                </div>
+
+                <div class="af-net-ts-routing-grid">
+                    <div class="af-v2-panel af-net-ts-panel">
+                        <div class="af-net-ts-panel-head">
+                            <h4 class="af-v2-row-title">{move || tt(context, "Subnet routes")}</h4>
+                            <p class="af-v2-row-desc">
+                                {move || {
+                                    tt(
+                                        context,
+                                        "Routes require approval in the Tailscale admin console. Clear the field and save to withdraw all routes.",
+                                    )
+                                }}
+                            </p>
+                        </div>
+                        <div class="af-net-ts-panel-body">
+                            <label class="block min-w-0" for=routes_input_for>
                                 <span class="block text-xs text-[var(--af-fg-muted)] mb-1.5">
-                                    {move || tt(context, "Exit node IP")}
+                                    {move || tt(context, "Advertised subnet routes")}
                                 </span>
                                 <input
-                                    id=move || exit_input_id.get_value()
+                                    id=routes_input_id
+                                    node_ref=routes_input_ref
                                     class="af-input w-full min-w-0"
                                     type="text"
-                                    placeholder="100.64.0.1"
+                                    placeholder="192.168.1.0/24, 10.0.0.0/8"
                                     autocomplete="off"
-                                    aria-invalid=move || {
-                                        exit_node_error.get().is_some().then_some("true")
-                                    }
-                                    aria-describedby=move || {
-                                        exit_node_error
-                                            .get()
-                                            .is_some()
-                                            .then(|| exit_error_id.get_value())
-                                    }
-                                    prop:value=move || text(&draft_value(draft), "exit_node")
+                                    prop:value=move || text(&draft_value(routes), "routes")
                                     on:input=move |event| {
-                                        let val = event_target_value(&event);
-                                        edit(draft, "exit_node", json!(val));
-                                        if exit_node_error.get_untracked().is_some()
-                                            && validate_exit_node_input(&val).is_ok()
-                                        {
-                                            exit_node_error.set(None);
-                                        }
-                                    }
-                                    on:blur=move |_| {
-                                        let current = text(&draft_value(draft), "exit_node");
-                                        exit_node_error
-                                            .set(validate_exit_node_input(&current).err());
+                                        edit(routes, "routes", json!(event_target_value(&event)));
                                     }
                                 />
                             </label>
+                            <Show when=move || {
+                                !runner_unavailable.get()
+                                    && route_approvals
+                                        .get()
+                                        .is_some_and(|items| !items.is_empty())
+                            }>
+                                <ul class="af-v2-rows af-net-route-list">
+                                    <For
+                                        each=move || route_approvals.get().unwrap_or_default()
+                                        key=|(route, approved)| format!("{route}:{approved}")
+                                        children=move |(route, approved)| {
+                                            let tone = if approved { "ok" } else { "warn" };
+                                            let status_cls = if approved {
+                                                "af-v2-status af-status af-status-ok"
+                                            } else {
+                                                "af-v2-status af-status af-status-warn"
+                                            };
+                                            view! {
+                                                <li class="af-v2-row af-net-route-row">
+                                                    <span class="af-v2-mono break-all">{route}</span>
+                                                    <span class=status_cls data-tone=tone>
+                                                        {move || tt(
+                                                            context,
+                                                            if approved {
+                                                                "Approved"
+                                                            } else {
+                                                                "Awaiting approval in the admin console"
+                                                            },
+                                                        )}
+                                                    </span>
+                                                </li>
+                                            }
+                                        }
+                                    />
+                                </ul>
+                            </Show>
                         </div>
-                    </Show>
-                    <Show when=move || exit_node_error.get().is_some()>
-                        <p
-                            id=move || exit_error_id.get_value()
-                            role="alert"
-                            class="text-xs text-[var(--af-status-bad)] pb-1"
-                        >
-                            {move || exit_node_error.get().map(|err| tt(context, err))}
-                        </p>
-                    </Show>
-                    <SettingRow
-                        title="Allow LAN access when using an exit node"
-                        title_id=lan_title_id.clone()
-                    >
-                        <button
-                            type="button"
-                            role="switch"
-                            class="af-btn"
-                            aria-labelledby=lan_title_id
-                            aria-checked=move || {
-                                if draft_value(draft)["exit_node_allow_lan_access"]
-                                    .as_bool()
-                                    .unwrap_or(false)
-                                {
-                                    "true"
-                                } else {
-                                    "false"
-                                }
-                            }
-                            disabled=move || text(&draft_value(draft), "exit_node").trim().is_empty()
-                            title=move || {
-                                if text(&draft_value(draft), "exit_node").trim().is_empty() {
-                                    tt(context, "Select an exit node to allow LAN access")
-                                } else {
-                                    String::new()
-                                }
-                            }
-                            on:click=move |_| {
-                                if text(&draft_value(draft), "exit_node").trim().is_empty() {
-                                    return;
-                                }
-                                context.haptic(6);
-                                let current = draft_value(draft)["exit_node_allow_lan_access"]
-                                    .as_bool()
-                                    .unwrap_or(false);
-                                edit(draft, "exit_node_allow_lan_access", json!(!current));
-                            }
-                        ></button>
-                    </SettingRow>
-                    <div class="af-actions mt-5">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            data-tone="accent"
-                            disabled=move || {
-                                busy.get()
-                                    || write_blocked.get()
-                                    || !draft.with(FormDraft::is_dirty)
-                            }
-                            title=move || write_block_title.get()
-                            on:click=move |_| save_settings.run(())
-                        >
-                            {move || {
-                                if busy.get() {
-                                    tt(context, "Common.saving")
-                                } else {
-                                    tt(context, "Common.saveChanges")
-                                }
-                            }}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            // Choosing "Other…" alone changes nothing, so Discard follows the
-                            // draft like the status beside it; picking another option leaves it.
-                            disabled=move || busy.get() || !draft.with(FormDraft::is_dirty)
-                            on:click=move |_| {
-                                draft.update(FormDraft::reset);
-                                other_mode.set(false);
-                                exit_node_error.set(None);
-                            }
-                        >
-                            {move || tt(context, "Common.discardChanges")}
-                        </button>
-                        <span
-                            role="status"
-                            class=move || {
-                                if draft.with(FormDraft::is_dirty) {
-                                    "text-xs text-[var(--af-status-warn)] ms-2"
-                                } else {
-                                    "text-xs text-[var(--af-fg-muted)] ms-2"
-                                }
-                            }
-                        >
-                            {move || {
-                                if draft.with(FormDraft::is_dirty) {
-                                    tt(context, "Common.unsavedChanges")
-                                } else {
-                                    tt(context, "Common.upToDate")
-                                }
-                            }}
-                        </span>
+                        <div class="af-net-ts-panel-foot">
+                            <div class="af-actions">
+                                <Show when=move || routes.with(FormDraft::is_dirty)>
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        data-tone="accent"
+                                        disabled=move || busy.get() || write_blocked.get()
+                                        title=move || write_block_title.get()
+                                        on:click=move |_| save_routes.run(focused_element())
+                                    >
+                                        {move || {
+                                            if busy.get() {
+                                                tt(context, "Common.saving")
+                                            } else {
+                                                tt(context, "Save advertised routes")
+                                            }
+                                        }}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        disabled=move || busy.get()
+                                        on:click=move |_| {
+                                            focus_routes_input();
+                                            routes.update(FormDraft::reset);
+                                        }
+                                    >
+                                        {move || tt(context, "Common.discardChanges")}
+                                    </button>
+                                </Show>
+                                <span
+                                    role="status"
+                                    class=move || {
+                                        if routes.with(FormDraft::is_dirty) {
+                                            "af-net-draft-status af-net-draft-status--dirty"
+                                        } else {
+                                            "af-net-draft-status"
+                                        }
+                                    }
+                                >
+                                    {move || {
+                                        if routes.with(FormDraft::is_dirty) {
+                                            tt(context, "Common.unsavedChanges")
+                                        } else {
+                                            tt(context, "Common.upToDate")
+                                        }
+                                    }}
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="af-v2-panel af-subsection af-net-ts-panel">
+                        <div class="af-net-ts-panel-head">
+                            <h4 class="af-v2-row-title">
+                                {move || tt(context, "Exit node and route acceptance")}
+                            </h4>
+                        </div>
+                        <div class="af-v2-rows af-net-ts-settings">
+                            <DraftCheck
+                                draft
+                                field="accept_routes"
+                                label="Accept routes from other nodes"
+                            />
+                            <DraftCheck
+                                draft
+                                field="advertise_exit_node"
+                                label="Advertise this host as an exit node"
+                            />
+                            <div class="af-v2-row af-setting-row">
+                                <div class="af-setting-text">
+                                    <label class="af-v2-row-title" for=exit_select_id.clone()>
+                                        {move || tt(context, "Use exit node")}
+                                    </label>
+                                </div>
+                                <div class="af-setting-control af-net-ts-select-ctl">
+                                    <select
+                                        id=exit_select_id
+                                        node_ref=exit_select_ref
+                                        class="af-v2-select af-input w-full min-w-0"
+                                        prop:value=move || {
+                                            let _ = exit_node_options.get();
+                                            selected_exit_node_option.get()
+                                        }
+                                        on:change=move |event| {
+                                            let selected = event_target_value(&event);
+                                            if selected == EXIT_NODE_OTHER_VALUE {
+                                                other_mode.set(true);
+                                                exit_node_error.set(None);
+                                                return;
+                                            }
+                                            other_mode.set(false);
+                                            exit_node_error.set(None);
+                                            let is_empty = selected.trim().is_empty();
+                                            edit(draft, "exit_node", json!(selected));
+                                            if is_empty {
+                                                edit(draft, "exit_node_allow_lan_access", json!(false));
+                                            }
+                                        }
+                                    >
+                                        <For
+                                            each=move || exit_node_options.get()
+                                            key=|opt| opt.clone()
+                                            children=move |opt| {
+                                                let value = opt.value.clone();
+                                                let selected_value = opt.value.clone();
+                                                let opt_for_label = opt.clone();
+                                                view! {
+                                                    <option
+                                                        value=value
+                                                        prop:selected=move || {
+                                                            selected_exit_node_option.get()
+                                                                == selected_value
+                                                        }
+                                                    >
+                                                        {move || opt_for_label.render_label(context)}
+                                                    </option>
+                                                }
+                                            }
+                                        />
+                                    </select>
+                                </div>
+                            </div>
+                            <Show when=move || selected_exit_node_option.get() == EXIT_NODE_OTHER_VALUE>
+                                <div class="af-net-ts-other-row">
+                                    <div class="af-v2-field min-w-0">
+                                        <label for=move || exit_input_id.get_value()>
+                                            {move || tt(context, "Exit node IP")}
+                                        </label>
+                                        <input
+                                            id=move || exit_input_id.get_value()
+                                            class="af-v2-input af-v2-input--mono af-input w-full min-w-0"
+                                            type="text"
+                                            placeholder="100.64.0.1"
+                                            autocomplete="off"
+                                            aria-invalid=move || {
+                                                exit_node_error.get().is_some().then_some("true")
+                                            }
+                                            aria-describedby=move || {
+                                                exit_node_error
+                                                    .get()
+                                                    .is_some()
+                                                    .then(|| exit_error_id.get_value())
+                                            }
+                                            prop:value=move || text(&draft_value(draft), "exit_node")
+                                            on:input=move |event| {
+                                                let val = event_target_value(&event);
+                                                edit(draft, "exit_node", json!(val));
+                                                if exit_node_error.get_untracked().is_some()
+                                                    && validate_exit_node_input(&val).is_ok()
+                                                {
+                                                    exit_node_error.set(None);
+                                                }
+                                            }
+                                            on:blur=move |_| {
+                                                let current = text(&draft_value(draft), "exit_node");
+                                                exit_node_error
+                                                    .set(validate_exit_node_input(&current).err());
+                                            }
+                                        />
+                                    </div>
+                                    <Show when=move || exit_node_error.get().is_some()>
+                                        <p
+                                            id=move || exit_error_id.get_value()
+                                            role="alert"
+                                            class="af-net-field-error"
+                                        >
+                                            {move || exit_node_error.get().map(|err| tt(context, err))}
+                                        </p>
+                                    </Show>
+                                </div>
+                            </Show>
+                            <Show when=move || {
+                                selected_exit_node_option.get() != EXIT_NODE_OTHER_VALUE
+                                    && exit_node_error.get().is_some()
+                            }>
+                                <div class="af-net-ts-other-row">
+                                    <p
+                                        id=move || exit_error_id.get_value()
+                                        role="alert"
+                                        class="af-net-field-error"
+                                    >
+                                        {move || exit_node_error.get().map(|err| tt(context, err))}
+                                    </p>
+                                </div>
+                            </Show>
+                            <SettingRow
+                                title="Allow LAN access when using an exit node"
+                                title_id=lan_title_id.clone()
+                            >
+                                <button
+                                    type="button"
+                                    role="switch"
+                                    class="af-btn"
+                                    aria-labelledby=lan_title_id
+                                    aria-checked=move || {
+                                        if draft_value(draft)["exit_node_allow_lan_access"]
+                                            .as_bool()
+                                            .unwrap_or(false)
+                                        {
+                                            "true"
+                                        } else {
+                                            "false"
+                                        }
+                                    }
+                                    disabled=move || text(&draft_value(draft), "exit_node").trim().is_empty()
+                                    title=move || {
+                                        if text(&draft_value(draft), "exit_node").trim().is_empty() {
+                                            tt(context, "Select an exit node to allow LAN access")
+                                        } else {
+                                            String::new()
+                                        }
+                                    }
+                                    on:click=move |_| {
+                                        if text(&draft_value(draft), "exit_node").trim().is_empty() {
+                                            return;
+                                        }
+                                        context.haptic(6);
+                                        let current = draft_value(draft)["exit_node_allow_lan_access"]
+                                            .as_bool()
+                                            .unwrap_or(false);
+                                        edit(draft, "exit_node_allow_lan_access", json!(!current));
+                                    }
+                                ></button>
+                            </SettingRow>
+                        </div>
+                        <div class="af-net-ts-panel-foot">
+                            <div class="af-actions">
+                                <Show when=move || draft.with(FormDraft::is_dirty)>
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        data-tone="accent"
+                                        disabled=move || busy.get() || write_blocked.get()
+                                        title=move || write_block_title.get()
+                                        on:click=move |_| save_settings.run(focused_element())
+                                    >
+                                        {move || {
+                                            if busy.get() {
+                                                tt(context, "Common.saving")
+                                            } else {
+                                                tt(context, "Common.saveChanges")
+                                            }
+                                        }}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        // Choosing "Other…" alone changes nothing, so Discard follows the
+                                        // draft like the status beside it; picking another option leaves it.
+                                        disabled=move || busy.get()
+                                        on:click=move |_| {
+                                            focus_exit_select();
+                                            draft.update(FormDraft::reset);
+                                            other_mode.set(false);
+                                            exit_node_error.set(None);
+                                        }
+                                    >
+                                        {move || tt(context, "Common.discardChanges")}
+                                    </button>
+                                </Show>
+                                <span
+                                    role="status"
+                                    class=move || {
+                                        if draft.with(FormDraft::is_dirty) {
+                                            "af-net-draft-status af-net-draft-status--dirty"
+                                        } else {
+                                            "af-net-draft-status"
+                                        }
+                                    }
+                                >
+                                    {move || {
+                                        if draft.with(FormDraft::is_dirty) {
+                                            tt(context, "Common.unsavedChanges")
+                                        } else {
+                                            tt(context, "Common.upToDate")
+                                        }
+                                    }}
+                                </span>
+                            </div>
+                        </div>
                     </div>
                 </div>
-            </div>
+            </section>
 
-            <Show
-                when=move || !(runner_unavailable.get() && peer_rows.with(Vec::is_empty))
-                fallback=move || {
-                    view! { <EmptyState title="Unavailable while the runner is down" /> }
-                }
-            >
-                <ToneDataGrid
-                    label="Tailscale mesh peers"
-                    rows=peer_rows
-                    status_key="status_display"
-                    tone_key="status_tone"
-                    columns=vec![
-                        GridColumn::new("node_display", "Node").medium(),
-                        GridColumn::new("status_display", "Status").medium(),
-                        GridColumn::new("tailscale_ip", "IP"),
-                        GridColumn::new("connection_display", "Network.connection"),
-                        GridColumn::new("os", "OS").narrow(),
-                        GridColumn::new("exit_node_display", "Exit node"),
-                        GridColumn::bytes("rx_bytes", "RX"),
-                        GridColumn::bytes("tx_bytes", "TX"),
-                    ]
-                />
-            </Show>
-        </section>
+            <section class="af-v2-section min-w-0 max-w-full">
+                <div class="af-v2-section-head">
+                    <h3>{move || tt(context, "Tailnet devices")}</h3>
+                </div>
+                <Show
+                    when=move || !(runner_unavailable.get() && peer_rows.with(Vec::is_empty))
+                    fallback=move || {
+                        view! {
+                            <div class="af-v2-panel">
+                                <div class="af-v2-empty">
+                                    {move || tt(context, "Unavailable while the runner is down")}
+                                </div>
+                            </div>
+                        }
+                    }
+                >
+                    <div class="af-v2-panel af-net-ts-grid-panel">
+                        <DataGrid
+                            v2=true
+                            row_key="row_key"
+                            label="Tailscale mesh peers"
+                            rows=peer_rows
+                            count_label=GridCountLabel::new("1 device", "{n} devices")
+                            search_placeholder="Filter devices"
+                            columns=vec![
+                                GridColumn::new("node_display", "Node")
+                                    .medium()
+                                    .primary()
+                                    .icon_from("device_icon"),
+                                GridColumn::new("status_display", "Status")
+                                    .medium()
+                                    .status_tone("status_tone"),
+                                GridColumn::new("tailscale_ip", "IP")
+                                    .with_class("af-net-ts-col-ip"),
+                                GridColumn::new("connection_display", "Network.connection")
+                                    .with_class("af-net-ts-col-conn"),
+                                GridColumn::new("os", "OS")
+                                    .narrow()
+                                    .with_class("af-net-ts-col-os"),
+                                GridColumn::new("exit_node_display", "Exit node"),
+                                GridColumn::bytes("rx_bytes", "RX"),
+                                GridColumn::bytes("tx_bytes", "TX"),
+                            ]
+                        />
+                    </div>
+                </Show>
+            </section>
         <ConfirmDialog
             open=down
             title="Disconnect Tailscale?"
@@ -1708,52 +2192,67 @@ mod tests {
     }
 
     #[test]
-    fn key_expiry_tone_distinguishes_normal_warn_expired_and_absent() {
+    fn key_expiry_status_distinguishes_normal_warn_today_expired_and_absent() {
         let now = af_web_core::charts::parse_utc_timestamp_str_ms("2026-12-02T00:00:00Z")
             .expect("valid now");
 
         // Absent / empty / Go zero time -> omitted.
-        assert_eq!(tailscale_key_expiry(&json!({}), now), None);
-        assert_eq!(tailscale_key_expiry(&json!({"key_expiry": ""}), now), None);
+        assert_eq!(tailscale_key_expiry_status(&json!({}), now), None);
         assert_eq!(
-            tailscale_key_expiry(&json!({"key_expiry": "0001-01-01T00:00:00Z"}), now),
+            tailscale_key_expiry_status(&json!({"key_expiry": ""}), now),
+            None
+        );
+        assert_eq!(
+            tailscale_key_expiry_status(&json!({"key_expiry": "0001-01-01T00:00:00Z"}), now),
             None
         );
 
         // >= 14 days -> Normal.
-        let normal = tailscale_key_expiry(
+        let normal = tailscale_key_expiry_status(
             &json!({"key_expiry": "2027-01-01T00:00:00Z", "key_expired": false}),
             now,
         )
         .expect("normal expiry");
-        assert_eq!(normal.tone, KeyExpiryTone::Normal);
-        assert_eq!(normal.label_key, "In {n}d");
-        assert_eq!(normal.count, Some(30));
+        assert!(!normal.is_warn);
+        assert_eq!(normal.v2_tone(), None);
+        assert_eq!(normal.fact_key(), ("In {n} days", Some(30)));
 
-        // < 14 days -> Warn.
-        let warn = tailscale_key_expiry(
+        // < 14 days -> Warn, floored whole days.
+        let warn = tailscale_key_expiry_status(
             &json!({"key_expiry": "2026-12-07T00:00:00Z", "key_expired": false}),
             now,
         )
         .expect("warn expiry");
-        assert_eq!(warn.tone, KeyExpiryTone::Warn);
-        assert_eq!(warn.label_key, "In {n}d");
-        assert_eq!(warn.count, Some(5));
+        assert!(warn.is_warn);
+        assert_eq!(warn.v2_tone(), Some("warn"));
+        assert_eq!(warn.summary_key(), ("Key expires in {n} days", Some(5)));
+        assert_eq!(warn.fact_key(), ("In {n} days", Some(5)));
+
+        // < 1 day remaining -> Today.
+        let today = tailscale_key_expiry_status(
+            &json!({"key_expiry": "2026-12-02T12:00:00Z", "key_expired": false}),
+            now,
+        )
+        .expect("today expiry");
+        assert_eq!(today.kind, TailscaleKeyExpiryKind::Today);
+        assert_eq!(today.summary_key(), ("Key expires today", None));
+        assert_eq!(today.fact_key(), ("Today", None));
 
         // Past timestamp -> Expired.
-        let past = tailscale_key_expiry(
+        let past = tailscale_key_expiry_status(
             &json!({"key_expiry": "2026-11-01T00:00:00Z", "key_expired": false}),
             now,
         )
         .expect("past expiry");
-        assert_eq!(past.tone, KeyExpiryTone::Expired);
-        assert_eq!(past.label_key, "Expired");
+        assert_eq!(past.kind, TailscaleKeyExpiryKind::Expired);
+        assert_eq!(past.v2_tone(), Some("bad"));
+        assert_eq!(past.fact_key(), ("Expired", None));
 
         // Explicit key_expired flag -> Expired even without timestamp.
-        let flagged =
-            tailscale_key_expiry(&json!({"key_expired": true}), now).expect("flagged expiry");
-        assert_eq!(flagged.tone, KeyExpiryTone::Expired);
-        assert_eq!(flagged.label_key, "Expired");
+        let flagged = tailscale_key_expiry_status(&json!({"key_expired": true}), now)
+            .expect("flagged expiry");
+        assert_eq!(flagged.kind, TailscaleKeyExpiryKind::Expired);
+        assert_eq!(flagged.v2_tone(), Some("bad"));
     }
 
     #[test]
@@ -1803,7 +2302,7 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_runner_unavailable_head_badge_and_error_dedup() {
+    fn tailscale_runner_unavailable_head_chip_and_error_dedup() {
         let runner_down = json!({
             "runner_available": false,
             "wireguard": { "error": "Privileged VPN runner is unavailable: socket missing." },
@@ -1812,10 +2311,7 @@ mod tests {
                 "error": "Privileged VPN runner is unavailable: socket missing."
             }
         });
-        assert_eq!(
-            tailscale_head_badge(&runner_down),
-            ("Unavailable", "af-tag")
-        );
+        assert_eq!(tailscale_head_chip(&runner_down), ("Unavailable", None));
         assert!(!should_show_tailscale_error(&runner_down));
 
         let distinct_error = json!({
@@ -1832,10 +2328,7 @@ mod tests {
             "runner_available": true,
             "tailscale": { "state": "error", "error": "tailscaled timeout" }
         });
-        assert_eq!(
-            tailscale_head_badge(&normal_error),
-            ("Error", "af-status af-status-bad")
-        );
+        assert_eq!(tailscale_head_chip(&normal_error), ("Error", Some("bad")));
         assert!(should_show_tailscale_error(&normal_error));
     }
 
@@ -1894,19 +2387,115 @@ mod tests {
     }
 
     #[test]
-    fn peer_status_tone_class_maps_online_offline_and_key_expired() {
+    fn tailnet_row_key_prefers_stable_id_then_key_then_name() {
+        let peer = json!({
+            "id": "peer-nova", "public_key": "KEY", "hostname": "nova",
+            "dns_name": "nova.mesh.ts.net", "tailscale_ip": "100.64.0.21"
+        });
+        assert_eq!(tailscale_peer_row_key(&peer), "peer-nova");
         assert_eq!(
-            peer_status_tone_class(&PeerStatus::Online),
-            Some("af-status af-status-ok")
+            tailscale_peer_row_key(&json!({ "id": "", "public_key": "KEY", "hostname": "nova" })),
+            "KEY"
         );
-        assert_eq!(peer_status_tone_class(&PeerStatus::Offline), Some("af-tag"));
         assert_eq!(
-            peer_status_tone_class(&PeerStatus::OfflineWithAge(3_600.0)),
-            Some("af-tag")
+            tailscale_peer_row_key(&json!({ "dns_name": "nova.mesh.ts.net" })),
+            "nova.mesh.ts.net"
         );
         assert_eq!(
-            peer_status_tone_class(&PeerStatus::KeyExpired),
-            Some("af-status af-status-bad")
+            tailscale_peer_row_key(&json!({ "hostname": "nova" })),
+            "nova"
+        );
+        assert_eq!(
+            tailscale_peer_row_key(&json!({ "tailscale_ip": "100.64.0.21" })),
+            "100.64.0.21"
+        );
+    }
+
+    #[test]
+    fn peer_status_v2_tone_and_device_icon_map_tailnet_devices() {
+        assert_eq!(peer_status_v2_tone(&PeerStatus::Online), "ok");
+        assert_eq!(peer_status_v2_tone(&PeerStatus::Offline), "idle");
+        assert_eq!(
+            peer_status_v2_tone(&PeerStatus::OfflineWithAge(3_600.0)),
+            "idle"
+        );
+        assert_eq!(peer_status_v2_tone(&PeerStatus::KeyExpired), "bad");
+
+        assert_eq!(
+            tailscale_peer_device_icon(&json!({"hostname": "nova", "os": "linux"})),
+            "server"
+        );
+        assert_eq!(
+            tailscale_peer_device_icon(&json!({"hostname": "alex-laptop", "os": "macOS"})),
+            "laptop"
+        );
+        assert_eq!(
+            tailscale_peer_device_icon(&json!({"hostname": "orion-archive", "os": "linux"})),
+            "hard-drive"
+        );
+        assert_eq!(
+            tailscale_peer_device_icon(&json!({"hostname": "maya-phone", "os": "iOS"})),
+            "smartphone"
+        );
+        assert_eq!(
+            tailscale_peer_device_icon(&json!({"hostname": "studio-desktop", "os": "windows"})),
+            "monitor"
+        );
+    }
+
+    #[test]
+    fn tailscale_v2_helpers_classify_head_chips_and_deduplicate_route_health() {
+        assert_eq!(
+            tailscale_head_chip(
+                &json!({ "runner_available": false, "tailscale": { "state": "error" } })
+            ),
+            ("Unavailable", None)
+        );
+        assert_eq!(
+            tailscale_head_chip(
+                &json!({ "runner_available": true, "tailscale": { "state": "running" } })
+            ),
+            ("Running", Some("ok"))
+        );
+        assert_eq!(
+            tailscale_head_chip(
+                &json!({ "runner_available": true, "tailscale": { "state": "needs_login" } })
+            ),
+            ("Needs login", Some("warn"))
+        );
+        assert_eq!(
+            tailscale_head_chip(
+                &json!({ "runner_available": true, "tailscale": { "state": "error" } })
+            ),
+            ("Error", Some("bad"))
+        );
+        assert_eq!(
+            tailscale_head_chip(
+                &json!({ "runner_available": true, "tailscale": { "state": "stopped" } })
+            ),
+            ("Stopped", None)
+        );
+
+        let ts = json!({
+            "advertised_routes": ["10.66.66.0/24", "198.51.100.0/24"],
+            "approved_routes": ["10.66.66.0/24"],
+            "health": [
+                "Subnet route 198.51.100.0/24 is awaiting approval in the Tailscale admin console.",
+                "This node key expires in 9 days; reauthenticate to avoid losing tailnet access.",
+                "DERP relay latency elevated"
+            ]
+        });
+        assert_eq!(tailscale_pending_routes(&ts), vec!["198.51.100.0/24"]);
+        assert_eq!(
+            tailscale_unclaimed_health_lines(&ts, true),
+            vec!["DERP relay latency elevated"]
+        );
+        assert_eq!(
+            tailscale_unclaimed_health_lines(&ts, false),
+            vec![
+                "This node key expires in 9 days; reauthenticate to avoid losing tailnet access.",
+                "DERP relay latency elevated"
+            ]
         );
     }
 }

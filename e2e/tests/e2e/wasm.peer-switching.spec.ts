@@ -571,16 +571,22 @@ test('Cluster never shows this server\'s transcode worker state under a selected
   });
 
   await page.goto('/?tab=cluster');
+  const transcodeTab = page.getByRole('tab', { name: 'Transcoding', exact: true });
+  const peersTab = page.getByRole('tab', { name: 'Peers', exact: true });
+  await expect(transcodeTab).toBeVisible();
+  await transcodeTab.click();
   const workerToggle = page.getByTestId('transcode-worker-service-toggle');
   await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
   await expect(workerToggle).toHaveAttribute('aria-checked', 'true');
   await expect(workerToggle).toHaveAccessibleName('Run this server (Alpha Local) as a transcode worker');
   await expect(page.getByTestId('cluster-transcode-local-only')).toHaveCount(0);
 
+  await peersTab.click();
   await page.getByTestId('peer-manage-peer-beta').click();
   await expect(page.getByTestId('active-server-bar')).toContainText('Managing Beta Media');
 
   // Local transcode/worker state must not render under the peer's name.
+  await transcodeTab.click();
   await expect(page.getByTestId('cluster-transcode-section')).toHaveCount(0);
   await expect(workerToggle).toHaveCount(0);
   await expect(page.getByText('Alpha Local')).toHaveCount(0);

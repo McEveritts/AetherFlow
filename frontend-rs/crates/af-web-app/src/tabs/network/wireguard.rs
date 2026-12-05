@@ -1,27 +1,30 @@
 use super::*;
+use crate::tabs::l10n::{fmt_bytes, ActionMenu};
+use af_web_ui::{Icon, IconName};
 
 pub(super) fn daemon_actions(service_state: &str) -> &'static [&'static str] {
     match service_state.trim().to_ascii_lowercase().as_str() {
         "active" | "activating" | "reloading" => &["restart", "stop"],
         "inactive" | "failed" | "dead" | "deactivating" => &["start"],
-        _ => &["start", "stop", "restart"],
+        // Same relative order as the running state: Restart, then Stop.
+        _ => &["restart", "stop", "start"],
     }
 }
 
-pub(super) fn wireguard_state_meta(state: &str) -> (&'static str, &'static str) {
+pub(super) fn wireguard_state_v2_meta(state: &str) -> (&'static str, Option<&'static str>) {
     match state.trim() {
-        "running" => ("Running", "af-status af-status-ok"),
-        "stopped" => ("Stopped", "af-tag"),
-        "error" => ("Error", "af-status af-status-bad"),
-        "not_installed" => ("Not installed", "af-tag"),
-        _ => ("Unknown", "af-tag"),
+        "running" => ("Running", Some("ok")),
+        "stopped" => ("Stopped", None),
+        "error" => ("Error", Some("bad")),
+        "not_installed" => ("Not installed", None),
+        _ => ("Unknown", None),
     }
 }
 
-pub(super) fn wg_status_tone_class(state: LinkState) -> &'static str {
+pub(super) fn wg_status_tone(state: LinkState) -> &'static str {
     match state {
-        LinkState::Connected => "af-status af-status-ok",
-        LinkState::Idle | LinkState::Never => "af-tag",
+        LinkState::Connected => "ok",
+        LinkState::Idle | LinkState::Never => "idle",
     }
 }
 
@@ -31,9 +34,83 @@ pub(super) fn wg_peer_sort_key(peer: &Value, now_ms: f64) -> (u8, bool, String, 
         LinkState::Idle => 1,
         LinkState::Never => 2,
     };
-    let name = text(peer, "name").trim().to_ascii_lowercase();
+    let name = text(peer, "name").trim().to_lowercase();
     let unnamed = name.is_empty();
     (rank, unnamed, name, text(peer, "public_key"))
+}
+
+pub(super) fn wg_peer_matches_query(peer: &Value, query: &str, live_only_label: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let live_hit = peer["live_only"].as_bool() == Some(true)
+        && live_only_label.to_lowercase().contains(&needle);
+    live_hit
+        || [
+            "peer_label",
+            "status_label",
+            "allowed_ips",
+            "endpoint",
+            "handshake_age",
+            "public_key",
+        ]
+        .iter()
+        .any(|field| text(peer, field).to_lowercase().contains(&needle))
+}
+
+/// Stable row keys for peers, computed from `rows` in source (server) order so
+/// that filtering and sorting never change a row's identity. A peer without a
+/// public key is keyed by its name and allowed IPs; duplicates are numbered by
+/// their order of appearance among equal keys.
+pub(super) fn wg_peer_row_keys(rows: &[Value]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter()
+        .map(|peer| {
+            let pk = text(peer, "public_key");
+            let trimmed = pk.trim();
+            let base = if !trimmed.is_empty() {
+                format!("pk:{trimmed}")
+            } else {
+                format!(
+                    "anon:{}|{}",
+                    text(peer, "name").trim(),
+                    text(peer, "allowed_ips").trim()
+                )
+            };
+            let mut key = base.clone();
+            let mut nth = 1usize;
+            while !seen.insert(key.clone()) {
+                nth += 1;
+                key = format!("{base}#{nth}");
+            }
+            key
+        })
+        .collect()
+}
+
+pub(super) fn wg_revoke_peer_label(peer: &Value) -> Option<String> {
+    let name = text(peer, "name");
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let pk = text(peer, "public_key");
+    let trimmed_pk = pk.trim();
+    if !trimmed_pk.is_empty() {
+        return Some(trimmed_pk.to_string());
+    }
+    None
+}
+
+pub(super) fn wg_sort_glyph(current: &str, descending: bool, column: &str) -> &'static str {
+    if current != column {
+        "↕"
+    } else if descending {
+        "↓"
+    } else {
+        "↑"
+    }
 }
 
 #[component]
@@ -127,6 +204,7 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
                             <button
                                 type="button"
                                 class="af-btn"
+                                data-variant="ghost"
                                 disabled=move || {
                                     busy.get()
                                         || runner_down.get()
@@ -162,14 +240,22 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
                                     }
                                 }
                             >
-                                {move || tt(
-                                    context,
-                                    match command {
-                                        "start" => "Start daemon",
-                                        "stop" => "Stop daemon",
-                                        _ => "Restart daemon",
-                                    },
-                                )}
+                                {(command == "restart").then(|| view! {
+                                    <Icon name=IconName::RefreshCw />
+                                })}
+                                {(command == "start").then(|| view! {
+                                    <Icon name=IconName::Play />
+                                })}
+                                <span>
+                                    {move || tt(
+                                        context,
+                                        match command {
+                                            "start" => "Start daemon",
+                                            "stop" => "Stop daemon",
+                                            _ => "Restart daemon",
+                                        },
+                                    )}
+                                </span>
                             </button>
                         }
                     })
@@ -510,18 +596,39 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             }
         });
     });
-    let peer_rows = Signal::derive(move || {
+    let peer_query = RwSignal::new(String::new());
+    let peer_status_filter = RwSignal::new("all");
+    let peer_sort = RwSignal::new((String::new(), false));
+    let peer_focused_key = RwSignal::new(None::<String>);
+    let peer_table = NodeRef::<leptos::html::Table>::new();
+    let peer_tbody = NodeRef::<leptos::html::Tbody>::new();
+    let table_engagement = use_table_engagement(peer_table, peer_tbody);
+
+    Effect::new(move |_| {
+        context.server_epoch.track();
+        peer_query.set(String::new());
+        peer_status_filter.set("all");
+        peer_sort.set((String::new(), false));
+        peer_focused_key.set(None);
+        table_engagement.reset();
+    });
+
+    let all_peer_rows = Memo::new(move |_| {
         let now = now_ms();
-        let mut peers = status.data.get()["wireguard"]["peers"]
+        let source = status.data.get()["wireguard"]["peers"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        peers.sort_by_key(|peer| wg_peer_sort_key(peer, now));
+        let mut peers: Vec<(String, Value)> =
+            wg_peer_row_keys(&source).into_iter().zip(source).collect();
+        peers.sort_by_key(|(_, peer)| wg_peer_sort_key(peer, now));
         peers
             .into_iter()
-            .map(|mut peer| {
+            .map(|(row_key, mut peer)| {
                 let raw_name = text(&peer, "name");
-                peer["peer_label"] = json!(if raw_name.trim().is_empty() {
+                let unnamed = raw_name.trim().is_empty();
+                peer["unnamed"] = json!(unnamed);
+                peer["peer_label"] = json!(if unnamed {
                     tt(context, "Unnamed peer")
                 } else {
                     raw_name
@@ -532,19 +639,26 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     LinkState::Idle => tt(context, "Idle"),
                     LinkState::Never => tt(context, "Never connected"),
                 };
+                let link_key = match link_state {
+                    LinkState::Connected => "connected",
+                    LinkState::Idle => "idle",
+                    LinkState::Never => "never",
+                };
                 let live_only = peer.get("persistent").and_then(Value::as_bool) == Some(false);
-                peer["status_label"] = json!(if live_only {
-                    tt_with(context, "{status} · live only", &[("status", &base_status)])
-                } else {
-                    base_status
-                });
-                peer["status_tone"] = json!(wg_status_tone_class(link_state));
-                peer["handshake_age"] = json!(match age_secs(&peer["latest_handshake"], now) {
+                peer["link_state"] = json!(link_key);
+                peer["live_only"] = json!(live_only);
+                peer["status_label"] = json!(base_status);
+                peer["status_tone"] = json!(wg_status_tone(link_state));
+                let handshake_secs = age_secs(&peer["latest_handshake"], now);
+                peer["handshake_secs"] = match handshake_secs {
+                    Some(secs) => json!(secs),
+                    None => Value::Null,
+                };
+                peer["handshake_age"] = json!(match handshake_secs {
                     Some(secs) => relative_age(context, secs),
                     None => tt(context, "Never"),
                 });
-                // Counters arrive as numbers or digit strings; the grid needs a
-                // number to format and sort a byte count.
+                // Counters arrive as numbers or digit strings; keep numeric values for sorting.
                 for (field, display) in [("transfer_rx", "rx"), ("transfer_tx", "tx")] {
                     let raw = text(&peer, field);
                     peer[display] = match raw.trim().parse::<f64>() {
@@ -553,61 +667,267 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                         _ => json!(raw),
                     };
                 }
-                peer
+                (row_key, peer)
             })
             .collect::<Vec<_>>()
     });
+
+    let peer_counts = Memo::new(move |_| {
+        all_peer_rows.with(|rows| {
+            let total = rows.len();
+            let mut connected = 0usize;
+            let mut idle = 0usize;
+            let mut never = 0usize;
+            for (_, row) in rows {
+                match row["link_state"].as_str() {
+                    Some("connected") => connected += 1,
+                    Some("idle") => idle += 1,
+                    _ => never += 1,
+                }
+            }
+            (total, connected, idle, never)
+        })
+    });
+
+    let filtered_peer_rows = Memo::new(move |_| {
+        let query = peer_query.get();
+        let status_filter = peer_status_filter.get();
+        let (sort_key, descending) = peer_sort.get();
+        let live_only_label = tt(context, "Live only");
+        let mut rows: Vec<(String, Value)> = all_peer_rows.with(|all| {
+            all.iter()
+                .filter(|(_, peer)| {
+                    if status_filter != "all" && peer["link_state"].as_str() != Some(status_filter)
+                    {
+                        return false;
+                    }
+                    wg_peer_matches_query(peer, &query, &live_only_label)
+                })
+                .cloned()
+                .collect()
+        });
+        if !sort_key.is_empty() {
+            rows.sort_by(|(_, a), (_, b)| {
+                let order = match sort_key.as_str() {
+                    "rx" | "tx" => a[&sort_key]
+                        .as_f64()
+                        .unwrap_or(-1.0)
+                        .total_cmp(&b[&sort_key].as_f64().unwrap_or(-1.0)),
+                    "handshake_age" => a["handshake_secs"]
+                        .as_f64()
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&b["handshake_secs"].as_f64().unwrap_or(f64::INFINITY)),
+                    _ => text(a, &sort_key)
+                        .to_lowercase()
+                        .cmp(&text(b, &sort_key).to_lowercase()),
+                };
+                if descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+        }
+        rows
+    });
+
+    let live_peer_keys = Memo::new(move |_| {
+        filtered_peer_rows.with(|rows| rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>())
+    });
+
+    // Every key still in the unfiltered data, so a row that stops matching the
+    // status filter or query stays held while the table is engaged.
+    let present_peer_keys = Memo::new(move |_| {
+        all_peer_rows.with(|rows| rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>())
+    });
+
+    let peer_order_reset = Memo::new(move |_| {
+        (
+            peer_query.get(),
+            peer_status_filter.get(),
+            peer_sort.get(),
+            context.server_epoch.get(),
+        )
+    });
+
+    let held_peer_keys = use_held_order(
+        live_peer_keys.into(),
+        present_peer_keys.into(),
+        table_engagement.engaged,
+        peer_order_reset,
+    );
+    table_engagement.watch_keys(held_peer_keys);
+
+    // Looked up in the unfiltered rows: a held row may not match the filter.
+    let peer_rows_map = Memo::new(move |_| {
+        all_peer_rows.with(|rows| {
+            rows.iter()
+                .map(|(key, peer)| (key.clone(), peer.clone()))
+                .collect::<std::collections::HashMap<String, Value>>()
+        })
+    });
+
+    let held_row_indices = Memo::new(move |_| {
+        held_peer_keys.with(|keys| {
+            keys.iter()
+                .enumerate()
+                .map(|(idx, key)| (key.clone(), idx))
+                .collect::<std::collections::HashMap<String, usize>>()
+        })
+    });
+
+    let effective_focused_key = Memo::new(move |_| {
+        held_peer_keys.with(|keys| {
+            if keys.is_empty() {
+                return None;
+            }
+            if let Some(current) = peer_focused_key.get() {
+                if keys.iter().any(|k| k == &current) {
+                    return Some(current);
+                }
+            }
+            keys.first().cloned()
+        })
+    });
+
+    Effect::new(move |_| {
+        let valid_key = effective_focused_key.get();
+        if peer_focused_key.get_untracked() != valid_key {
+            peer_focused_key.set(valid_key);
+        }
+    });
+
+    let open_edit = move |peer: Value| {
+        if busy.get_untracked() {
+            return;
+        }
+        let mut value = peer_form(&status.data.get_untracked());
+        for field in ["name", "public_key", "allowed_ips", "endpoint"] {
+            value[field] = json!(text(&peer, field));
+        }
+        value["keepalive"] = json!(peer["persistent_keepalive"]
+            .as_u64()
+            .unwrap_or(25)
+            .to_string());
+        form.update(|d| d.mark_saved(value));
+        selected.set(peer);
+        editing.set(true);
+    };
+
+    let open_revoke = move |peer: Value| {
+        if busy.get_untracked()
+            || !context.is_admin_untracked()
+            || !context.can_write_area_untracked(crate::state::PeerArea::Network)
+        {
+            return;
+        }
+        selected.set(peer);
+        revoke.set(true);
+    };
+
     let runner_down = Memo::new(move |_| status.data.with(is_runner_unavailable));
+    let wg_total_traffic = Memo::new(move |_| {
+        status.data.with(|v| {
+            v["wireguard"]["peers"]
+                .as_array()
+                .and_then(|peers| wg_total_traffic_bytes(peers))
+        })
+    });
+
+    let toggle_sort = move |column: &'static str| {
+        peer_sort.update(|(current, descending)| {
+            if current == column {
+                *descending = !*descending;
+            } else {
+                *current = column.to_string();
+                *descending = false;
+            }
+        });
+    };
+
+    let sort_aria = move |column: &'static str| {
+        let (current, descending) = peer_sort.get();
+        if current != column {
+            "none"
+        } else if descending {
+            "descending"
+        } else {
+            "ascending"
+        }
+    };
+
+    let sort_glyph = move |column: &'static str| {
+        let (current, descending) = peer_sort.get();
+        wg_sort_glyph(&current, descending, column)
+    };
+
     view! {
         <div class="min-w-0 max-w-full">
-        <section class="af-section min-w-0 max-w-full">
-            <div class="af-section-head">
-                <div class="af-net-section-title">
-                    <h2>{move || tt(context, "WireGuard")}</h2>
-                    {move || {
-                        if runner_down.get() {
-                            view! { <span class="af-tag">{tt(context, "Unavailable")}</span> }
-                        } else {
-                            let state = status.data.with(|v| text(&v["wireguard"], "state"));
-                            let (label, class) = wireguard_state_meta(&state);
-                            view! { <span class=class>{tt(context, label)}</span> }
+        <section class="af-v2-section min-w-0 max-w-full">
+            <div class="af-v2-section-head">
+                <h3>{move || tt(context, "WireGuard")}</h3>
+                {move || {
+                    if runner_down.get() {
+                        view! {
+                            <span class="af-v2-chip af-net-status-chip">
+                                {tt(context, "Unavailable")}
+                            </span>
                         }
-                    }}
+                        .into_any()
+                    } else {
+                        let state = status.data.with(|v| text(&v["wireguard"], "state"));
+                        let (label, tone) = wireguard_state_v2_meta(&state);
+                        view! {
+                            <span class="af-v2-chip af-net-status-chip" data-tone=tone>
+                                <span
+                                    class="af-v2-dot"
+                                    data-tone=tone.unwrap_or("idle")
+                                    aria-hidden="true"
+                                ></span>
+                                <span>{tt(context, label)}</span>
+                            </span>
+                        }
+                        .into_any()
+                    }
+                }}
+                <div class="af-v2-section-actions">
+                    <ProviderControl provider="wireguard" status />
+                    <button
+                        type="button"
+                        class="af-btn-primary"
+                        disabled=move || {
+                            busy.get()
+                                || runner_down.get()
+                                || status.data.with(|v| text(&v["wireguard"], "state") != "running")
+                                || !context.can_write_area(crate::state::PeerArea::Network)
+                        }
+                        title=move || {
+                            if let Some(reason) = context
+                                .area_block_reason(crate::state::PeerArea::Network, true)
+                            {
+                                reason
+                            } else if runner_down.get() {
+                                tt(context, "Privileged VPN runner is unavailable.")
+                            } else {
+                                String::new()
+                            }
+                        }
+                        on:click=move |_| {
+                            if runner_down.get_untracked() {
+                                return;
+                            }
+                            editing.set(false);
+                            form.update(|d| d.mark_saved(peer_form(&status.data.get_untracked())));
+                            private_key.set(String::new());
+                            generated_public.set(String::new());
+                            generation.update(|g| *g += 1);
+                            create.set(true);
+                        }
+                    >
+                        <Icon name=IconName::Plus />
+                        <span>{move || tt(context, "Create Peer")}</span>
+                    </button>
                 </div>
-                <button
-                    type="button"
-                    class="af-btn-primary"
-                    disabled=move || {
-                        busy.get()
-                            || runner_down.get()
-                            || status.data.with(|v| text(&v["wireguard"], "state") != "running")
-                            || !context.can_write_area(crate::state::PeerArea::Network)
-                    }
-                    title=move || {
-                        if let Some(reason) = context
-                            .area_block_reason(crate::state::PeerArea::Network, true)
-                        {
-                            reason
-                        } else if runner_down.get() {
-                            tt(context, "Privileged VPN runner is unavailable.")
-                        } else {
-                            String::new()
-                        }
-                    }
-                    on:click=move |_| {
-                        if runner_down.get_untracked() {
-                            return;
-                        }
-                        editing.set(false);
-                        form.update(|d| d.mark_saved(peer_form(&status.data.get_untracked())));
-                        private_key.set(String::new());
-                        generated_public.set(String::new());
-                        generation.update(|g| *g += 1);
-                        create.set(true);
-                    }
-                >
-                    {move || tt(context, "Create Peer")}
-                </button>
             </div>
             <Show when=move || {
                 status.data.with(|v| {
@@ -617,185 +937,787 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     !err.trim().is_empty() && (!runner_down || err.trim() != runner_err.trim())
                 })
             }>
-                <p role="alert" class="af-notice af-notice-danger text-sm mb-4">
-                    {move || status.data.with(|v| text(&v["wireguard"], "error"))}
-                </p>
+                <div role="alert" class="af-v2-callout" data-tone="bad">
+                    <Icon name=IconName::CircleAlert />
+                    <div class="af-v2-callout-body">
+                        {move || status.data.with(|v| text(&v["wireguard"], "error"))}
+                    </div>
+                </div>
             </Show>
-            <dl class="af-net-facts mb-6">
-                <div class="af-net-fact">
-                    <dt class="af-caps">{move || tt(context, "Interface")}</dt>
-                    <dd class="af-net-fact-val">
-                        {move || {
-                            if runner_down.get() {
-                                return view! { <span>{fmt_or_dash("")}</span> }.into_any();
-                            }
-                            let iface = status.data.with(|v| text(&v["wireguard"], "interface"));
-                            if iface.trim().is_empty() {
-                                view! { <span>{fmt_or_dash("")}</span> }.into_any()
-                            } else {
-                                view! { <span class="font-mono">{iface}</span> }.into_any()
-                            }
-                        }}
-                    </dd>
-                </div>
-                <div class="af-net-fact">
-                    <dt class="af-caps">{move || tt(context, "Listen port")}</dt>
-                    <dd class="af-net-fact-val tabular-nums">
-                        {move || {
-                            if runner_down.get() {
-                                fmt_or_dash("")
-                            } else {
-                                status.data.with(|v| tt(context, &wireguard_listen(&v["wireguard"])))
-                            }
-                        }}
-                    </dd>
-                </div>
-                <div class="af-net-fact">
-                    <dt class="af-caps">{move || tt(context, "Addresses")}</dt>
-                    <dd class="af-net-fact-val">
-                        {move || {
-                            if runner_down.get() {
-                                return view! { <span>{fmt_or_dash("")}</span> }.into_any();
-                            }
-                            let addrs = status.data.with(|v| wireguard_address_items(&v["wireguard"]));
-                            if addrs.is_empty() {
-                                return view! { <span>{tt(context, "None assigned")}</span> }.into_any();
-                            }
-                            let last = addrs.len().saturating_sub(1);
-                            addrs
-                                .into_iter()
-                                .enumerate()
-                                .map(move |(idx, addr)| {
-                                    let is_last = idx == last;
-                                    let token = if is_last { addr } else { format!("{addr},") };
-                                    view! {
-                                        <span class="font-mono inline-block max-w-full break-words">{token}</span>
-                                        {(!is_last).then_some(" ")}
-                                    }
-                                })
-                                .collect_view()
-                                .into_any()
-                        }}
-                    </dd>
-                </div>
-                <div class="af-net-fact">
-                    <dt class="af-caps">{move || tt(context, "Next client address")}</dt>
-                    <dd class="af-net-fact-val">
-                        {move || {
-                            if runner_down.get() {
-                                return view! { <span>{fmt_or_dash("")}</span> }.into_any();
-                            }
-                            let next_ip = status.data.with(|v| text(&v["wireguard"], "next_ip"));
-                            if next_ip.trim().is_empty() {
-                                view! { <span>{fmt_or_dash("")}</span> }.into_any()
-                            } else {
-                                view! { <span class="font-mono">{next_ip}</span> }.into_any()
-                            }
-                        }}
-                    </dd>
-                </div>
-                <div class="af-net-fact af-net-fact-wide">
-                    <dt class="af-caps">{move || tt(context, "Public key")}</dt>
-                    <dd class="af-net-fact-inline">
-                        {move || {
-                            if runner_down.get() {
-                                return view! { <span>{fmt_or_dash("")}</span> }.into_any();
-                            }
-                            let key = status.data.with(|v| text(&v["wireguard"], "public_key"));
-                            if key.trim().is_empty() {
-                                view! {
-                                    <span>{tt(context, &wireguard_public_key(&Value::Null))}</span>
+            <div class="af-v2-panel">
+                <dl class="af-v2-facts" data-cols="4">
+                    <div class="af-v2-fact">
+                        <dt class="af-v2-fact-label">{move || tt(context, "Interface")}</dt>
+                        <dd class="af-v2-fact-value">
+                            {move || {
+                                if runner_down.get() {
+                                    return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                 }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <span class="font-mono text-xs break-all min-w-0">{key}</span>
+                                let iface = status.data.with(|v| text(&v["wireguard"], "interface"));
+                                if iface.trim().is_empty() {
+                                    view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                } else {
+                                    let iface_title = iface.clone();
+                                    view! { <span class="af-v2-mono" title=iface_title>{iface}</span> }.into_any()
                                 }
-                                .into_any()
-                            }
-                        }}
-                        <Show when=move || {
-                            !runner_down.get()
-                                && status
-                                    .data
-                                    .with(|v| !text(&v["wireguard"], "public_key").trim().is_empty())
-                        }>
-                            <button
-                                type="button"
-                                class="af-btn af-flush-start af-net-copy-btn"
-                                on:click=move |_| {
-                                    let key = status
-                                        .data
-                                        .with_untracked(|v| text(&v["wireguard"], "public_key"));
-                                    copy_to_clipboard(context, key);
+                            }}
+                        </dd>
+                    </div>
+                    <div class="af-v2-fact">
+                        <dt class="af-v2-fact-label">{move || tt(context, "Listen port")}</dt>
+                        <dd class="af-v2-fact-value tabular-nums">
+                            {move || {
+                                if runner_down.get() {
+                                    fmt_or_dash("")
+                                } else {
+                                    status.data.with(|v| tt(context, &wireguard_listen(&v["wireguard"])))
                                 }
-                            >
-                                {move || tt(context, "Copy")}
-                            </button>
-                        </Show>
-                    </dd>
-                </div>
-                <div class="af-net-fact af-net-fact-wide">
-                    <dt class="af-caps">{move || tt(context, "Daemon")}</dt>
-                    <dd class="af-net-daemon-dd mt-1">
-                        {move || {
-                            if runner_down.get() {
+                            }}
+                        </dd>
+                    </div>
+                    <div class="af-v2-fact">
+                        <dt class="af-v2-fact-label">{move || tt(context, "Addresses")}</dt>
+                        <dd class="af-v2-fact-value">
+                            {move || {
+                                if runner_down.get() {
+                                    return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                }
+                                let addrs = status.data.with(|v| wireguard_address_items(&v["wireguard"]));
+                                if addrs.is_empty() {
+                                    return view! { <span>{tt(context, "None assigned")}</span> }.into_any();
+                                }
+                                let joined = addrs.join(", ");
+                                let joined_title = joined.clone();
                                 view! {
-                                    <span class="text-sm text-[var(--af-fg-primary)]">
-                                        {fmt_or_dash("")}
+                                    <span class="af-v2-mono af-net-wg-addresses" title=joined_title>
+                                        {joined}
                                     </span>
                                 }
                                 .into_any()
-                            } else {
-                                let (label, cls) = status.data.with(|v| {
-                                    service_state_meta(&text(&v["wireguard"], "service_state"))
-                                });
-                                view! { <span class=cls>{tt(context, label)}</span> }.into_any()
-                            }
-                        }}
-                        <ProviderControl provider="wireguard" status />
-                    </dd>
-                </div>
-            </dl>
+                            }}
+                        </dd>
+                    </div>
+                    <div class="af-v2-fact">
+                        <dt class="af-v2-fact-label">{move || tt(context, "Next client address")}</dt>
+                        <dd class="af-v2-fact-value">
+                            {move || {
+                                if runner_down.get() {
+                                    return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                }
+                                let next_ip = status.data.with(|v| text(&v["wireguard"], "next_ip"));
+                                if next_ip.trim().is_empty() {
+                                    view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                } else {
+                                    let next_ip_title = next_ip.clone();
+                                    view! { <span class="af-v2-mono" title=next_ip_title>{next_ip}</span> }.into_any()
+                                }
+                            }}
+                        </dd>
+                    </div>
+                </dl>
+                <dl
+                    class="af-v2-facts"
+                    data-cols=move || {
+                        if runner_down.get() || wg_total_traffic.get().is_some() {
+                            "4"
+                        } else {
+                            "3"
+                        }
+                    }
+                >
+                    <div class="af-v2-fact af-v2-fact--wide">
+                        <dt class="af-v2-fact-label">{move || tt(context, "Public key")}</dt>
+                        <dd class="af-v2-fact-value">
+                            {move || {
+                                if runner_down.get() {
+                                    return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+                                }
+                                let key = status.data.with(|v| text(&v["wireguard"], "public_key"));
+                                if key.trim().is_empty() {
+                                    view! {
+                                        <span>{tt(context, &wireguard_public_key(&Value::Null))}</span>
+                                    }
+                                    .into_any()
+                                } else {
+                                    let key_title = key.clone();
+                                    view! {
+                                        <span class="af-v2-mono" title=key_title>{key}</span>
+                                    }
+                                    .into_any()
+                                }
+                            }}
+                            <Show when=move || {
+                                !runner_down.get()
+                                    && status
+                                        .data
+                                        .with(|v| !text(&v["wireguard"], "public_key").trim().is_empty())
+                            }>
+                                <button
+                                    type="button"
+                                    class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                    aria-label=move || tt(context, "Copy")
+                                    title=move || tt(context, "Copy")
+                                    on:click=move |_| {
+                                        let key = status
+                                            .data
+                                            .with_untracked(|v| text(&v["wireguard"], "public_key"));
+                                        copy_to_clipboard(context, key);
+                                    }
+                                >
+                                    <Icon name=IconName::Copy />
+                                </button>
+                            </Show>
+                        </dd>
+                    </div>
+                    <div class="af-v2-fact">
+                        <dt class="af-v2-fact-label">{move || tt(context, "Daemon")}</dt>
+                        <dd class="af-v2-fact-value">
+                            {move || {
+                                if runner_down.get() {
+                                    view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                } else {
+                                    let (label, tone) = status.data.with(|v| {
+                                        service_state_v2_meta(&text(&v["wireguard"], "service_state"))
+                                    });
+                                    view! {
+                                        <span class="af-v2-status" data-tone=tone>
+                                            <span
+                                                class="af-v2-dot"
+                                                data-tone=tone
+                                                aria-hidden="true"
+                                            ></span>
+                                            <span>{tt(context, label)}</span>
+                                        </span>
+                                    }
+                                    .into_any()
+                                }
+                            }}
+                        </dd>
+                    </div>
+                    <Show when=move || runner_down.get() || wg_total_traffic.get().is_some()>
+                        <div class="af-v2-fact">
+                            <dt class="af-v2-fact-label">
+                                {move || tt(context, "Traffic (all peers)")}
+                            </dt>
+                            <dd class="af-v2-fact-value tabular-nums">
+                                {move || {
+                                    if runner_down.get() {
+                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                    } else if let Some((rx, tx)) = wg_total_traffic.get() {
+                                        let summary = tt_with(
+                                            context,
+                                            "{rx} in · {tx} out",
+                                            &[
+                                                ("rx", &fmt_bytes(context, rx)),
+                                                ("tx", &fmt_bytes(context, tx)),
+                                            ],
+                                        );
+                                        match summary.split_once(" · ") {
+                                            Some((received, sent)) => {
+                                                let received = received.to_string();
+                                                let sent = sent.to_string();
+                                                // The list draws the "·" only between
+                                                // values that share a line.
+                                                view! {
+                                                    <span class="af-v2-inline-list">
+                                                        <span>{received}</span>
+                                                        " "
+                                                        <span>{sent}</span>
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }
+                                            None => view! { <span>{summary}</span> }.into_any(),
+                                        }
+                                    } else {
+                                        view! { <span>{fmt_or_dash("")}</span> }.into_any()
+                                    }
+                                }}
+                            </dd>
+                        </div>
+                    </Show>
+                </dl>
+            </div>
+        </section>
+
+        <section class="af-v2-section min-w-0 max-w-full">
+            <div class="af-v2-section-head">
+                <h3>{move || tt(context, "Peers")}</h3>
+            </div>
             <Show
-                when=move || !runner_down.get() || !peer_rows.with(Vec::is_empty)
+                when=move || !runner_down.get() || !all_peer_rows.with(Vec::is_empty)
                 fallback=move || {
                     view! {
-                        <EmptyState title="Unavailable while the runner is down" />
+                        <div class="af-v2-panel">
+                            <div class="af-v2-empty">
+                                {move || tt(context, "Unavailable while the runner is down")}
+                            </div>
+                        </div>
                     }
                 }
             >
-                <ToneDataGrid
-                    label="WireGuard peers"
-                    rows=peer_rows
-                    status_key="status_label"
-                    tone_key="status_tone"
-                    columns=vec![
-                        GridColumn::new("peer_label", "Peer").medium(),
-                        GridColumn::new("status_label", "Status").medium(),
-                        GridColumn::new("allowed_ips", "Client IPs").medium(),
-                        GridColumn::new("endpoint", "Remote endpoint").medium(),
-                        GridColumn::new("handshake_age", "Last handshake").medium(),
-                        GridColumn::bytes("rx", "RX").narrow(),
-                        GridColumn::bytes("tx", "TX").narrow(),
-                        GridColumn::new("public_key", "Public key").narrow(),
-                    ]
-                    on_select=Callback::new(move |peer: Value| {
-                        if busy.get_untracked() {
-                            return;
-                        }
-                        let mut value = peer_form(&status.data.get_untracked());
-                        for field in ["name", "public_key", "allowed_ips", "endpoint"] {
-                            value[field] = json!(text(&peer,field));
-                        }
-                        value["keepalive"] = json!(
-                            peer["persistent_keepalive"].as_u64().unwrap_or(25).to_string()
-                        );
-                        form.update(|d| d.mark_saved(value));
-                        selected.set(peer);
-                        editing.set(true);
-                    })
-                />
+                <div class="af-v2-panel">
+                    <Show when=move || !all_peer_rows.with(Vec::is_empty)>
+                        <div class="af-v2-toolbar">
+                            <div class="af-v2-input-wrap af-net-toolbar-search">
+                                <Icon name=IconName::Search />
+                                <input
+                                    type="search"
+                                    aria-label=move || tt(context, "Filter peers")
+                                    placeholder=move || tt(context, "Filter peers")
+                                    prop:value=move || peer_query.get()
+                                    on:input=move |event| peer_query.set(event_target_value(&event))
+                                />
+                            </div>
+                            <div
+                                role="group"
+                                aria-label=move || tt(context, "Filter peers by status")
+                                class="af-v2-seg af-net-wg-seg"
+                            >
+                                <button
+                                    type="button"
+                                    aria-pressed=move || (peer_status_filter.get() == "all").to_string()
+                                    on:click=move |_| peer_status_filter.set("all")
+                                >
+                                    <span>{move || tt(context, "All")}</span>
+                                    <span class="tabular-nums af-net-seg-count">
+                                        {move || peer_counts.get().0}
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed=move || (peer_status_filter.get() == "connected").to_string()
+                                    on:click=move |_| peer_status_filter.set("connected")
+                                >
+                                    <span>{move || tt(context, "Connected")}</span>
+                                    <span class="tabular-nums af-net-seg-count">
+                                        {move || peer_counts.get().1}
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed=move || (peer_status_filter.get() == "idle").to_string()
+                                    on:click=move |_| peer_status_filter.set("idle")
+                                >
+                                    <span>{move || tt(context, "Idle")}</span>
+                                    <span class="tabular-nums af-net-seg-count">
+                                        {move || peer_counts.get().2}
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed=move || (peer_status_filter.get() == "never").to_string()
+                                    on:click=move |_| peer_status_filter.set("never")
+                                >
+                                    <span>{move || tt(context, "Never")}</span>
+                                    <span class="tabular-nums af-net-seg-count">
+                                        {move || peer_counts.get().3}
+                                    </span>
+                                </button>
+                            </div>
+                            <span class="af-v2-toolbar-count tabular-nums">
+                                {move || {
+                                    let count = held_peer_keys.with(Vec::len);
+                                    if count == 1 {
+                                        tt(context, "1 peer")
+                                    } else {
+                                        tt_with(context, "{n} peers", &[("n", &count.to_string())])
+                                    }
+                                }}
+                            </span>
+                        </div>
+                    </Show>
+                    <div class="af-v2-table-wrap af-v2-scroll">
+                        <table
+                            node_ref=peer_table
+                            class="af-v2-table af-net-wg-table"
+                            role="grid"
+                            aria-label=move || tt(context, "WireGuard peers")
+                            aria-rowcount=move || held_peer_keys.with(Vec::len) + 1
+                            aria-activedescendant=move || {
+                                effective_focused_key
+                                    .get()
+                                    .map(|key| stable_row_dom_id("af-net-wg-peer-row", &key))
+                            }
+                            tabindex="0"
+                            on:keydown=move |event| {
+                                let Some(target) = event.target() else {
+                                    return;
+                                };
+                                let Some(table) = peer_table.get() else {
+                                    return;
+                                };
+                                if &target != table.unchecked_ref::<web_sys::EventTarget>() {
+                                    return;
+                                }
+                                let keys = held_peer_keys.get_untracked();
+                                let len = keys.len();
+                                if len == 0 {
+                                    return;
+                                }
+                                let active_key = effective_focused_key.get_untracked();
+                                let current = active_key
+                                    .as_deref()
+                                    .and_then(|key| keys.iter().position(|k| k == key))
+                                    .unwrap_or(0);
+                                let next = match event.key().as_str() {
+                                    "ArrowDown" => (current + 1).min(len - 1),
+                                    "ArrowUp" => current.saturating_sub(1),
+                                    "Home" => 0,
+                                    "End" => len - 1,
+                                    "Enter" => {
+                                        if event.cancelable() {
+                                            event.prevent_default();
+                                        }
+                                        let chosen = active_key
+                                            .or_else(|| keys.get(current).cloned());
+                                        if let Some(peer) = chosen.and_then(|key| {
+                                            peer_rows_map.with_untracked(|map| map.get(&key).cloned())
+                                        }) {
+                                            open_edit(peer);
+                                        }
+                                        return;
+                                    }
+                                    _ => return,
+                                };
+                                if event.cancelable() {
+                                    event.prevent_default();
+                                }
+                                if let Some(next_key) = keys.get(next).cloned() {
+                                    peer_focused_key.set(Some(next_key));
+                                }
+                            }
+                        >
+                            <thead>
+                                <tr role="row">
+                                    <th role="columnheader" scope="col" aria-sort=move || sort_aria("peer_label")>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("peer_label")>
+                                            <span>{move || tt(context, "Peer")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("peer_label")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" aria-sort=move || sort_aria("status_label")>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("status_label")>
+                                            <span>{move || tt(context, "Status")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("status_label")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" class="af-net-hide-sm af-net-wg-col-ips" aria-sort=move || sort_aria("allowed_ips")>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("allowed_ips")>
+                                            <span>{move || tt(context, "Client IPs")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("allowed_ips")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" class="af-net-hide-sm af-net-wg-col-endpoint" aria-sort=move || sort_aria("endpoint")>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("endpoint")>
+                                            <span>{move || tt(context, "Cluster.colEndpoint")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("endpoint")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" class="af-net-hide-sm" aria-sort=move || sort_aria("handshake_age")>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("handshake_age")>
+                                            <span>{move || tt(context, "Last handshake")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("handshake_age")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" class="af-v2-num af-net-hide-sm af-net-wg-col-rx" data-align="right" aria-sort=move || sort_aria("rx")>
+                                        <button type="button" class="af-net-sort-btn af-net-sort-btn-num" on:click=move |_| toggle_sort("rx")>
+                                            <span>{move || tt(context, "Received")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("rx")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" class="af-v2-num af-net-hide-sm af-net-wg-col-tx" data-align="right" aria-sort=move || sort_aria("tx")>
+                                        <button type="button" class="af-net-sort-btn af-net-sort-btn-num" on:click=move |_| toggle_sort("tx")>
+                                            <span>{move || tt(context, "Sent")}</span>
+                                            <span class="af-net-sort-glyph" aria-hidden="true">
+                                                {move || sort_glyph("tx")}
+                                            </span>
+                                        </button>
+                                    </th>
+                                    <th role="columnheader" scope="col" class="af-net-col-actions af-net-hide-sm">
+                                        <span class="sr-only">{move || tt(context, "Actions")}</span>
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody node_ref=peer_tbody>
+                                <For
+                                    each=move || held_peer_keys.get()
+                                    key=|row_key| row_key.clone()
+                                    children=move |row_key| {
+                                        let row_dom_id =
+                                            stable_row_dom_id("af-net-wg-peer-row", &row_key);
+                                        let row_peer = Memo::new({
+                                            let row_key = row_key.clone();
+                                            move |_| {
+                                                peer_rows_map.with(|map| map.get(&row_key).cloned())
+                                            }
+                                        });
+                                        let row_index = Memo::new({
+                                            let row_key = row_key.clone();
+                                            move |_| {
+                                                held_row_indices
+                                                    .with(|map| map.get(&row_key).copied().unwrap_or(0))
+                                            }
+                                        });
+                                        let row_identity = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| {
+                                                        let label = text(peer, "peer_label");
+                                                        let unnamed = peer["unnamed"].as_bool() == Some(true);
+                                                        let live_only =
+                                                            peer["live_only"].as_bool() == Some(true);
+                                                        let icon = wg_peer_device_icon(if unnamed {
+                                                            ""
+                                                        } else {
+                                                            &label
+                                                        });
+                                                        (label, unnamed, live_only, icon)
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        (String::new(), true, false, IconName::Laptop)
+                                                    })
+                                            })
+                                        });
+                                        let row_icon =
+                                            Memo::new(move |_| row_identity.with(|(_, _, _, icon)| *icon));
+                                        let row_status = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| {
+                                                        let label = text(peer, "status_label");
+                                                        let tone = peer["status_tone"]
+                                                            .as_str()
+                                                            .unwrap_or("idle")
+                                                            .to_string();
+                                                        (label, tone)
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        (String::new(), "idle".to_string())
+                                                    })
+                                            })
+                                        });
+                                        let row_allowed_ips = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| text(peer, "allowed_ips"))
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let row_endpoint = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| text(peer, "endpoint"))
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let row_handshake = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| {
+                                                        (
+                                                            peer["handshake_secs"].is_null(),
+                                                            text(peer, "handshake_age"),
+                                                        )
+                                                    })
+                                                    .unwrap_or((true, String::new()))
+                                            })
+                                        });
+                                        let row_rx = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| match peer["rx"].as_f64() {
+                                                        Some(bytes) => fmt_bytes(context, bytes),
+                                                        None => fmt_or_dash(&text(peer, "rx")),
+                                                    })
+                                                    .unwrap_or_else(|| fmt_or_dash(""))
+                                            })
+                                        });
+                                        let row_tx = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| match peer["tx"].as_f64() {
+                                                        Some(bytes) => fmt_bytes(context, bytes),
+                                                        None => fmt_or_dash(&text(peer, "tx")),
+                                                    })
+                                                    .unwrap_or_else(|| fmt_or_dash(""))
+                                            })
+                                        });
+                                        let row_copy_key = Memo::new(move |_| {
+                                            row_peer.with(|peer| {
+                                                peer.as_ref()
+                                                    .map(|peer| text(peer, "public_key"))
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let row_actions_label = Signal::derive(move || {
+                                            format!(
+                                                "{} · {}",
+                                                tt(context, "Common.moreActions"),
+                                                row_identity.with(|(label, _, _, _)| label.clone())
+                                            )
+                                        });
+                                        let row_key_selected = row_key.clone();
+                                        let row_key_click = row_key.clone();
+                                        view! {
+                                            <tr
+                                                role="row"
+                                                id=row_dom_id
+                                                aria-rowindex=move || row_index.get() + 2
+                                                aria-selected=move || {
+                                                    (effective_focused_key.get().as_deref()
+                                                        == Some(row_key_selected.as_str()))
+                                                    .to_string()
+                                                }
+                                                class="af-net-wg-row"
+                                                on:click=move |_| {
+                                                    if let Some(peer) = row_peer.get_untracked() {
+                                                        peer_focused_key
+                                                            .set(Some(row_key_click.clone()));
+                                                        open_edit(peer);
+                                                    }
+                                                }
+                                            >
+                                                <td role="gridcell">
+                                                    <span class="af-v2-name">
+                                                        {move || view! { <Icon name=row_icon.get() /> }}
+                                                        <span class=move || {
+                                                            if row_identity.with(|(_, unnamed, _, _)| *unnamed) {
+                                                                "af-v2-muted truncate"
+                                                            } else {
+                                                                "truncate"
+                                                            }
+                                                        }>
+                                                            {move || {
+                                                                row_identity.with(|(label, _, _, _)| label.clone())
+                                                            }}
+                                                        </span>
+                                                        <Show when=move || {
+                                                            row_identity.with(|(_, _, live_only, _)| *live_only)
+                                                        }>
+                                                            <span class="af-v2-chip af-v2-chip--xs">
+                                                                {move || tt(context, "Live only")}
+                                                            </span>
+                                                        </Show>
+                                                    </span>
+                                                </td>
+                                                <td role="gridcell">
+                                                    <span
+                                                        class="af-v2-status"
+                                                        data-tone=move || {
+                                                            row_status.with(|(_, tone)| tone.clone())
+                                                        }
+                                                    >
+                                                        <span
+                                                            class="af-v2-dot"
+                                                            data-tone=move || {
+                                                                row_status.with(|(_, tone)| tone.clone())
+                                                            }
+                                                            aria-hidden="true"
+                                                        ></span>
+                                                        <span>
+                                                            {move || {
+                                                                row_status.with(|(label, _)| label.clone())
+                                                            }}
+                                                        </span>
+                                                    </span>
+                                                </td>
+                                                <td
+                                                    role="gridcell"
+                                                    class="af-net-hide-sm af-net-wg-col-ips"
+                                                    title=move || row_allowed_ips.get()
+                                                >
+                                                    <span class=move || {
+                                                        if row_allowed_ips.with(|s| s.trim().is_empty()) {
+                                                            "af-v2-faint"
+                                                        } else {
+                                                            "af-v2-mono"
+                                                        }
+                                                    }>
+                                                        {move || {
+                                                            row_allowed_ips.with(|s| {
+                                                                if s.trim().is_empty() {
+                                                                    fmt_or_dash("")
+                                                                } else {
+                                                                    s.clone()
+                                                                }
+                                                            })
+                                                        }}
+                                                    </span>
+                                                </td>
+                                                <td
+                                                    role="gridcell"
+                                                    class="af-net-hide-sm af-net-wg-col-endpoint"
+                                                    title=move || row_endpoint.get()
+                                                >
+                                                    <span class=move || {
+                                                        if row_endpoint.with(|s| s.trim().is_empty()) {
+                                                            "af-v2-faint"
+                                                        } else {
+                                                            "af-v2-mono"
+                                                        }
+                                                    }>
+                                                        {move || {
+                                                            row_endpoint.with(|s| {
+                                                                if s.trim().is_empty() {
+                                                                    fmt_or_dash("")
+                                                                } else {
+                                                                    s.clone()
+                                                                }
+                                                            })
+                                                        }}
+                                                    </span>
+                                                </td>
+                                                <td role="gridcell" class="af-net-hide-sm">
+                                                    <span class=move || {
+                                                        if row_handshake.with(|(never, _)| *never) {
+                                                            "af-v2-faint"
+                                                        } else {
+                                                            "tabular-nums"
+                                                        }
+                                                    }>
+                                                        {move || {
+                                                            row_handshake.with(|(_, age)| age.clone())
+                                                        }}
+                                                    </span>
+                                                </td>
+                                                <td
+                                                    role="gridcell"
+                                                    class="af-v2-num af-net-hide-sm af-net-wg-col-rx"
+                                                    data-align="right"
+                                                >
+                                                    {move || row_rx.get()}
+                                                </td>
+                                                <td
+                                                    role="gridcell"
+                                                    class="af-v2-num af-net-hide-sm af-net-wg-col-tx"
+                                                    data-align="right"
+                                                >
+                                                    {move || row_tx.get()}
+                                                </td>
+                                                <td
+                                                    role="gridcell"
+                                                    class="af-net-col-actions af-net-hide-sm"
+                                                    on:click=move |event| event.stop_propagation()
+                                                >
+                                                    <ActionMenu label=row_actions_label>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            on:click=move |_| {
+                                                                if let Some(peer) =
+                                                                    row_peer.get_untracked()
+                                                                {
+                                                                    open_edit(peer);
+                                                                }
+                                                            }
+                                                        >
+                                                            <Icon name=IconName::Pencil />
+                                                            <span>{move || tt(context, "Edit peer")}</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            disabled=move || {
+                                                                row_copy_key
+                                                                    .with(|k| k.trim().is_empty())
+                                                            }
+                                                            on:click=move |_| {
+                                                                copy_to_clipboard(
+                                                                    context,
+                                                                    row_copy_key.get_untracked(),
+                                                                );
+                                                            }
+                                                        >
+                                                            <Icon name=IconName::Copy />
+                                                            <span>
+                                                                {move || {
+                                                                    tt(context, "Cluster.copyPubkey")
+                                                                }}
+                                                            </span>
+                                                        </button>
+                                                        <hr class="af-v2-divider" />
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            data-tone="danger"
+                                                            disabled=move || {
+                                                                busy.get()
+                                                                    || runner_down.get()
+                                                                    || !context.can_write_area(
+                                                                        crate::state::PeerArea::Network,
+                                                                    )
+                                                            }
+                                                            title=move || {
+                                                                if let Some(reason) = context
+                                                                    .area_block_reason(
+                                                                        crate::state::PeerArea::Network,
+                                                                        true,
+                                                                    )
+                                                                {
+                                                                    reason
+                                                                } else if runner_down.get() {
+                                                                    tt(
+                                                                        context,
+                                                                        "Privileged VPN runner is unavailable.",
+                                                                    )
+                                                                } else {
+                                                                    String::new()
+                                                                }
+                                                            }
+                                                            on:click=move |_| {
+                                                                if let Some(peer) =
+                                                                    row_peer.get_untracked()
+                                                                {
+                                                                    open_revoke(peer);
+                                                                }
+                                                            }
+                                                        >
+                                                            <Icon name=IconName::Trash />
+                                                            <span>{move || tt(context, "Revoke Peer")}</span>
+                                                        </button>
+                                                    </ActionMenu>
+                                                </td>
+                                            </tr>
+                                        }
+                                    }
+                                />
+                            </tbody>
+                        </table>
+                    </div>
+                    <Show when=move || held_peer_keys.with(Vec::is_empty)>
+                        <div class="af-v2-empty">
+                            {move || {
+                                if all_peer_rows.with(Vec::is_empty) {
+                                    tt(context, "Grid.noRows")
+                                } else {
+                                    tt(context, "Grid.noMatchingRows")
+                                }
+                            }}
+                        </div>
+                    </Show>
+                    <Show when=move || !held_peer_keys.with(Vec::is_empty)>
+                        <div class="af-v2-table-foot af-net-wg-foot">
+                            {move || {
+                                let template =
+                                    tt(context, "Use {arrows} and {enter} to open a peer");
+                                render_kbd_hint(&template)
+                            }}
+                        </div>
+                    </Show>
+                </div>
             </Show>
         </section>
         <Modal open=create title="Create WireGuard peer">
@@ -806,7 +1728,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                         {move || tt(context, "Client public key")}
                     </span>
                     <input
-                        class="af-input w-full min-w-0"
+                        class="af-input w-full min-w-0 af-net-key-field"
+                        spellcheck="false"
                         disabled=move || busy.get() || !enrolled_key.get().is_empty()
                         prop:value=move || text(&draft_value(form), "public_key")
                         on:input=move |event| {
@@ -852,12 +1775,15 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     />
                 </Show>
             </div>
-            <p class="af-notice af-notice-warn my-4">
-                {move || tt(
-                    context,
-                    "Generated private keys stay in this browser view. Download the configuration or scan the QR code after enrollment; it cannot be retrieved later.",
-                )}
-            </p>
+            <div role="note" class="af-v2-callout my-4" data-tone="warn">
+                <Icon name=IconName::TriangleAlert />
+                <div class="af-v2-callout-body">
+                    {move || tt(
+                        context,
+                        "Generated private keys stay in this browser view. Download the configuration or scan the QR code after enrollment; it cannot be retrieved later.",
+                    )}
+                </div>
+            </div>
             <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
                 <div class="af-actions">
                     <button
@@ -947,16 +1873,16 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     </button>
                 </div>
                 <div class="af-actions af-actions-end">
+                    // A clean dialog form says nothing: the disabled primary is enough.
+                    // The live region stays mounted (off-screen) so edits are announced.
                     <span
                         role="status"
                         class="text-xs text-slate-400 basis-full text-end me-3 sm:basis-auto sm:me-2"
+                        class:sr-only=move || !form.with(FormDraft::is_dirty)
                     >
                         {move || {
-                            if form.with(FormDraft::is_dirty) {
-                                tt(context, "Common.unsavedChanges")
-                            } else {
-                                tt(context, "Common.upToDate")
-                            }
+                            form.with(FormDraft::is_dirty)
+                                .then(|| tt(context, "Common.unsavedChanges"))
                         }}
                     </span>
                     <button type="button" class="af-btn" on:click=move |_| editing.set(false)>
@@ -983,19 +1909,22 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             </div>
         </Modal>
         <Modal open=export_open title="One-time WireGuard client configuration">
-            <p class="af-notice af-notice-warn mb-4">
-                {move || tt(
-                    context,
-                    "Save this configuration securely. Closing the dialog clears its private key from this view.",
-                )}
-            </p>
-            <div class="bg-white inline-block p-3 rounded-sm">
+            <div role="note" class="af-v2-callout mb-4" data-tone="warn">
+                <Icon name=IconName::TriangleAlert />
+                <div class="af-v2-callout-body">
+                    {move || tt(
+                        context,
+                        "Save this configuration securely. Closing the dialog clears its private key from this view.",
+                    )}
+                </div>
+            </div>
+            <div class="af-net-qr-tile">
                 <QrCodeSvg
                     payload=Signal::derive(move || exported.get())
                     label="WireGuard client configuration QR code"
                 />
             </div>
-            <pre class="af-code p-3 text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto my-4">
+            <pre class="af-code af-net-config-pre p-3 text-xs whitespace-pre-wrap break-all max-h-72 overflow-auto my-4">
                 {move || exported.get()}
             </pre>
             <div class="af-actions af-actions-end">
@@ -1018,8 +1947,27 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         </Modal>
         <ConfirmDialog
             open=revoke
-            title="Revoke this WireGuard peer?"
-            message="The selected peer will immediately lose VPN access and its persistent configuration will be removed."
+            title=Signal::derive(move || {
+                selected.with(|v| match wg_revoke_peer_label(v) {
+                    Some(peer) => {
+                        tt_with(context, "Revoke WireGuard peer {peer}?", &[("peer", &peer)])
+                    }
+                    None => tt(context, "Revoke this WireGuard peer?"),
+                })
+            })
+            message=Signal::derive(move || {
+                selected.with(|v| match wg_revoke_peer_label(v) {
+                    Some(peer) => tt_with(
+                        context,
+                        "{peer} will immediately lose VPN access and its persistent configuration will be removed.",
+                        &[("peer", &peer)],
+                    ),
+                    None => tt(
+                        context,
+                        "The selected peer will immediately lose VPN access and its persistent configuration will be removed.",
+                    ),
+                })
+            })
             confirm_label="Revoke Peer"
             busy
             danger=true
@@ -1044,7 +1992,7 @@ mod tests {
         for unknown in ["", "unknown", "other", "   "] {
             assert_eq!(
                 daemon_actions(unknown),
-                &["start", "stop", "restart"],
+                &["restart", "stop", "start"],
                 "{unknown}"
             );
         }
@@ -1067,12 +2015,82 @@ mod tests {
     }
 
     #[test]
-    fn wg_status_tone_class_tones_connected_only() {
+    fn wg_status_tone_tones_connected_only() {
+        assert_eq!(wg_status_tone(LinkState::Connected), "ok");
+        assert_eq!(wg_status_tone(LinkState::Idle), "idle");
+        assert_eq!(wg_status_tone(LinkState::Never), "idle");
+        assert_eq!(wireguard_state_v2_meta("running"), ("Running", Some("ok")));
+        assert_eq!(wireguard_state_v2_meta("error"), ("Error", Some("bad")));
+        assert_eq!(wireguard_state_v2_meta("stopped"), ("Stopped", None));
+    }
+
+    #[test]
+    fn wg_peer_filter_folds_unicode_case_including_umlauts() {
+        let peer = json!({
+            "peer_label": "Über-München",
+            "status_label": "Connected",
+            "allowed_ips": "10.66.66.2/32",
+            "endpoint": "198.51.100.14:51820",
+            "handshake_age": "15s ago",
+            "public_key": "pk-munich",
+            "live_only": false
+        });
+        assert!(wg_peer_matches_query(&peer, "", "Live only"));
+        assert!(wg_peer_matches_query(&peer, "über", "Live only"));
+        assert!(wg_peer_matches_query(&peer, "ÜBER", "Live only"));
+        assert!(wg_peer_matches_query(&peer, "MÜNCHEN", "Live only"));
+        assert!(wg_peer_matches_query(&peer, "münchen", "Live only"));
+        assert!(!wg_peer_matches_query(&peer, "berlin", "Live only"));
+
+        let live_peer = json!({
+            "peer_label": "ephemeral",
+            "live_only": true
+        });
+        assert!(wg_peer_matches_query(&live_peer, "nur live", "Nur Live"));
+    }
+
+    #[test]
+    fn wg_peer_row_keys_prefer_public_key_and_fallback_uniquely() {
+        let rows = [
+            json!({"public_key": "pk-a"}),
+            json!({"public_key": ""}),
+            json!({"public_key": "  "}),
+            json!({"public_key": "pk-a"}),
+            json!({}),
+        ];
         assert_eq!(
-            wg_status_tone_class(LinkState::Connected),
-            "af-status af-status-ok"
+            wg_peer_row_keys(&rows),
+            vec!["pk:pk-a", "anon:|", "anon:|#2", "pk:pk-a#2", "anon:|#3"]
         );
-        assert_eq!(wg_status_tone_class(LinkState::Idle), "af-tag");
-        assert_eq!(wg_status_tone_class(LinkState::Never), "af-tag");
+    }
+
+    #[test]
+    fn wg_peer_row_keys_do_not_depend_on_position() {
+        let laptop = json!({"name": "laptop", "allowed_ips": "10.66.66.2/32"});
+        let phone = json!({"name": "phone", "allowed_ips": "10.66.66.3/32"});
+        let other = json!({"public_key": "pk-z"});
+        let before = wg_peer_row_keys(&[laptop.clone(), phone.clone()]);
+        let after = wg_peer_row_keys(&[other, phone, laptop]);
+        assert_eq!(before[0], after[2]);
+        assert_eq!(before[1], after[1]);
+        assert_eq!(before[0], "anon:laptop|10.66.66.2/32");
+    }
+
+    #[test]
+    fn wg_revoke_peer_label_and_sort_glyph_cover_named_unnamed_and_sort_states() {
+        assert_eq!(
+            wg_revoke_peer_label(&json!({"name": "alex-workstation", "public_key": "pk-1"})),
+            Some("alex-workstation".to_string())
+        );
+        assert_eq!(
+            wg_revoke_peer_label(&json!({"name": "  ", "public_key": "pk-1"})),
+            Some("pk-1".to_string())
+        );
+        assert_eq!(wg_revoke_peer_label(&Value::Null), None);
+
+        assert_eq!(wg_sort_glyph("", false, "peer_label"), "↕");
+        assert_eq!(wg_sort_glyph("rx", false, "peer_label"), "↕");
+        assert_eq!(wg_sort_glyph("peer_label", false, "peer_label"), "↑");
+        assert_eq!(wg_sort_glyph("peer_label", true, "peer_label"), "↓");
     }
 }

@@ -5,17 +5,19 @@
 //! transcode job history over local same-origin `/api/v1/admin/peers/transcode`.
 
 use super::peers::{
-    compatibility_presentation, status_presentation, supports_transcode, PeerLinkView,
+    compatibility_presentation, status_presentation, supports_transcode, v2_tone, PeerLinkView,
 };
+use super::storage::{focused_element, save_may_move_focus};
 use super::{
     local_same_origin_post, peer_api_request, peer_package_update_path, PeerApiError,
     PeerErrorAlert, PEER_TRANSCODE_PATH,
 };
 use crate::state::{app, owned_resource_reads, run_resource_read, ResourceReads};
 use crate::tabs::busy::{SetBusyGuard, ValueBusyGuard};
-use crate::tabs::l10n::{tt, tt_with, ActionMenu, Badge, EmptyState, Section};
+use crate::tabs::l10n::{tt, tt_with, ActionMenu, EmptyState};
 use af_web_core::charts::{format_duration_span, parse_utc_timestamp_str_ms};
 use af_web_core::i18n::{translate, translate_with};
+use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -41,6 +43,68 @@ pub fn normalize_dispatch_policy(raw: &str) -> &'static str {
         "local_first" => "local_first",
         "balanced" => "balanced",
         _ => DEFAULT_DISPATCH_POLICY,
+    }
+}
+
+pub fn dispatch_policy_label_key(raw: &str) -> &'static str {
+    match normalize_dispatch_policy(raw) {
+        "local_first" => "Cluster.transcodeDispatchPolicyLocalFirst",
+        "balanced" => "Cluster.transcodeDispatchPolicyBalanced",
+        _ => "Cluster.transcodeDispatchPolicyRemoteFirst",
+    }
+}
+
+/// Summary published by [`TranscodeSection`] for the Cluster top summary strip tiles.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TranscodeStripSummary {
+    pub dispatch_enabled: bool,
+    pub dispatcher_active: bool,
+    pub policy_key: &'static str,
+    pub active_jobs: u32,
+    pub job_slots: u32,
+    pub eligible_workers: u32,
+    pub total_workers: u32,
+}
+
+pub fn compute_strip_summary(cfg: &TranscodeConfigResponse) -> TranscodeStripSummary {
+    let split_local_pools = matches!(
+        (cfg.local_active_gpu_jobs, cfg.local_active_cpu_jobs),
+        (Some(_), Some(_))
+    ) || cfg.local_max_cpu_jobs > 0;
+    let local_active = match (cfg.local_active_gpu_jobs, cfg.local_active_cpu_jobs) {
+        (Some(gpu), Some(cpu)) => cfg.local_active_jobs.max(gpu.saturating_add(cpu)),
+        _ => cfg.local_active_jobs,
+    };
+    let local_slots = if split_local_pools {
+        effective_local_max_jobs(cfg.local_max_jobs)
+            .saturating_add(effective_local_max_cpu_jobs(cfg))
+    } else {
+        effective_local_max_jobs(cfg.local_max_jobs)
+    };
+    let worker_active = cfg
+        .workers
+        .iter()
+        .filter(|worker| worker.enabled)
+        .fold(0u32, |acc, worker| acc.saturating_add(worker.active_jobs));
+    let worker_slots = cfg
+        .workers
+        .iter()
+        .filter(|worker| worker.enabled)
+        .fold(0u32, |acc, worker| acc.saturating_add(worker.max_jobs));
+    let eligible_workers = cfg
+        .workers
+        .iter()
+        .filter(|worker| worker.enabled && worker.eligible)
+        .count() as u32;
+
+    TranscodeStripSummary {
+        dispatch_enabled: cfg.enabled,
+        dispatcher_active: cfg.dispatcher_active,
+        policy_key: dispatch_policy_label_key(&cfg.dispatch_policy),
+        active_jobs: worker_active.saturating_add(local_active),
+        job_slots: worker_slots.saturating_add(local_slots),
+        eligible_workers,
+        total_workers: cfg.workers.len() as u32,
     }
 }
 
@@ -1044,7 +1108,7 @@ pub fn format_job_target(locale: &str, job: &TranscodeJobView) -> String {
 
 pub fn format_job_duration(locale: &str, started_at: &str, ended_at: Option<&str>) -> String {
     let Some(end_raw) = ended_at.map(str::trim).filter(|s| !s.is_empty()) else {
-        return translate(locale, "Cluster.transcodeJobRunning");
+        return "—".to_string();
     };
     let (Some(start_ms), Some(end_ms)) = (
         parse_utc_timestamp_str_ms(started_at),
@@ -1127,37 +1191,147 @@ enum StatusNotice {
     AlignQueuedPeer(String),
 }
 
+#[cfg(target_arch = "wasm32")]
+fn try_focus_element_id(id: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    let Some(el) = document.get_element_by_id(id) else {
+        return false;
+    };
+    let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>() else {
+        return false;
+    };
+    if !html_el.is_connected() || html_el.matches(":disabled").unwrap_or(false) {
+        return false;
+    }
+    let _ = html_el.focus();
+    document.active_element().as_ref() == Some(html_el.unchecked_ref())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_focus_ids(
+    timer_slot: StoredValue<Option<gloo_timers::callback::Timeout>, LocalStorage>,
+    session_epoch: RwSignal<u64>,
+    expected_epoch: u64,
+    candidates: Vec<String>,
+) {
+    timer_slot.set_value(None);
+    if candidates.iter().any(|id| try_focus_element_id(id)) {
+        return;
+    }
+    let origin = focused_element();
+    let timer = gloo_timers::callback::Timeout::new(0, move || {
+        // The user may have moved on since the first attempt.
+        if session_epoch.try_get_untracked() != Some(expected_epoch)
+            || !save_may_move_focus(origin.as_ref())
+        {
+            return;
+        }
+        let _ = candidates.iter().any(|id| try_focus_element_id(id));
+    });
+    timer_slot.set_value(Some(timer));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_focus_ids(
+    timer_slot: StoredValue<Option<gloo_timers::callback::Timeout>, LocalStorage>,
+    session_epoch: RwSignal<u64>,
+    expected_epoch: u64,
+    candidates: Vec<String>,
+) {
+    let _ = (timer_slot, session_epoch, expected_epoch, candidates);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalAlignRowData {
+    server_name: String,
+    package_version: Option<String>,
+    ffmpeg_version: Option<String>,
+    package_name: Option<String>,
+    render_nodes: Vec<TranscodeRenderNodeView>,
+    primary_render_node: Option<String>,
+    encoders: Vec<String>,
+    local_needs_update: bool,
+    any_mismatch: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkerAlignRowData {
+    peer_name: String,
+    link_state: String,
+    package_version: Option<String>,
+    ffmpeg_version: Option<String>,
+    render_node: Option<String>,
+    encoders: Vec<String>,
+    ffmpeg_mismatch: bool,
+    align_action: AlignAction,
+}
+
+/// Splits `"value (detail)"` before the parenthesis so a narrow table cell can only wrap there,
+/// never inside the version or device path.
+fn split_parenthetical(value: &str) -> (String, Option<String>) {
+    match value.find(" (") {
+        Some(index) => (
+            value[..index].to_string(),
+            Some(value[index + 1..].to_string()),
+        ),
+        None => (value.to_string(), None),
+    }
+}
+
+fn parenthetical_cell(value: &str) -> impl IntoView {
+    let (head, tail) = split_parenthetical(value);
+    view! {
+        <span class="af-cluster-nowrap">{head}</span>
+        {tail.map(|tail| view! { " " <span class="af-cluster-nowrap">{tail}</span> })}
+    }
+}
+
+fn active_jobs_meter_pct(active: u32, max: u32) -> u32 {
+    if max == 0 {
+        return 0;
+    }
+    active.min(max).saturating_mul(100) / max
+}
+
 #[component]
 pub fn RemoteTranscodeLocalOnly() -> impl IntoView {
     let context = app();
     view! {
-        <Section>
-            <div data-testid="cluster-transcode-local-only" class="space-y-4 min-w-0">
-                <div class="space-y-1 min-w-0">
-                    <h2 class="text-[15px] font-semibold leading-snug">
-                        {move || tt(context, "Cluster.transcodeHeading")}
-                    </h2>
-                    <p class="text-sm text-slate-400 break-words">
-                        {move || {
-                            let server = context.active_server_name().unwrap_or_default();
-                            tt_with(
-                                context,
-                                "PeerSwitch.clusterTranscodeLocalOnly",
-                                &[("server", &server)],
-                            )
-                        }}
-                    </p>
-                </div>
+        <div
+            data-testid="cluster-transcode-local-only"
+            class="af-v2-callout"
+            data-tone="warn"
+        >
+            <Icon name=IconName::TriangleAlert />
+            <div class="min-w-0">
+                <h3 class="af-v2-callout-title">
+                    {move || tt(context, "Cluster.transcodeHeading")}
+                </h3>
+                <p class="af-v2-callout-body">
+                    {move || {
+                        let server = context.active_server_name().unwrap_or_default();
+                        tt_with(
+                            context,
+                            "PeerSwitch.clusterTranscodeLocalOnly",
+                            &[("server", &server)],
+                        )
+                    }}
+                </p>
+            </div>
+            <div class="af-v2-callout-actions">
                 <button
                     type="button"
-                    class="af-btn af-flush-start"
-                    data-tone="accent"
+                    class="af-v2-btn af-v2-btn--sm"
+                    data-tone="warn"
                     on:click=move |_| context.exit_to_local_server()
                 >
                     {move || tt(context, "PeerSwitch.exitToThisServer")}
                 </button>
             </div>
-        </Section>
+        </div>
     }
 }
 
@@ -1168,6 +1342,8 @@ pub fn TranscodeSection(
     peers: Signal<Vec<PeerLinkView>>,
     parent_revision: RwSignal<u64>,
     on_refresh_peers: Callback<()>,
+    #[prop(optional)] strip_summary: Option<RwSignal<Option<TranscodeStripSummary>>>,
+    #[prop(optional)] hide_refresh: bool,
 ) -> impl IntoView {
     let context = app();
     let state = RwSignal::new(TranscodeSectionState::default());
@@ -1182,10 +1358,16 @@ pub fn TranscodeSection(
     let align_busy = RwSignal::new(BTreeSet::<String>::new());
     let reads = owned_resource_reads();
     let last_epoch = StoredValue::new(context.session_epoch.get_untracked());
+    let focus_timer = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
+    let last_policy_focus_id = StoredValue::new(String::from("cluster-transcode-dispatch-policy"));
 
     on_cleanup(move || {
+        focus_timer.set_value(None);
         let _ = mutation_generation.try_update(|g| *g = g.wrapping_add(1));
         let _ = load_generation.try_update(|g| *g = g.wrapping_add(1));
+        if let Some(sig) = strip_summary {
+            let _ = sig.try_set(None);
+        }
         reads.with_value(ResourceReads::cancel);
     });
 
@@ -1198,6 +1380,7 @@ pub fn TranscodeSection(
     Effect::new(move |_| {
         let epoch = context.session_epoch.get();
         if last_epoch.get_value() != epoch {
+            focus_timer.set_value(None);
             state.update(TranscodeSectionState::reset);
             load_error.set(None);
             mutation_error.set(None);
@@ -1254,6 +1437,16 @@ pub fn TranscodeSection(
     });
 
     let config_memo = Memo::new(move |_| state.with(|s| s.config.clone()));
+
+    Effect::new(move |_| {
+        let Some(sig) = strip_summary else {
+            return;
+        };
+        let next = config_memo.with(|cfg| cfg.as_ref().map(compute_strip_summary));
+        if sig.get_untracked() != next {
+            sig.set(next);
+        }
+    });
     // Name the server the worker toggle applies to so it can't be mistaken for a selected
     // peer's setting (issue #12).
     let worker_service_label = move || {
@@ -1276,67 +1469,74 @@ pub fn TranscodeSection(
 
     // Submits a targeted PUT /api/v1/admin/peers/transcode fenced by session epoch and
     // mutation generation, cancelling any stale in-flight GET before applying the result.
-    let submit_put = move |action: TranscodeAction,
-                           req: UpdateTranscodeConfigRequest,
-                           save_target: PutSaveTarget,
-                           on_success: Callback<TranscodeConfigResponse>| {
-        if busy_action.get_untracked() != TranscodeAction::Idle || !context.is_admin_untracked() {
-            return;
-        }
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
-        let epoch = context.session_epoch.get_untracked();
-        let ticket = mutation_generation.get_untracked();
-        mutation_error.set(None);
-        busy_action.set(action);
-        let mut guard = ValueBusyGuard::for_generation(busy_action, mutation_generation, ticket);
-        spawn_local(async move {
-            let result = peer_api_request::<TranscodeConfigResponse>(
-                PEER_TRANSCODE_PATH,
-                "PUT",
-                Some(&body),
-            )
-            .await;
-            if mutation_generation.try_get_untracked() != Some(ticket)
-                || context.session_epoch.try_get_untracked() != Some(epoch)
-                || !context.is_admin_untracked()
+    let submit_put =
+        move |action: TranscodeAction,
+              req: UpdateTranscodeConfigRequest,
+              save_target: PutSaveTarget,
+              on_success: Callback<(TranscodeConfigResponse, bool)>| {
+            if busy_action.get_untracked() != TranscodeAction::Idle || !context.is_admin_untracked()
             {
                 return;
             }
-            guard.release();
-            match result {
-                Ok(updated) => {
-                    // Cancel any older GET so it cannot overwrite this newer PUT response.
-                    load_generation.update(|g| *g = g.wrapping_add(1));
-                    reads.with_value(ResourceReads::cancel);
-                    loading.set(false);
-                    load_error.set(None);
-                    mutation_error.set(None);
-                    let response_for_cb = updated.clone();
-                    state.update(|s| match save_target {
-                        PutSaveTarget::Worker(ref link_id) => {
-                            s.apply_worker_saved(link_id, updated);
-                        }
-                        PutSaveTarget::DispatchPolicy => {
-                            s.apply_policy_saved(updated);
-                        }
-                        PutSaveTarget::None => {
-                            s.apply_loaded(updated);
-                        }
-                    });
-                    on_success.run(response_for_cb);
+            let body = match serde_json::to_value(&req) {
+                Ok(val) => val,
+                Err(err) => {
+                    mutation_error.set(Some(PeerApiError::client(err.to_string())));
+                    return;
                 }
-                Err(api_err) => {
-                    mutation_error.set(Some(api_err));
+            };
+            let epoch = context.session_epoch.get_untracked();
+            let ticket = mutation_generation.get_untracked();
+            // Read before the control is disabled and the request is awaited.
+            let origin = focused_element();
+            mutation_error.set(None);
+            busy_action.set(action);
+            let mut guard =
+                ValueBusyGuard::for_generation(busy_action, mutation_generation, ticket);
+            spawn_local(async move {
+                let result = peer_api_request::<TranscodeConfigResponse>(
+                    PEER_TRANSCODE_PATH,
+                    "PUT",
+                    Some(&body),
+                )
+                .await;
+                if mutation_generation.try_get_untracked() != Some(ticket)
+                    || context.session_epoch.try_get_untracked() != Some(epoch)
+                    || !context.is_admin_untracked()
+                {
+                    return;
                 }
-            }
-        });
-    };
+                guard.release();
+                match result {
+                    Ok(updated) => {
+                        // Cancel any older GET so it cannot overwrite this newer PUT response.
+                        load_generation.update(|g| *g = g.wrapping_add(1));
+                        reads.with_value(ResourceReads::cancel);
+                        loading.set(false);
+                        load_error.set(None);
+                        mutation_error.set(None);
+                        let response_for_cb = updated.clone();
+                        // Decided before the state update unmounts the Save button.
+                        let may_move_focus = save_may_move_focus(origin.as_ref());
+                        state.update(|s| match save_target {
+                            PutSaveTarget::Worker(ref link_id) => {
+                                s.apply_worker_saved(link_id, updated);
+                            }
+                            PutSaveTarget::DispatchPolicy => {
+                                s.apply_policy_saved(updated);
+                            }
+                            PutSaveTarget::None => {
+                                s.apply_loaded(updated);
+                            }
+                        });
+                        on_success.run((response_for_cb, may_move_focus));
+                    }
+                    Err(api_err) => {
+                        mutation_error.set(Some(api_err));
+                    }
+                }
+            });
+        };
 
     let submit_align_update = Callback::new(move |action: AlignAction| {
         if !context.is_admin_untracked() {
@@ -1417,7 +1617,7 @@ pub fn TranscodeSection(
             TranscodeAction::ToggleGlobal,
             build_toggle_enabled_request(next),
             PutSaveTarget::None,
-            Callback::new(move |updated: TranscodeConfigResponse| {
+            Callback::new(move |(updated, _): (TranscodeConfigResponse, bool)| {
                 let key = if updated.enabled {
                     "Cluster.transcodeGlobalEnabledToast"
                 } else {
@@ -1436,7 +1636,7 @@ pub fn TranscodeSection(
             TranscodeAction::ToggleWorkerService,
             build_toggle_worker_service_request(next),
             PutSaveTarget::None,
-            Callback::new(move |updated: TranscodeConfigResponse| {
+            Callback::new(move |(updated, _): (TranscodeConfigResponse, bool)| {
                 let key = if updated.worker_service_enabled {
                     "Cluster.transcodeWorkerServiceEnabledToast"
                 } else {
@@ -1463,52 +1663,82 @@ pub fn TranscodeSection(
                 return;
             }
         };
+        let expected_epoch = context.session_epoch.get_untracked();
         submit_put(
             TranscodeAction::SaveDispatchPolicy,
             req,
             PutSaveTarget::DispatchPolicy,
-            Callback::new(move |_updated: TranscodeConfigResponse| {
-                context.toast("Cluster.transcodeDispatchPolicySavedToast", false);
-            }),
+            Callback::new(
+                move |(_, may_move_focus): (TranscodeConfigResponse, bool)| {
+                    context.toast("Cluster.transcodeDispatchPolicySavedToast", false);
+                    if !may_move_focus {
+                        return;
+                    }
+                    let edited = last_policy_focus_id.get_value();
+                    schedule_focus_ids(
+                        focus_timer,
+                        context.session_epoch,
+                        expected_epoch,
+                        vec![
+                            edited,
+                            "cluster-transcode-dispatch-policy".to_string(),
+                            "cluster-transcode-dispatch-policy-status".to_string(),
+                        ],
+                    );
+                },
+            ),
         );
     };
 
-    let on_save_worker = Callback::new(move |(link_id, peer_name): (String, String)| {
-        let draft = state.with_untracked(|s| {
-            s.config
-                .as_ref()
-                .and_then(|cfg| cfg.workers.iter().find(|w| w.link_id == link_id))
-                .map(|worker| s.draft_for(worker))
-        });
-        let Some(draft) = draft else {
-            return;
-        };
-        let req = match build_update_worker_request(
-            &link_id,
-            draft.enabled,
-            &draft.weight_input,
-            &draft.max_jobs_input,
-        ) {
-            Ok(req) => req,
-            Err(key) => {
-                mutation_error.set(Some(PeerApiError::client(tt(context, key))));
+    let on_save_worker = Callback::new(
+        move |(link_id, peer_name, focus_candidates): (String, String, Vec<String>)| {
+            let draft = state.with_untracked(|s| {
+                s.config
+                    .as_ref()
+                    .and_then(|cfg| cfg.workers.iter().find(|w| w.link_id == link_id))
+                    .map(|worker| s.draft_for(worker))
+            });
+            let Some(draft) = draft else {
                 return;
-            }
-        };
-        let peer_for_toast = peer_name.clone();
-        submit_put(
-            TranscodeAction::SaveWorker(link_id.clone()),
-            req,
-            PutSaveTarget::Worker(link_id),
-            Callback::new(move |_updated: TranscodeConfigResponse| {
-                context.toast_with(
-                    "Cluster.transcodeWorkerSavedToast",
-                    &[("peer", &peer_for_toast)],
-                    false,
-                );
-            }),
-        );
-    });
+            };
+            let req = match build_update_worker_request(
+                &link_id,
+                draft.enabled,
+                &draft.weight_input,
+                &draft.max_jobs_input,
+            ) {
+                Ok(req) => req,
+                Err(key) => {
+                    mutation_error.set(Some(PeerApiError::client(tt(context, key))));
+                    return;
+                }
+            };
+            let peer_for_toast = peer_name.clone();
+            let expected_epoch = context.session_epoch.get_untracked();
+            submit_put(
+                TranscodeAction::SaveWorker(link_id.clone()),
+                req,
+                PutSaveTarget::Worker(link_id),
+                Callback::new(
+                    move |(_, may_move_focus): (TranscodeConfigResponse, bool)| {
+                        context.toast_with(
+                            "Cluster.transcodeWorkerSavedToast",
+                            &[("peer", &peer_for_toast)],
+                            false,
+                        );
+                        if may_move_focus {
+                            schedule_focus_ids(
+                                focus_timer,
+                                context.session_epoch,
+                                expected_epoch,
+                                focus_candidates.clone(),
+                            );
+                        }
+                    },
+                ),
+            );
+        },
+    );
 
     let on_run_parity = Callback::new(move |(link_id, peer_name): (String, String)| {
         let req = match build_parity_test_request(&link_id) {
@@ -1524,7 +1754,7 @@ pub fn TranscodeSection(
             TranscodeAction::RunParity(link_id),
             req,
             PutSaveTarget::None,
-            Callback::new(move |updated: TranscodeConfigResponse| {
+            Callback::new(move |(updated, _): (TranscodeConfigResponse, bool)| {
                 if let Some(parity) = updated.parity_result.as_ref() {
                     let ms = parity.elapsed_ms.to_string();
                     if parity.ok {
@@ -1561,9 +1791,12 @@ pub fn TranscodeSection(
         );
     });
 
+    let has_config = Memo::new(move |_| state.with(|s| s.config.is_some()));
+
     let worker_ids = Memo::new(move |_| {
-        config_memo.with(|cfg| {
-            cfg.as_ref()
+        state.with(|s| {
+            s.config
+                .as_ref()
                 .map(|c| {
                     c.workers
                         .iter()
@@ -1574,42 +1807,104 @@ pub fn TranscodeSection(
         })
     });
 
+    let mismatch_banners = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        state.with(|s| {
+            s.config
+                .as_ref()
+                .map(|cfg| {
+                    cfg.workers
+                        .iter()
+                        .filter_map(|w| {
+                            format_mismatch_banner(&locale, &cfg.local, w)
+                                .map(|msg| (w.link_id.clone(), msg))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+
+    let local_align_data = Memo::new(move |_| {
+        state.with(|s| {
+            s.config.as_ref().map(|cfg| LocalAlignRowData {
+                server_name: cfg.local.server_name.clone(),
+                package_version: cfg.local.package_version.clone(),
+                ffmpeg_version: cfg.local.ffmpeg_version.clone(),
+                package_name: cfg
+                    .local
+                    .package_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty()),
+                render_nodes: cfg.local.render_nodes.clone(),
+                primary_render_node: cfg.local.primary_render_node.clone(),
+                encoders: cfg.local.encoders.clone(),
+                local_needs_update: cfg
+                    .workers
+                    .iter()
+                    .any(|w| matches!(resolve_align_action(w), AlignAction::UpdateLocal { .. })),
+                any_mismatch: cfg.workers.iter().any(|w| w.ffmpeg_mismatch),
+            })
+        })
+    });
+
+    let job_ids = Memo::new(move |_| {
+        state.with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| {
+                    c.recent_jobs
+                        .iter()
+                        .map(|j| j.id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    let has_jobs = Memo::new(move |_| !job_ids.with(Vec::is_empty));
+
     view! {
-        <Section>
-            <div data-testid="cluster-transcode-section" class="space-y-6 min-w-0">
-                <div class="af-section-head items-start">
-                    <div class="space-y-1 min-w-0">
-                        <h2 class="text-[15px] font-semibold leading-snug">
-                            {move || tt(context, "Cluster.transcodeHeading")}
-                        </h2>
-                        <p class="text-sm text-slate-400">
+        <div data-testid="cluster-transcode-section" class="af-cluster-tc">
+            <section class="af-v2-section">
+                <div class="af-v2-section-head">
+                    <div class="af-cluster-sec-title">
+                        <h3>{move || tt(context, "Cluster.transcodeHeading")}</h3>
+                        <p class="af-v2-section-desc">
                             {move || tt(context, "Cluster.transcodeDescription")}
                         </p>
                     </div>
-                    <button
-                        type="button"
-                        class="af-btn af-flush-start af-flush-end shrink-0"
-                        disabled=move || loading.get() || is_mutating.get()
-                        aria-label=move || tt(context, "Cluster.transcodeRefreshAction")
-                        on:click=move |_| trigger_local_refresh.run(())
-                    >
-                        {move || tt(context, "Common.refresh")}
-                    </button>
+                    {(!hide_refresh).then(|| {
+                        view! {
+                            <div class="af-v2-section-actions">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    data-variant="ghost"
+                                    disabled=move || loading.get() || is_mutating.get()
+                                    aria-label=move || tt(context, "Cluster.transcodeRefreshAction")
+                                    on:click=move |_| trigger_local_refresh.run(())
+                                >
+                                    <Icon name=IconName::RefreshCw />
+                                    <span>{move || tt(context, "Common.refresh")}</span>
+                                </button>
+                            </div>
+                        }
+                    })}
                 </div>
 
                 <Show when=move || loading.get() && config_memo.with(Option::is_none)>
-                    <p role="status" class="text-sm text-slate-400 py-2">
+                    <p role="status" class="af-cluster-inline-loading">
                         {move || tt(context, "Common.loading")}
                     </p>
                 </Show>
 
                 <Show when=move || load_error.get().is_some()>
-                    <div class="space-y-3">
+                    <div class="af-cluster-stack-sm">
                         <PeerErrorAlert error=load_error />
                         <div>
                             <button
                                 type="button"
-                                class="af-btn"
+                                class="af-v2-btn af-v2-btn--sm"
                                 on:click=move |_| trigger_local_refresh.run(())
                             >
                                 {move || tt(context, "Common.retry")}
@@ -1640,258 +1935,281 @@ pub fn TranscodeSection(
                                 <div
                                     role="status"
                                     data-testid="transcode-status-notice"
-                                    class="af-notice af-notice-ok text-xs flex items-start justify-between gap-3"
+                                    class="af-v2-callout"
+                                    data-tone="ok"
                                 >
-                                    <p class="break-words">{message}</p>
-                                    <button
-                                        type="button"
-                                        class="af-btn shrink-0"
-                                        aria-label=move || tt(context, "Cluster.dismissError")
-                                        on:click=move |_| status_notice.set(None)
-                                    >
-                                        "×"
-                                    </button>
+                                    <Icon name=IconName::Check />
+                                    <p class="af-v2-callout-body">{message}</p>
+                                    <div class="af-v2-callout-actions">
+                                        <button
+                                            type="button"
+                                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                            aria-label=move || tt(context, "Cluster.dismissError")
+                                            on:click=move |_| status_notice.set(None)
+                                        >
+                                            <Icon name=IconName::X />
+                                        </button>
+                                    </div>
                                 </div>
                             }
                         })
                     }}
                 </Show>
 
-                <Show when=move || config_memo.with(Option::is_some)>
-                    // 1. Global dispatcher & local worker service controls + runtime badges
-                    <div class="min-w-0">
-                        <div class="af-row flex items-start justify-between gap-4 min-w-0">
-                            <div class="space-y-1 min-w-0">
-                                <p class="text-sm font-semibold text-slate-100">
+                <Show when=move || has_config.get()>
+                    // 1. Global dispatcher & local worker service controls + runtime health + paths
+                    <div class="af-v2-panel af-v2-rows">
+                        <div class="af-v2-row af-cluster-toggle-row">
+                            <div class="af-cluster-row-copy">
+                                <div class="af-v2-row-title">
                                     {move || tt(context, "Cluster.transcodeGlobalEnableLabel")}
-                                </p>
-                                <p class="text-xs text-slate-400 break-words">
+                                </div>
+                                <p class="af-v2-row-desc">
                                     {move || tt(context, "Cluster.transcodeGlobalEnableHint")}
                                 </p>
                             </div>
-                            <button
-                                type="button"
-                                role="switch"
-                                data-testid="transcode-global-toggle"
-                                aria-checked=move || {
-                                    if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
-                                        "true"
-                                    } else {
-                                        "false"
+                            <div class="af-cluster-row-ctl">
+                                <Show when=move || busy_action.get() == TranscodeAction::ToggleGlobal>
+                                    <span class="af-cluster-busy-note">
+                                        {move || tt(context, "Cluster.transcodeSwitchUpdating")}
+                                    </span>
+                                </Show>
+                                <input
+                                    type="checkbox"
+                                    role="switch"
+                                    data-testid="transcode-global-toggle"
+                                    class="af-v2-switch"
+                                    aria-checked=move || {
+                                        if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
+                                            "true"
+                                        } else {
+                                            "false"
+                                        }
                                     }
-                                }
-                                aria-label=move || tt(context, "Cluster.transcodeGlobalEnableLabel")
-                                disabled=move || is_mutating.get()
-                                class="af-btn shrink-0"
-                                data-tone=move || {
-                                    config_memo
-                                        .with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled))
-                                        .then_some("success")
-                                }
-                                on:click=toggle_global
-                            >
-                                {move || {
-                                    if busy_action.get() == TranscodeAction::ToggleGlobal {
-                                        tt(context, "Cluster.transcodeSwitchUpdating")
-                                    } else if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
-                                        tt(context, "Cluster.transcodeSwitchEnabled")
-                                    } else {
-                                        tt(context, "Cluster.transcodeSwitchDisabled")
+                                    aria-label=move || tt(context, "Cluster.transcodeGlobalEnableLabel")
+                                    disabled=move || is_mutating.get()
+                                    prop:checked=move || {
+                                        let _ = busy_action.get();
+                                        config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled))
                                     }
-                                }}
-                            </button>
+                                    on:change=toggle_global
+                                />
+                            </div>
                         </div>
 
-                        <div class="af-row flex items-start justify-between gap-4 min-w-0">
-                            <div class="space-y-1 min-w-0">
-                                <p class="text-sm font-semibold text-slate-100">
+                        <div class="af-v2-row af-cluster-toggle-row">
+                            <div class="af-cluster-row-copy">
+                                <div class="af-v2-row-title">
                                     {worker_service_label}
-                                </p>
-                                <p class="text-xs text-slate-400 break-words">
+                                </div>
+                                <p class="af-v2-row-desc">
                                     {move || tt(context, "Cluster.transcodeWorkerServiceHint")}
                                 </p>
                             </div>
-                            <button
-                                type="button"
-                                role="switch"
-                                data-testid="transcode-worker-service-toggle"
-                                aria-checked=move || {
-                                    if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
-                                        "true"
-                                    } else {
-                                        "false"
+                            <div class="af-cluster-row-ctl">
+                                <Show when=move || busy_action.get() == TranscodeAction::ToggleWorkerService>
+                                    <span class="af-cluster-busy-note">
+                                        {move || tt(context, "Cluster.transcodeSwitchUpdating")}
+                                    </span>
+                                </Show>
+                                <input
+                                    type="checkbox"
+                                    role="switch"
+                                    data-testid="transcode-worker-service-toggle"
+                                    class="af-v2-switch"
+                                    aria-checked=move || {
+                                        if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
+                                            "true"
+                                        } else {
+                                            "false"
+                                        }
                                     }
-                                }
-                                aria-label=worker_service_label
-                                disabled=move || is_mutating.get()
-                                class="af-btn shrink-0"
-                                data-tone=move || {
-                                    config_memo
-                                        .with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled))
-                                        .then_some("success")
-                                }
-                                on:click=toggle_worker_service
-                            >
-                                {move || {
-                                    if busy_action.get() == TranscodeAction::ToggleWorkerService {
-                                        tt(context, "Cluster.transcodeSwitchUpdating")
-                                    } else if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
-                                        tt(context, "Cluster.transcodeSwitchEnabled")
-                                    } else {
-                                        tt(context, "Cluster.transcodeSwitchDisabled")
+                                    aria-label=worker_service_label
+                                    disabled=move || is_mutating.get()
+                                    prop:checked=move || {
+                                        let _ = busy_action.get();
+                                        config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled))
                                     }
-                                }}
-                            </button>
+                                    on:change=toggle_worker_service
+                                />
+                            </div>
                         </div>
 
                         <form
                             data-testid="transcode-dispatch-policy-panel"
-                            class="af-row space-y-3 min-w-0"
+                            class="af-v2-row af-cluster-policy-row"
                             on:submit=move |event| {
                                 event.prevent_default();
                                 on_save_dispatch_policy(());
                             }
                         >
-                            <div class="flex flex-wrap items-start justify-between gap-3">
-                                <div class="space-y-1 min-w-0">
-                                    <div class="flex flex-wrap items-center gap-2">
-                                        <p class="text-sm font-semibold text-slate-100">
-                                            {move || tt(context, "Cluster.transcodeDispatchPolicyHeading")}
-                                        </p>
-                                        <Show when=move || is_dispatch_dirty.get()>
-                                            <Badge label="Common.unsavedChanges" tone="warning" />
-                                        </Show>
-                                    </div>
-                                    <p class="text-xs text-slate-400 break-words">
-                                        {move || tt(context, "Cluster.transcodeDispatchPolicyHint")}
-                                    </p>
+                            <div class="af-cluster-row-copy">
+                                <div class="af-cluster-title-line">
+                                    <span class="af-v2-row-title">
+                                        {move || tt(context, "Cluster.transcodeDispatchPolicyHeading")}
+                                    </span>
+                                    <Show when=move || is_dispatch_dirty.get()>
+                                        <span class="af-v2-chip af-cluster-chip-inline" data-tone="warn">
+                                            {move || tt(context, "Common.unsavedChanges")}
+                                        </span>
+                                    </Show>
+                                    {move || {
+                                        let cfg = config_memo.get()?;
+                                        let selected = dispatch_draft.get().dispatch_policy;
+                                        matches!(selected.as_str(), "local_first" | "balanced").then(|| {
+                                            let locale = crate::tabs::l10n::locale(context);
+                                            let badge_text = local_active_jobs_tag(&locale, &cfg);
+                                            view! {
+                                                <span
+                                                    data-testid="transcode-local-active-jobs-badge"
+                                                    class="af-v2-chip af-cluster-chip-inline af-v2-mono"
+                                                >
+                                                    {badge_text}
+                                                </span>
+                                            }
+                                        })
+                                    }}
                                 </div>
-                                {move || {
-                                    let cfg = config_memo.get()?;
-                                    let selected = dispatch_draft.get().dispatch_policy;
-                                    matches!(selected.as_str(), "local_first" | "balanced").then(|| {
-                                        let locale = crate::tabs::l10n::locale(context);
-                                        let badge_text = local_active_jobs_tag(&locale, &cfg);
-                                        view! {
-                                            <span
-                                                data-testid="transcode-local-active-jobs-badge"
-                                                class="af-tag font-mono shrink-0"
-                                            >
-                                                {badge_text}
-                                            </span>
-                                        }
-                                    })
-                                }}
+                                <p class="af-v2-row-desc">
+                                    {move || tt(context, "Cluster.transcodeDispatchPolicyShortHint")}
+                                </p>
                             </div>
 
-                            <div class="flex flex-wrap items-end justify-between gap-4">
-                                <div class="flex flex-wrap items-end gap-4 min-w-0">
-                                    <div class="space-y-1 min-w-0">
-                                        <label
-                                            for="cluster-transcode-dispatch-policy"
-                                            class="block text-xs text-slate-300"
-                                        >
-                                            {move || tt(context, "Cluster.transcodeDispatchPolicyLabel")}
-                                        </label>
-                                        <select
-                                            id="cluster-transcode-dispatch-policy"
-                                            data-testid="transcode-dispatch-policy-select"
-                                            class="af-input"
-                                            disabled=move || is_mutating.get()
-                                            prop:value=move || dispatch_draft.get().dispatch_policy
-                                            on:change=move |event| {
-                                                let value = event_target_value(&event);
-                                                state.update(|s| {
-                                                    s.update_dispatch_draft(|d| {
-                                                        d.dispatch_policy = value;
-                                                    });
+                            <div class="af-cluster-policy-ctl">
+                                <div class="af-v2-field af-cluster-policy-select-field">
+                                    <label for="cluster-transcode-dispatch-policy" class="sr-only">
+                                        {move || tt(context, "Cluster.transcodeDispatchPolicyLabel")}
+                                    </label>
+                                    <select
+                                        id="cluster-transcode-dispatch-policy"
+                                        data-testid="transcode-dispatch-policy-select"
+                                        class="af-v2-select"
+                                        disabled=move || is_mutating.get()
+                                        prop:value=move || dispatch_draft.get().dispatch_policy
+                                        on:change=move |event| {
+                                            let value = event_target_value(&event);
+                                            last_policy_focus_id.set_value(
+                                                "cluster-transcode-dispatch-policy".to_string(),
+                                            );
+                                            state.update(|s| {
+                                                s.update_dispatch_draft(|d| {
+                                                    d.dispatch_policy = value;
                                                 });
-                                            }
-                                        >
-                                            <option value="remote_first">
-                                                {move || tt(context, "Cluster.transcodeDispatchPolicyRemoteFirst")}
-                                            </option>
-                                            <option value="local_first">
-                                                {move || tt(context, "Cluster.transcodeDispatchPolicyLocalFirst")}
-                                            </option>
-                                            <option value="balanced">
-                                                {move || tt(context, "Cluster.transcodeDispatchPolicyBalanced")}
-                                            </option>
-                                        </select>
-                                    </div>
-
-                                    <div class="space-y-1">
-                                        <label
-                                            for="cluster-transcode-local-max-jobs"
-                                            class="block text-xs text-slate-300"
-                                        >
-                                            {move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")}
-                                        </label>
-                                        <input
-                                            id="cluster-transcode-local-max-jobs"
-                                            data-testid="transcode-local-max-jobs-input"
-                                            type="number"
-                                            min=LOCAL_MAX_JOBS_MIN.to_string()
-                                            max=LOCAL_MAX_JOBS_MAX.to_string()
-                                            inputmode="numeric"
-                                            class="af-input w-24 text-sm font-mono"
-                                            disabled=move || is_mutating.get()
-                                            prop:value=move || dispatch_draft.get().local_max_jobs_input
-                                            on:input=move |event| {
-                                                let value = event_target_value(&event);
-                                                state.update(|s| {
-                                                    s.update_dispatch_draft(|d| {
-                                                        d.local_max_jobs_input = value;
-                                                    });
-                                                });
-                                            }
-                                        />
-                                    </div>
-
-                                    <div class="space-y-1">
-                                        <label
-                                            for="cluster-transcode-local-max-cpu-jobs"
-                                            class="block text-xs text-slate-300"
-                                        >
-                                            {move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")}
-                                        </label>
-                                        <input
-                                            id="cluster-transcode-local-max-cpu-jobs"
-                                            data-testid="transcode-local-max-cpu-jobs-input"
-                                            type="number"
-                                            min=LOCAL_MAX_JOBS_MIN.to_string()
-                                            max=LOCAL_MAX_JOBS_MAX.to_string()
-                                            inputmode="numeric"
-                                            class="af-input w-24 text-sm font-mono"
-                                            disabled=move || is_mutating.get()
-                                            prop:value=move || dispatch_draft.get().local_max_cpu_jobs_input
-                                            on:input=move |event| {
-                                                let value = event_target_value(&event);
-                                                state.update(|s| {
-                                                    s.update_dispatch_draft(|d| {
-                                                        d.local_max_cpu_jobs_input = value;
-                                                    });
-                                                });
-                                            }
-                                        />
-                                    </div>
+                                            });
+                                        }
+                                    >
+                                        <option value="remote_first">
+                                            {move || tt(context, "Cluster.transcodeDispatchPolicyRemoteFirst")}
+                                        </option>
+                                        <option value="local_first">
+                                            {move || tt(context, "Cluster.transcodeDispatchPolicyLocalFirst")}
+                                        </option>
+                                        <option value="balanced">
+                                            {move || tt(context, "Cluster.transcodeDispatchPolicyBalanced")}
+                                        </option>
+                                    </select>
                                 </div>
 
-                                <button
-                                    type="submit"
-                                    data-testid="transcode-dispatch-policy-save"
-                                    class="af-btn af-flush-start af-flush-end shrink-0"
-                                    data-tone="accent"
-                                    disabled=move || is_mutating.get()
-                                >
-                                    {move || {
-                                        if busy_action.get() == TranscodeAction::SaveDispatchPolicy {
-                                            tt(context, "Cluster.transcodeDispatchPolicySaving")
-                                        } else {
-                                            tt(context, "Cluster.transcodeDispatchPolicySaveAction")
+                                <div class="af-v2-field af-cluster-num-field">
+                                    <label for="cluster-transcode-local-max-jobs">
+                                        {move || tt(context, "Cluster.transcodeLocalGpuJobsShortLabel")}
+                                    </label>
+                                    <span id="cluster-transcode-local-max-jobs-desc" class="sr-only">
+                                        {move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")}
+                                    </span>
+                                    <input
+                                        id="cluster-transcode-local-max-jobs"
+                                        data-testid="transcode-local-max-jobs-input"
+                                        type="number"
+                                        min=LOCAL_MAX_JOBS_MIN.to_string()
+                                        max=LOCAL_MAX_JOBS_MAX.to_string()
+                                        inputmode="numeric"
+                                        aria-describedby="cluster-transcode-local-max-jobs-desc"
+                                        title=move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")
+                                        class="af-v2-input af-cluster-num-input"
+                                        disabled=move || is_mutating.get()
+                                        prop:value=move || dispatch_draft.get().local_max_jobs_input
+                                        on:input=move |event| {
+                                            let value = event_target_value(&event);
+                                            last_policy_focus_id.set_value(
+                                                "cluster-transcode-local-max-jobs".to_string(),
+                                            );
+                                            state.update(|s| {
+                                                s.update_dispatch_draft(|d| {
+                                                    d.local_max_jobs_input = value;
+                                                });
+                                            });
                                         }
-                                    }}
-                                </button>
+                                    />
+                                </div>
+
+                                <div class="af-v2-field af-cluster-num-field">
+                                    <label for="cluster-transcode-local-max-cpu-jobs">
+                                        {move || tt(context, "Cluster.transcodeLocalCpuJobsShortLabel")}
+                                    </label>
+                                    <span id="cluster-transcode-local-max-cpu-jobs-desc" class="sr-only">
+                                        {move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")}
+                                    </span>
+                                    <input
+                                        id="cluster-transcode-local-max-cpu-jobs"
+                                        data-testid="transcode-local-max-cpu-jobs-input"
+                                        type="number"
+                                        min=LOCAL_MAX_JOBS_MIN.to_string()
+                                        max=LOCAL_MAX_JOBS_MAX.to_string()
+                                        inputmode="numeric"
+                                        aria-describedby="cluster-transcode-local-max-cpu-jobs-desc"
+                                        title=move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")
+                                        class="af-v2-input af-cluster-num-input"
+                                        disabled=move || is_mutating.get()
+                                        prop:value=move || dispatch_draft.get().local_max_cpu_jobs_input
+                                        on:input=move |event| {
+                                            let value = event_target_value(&event);
+                                            last_policy_focus_id.set_value(
+                                                "cluster-transcode-local-max-cpu-jobs".to_string(),
+                                            );
+                                            state.update(|s| {
+                                                s.update_dispatch_draft(|d| {
+                                                    d.local_max_cpu_jobs_input = value;
+                                                });
+                                            });
+                                        }
+                                    />
+                                </div>
+
+                                <Show
+                                    when=move || {
+                                        is_dispatch_dirty.get()
+                                            || busy_action.get() == TranscodeAction::SaveDispatchPolicy
+                                    }
+                                    fallback=move || {
+                                        view! {
+                                            <span
+                                                id="cluster-transcode-dispatch-policy-status"
+                                                role="status"
+                                                tabindex="-1"
+                                                data-testid="transcode-dispatch-policy-status"
+                                                class="af-cluster-clean-status"
+                                            >
+                                                {move || tt(context, "Common.upToDate")}
+                                            </span>
+                                        }
+                                    }
+                                >
+                                    <button
+                                        type="submit"
+                                        data-testid="transcode-dispatch-policy-save"
+                                        class="af-v2-btn af-v2-btn--sm af-cluster-policy-save"
+                                        disabled=move || is_mutating.get()
+                                    >
+                                        {move || {
+                                            if busy_action.get() == TranscodeAction::SaveDispatchPolicy {
+                                                tt(context, "Cluster.transcodeDispatchPolicySaving")
+                                            } else {
+                                                tt(context, "Cluster.transcodeDispatchPolicySaveAction")
+                                            }
+                                        }}
+                                    </button>
+                                </Show>
                             </div>
                         </form>
 
@@ -1899,26 +2217,26 @@ pub fn TranscodeSection(
                             let cfg = config_memo.get()?;
                             let locale = crate::tabs::l10n::locale(context);
                             let dispatcher_badge = if cfg.dispatcher_active {
-                                ("Cluster.transcodeStatusDispatcherActive", "success")
+                                ("Cluster.transcodeStatusDispatcherActive", "ok")
                             } else {
-                                ("Cluster.transcodeStatusDispatcherInactive", "muted")
+                                ("Cluster.transcodeStatusDispatcherInactive", "idle")
                             };
                             let shim_badge = if cfg.shim_installed {
-                                ("Cluster.transcodeStatusShimInstalled", "success")
+                                ("Cluster.transcodeStatusShimInstalled", "ok")
                             } else {
-                                ("Cluster.transcodeStatusShimMissing", "muted")
+                                ("Cluster.transcodeStatusShimMissing", "idle")
                             };
                             let dropin_badge = if cfg.jellyfin_dropin_enabled {
-                                ("Cluster.transcodeStatusDropinEnabled", "success")
+                                ("Cluster.transcodeStatusDropinEnabled", "ok")
                             } else {
-                                ("Cluster.transcodeStatusDropinDisabled", "muted")
+                                ("Cluster.transcodeStatusDropinDisabled", "idle")
                             };
                             let worker_badge = if cfg.worker_service_active {
-                                ("Cluster.transcodeStatusWorkerActive", "success")
+                                ("Cluster.transcodeStatusWorkerActive", "ok")
                             } else if cfg.worker_service_enabled {
-                                ("Cluster.transcodeStatusWorkerEnabledStopped", "warning")
+                                ("Cluster.transcodeStatusWorkerEnabledStopped", "warn")
                             } else {
-                                ("Cluster.transcodeStatusWorkerDisabled", "muted")
+                                ("Cluster.transcodeStatusWorkerDisabled", "idle")
                             };
                             let local_hw_verified = cfg.local.hw_encoders_verified;
                             let local_adapt_badge =
@@ -1939,70 +2257,113 @@ pub fn TranscodeSection(
                             );
                             let local_hw_decoders = cfg.local.hw_decoders.clone();
                             let dispatcher_socket = cfg.dispatcher_socket.clone();
+                            let dispatcher_socket_child = dispatcher_socket.clone();
                             let shim_path = cfg.shim_path.clone();
+                            let shim_path_child = shim_path.clone();
                             let reported_ffmpeg = cfg
                                 .jellyfin_reported_ffmpeg
                                 .clone()
                                 .filter(|s| !s.trim().is_empty());
                             let shim_warning = jellyfin_shim_warning(context, &cfg);
-                            let local_paths = match (
-                                cfg.local.transcoding_temp_path.as_deref().filter(|s| !s.trim().is_empty()),
-                                cfg.local.tmp_dir.as_deref().filter(|s| !s.trim().is_empty()),
-                            ) {
-                                (Some(tx), Some(tmp)) => Some(format!("{tx} · {tmp}")),
-                                (Some(tx), None) => Some(tx.to_string()),
-                                (None, Some(tmp)) => Some(tmp.to_string()),
-                                (None, None) => None,
-                            };
+                            let mut local_paths = Vec::new();
+                            if let Some(tx) = cfg
+                                .local
+                                .transcoding_temp_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                local_paths.push(tx.to_string());
+                            }
+                            if let Some(tmp) = cfg
+                                .local
+                                .tmp_dir
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                local_paths.push(tmp.to_string());
+                            }
 
                             Some(view! {
-                                <div class="af-row space-y-3 min-w-0">
+                                <div class="af-cluster-tc-runtime">
                                     {shim_warning.map(|text| {
                                         view! {
-                                            <p
+                                            <div
                                                 role="status"
                                                 data-testid="transcode-shim-warning"
-                                                class="af-notice af-notice-warn text-xs break-words"
+                                                class="af-v2-callout af-cluster-inline-callout"
+                                                data-tone="warn"
                                             >
-                                                {text}
-                                            </p>
+                                                <Icon name=IconName::TriangleAlert />
+                                                <p class="af-v2-callout-body">{text}</p>
+                                            </div>
                                         }
                                     })}
-                                    <div class="flex flex-wrap items-center justify-between gap-2">
-                                        <div class="flex flex-wrap items-center gap-2">
-                                            <Badge label=dispatcher_badge.0 tone=dispatcher_badge.1 />
-                                            <Badge label=shim_badge.0 tone=shim_badge.1 />
-                                            <Badge label=dropin_badge.0 tone=dropin_badge.1 />
-                                            <Badge label=worker_badge.0 tone=worker_badge.1 />
+                                    <div class="af-cluster-tc-health">
+                                        <div class="af-cluster-tc-health-chips">
+                                            <span
+                                                class="af-v2-chip af-cluster-chip-inline"
+                                                data-tone=dispatcher_badge.1
+                                            >
+                                                <span class="af-v2-dot" data-tone=dispatcher_badge.1 aria-hidden="true"></span>
+                                                {move || tt(context, dispatcher_badge.0)}
+                                            </span>
+                                            <span
+                                                class="af-v2-chip af-cluster-chip-inline"
+                                                data-tone=shim_badge.1
+                                            >
+                                                <span class="af-v2-dot" data-tone=shim_badge.1 aria-hidden="true"></span>
+                                                {move || tt(context, shim_badge.0)}
+                                            </span>
+                                            <span
+                                                class="af-v2-chip af-cluster-chip-inline"
+                                                data-tone=dropin_badge.1
+                                            >
+                                                <span class="af-v2-dot" data-tone=dropin_badge.1 aria-hidden="true"></span>
+                                                {move || tt(context, dropin_badge.0)}
+                                            </span>
+                                            <span
+                                                class="af-v2-chip af-cluster-chip-inline"
+                                                data-tone=worker_badge.1
+                                            >
+                                                <span class="af-v2-dot" data-tone=worker_badge.1 aria-hidden="true"></span>
+                                                {move || tt(context, worker_badge.0)}
+                                            </span>
                                             {local_hw_verified.then(|| {
                                                 view! {
-                                                    <Badge label="Cluster.transcodeHwVerifiedBadge" tone="success" />
+                                                    <span class="af-v2-chip af-cluster-chip-inline" data-tone="ok">
+                                                        {move || tt(context, "Cluster.transcodeHwVerifiedBadge")}
+                                                    </span>
                                                 }
                                             })}
                                             {local_adapt_badge.map(|badge_key| {
                                                 view! {
-                                                    <Badge label=badge_key tone="muted" />
+                                                    <span class="af-v2-chip af-cluster-chip-inline">
+                                                        {move || tt(context, badge_key)}
+                                                    </span>
                                                 }
                                             })}
                                             {local_vulkan_compute.then(|| {
                                                 view! {
                                                     <span
-                                                        class="inline-flex"
+                                                        class="af-v2-chip af-cluster-chip-inline"
+                                                        data-tone="ok"
                                                         data-testid="transcode-local-vulkan-compute-badge"
                                                         title=local_vulkan_compute_title
                                                     >
-                                                        <Badge label="Cluster.transcodeVulkanComputeBadge" tone="success" />
+                                                        {move || tt(context, "Cluster.transcodeVulkanComputeBadge")}
                                                     </span>
                                                 }
                                             })}
                                             {local_vulkan_video.then(|| {
                                                 view! {
                                                     <span
-                                                        class="inline-flex"
+                                                        class="af-v2-chip af-cluster-chip-inline"
                                                         data-testid="transcode-local-vulkan-video-badge"
                                                         title=local_vulkan_video_title
                                                     >
-                                                        <Badge label="Cluster.transcodeVulkanVideoBadge" tone="muted" />
+                                                        {move || tt(context, "Cluster.transcodeVulkanVideoBadge")}
                                                     </span>
                                                 }
                                             })}
@@ -2011,76 +2372,96 @@ pub fn TranscodeSection(
                                             view! {
                                                 <span
                                                     data-testid="transcode-local-load"
-                                                    class="text-xs font-mono text-slate-300 shrink-0"
+                                                    class="af-v2-mono af-cluster-load-meta"
                                                 >
                                                     {load_text}
                                                 </span>
                                             }
                                         })}
                                     </div>
-                                    <dl class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-                                        <div class="space-y-0.5 min-w-0">
-                                            <dt class="text-slate-400">
+                                    <dl class="af-v2-facts af-cluster-tc-facts" data-cols="2">
+                                        <div class="af-v2-fact">
+                                            <dt class="af-v2-fact-label">
                                                 {move || tt(context, "Cluster.transcodeDispatcherSocketLabel")}
                                             </dt>
-                                            <dd class="font-mono text-slate-200 break-all">
-                                                {dispatcher_socket}
+                                            <dd class="af-v2-fact-value">
+                                                <span class="af-v2-mono" title=dispatcher_socket>
+                                                    {dispatcher_socket_child}
+                                                </span>
                                             </dd>
                                         </div>
-                                        <div class="space-y-0.5 min-w-0">
-                                            <dt class="text-slate-400">
+                                        <div class="af-v2-fact">
+                                            <dt class="af-v2-fact-label">
                                                 {move || tt(context, "Cluster.transcodeShimPathLabel")}
                                             </dt>
-                                            <dd class="font-mono text-slate-200 break-all">
-                                                {shim_path}
+                                            <dd class="af-v2-fact-value">
+                                                <span class="af-v2-mono" title=shim_path>
+                                                    {shim_path_child}
+                                                </span>
                                             </dd>
                                         </div>
-                                        {reported_ffmpeg.map(|reported| {
-                                            view! {
-                                                <div class="space-y-0.5 min-w-0">
-                                                    <dt class="text-slate-400">
-                                                        {move || tt(context, "Cluster.transcodeJellyfinReportedLabel")}
-                                                    </dt>
-                                                    <dd class="font-mono text-cyan-200 break-all">
-                                                        {reported}
-                                                    </dd>
-                                                </div>
-                                            }
-                                        })}
-                                        {local_paths.map(|paths| {
-                                            view! {
-                                                <div class="space-y-0.5 min-w-0">
-                                                    <dt class="text-slate-400">
-                                                        {move || tt(context, "Cluster.transcodeLocalPathsLabel")}
-                                                    </dt>
-                                                    <dd class="font-mono text-slate-300 break-all">
-                                                        {paths}
-                                                    </dd>
-                                                </div>
-                                            }
-                                        })}
+                                    </dl>
+                                    <dl class="af-v2-facts af-cluster-tc-facts" data-cols="2">
+                                        <div class="af-v2-fact">
+                                            <dt class="af-v2-fact-label">
+                                                {move || tt(context, "Cluster.transcodeJellyfinReportedLabel")}
+                                            </dt>
+                                            <dd class="af-v2-fact-value">
+                                                {match reported_ffmpeg {
+                                                    Some(reported) => {
+                                                        let reported_title = reported.clone();
+                                                        view! {
+                                                            <span class="af-v2-mono" title=reported_title>
+                                                                {reported}
+                                                            </span>
+                                                        }.into_any()
+                                                    }
+                                                    None => view! {
+                                                        <span class="af-cluster-faint">"—"</span>
+                                                    }.into_any(),
+                                                }}
+                                            </dd>
+                                        </div>
+                                        <div class="af-v2-fact">
+                                            <dt class="af-v2-fact-label">
+                                                {move || tt(context, "Cluster.transcodeLocalPathsLabel")}
+                                            </dt>
+                                            <dd class="af-v2-fact-value">
+                                                {if local_paths.is_empty() {
+                                                    view! {
+                                                        <span class="af-cluster-faint">"—"</span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <div class="af-cluster-tc-path-stack">
+                                                            {local_paths
+                                                                .into_iter()
+                                                                .map(|path| {
+                                                                    let path_title = path.clone();
+                                                                    view! {
+                                                                        <span class="af-v2-mono" title=path_title>
+                                                                            {path}
+                                                                        </span>
+                                                                    }
+                                                                })
+                                                                .collect_view()}
+                                                        </div>
+                                                    }.into_any()
+                                                }}
+                                            </dd>
+                                        </div>
                                     </dl>
                                     {(!local_hw_decoders.is_empty()).then(|| {
+                                        let decoders_text = local_hw_decoders.join(" · ");
                                         view! {
                                             <div
                                                 data-testid="transcode-local-hw-decoders"
-                                                class="space-y-1 text-xs"
+                                                class="af-cluster-tc-decoders"
                                             >
-                                                <p class="text-slate-400">
+                                                <span class="af-v2-fact-label">
                                                     {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
-                                                </p>
-                                                <div class="flex flex-wrap gap-x-3 gap-y-1">
-                                                    {local_hw_decoders
-                                                        .into_iter()
-                                                        .map(|dec| {
-                                                            view! {
-                                                                <span class="font-mono text-slate-200">
-                                                                    {dec}
-                                                                </span>
-                                                            }
-                                                        })
-                                                        .collect_view()}
-                                                </div>
+                                                </span>
+                                                <span class="af-v2-mono">{decoders_text}</span>
                                             </div>
                                         }
                                     })}
@@ -2088,598 +2469,798 @@ pub fn TranscodeSection(
                             })
                         }}
                     </div>
+                </Show>
+            </section>
 
-                    // 2. jellyfin-ffmpeg version alignment section
-                    <div
-                        data-testid="transcode-version-alignment"
-                        class="border-t border-[var(--af-border-hairline)] pt-5 space-y-3 min-w-0"
-                    >
-                        <div class="space-y-1">
-                            <h3 class="text-[15px] font-semibold leading-snug">
-                                {move || tt(context, "Cluster.transcodeVersionHeading")}
-                            </h3>
-                            <p class="text-xs text-slate-400">
-                                {move || tt(context, "Cluster.transcodeVersionDescription")}
-                            </p>
-                        </div>
+            <Show when=move || has_config.get()>
 
-                        {move || {
-                            let cfg = config_memo.get()?;
-                            let locale = crate::tabs::l10n::locale(context);
-                            let mismatches: Vec<(String, String)> = cfg
-                                .workers
-                                .iter()
-                                .filter_map(|w| {
-                                    format_mismatch_banner(&locale, &cfg.local, w)
-                                        .map(|msg| (w.link_id.clone(), msg))
-                                })
-                                .collect();
-                            (!mismatches.is_empty()).then(|| {
-                                view! {
-                                    <div class="space-y-2">
-                                        {mismatches
-                                            .into_iter()
-                                            .map(|(link_id, msg)| {
-                                                view! {
-                                                    <div
-                                                        role="alert"
-                                                        data-testid=format!("transcode-mismatch-banner-{link_id}")
-                                                        class="af-notice af-notice-warn text-xs font-medium break-words"
-                                                    >
-                                                        {msg}
-                                                    </div>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </div>
-                                }
-                            })
-                        }}
-
-                        {move || {
-                            let cfg = config_memo.get()?;
-                            let locale = crate::tabs::l10n::locale(context);
-                            let local_name = if cfg.local.server_name.trim().is_empty() {
-                                translate(&locale, "Cluster.transcodeLocalDefaultName")
-                            } else {
-                                cfg.local.server_name.clone()
-                            };
-                            let local_ver = format_ffmpeg_version(
-                                &locale,
-                                cfg.local.package_version.as_deref(),
-                                cfg.local.ffmpeg_version.as_deref(),
-                            );
-                            let local_pkg_name = cfg
-                                .local
-                                .package_name
-                                .clone()
-                                .filter(|s| !s.trim().is_empty());
-                            let local_render = format_local_render_node(&locale, &cfg.local);
-                            let local_encoders = if cfg.local.encoders.is_empty() {
-                                translate(&locale, "Not reported")
-                            } else {
-                                cfg.local.encoders.join(", ")
-                            };
-                            let local_needs_update = cfg.workers.iter().any(|w| {
-                                matches!(resolve_align_action(w), AlignAction::UpdateLocal { .. })
-                            });
-                            let any_mismatch = cfg.workers.iter().any(|w| w.ffmpeg_mismatch);
-                            let live_peers = peers.get();
-                            let workers_for_table = cfg.workers.clone();
-
-                            Some(view! {
-                                <div
-                                    class="overflow-x-auto -mx-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
-                                    tabindex="0"
-                                    role="region"
-                                    aria-label=move || tt(context, "Cluster.transcodeVersionHeading")
-                                >
-                                    <table class="w-full text-left text-xs">
-                                        <thead class="border-b border-[var(--af-border-hairline)]">
-                                            <tr>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeColServer")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeColRole")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeColFfmpegVersion")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeColRenderNode")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeColEncoders")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3 text-right">
-                                                    {move || tt(context, "Cluster.transcodeColAlignment")}
-                                                </th>
-                                            </tr>
-                                        </thead>
-                                        <tbody class="divide-y divide-[var(--af-rule-soft)]">
-                                            <tr data-testid="transcode-version-row-local">
-                                                <td class="py-3 px-3 font-semibold text-slate-100">
-                                                    {local_name}
-                                                </td>
-                                                <td class="py-3 px-3">
-                                                    <Badge label="Cluster.transcodeRoleLocal" tone="muted" />
-                                                </td>
-                                                <td class="py-3 px-3 font-mono text-slate-200 break-all">
-                                                    <div>{local_ver}</div>
-                                                    {local_pkg_name.map(|pkg| {
-                                                        view! {
-                                                            <div class="text-slate-400">{pkg}</div>
-                                                        }
-                                                    })}
-                                                </td>
-                                                <td class="py-3 px-3 font-mono text-slate-300 break-all">
-                                                    {local_render}
-                                                </td>
-                                                <td class="py-3 px-3 font-mono text-slate-300 break-words">
-                                                    {local_encoders}
-                                                </td>
-                                                <td class="py-3 px-3 text-right">
-                                                    {if local_needs_update {
-                                                        let local_path = peer_package_update_path(None);
-                                                        view! {
-                                                            <div class="inline-flex flex-wrap items-center justify-end gap-2">
-                                                                <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
-                                                                <button
-                                                                    type="button"
-                                                                    data-testid="transcode-align-local-button"
-                                                                    class="af-btn"
-                                                                    data-tone="accent"
-                                                                    aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
-                                                                    disabled=move || align_busy.with(|set| set.contains("local"))
-                                                                    on:click=move |_| {
-                                                                        submit_align_update.run(AlignAction::UpdateLocal {
-                                                                            path: local_path.clone(),
-                                                                        });
-                                                                    }
-                                                                >
-                                                                    {move || {
-                                                                        if align_busy.with(|set| set.contains("local")) {
-                                                                            tt(context, "Cluster.transcodeAlignUpdating")
-                                                                        } else {
-                                                                            tt(context, "Cluster.transcodeAlignUpdateAction")
-                                                                        }
-                                                                    }}
-                                                                </button>
-                                                            </div>
-                                                        }.into_any()
-                                                    } else if any_mismatch {
-                                                        view! {
-                                                            <Badge label="Cluster.transcodeAlignLocalNewer" tone="muted" />
-                                                        }.into_any()
-                                                    } else {
-                                                        view! {
-                                                            <Badge label="Cluster.transcodeAlignMatched" tone="success" />
-                                                        }.into_any()
-                                                    }}
-                                                </td>
-                                            </tr>
-                                            {workers_for_table
-                                                .into_iter()
-                                                .map(|worker| {
-                                                    let row_link_id = worker.link_id.clone();
-                                                    let peer_name = worker.peer_name.clone();
-                                                    let (state_key, state_tone) = status_presentation(&worker.link_state);
-                                                    let version_text = format_ffmpeg_version(
-                                                        &locale,
-                                                        worker.package_version.as_deref(),
-                                                        worker.ffmpeg_version.as_deref(),
-                                                    );
-                                                    let render_text = worker
-                                                        .render_node
-                                                        .as_deref()
-                                                        .map(str::trim)
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(str::to_string)
-                                                        .unwrap_or_else(|| translate(&locale, "Not reported"));
-                                                    let encoders_text = if worker.encoders.is_empty() {
-                                                        translate(&locale, "Not reported")
-                                                    } else {
-                                                        worker.encoders.join(", ")
-                                                    };
-                                                    let live_peer = live_peers
-                                                        .iter()
-                                                        .find(|p| p.id == worker.link_id);
-                                                    let align_action =
-                                                        resolve_align_action_for_peer(
-                                                            &worker,
-                                                            live_peer,
-                                                        );
-                                                    let has_version = worker.package_version.is_some()
-                                                        || worker.ffmpeg_version.is_some();
-
-                                                    view! {
-                                                        <tr data-testid=format!("transcode-version-row-{row_link_id}")>
-                                                            <td class="py-3 px-3">
-                                                                <div class="font-semibold text-slate-100 break-all">
-                                                                    {peer_name.clone()}
-                                                                </div>
-                                                                <div class="mt-1">
-                                                                    <Badge label=state_key tone=state_tone />
-                                                                </div>
-                                                            </td>
-                                                            <td class="py-3 px-3">
-                                                                <Badge label="Cluster.transcodeRoleWorker" tone="muted" />
-                                                            </td>
-                                                            <td class="py-3 px-3 font-mono text-slate-200 break-all">
-                                                                {version_text}
-                                                            </td>
-                                                            <td class="py-3 px-3 font-mono text-slate-300 break-all">
-                                                                {render_text}
-                                                            </td>
-                                                            <td class="py-3 px-3 font-mono text-slate-300 break-words">
-                                                                {encoders_text}
-                                                            </td>
-                                                            <td class="py-3 px-3 text-right">
-                                                                {match align_action {
-                                                                    AlignAction::UpdateLocal { path } => {
-                                                                        view! {
-                                                                            <div class="inline-flex flex-wrap items-center justify-end gap-2">
-                                                                                <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="af-btn"
-                                                                                    data-tone="accent"
-                                                                                    aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
-                                                                                    disabled=move || align_busy.with(|set| set.contains("local"))
-                                                                                    on:click=move |_| {
-                                                                                        submit_align_update.run(AlignAction::UpdateLocal {
-                                                                                            path: path.clone(),
-                                                                                        });
-                                                                                    }
-                                                                                >
-                                                                                    {move || {
-                                                                                        if align_busy.with(|set| set.contains("local")) {
-                                                                                            tt(context, "Cluster.transcodeAlignUpdating")
-                                                                                        } else {
-                                                                                            tt(context, "Cluster.transcodeAlignUpdateAction")
-                                                                                        }
-                                                                                    }}
-                                                                                </button>
-                                                                            </div>
-                                                                        }.into_any()
-                                                                    }
-                                                                    AlignAction::UpdatePeer {
-                                                                        link_id,
-                                                                        peer_name: target_peer,
-                                                                        path,
-                                                                    } => {
-                                                                        let busy_key = format!("peer:{link_id}");
-                                                                        let busy_key_label = busy_key.clone();
-                                                                        let peer_aria = target_peer.clone();
-                                                                        let test_id = format!("transcode-align-peer-{link_id}");
-                                                                        view! {
-                                                                            <div class="inline-flex flex-wrap items-center justify-end gap-2">
-                                                                                <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
-                                                                                <button
-                                                                                    type="button"
-                                                                                    data-testid=test_id
-                                                                                    class="af-btn"
-                                                                                    data-tone="accent"
-                                                                                    aria-label=move || {
-                                                                                        tt_with(
-                                                                                            context,
-                                                                                            "Cluster.transcodeAlignUpdatePeerAria",
-                                                                                            &[("peer", &peer_aria)],
-                                                                                        )
-                                                                                    }
-                                                                                    disabled=move || align_busy.with(|set| set.contains(&busy_key))
-                                                                                    on:click=move |_| {
-                                                                                        submit_align_update.run(AlignAction::UpdatePeer {
-                                                                                            link_id: link_id.clone(),
-                                                                                            peer_name: target_peer.clone(),
-                                                                                            path: path.clone(),
-                                                                                        });
-                                                                                    }
-                                                                                >
-                                                                                    {move || {
-                                                                                        if align_busy.with(|set| set.contains(&busy_key_label)) {
-                                                                                            tt(context, "Cluster.transcodeAlignUpdating")
-                                                                                        } else {
-                                                                                            tt(context, "Cluster.transcodeAlignUpdateAction")
-                                                                                        }
-                                                                                    }}
-                                                                                </button>
-                                                                            </div>
-                                                                        }.into_any()
-                                                                    }
-                                                                    AlignAction::DisabledMissingUpdatesGrant {
-                                                                        peer_name: target_peer,
-                                                                        reason_key,
-                                                                    } => {
-                                                                        let reason_id = format!(
-                                                                            "transcode-align-reason-{}",
-                                                                            dom_safe_id(&row_link_id)
-                                                                        );
-                                                                        let reason_id_ref = reason_id.clone();
-                                                                        let peer_aria = target_peer.clone();
-                                                                        view! {
-                                                                            <div class="inline-flex flex-col items-end gap-1">
-                                                                                <div class="inline-flex flex-wrap items-center justify-end gap-2">
-                                                                                    <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
-                                                                                    <button
-                                                                                        type="button"
-                                                                                        data-testid=format!("transcode-align-disabled-{row_link_id}")
-                                                                                        class="af-btn"
-                                                                                        disabled=true
-                                                                                        title=move || tt(context, reason_key)
-                                                                                        aria-describedby=reason_id_ref
-                                                                                        aria-label=move || {
-                                                                                            tt_with(
-                                                                                                context,
-                                                                                                "Cluster.transcodeAlignUpdatePeerAria",
-                                                                                                &[("peer", &peer_aria)],
-                                                                                            )
-                                                                                        }
-                                                                                    >
-                                                                                        {move || tt(context, "Cluster.transcodeAlignUpdateAction")}
-                                                                                    </button>
-                                                                                </div>
-                                                                                <span
-                                                                                    id=reason_id
-                                                                                    class="text-amber-300 text-right max-w-xs"
-                                                                                >
-                                                                                    {move || tt(context, reason_key)}
-                                                                                </span>
-                                                                            </div>
-                                                                        }.into_any()
-                                                                    }
-                                                                    AlignAction::DisabledLinkUnavailable {
-                                                                        peer_name: target_peer,
-                                                                        reason_key,
-                                                                    } => {
-                                                                        let reason_id = format!(
-                                                                            "transcode-align-reason-{}",
-                                                                            dom_safe_id(&row_link_id)
-                                                                        );
-                                                                        let reason_id_ref = reason_id.clone();
-                                                                        let peer_for_reason = target_peer.clone();
-                                                                        let peer_for_title = target_peer.clone();
-                                                                        view! {
-                                                                            <div class="inline-flex flex-col items-end gap-1">
-                                                                                <div class="inline-flex flex-wrap items-center justify-end gap-2">
-                                                                                    <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
-                                                                                    <button
-                                                                                        type="button"
-                                                                                        class="af-btn"
-                                                                                        disabled=true
-                                                                                        title=move || {
-                                                                                            tt_with(
-                                                                                                context,
-                                                                                                reason_key,
-                                                                                                &[("peer", &peer_for_title)],
-                                                                                            )
-                                                                                        }
-                                                                                        aria-describedby=reason_id_ref
-                                                                                    >
-                                                                                        {move || tt(context, "Cluster.transcodeAlignUpdateAction")}
-                                                                                    </button>
-                                                                                </div>
-                                                                                <span
-                                                                                    id=reason_id
-                                                                                    class="text-amber-300 text-right max-w-xs"
-                                                                                >
-                                                                                    {move || {
-                                                                                        tt_with(
-                                                                                            context,
-                                                                                            reason_key,
-                                                                                            &[("peer", &peer_for_reason)],
-                                                                                        )
-                                                                                    }}
-                                                                                </span>
-                                                                            </div>
-                                                                        }.into_any()
-                                                                    }
-                                                                    AlignAction::None => {
-                                                                        if worker.ffmpeg_mismatch {
-                                                                            view! {
-                                                                                <Badge label="Cluster.transcodeAlignDiffers" tone="warning" />
-                                                                            }.into_any()
-                                                                        } else if has_version {
-                                                                            view! {
-                                                                                <Badge label="Cluster.transcodeAlignMatched" tone="success" />
-                                                                            }.into_any()
-                                                                        } else {
-                                                                            view! {
-                                                                                <Badge label="Cluster.transcodeAlignUnknown" tone="muted" />
-                                                                            }.into_any()
-                                                                        }
-                                                                    }
-                                                                }}
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            })
-                        }}
-                    </div>
-
-                    // 3. Per-worker configuration cards
-                    <div
-                        data-testid="transcode-workers-list"
-                        class="border-t border-[var(--af-border-hairline)] pt-5 space-y-3 min-w-0"
-                    >
-                        <div class="space-y-1">
-                            <h3 class="text-[15px] font-semibold leading-snug">
-                                {move || tt(context, "Cluster.transcodeWorkersHeading")}
-                            </h3>
-                            <p class="text-xs text-slate-400">
+                // 2. Peer transcode workers
+                <section
+                    data-testid="transcode-workers-list"
+                    class="af-v2-section"
+                >
+                    <div class="af-v2-section-head">
+                        <div class="af-cluster-sec-title">
+                            <h3>{move || tt(context, "Cluster.transcodeWorkersHeading")}</h3>
+                            <p class="af-v2-section-desc">
                                 {move || tt(context, "Cluster.transcodeWorkersDescription")}
                             </p>
                         </div>
+                    </div>
 
-                        <Show
-                            when=move || !worker_ids.with(Vec::is_empty)
-                            fallback=move || {
-                                view! {
+                    <Show
+                        when=move || !worker_ids.with(Vec::is_empty)
+                        fallback=move || {
+                            view! {
+                                <div class="af-v2-panel">
                                     <EmptyState
                                         title="Cluster.transcodeWorkersEmptyTitle"
                                         description="Cluster.transcodeWorkersEmptyDescription"
                                     />
-                                }
+                                </div>
                             }
-                        >
-                            <div class="min-w-0">
-                                <For
-                                    each=move || worker_ids.get()
-                                    key=|id| id.clone()
-                                    children=move |link_id| {
-                                        view! {
-                                            <TranscodeWorkerCard
-                                                link_id=link_id
-                                                state=state
-                                                peers=peers
-                                                busy_action=busy_action
-                                                on_save=on_save_worker
-                                                on_run_parity=on_run_parity
-                                            />
-                                        }
+                        }
+                    >
+                        <div class="af-v2-panel">
+                            <For
+                                each=move || worker_ids.get()
+                                key=|id| id.clone()
+                                children=move |link_id| {
+                                    view! {
+                                        <TranscodeWorkerCard
+                                            link_id=link_id
+                                            state=state
+                                            peers=peers
+                                            busy_action=busy_action
+                                            on_save=on_save_worker
+                                            on_run_parity=on_run_parity
+                                        />
                                     }
-                                />
-                            </div>
-                        </Show>
+                                }
+                            />
+                        </div>
+                    </Show>
+                </section>
+
+                // 3. jellyfin-ffmpeg version alignment
+                <section
+                    data-testid="transcode-version-alignment"
+                    class="af-v2-section"
+                >
+                    <div class="af-v2-section-head">
+                        <div class="af-cluster-sec-title">
+                            <h3>{move || tt(context, "Cluster.transcodeVersionHeading")}</h3>
+                            <p class="af-v2-section-desc">
+                                {move || tt(context, "Cluster.transcodeVersionDescription")}
+                            </p>
+                        </div>
                     </div>
 
-                    // 4. Recent transcode jobs
-                    <div
-                        data-testid="transcode-recent-jobs"
-                        class="border-t border-[var(--af-border-hairline)] pt-5 space-y-3 min-w-0"
-                    >
-                        <div class="space-y-1">
-                            <h3 class="text-[15px] font-semibold leading-snug">
-                                {move || tt(context, "Cluster.transcodeJobsHeading")}
-                            </h3>
-                            <p class="text-xs text-slate-400">
+                    <Show when=move || !mismatch_banners.with(Vec::is_empty)>
+                        <div class="af-cluster-stack-sm af-cluster-mb-sm">
+                            <For
+                                each=move || mismatch_banners.get()
+                                key=|(link_id, _)| link_id.clone()
+                                children=move |(link_id, _)| {
+                                    let link_id_store = StoredValue::new(link_id.clone());
+                                    let testid = format!("transcode-mismatch-banner-{link_id}");
+                                    view! {
+                                        <div
+                                            role="alert"
+                                            data-testid=testid
+                                            class="af-v2-callout"
+                                            data-tone="warn"
+                                        >
+                                            <Icon name=IconName::TriangleAlert />
+                                            <p class="af-v2-callout-body">
+                                                {move || {
+                                                    link_id_store.with_value(|id| {
+                                                        mismatch_banners.with(|list| {
+                                                            list.iter()
+                                                                .find(|(k, _)| k == id)
+                                                                .map(|(_, msg)| msg.clone())
+                                                                .unwrap_or_default()
+                                                        })
+                                                    })
+                                                }}
+                                            </p>
+                                        </div>
+                                    }
+                                }
+                            />
+                        </div>
+                    </Show>
+
+                    <div class="af-v2-panel">
+                        <div
+                            class="af-v2-table-wrap"
+                            tabindex="0"
+                            role="region"
+                            aria-label=move || tt(context, "Cluster.transcodeVersionHeading")
+                        >
+                            <table class="af-v2-table af-cluster-align-table">
+                                <thead>
+                                    <tr>
+                                        <th>{move || tt(context, "Cluster.transcodeColServer")}</th>
+                                        <th class="af-cluster-align-role">{move || tt(context, "Cluster.transcodeColRole")}</th>
+                                        <th class="af-cluster-align-version">{move || tt(context, "Cluster.transcodeColFfmpegVersion")}</th>
+                                        <th>{move || tt(context, "Cluster.transcodeColRenderNode")}</th>
+                                        <th>{move || tt(context, "Cluster.transcodeColEncoders")}</th>
+                                        <th class="af-cluster-col-right af-cluster-align-state">
+                                            {move || tt(context, "Cluster.transcodeColAlignment")}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr data-testid="transcode-version-row-local">
+                                        <td>
+                                            <span class="af-v2-name">
+                                                {move || {
+                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    local_align_data.with(|d| {
+                                                        let name = d
+                                                            .as_ref()
+                                                            .map(|row| row.server_name.trim())
+                                                            .unwrap_or("");
+                                                        if name.is_empty() {
+                                                            translate(&locale, "Cluster.transcodeLocalDefaultName")
+                                                        } else {
+                                                            name.to_string()
+                                                        }
+                                                    })
+                                                }}
+                                            </span>
+                                        </td>
+                                        <td class="af-cluster-muted af-cluster-align-role">
+                                            {move || tt(context, "Cluster.transcodeRoleLocal")}
+                                        </td>
+                                        <td class="af-v2-mono af-cluster-align-version">
+                                            <div>
+                                                {move || {
+                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    parenthetical_cell(&local_align_data.with(|d| match d.as_ref() {
+                                                        Some(row) => format_ffmpeg_version(
+                                                            &locale,
+                                                            row.package_version.as_deref(),
+                                                            row.ffmpeg_version.as_deref(),
+                                                        ),
+                                                        None => translate(&locale, "Not reported"),
+                                                    }))
+                                                }}
+                                            </div>
+                                            {move || {
+                                                local_align_data
+                                                    .with(|d| d.as_ref().and_then(|r| r.package_name.clone()))
+                                                    .map(|pkg| {
+                                                        view! {
+                                                            <div class="af-cluster-submeta">{pkg}</div>
+                                                        }
+                                                    })
+                                            }}
+                                        </td>
+                                        <td class="af-v2-mono">
+                                            {move || {
+                                                let locale = crate::tabs::l10n::locale(context);
+                                                parenthetical_cell(&local_align_data.with(|d| match d.as_ref() {
+                                                    Some(row) => {
+                                                        let info = LocalTranscodeInfoView {
+                                                            render_nodes: row.render_nodes.clone(),
+                                                            primary_render_node: row.primary_render_node.clone(),
+                                                            ..Default::default()
+                                                        };
+                                                        format_local_render_node(&locale, &info)
+                                                    }
+                                                    None => translate(&locale, "Not reported"),
+                                                }))
+                                            }}
+                                        </td>
+                                        <td class="af-v2-mono">
+                                            {move || {
+                                                let locale = crate::tabs::l10n::locale(context);
+                                                local_align_data.with(|d| match d.as_ref() {
+                                                    Some(row) if !row.encoders.is_empty() => {
+                                                        row.encoders.join(", ")
+                                                    }
+                                                    _ => translate(&locale, "Not reported"),
+                                                })
+                                            }}
+                                        </td>
+                                        <td class="af-cluster-col-right af-cluster-align-state">
+                                            {move || {
+                                                let (local_needs_update, any_mismatch) = local_align_data
+                                                    .with(|d| {
+                                                        d.as_ref()
+                                                            .map(|r| (r.local_needs_update, r.any_mismatch))
+                                                            .unwrap_or((false, false))
+                                                    });
+                                                if local_needs_update {
+                                                    let local_path = peer_package_update_path(None);
+                                                    view! {
+                                                        <div class="af-cluster-align-cell">
+                                                            <span class="af-v2-status" data-tone="warn">
+                                                                <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                                                {move || tt(context, "Cluster.transcodeAlignDiffers")}
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                data-testid="transcode-align-local-button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                data-tone="warn"
+                                                                aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
+                                                                disabled=move || align_busy.with(|set| set.contains("local"))
+                                                                on:click=move |_| {
+                                                                    submit_align_update.run(AlignAction::UpdateLocal {
+                                                                        path: local_path.clone(),
+                                                                    });
+                                                                }
+                                                            >
+                                                                {move || {
+                                                                    if align_busy.with(|set| set.contains("local")) {
+                                                                        tt(context, "Cluster.transcodeAlignUpdating")
+                                                                    } else {
+                                                                        tt(context, "Cluster.transcodeAlignUpdateAction")
+                                                                    }
+                                                                }}
+                                                            </button>
+                                                        </div>
+                                                    }.into_any()
+                                                } else if any_mismatch {
+                                                    view! {
+                                                        <span class="af-v2-status" data-tone="idle">
+                                                            <span class="af-v2-dot" data-tone="idle" aria-hidden="true"></span>
+                                                            {move || tt(context, "Cluster.transcodeAlignLocalNewer")}
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <span class="af-v2-status" data-tone="ok">
+                                                            <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
+                                                            {move || tt(context, "Cluster.transcodeAlignMatched")}
+                                                        </span>
+                                                    }.into_any()
+                                                }
+                                            }}
+                                        </td>
+                                    </tr>
+                                    <For
+                                        each=move || worker_ids.get()
+                                        key=|id| id.clone()
+                                        children=move |link_id| {
+                                            view! {
+                                                <TranscodeVersionAlignRow
+                                                    link_id=link_id
+                                                    state=state
+                                                    peers=peers
+                                                    align_busy=align_busy
+                                                    submit_align_update=submit_align_update
+                                                />
+                                            }
+                                        }
+                                    />
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                // 4. Recent transcode jobs
+                <section
+                    data-testid="transcode-recent-jobs"
+                    class="af-v2-section"
+                >
+                    <div class="af-v2-section-head">
+                        <div class="af-cluster-sec-title">
+                            <h3>{move || tt(context, "Cluster.transcodeJobsHeading")}</h3>
+                            <p class="af-v2-section-desc">
                                 {move || tt(context, "Cluster.transcodeJobsDescription")}
                             </p>
                         </div>
+                    </div>
 
-                        {move || {
-                            let cfg = config_memo.get()?;
-                            let locale = crate::tabs::l10n::locale(context);
-                            if cfg.recent_jobs.is_empty() {
-                                return Some(view! {
+                    <Show
+                        when=move || has_jobs.get()
+                        fallback=move || {
+                            view! {
+                                <div class="af-v2-panel">
                                     <EmptyState
                                         title="Cluster.transcodeJobsEmptyTitle"
                                         description="Cluster.transcodeJobsEmptyDescription"
                                     />
-                                }.into_any());
-                            }
-                            let jobs = cfg.recent_jobs.clone();
-                            Some(view! {
-                                <div
-                                    class="overflow-x-auto -mx-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
-                                    tabindex="0"
-                                    role="region"
-                                    aria-label=move || tt(context, "Cluster.transcodeJobsHeading")
-                                >
-                                    <table class="w-full text-left text-xs">
-                                        <thead class="border-b border-[var(--af-border-hairline)]">
-                                            <tr>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeJobColTarget")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeJobColStarted")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeJobColEnded")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeJobColDuration")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeJobColExitCode")}
-                                                </th>
-                                                <th class="af-caps py-2.5 px-3">
-                                                    {move || tt(context, "Cluster.transcodeJobColRequestId")}
-                                                </th>
-                                            </tr>
-                                        </thead>
-                                        <tbody class="divide-y divide-[var(--af-rule-soft)]">
-                                            {jobs
-                                                .into_iter()
-                                                .map(|job| {
-                                                    let job_id = job.id.clone();
-                                                    let target_label = format_job_target(&locale, &job);
-                                                    let started = af_web_core::format::humanize_value(&job.started_at, &locale);
-                                                    let ended = job
-                                                        .ended_at
-                                                        .as_deref()
-                                                        .map(str::trim)
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(|ended| af_web_core::format::humanize_value(ended, &locale))
-                                                        .unwrap_or_else(|| "—".to_string());
-                                                    let duration = format_job_duration(
-                                                        &locale,
-                                                        &job.started_at,
-                                                        job.ended_at.as_deref(),
-                                                    );
-                                                    let (exit_label, exit_tone) = job_exit_presentation(
-                                                        &locale,
-                                                        job.exit_code,
-                                                        job.ended_at.as_deref(),
-                                                    );
-                                                    let exit_class = match exit_tone {
-                                                        "success" => "af-status af-status-ok",
-                                                        "warning" => "af-status af-status-warn",
-                                                        "danger" => "af-status af-status-bad",
-                                                        _ => "af-tag",
-                                                    };
-                                                    let request_id = job
-                                                        .request_id
-                                                        .as_deref()
-                                                        .map(str::trim)
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(str::to_string)
-                                                        .unwrap_or_else(|| "—".to_string());
-
-                                                    view! {
-                                                        <tr data-testid=format!("transcode-job-row-{job_id}")>
-                                                            <td class="py-2.5 px-3">
-                                                                <span class="af-tag">
-                                                                    {target_label}
-                                                                </span>
-                                                            </td>
-                                                            <td class="py-2.5 px-3 text-slate-300 tabular-nums whitespace-nowrap">
-                                                                {started}
-                                                            </td>
-                                                            <td class="py-2.5 px-3 text-slate-300 tabular-nums whitespace-nowrap">
-                                                                {ended}
-                                                            </td>
-                                                            <td class="py-2.5 px-3 font-mono text-slate-200 whitespace-nowrap">
-                                                                {duration}
-                                                            </td>
-                                                            <td class="py-2.5 px-3 whitespace-nowrap">
-                                                                <span class=exit_class>
-                                                                    {exit_label}
-                                                                </span>
-                                                            </td>
-                                                            <td class="py-2.5 px-3 font-mono text-slate-400 break-all">
-                                                                {request_id}
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </tbody>
-                                    </table>
                                 </div>
-                            }.into_any())
-                        }}
-                    </div>
-                </Show>
-            </div>
-        </Section>
+                            }
+                        }
+                    >
+                        <div class="af-v2-panel">
+                            <div
+                                class="af-v2-table-wrap"
+                                tabindex="0"
+                                role="region"
+                                aria-label=move || tt(context, "Cluster.transcodeJobsHeading")
+                            >
+                                <table class="af-v2-table">
+                                    <thead>
+                                        <tr>
+                                            <th>{move || tt(context, "Cluster.transcodeJobColTarget")}</th>
+                                            <th>{move || tt(context, "Cluster.transcodeJobColStarted")}</th>
+                                            <th>{move || tt(context, "Cluster.transcodeJobColEnded")}</th>
+                                            <th>{move || tt(context, "Cluster.transcodeJobColDuration")}</th>
+                                            <th>{move || tt(context, "Cluster.transcodeJobColExitCode")}</th>
+                                            <th class="af-cluster-nowrap-desktop">{move || tt(context, "Cluster.transcodeJobColRequestId")}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <For
+                                            each=move || job_ids.get()
+                                            key=|id| id.clone()
+                                            children=move |job_id| {
+                                                view! {
+                                                    <TranscodeRecentJobRow
+                                                        job_id=job_id
+                                                        state=state
+                                                    />
+                                                }
+                                            }
+                                        />
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </Show>
+                </section>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn TranscodeVersionAlignRow(
+    link_id: String,
+    state: RwSignal<TranscodeSectionState>,
+    peers: Signal<Vec<PeerLinkView>>,
+    align_busy: RwSignal<BTreeSet<String>>,
+    submit_align_update: Callback<AlignAction>,
+) -> impl IntoView {
+    let context = app();
+    let link_id_store = StoredValue::new(link_id.clone());
+    let row_testid = format!("transcode-version-row-{link_id}");
+
+    let row_data = Memo::new(move |_| {
+        link_id_store.with_value(|id| {
+            state.with(|s| {
+                let worker = s
+                    .config
+                    .as_ref()
+                    .and_then(|cfg| cfg.workers.iter().find(|w| w.link_id == *id))?;
+                let align_action = peers.with(|live_peers| {
+                    let live_peer = live_peers.iter().find(|p| p.id == worker.link_id);
+                    resolve_align_action_for_peer(worker, live_peer)
+                });
+                Some(WorkerAlignRowData {
+                    peer_name: worker.peer_name.clone(),
+                    link_state: worker.link_state.clone(),
+                    package_version: worker.package_version.clone(),
+                    ffmpeg_version: worker.ffmpeg_version.clone(),
+                    render_node: worker.render_node.clone(),
+                    encoders: worker.encoders.clone(),
+                    ffmpeg_mismatch: worker.ffmpeg_mismatch,
+                    align_action,
+                })
+            })
+        })
+    });
+
+    let align_cell_state = Memo::new(move |_| {
+        row_data.with(|d| {
+            d.as_ref().map(|r| {
+                (
+                    r.align_action.clone(),
+                    r.ffmpeg_mismatch,
+                    r.package_version.is_some() || r.ffmpeg_version.is_some(),
+                )
+            })
+        })
+    });
+
+    view! {
+        <tr data-testid=row_testid>
+            <td>
+                <span class="af-v2-name">
+                    {move || {
+                        row_data.with(|d| {
+                            d.as_ref()
+                                .map(|r| r.peer_name.clone())
+                                .unwrap_or_default()
+                        })
+                    }}
+                </span>
+                {move || {
+                    let link_state = row_data.with(|d| {
+                        d.as_ref()
+                            .filter(|r| r.link_state != "active")
+                            .map(|r| r.link_state.clone())
+                    })?;
+                    let (state_key, state_tone) = status_presentation(&link_state);
+                    let state_v2_tone = v2_tone(state_tone);
+                    Some(view! {
+                        <div class="af-cluster-submeta">
+                            <span class="af-v2-status" data-tone=state_v2_tone>
+                                <span class="af-v2-dot" data-tone=state_v2_tone aria-hidden="true"></span>
+                                {move || tt(context, state_key)}
+                            </span>
+                        </div>
+                    })
+                }}
+            </td>
+            <td class="af-cluster-muted af-cluster-align-role">
+                {move || tt(context, "Cluster.transcodeRoleWorker")}
+            </td>
+            <td class="af-v2-mono af-cluster-align-version">
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    parenthetical_cell(&row_data.with(|d| match d.as_ref() {
+                        Some(r) => format_ffmpeg_version(
+                            &locale,
+                            r.package_version.as_deref(),
+                            r.ffmpeg_version.as_deref(),
+                        ),
+                        None => translate(&locale, "Not reported"),
+                    }))
+                }}
+            </td>
+            <td class="af-v2-mono">
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    row_data.with(|d| {
+                        d.as_ref()
+                            .and_then(|r| r.render_node.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| translate(&locale, "Not reported"))
+                    })
+                }}
+            </td>
+            <td class="af-v2-mono">
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    row_data.with(|d| match d.as_ref() {
+                        Some(r) if !r.encoders.is_empty() => r.encoders.join(", "),
+                        _ => translate(&locale, "Not reported"),
+                    })
+                }}
+            </td>
+            <td class="af-cluster-col-right af-cluster-align-state">
+                {move || {
+                    let (align_action, ffmpeg_mismatch, has_version) = align_cell_state.get()?;
+                    let row_link_id = link_id_store.get_value();
+                    Some(match align_action {
+                        AlignAction::UpdateLocal { path } => {
+                            view! {
+                                <div class="af-cluster-align-cell">
+                                    <span class="af-v2-status" data-tone="warn">
+                                        <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                        {move || tt(context, "Cluster.transcodeAlignDiffers")}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--sm"
+                                        data-tone="warn"
+                                        aria-label=move || tt(context, "Cluster.transcodeAlignUpdateLocalAria")
+                                        disabled=move || align_busy.with(|set| set.contains("local"))
+                                        on:click=move |_| {
+                                            submit_align_update.run(AlignAction::UpdateLocal {
+                                                path: path.clone(),
+                                            });
+                                        }
+                                    >
+                                        {move || {
+                                            if align_busy.with(|set| set.contains("local")) {
+                                                tt(context, "Cluster.transcodeAlignUpdating")
+                                            } else {
+                                                tt(context, "Cluster.transcodeAlignUpdateAction")
+                                            }
+                                        }}
+                                    </button>
+                                </div>
+                            }.into_any()
+                        }
+                        AlignAction::UpdatePeer {
+                            link_id,
+                            peer_name: target_peer,
+                            path,
+                        } => {
+                            let busy_key = format!("peer:{link_id}");
+                            let busy_key_label = busy_key.clone();
+                            let peer_aria = target_peer.clone();
+                            let test_id = format!("transcode-align-peer-{link_id}");
+                            view! {
+                                <div class="af-cluster-align-cell">
+                                    <span class="af-v2-status" data-tone="warn">
+                                        <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                        {move || tt(context, "Cluster.transcodeAlignDiffers")}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        data-testid=test_id
+                                        class="af-v2-btn af-v2-btn--sm"
+                                        data-tone="warn"
+                                        aria-label=move || {
+                                            tt_with(
+                                                context,
+                                                "Cluster.transcodeAlignUpdatePeerAria",
+                                                &[("peer", &peer_aria)],
+                                            )
+                                        }
+                                        disabled=move || align_busy.with(|set| set.contains(&busy_key))
+                                        on:click=move |_| {
+                                            submit_align_update.run(AlignAction::UpdatePeer {
+                                                link_id: link_id.clone(),
+                                                peer_name: target_peer.clone(),
+                                                path: path.clone(),
+                                            });
+                                        }
+                                    >
+                                        {move || {
+                                            if align_busy.with(|set| set.contains(&busy_key_label)) {
+                                                tt(context, "Cluster.transcodeAlignUpdating")
+                                            } else {
+                                                tt(context, "Cluster.transcodeAlignUpdateAction")
+                                            }
+                                        }}
+                                    </button>
+                                </div>
+                            }.into_any()
+                        }
+                        AlignAction::DisabledMissingUpdatesGrant {
+                            peer_name: target_peer,
+                            reason_key,
+                        } => {
+                            let reason_id = format!(
+                                "transcode-align-reason-{}",
+                                dom_safe_id(&row_link_id)
+                            );
+                            let reason_id_ref = reason_id.clone();
+                            let peer_aria = target_peer.clone();
+                            view! {
+                                <div class="af-cluster-align-stack">
+                                    <div class="af-cluster-align-cell">
+                                        <span class="af-v2-status" data-tone="warn">
+                                            <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                            {move || tt(context, "Cluster.transcodeAlignDiffers")}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            data-testid=format!("transcode-align-disabled-{row_link_id}")
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            disabled=true
+                                            title=move || tt(context, reason_key)
+                                            aria-describedby=reason_id_ref
+                                            aria-label=move || {
+                                                tt_with(
+                                                    context,
+                                                    "Cluster.transcodeAlignUpdatePeerAria",
+                                                    &[("peer", &peer_aria)],
+                                                )
+                                            }
+                                        >
+                                            {move || tt(context, "Cluster.transcodeAlignUpdateAction")}
+                                        </button>
+                                    </div>
+                                    <span
+                                        id=reason_id
+                                        class="af-cluster-warn-note"
+                                    >
+                                        {move || tt(context, reason_key)}
+                                    </span>
+                                </div>
+                            }.into_any()
+                        }
+                        AlignAction::DisabledLinkUnavailable {
+                            peer_name: target_peer,
+                            reason_key,
+                        } => {
+                            let reason_id = format!(
+                                "transcode-align-reason-{}",
+                                dom_safe_id(&row_link_id)
+                            );
+                            let reason_id_ref = reason_id.clone();
+                            let peer_for_reason = target_peer.clone();
+                            let peer_for_title = target_peer.clone();
+                            view! {
+                                <div class="af-cluster-align-stack">
+                                    <div class="af-cluster-align-cell">
+                                        <span class="af-v2-status" data-tone="warn">
+                                            <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                            {move || tt(context, "Cluster.transcodeAlignDiffers")}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            disabled=true
+                                            title=move || {
+                                                tt_with(
+                                                    context,
+                                                    reason_key,
+                                                    &[("peer", &peer_for_title)],
+                                                )
+                                            }
+                                            aria-describedby=reason_id_ref
+                                        >
+                                            {move || tt(context, "Cluster.transcodeAlignUpdateAction")}
+                                        </button>
+                                    </div>
+                                    <span
+                                        id=reason_id
+                                        class="af-cluster-warn-note"
+                                    >
+                                        {move || {
+                                            tt_with(
+                                                context,
+                                                reason_key,
+                                                &[("peer", &peer_for_reason)],
+                                            )
+                                        }}
+                                    </span>
+                                </div>
+                            }.into_any()
+                        }
+                        AlignAction::None => {
+                            if ffmpeg_mismatch {
+                                view! {
+                                    <span class="af-v2-status" data-tone="warn">
+                                        <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                        {move || tt(context, "Cluster.transcodeAlignDiffers")}
+                                    </span>
+                                }.into_any()
+                            } else if has_version {
+                                view! {
+                                    <span class="af-v2-status" data-tone="ok">
+                                        <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
+                                        {move || tt(context, "Cluster.transcodeAlignMatched")}
+                                    </span>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <span class="af-v2-status" data-tone="idle">
+                                        <span class="af-v2-dot" data-tone="idle" aria-hidden="true"></span>
+                                        {move || tt(context, "Cluster.transcodeAlignUnknown")}
+                                    </span>
+                                }.into_any()
+                            }
+                        }
+                    })
+                }}
+            </td>
+        </tr>
+    }
+}
+
+#[component]
+fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>) -> impl IntoView {
+    let context = app();
+    let job_id_store = StoredValue::new(job_id.clone());
+    let row_testid = format!("transcode-job-row-{job_id}");
+
+    let job_memo = Memo::new(move |_| {
+        job_id_store.with_value(|id| {
+            state.with(|s| {
+                s.config
+                    .as_ref()
+                    .and_then(|cfg| cfg.recent_jobs.iter().find(|j| j.id == *id).cloned())
+            })
+        })
+    });
+
+    let is_running = Memo::new(move |_| {
+        job_memo.with(|j| {
+            j.as_ref().is_some_and(|job| {
+                job.ended_at
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            })
+        })
+    });
+
+    view! {
+        <tr data-testid=row_testid>
+            <td>
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    job_memo.with(|j| {
+                        j.as_ref()
+                            .map(|job| format_job_target(&locale, job))
+                            .unwrap_or_default()
+                    })
+                }}
+            </td>
+            <td class="af-cluster-tabular af-cluster-nowrap">
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    job_memo.with(|j| {
+                        j.as_ref()
+                            .map(|job| af_web_core::format::humanize_value(&job.started_at, &locale))
+                            .unwrap_or_default()
+                    })
+                }}
+            </td>
+            <td class="af-cluster-tabular af-cluster-nowrap">
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    job_memo.with(|j| {
+                        j.as_ref()
+                            .and_then(|job| {
+                                job.ended_at
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|ended| af_web_core::format::humanize_value(ended, &locale))
+                            })
+                            .unwrap_or_else(|| "—".to_string())
+                    })
+                }}
+            </td>
+            <td class=move || {
+                if is_running.get() {
+                    "af-cluster-nowrap af-cluster-faint"
+                } else {
+                    "af-cluster-tabular af-cluster-nowrap"
+                }
+            }>
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    job_memo.with(|j| {
+                        j.as_ref()
+                            .map(|job| {
+                                format_job_duration(
+                                    &locale,
+                                    &job.started_at,
+                                    job.ended_at.as_deref(),
+                                )
+                            })
+                            .unwrap_or_else(|| "—".to_string())
+                    })
+                }}
+            </td>
+            <td class="af-cluster-nowrap">
+                {move || {
+                    let locale = crate::tabs::l10n::locale(context);
+                    let (exit_label, exit_tone) = job_memo.with(|j| {
+                        j.as_ref()
+                            .map(|job| {
+                                job_exit_presentation(
+                                    &locale,
+                                    job.exit_code,
+                                    job.ended_at.as_deref(),
+                                )
+                            })
+                            .unwrap_or_else(|| (String::new(), "muted"))
+                    });
+                    let exit_v2_tone = v2_tone(exit_tone);
+                    view! {
+                        <span class="af-v2-status" data-tone=exit_v2_tone>
+                            <span class="af-v2-dot" data-tone=exit_v2_tone aria-hidden="true"></span>
+                            {exit_label}
+                        </span>
+                    }
+                }}
+            </td>
+            <td class="af-v2-mono af-cluster-muted af-cluster-nowrap-desktop">
+                {move || {
+                    job_memo.with(|j| {
+                        j.as_ref()
+                            .and_then(|job| {
+                                job.request_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "—".to_string())
+                    })
+                }}
+            </td>
+        </tr>
     }
 }
 
@@ -2689,11 +3270,11 @@ fn TranscodeWorkerCard(
     state: RwSignal<TranscodeSectionState>,
     peers: Signal<Vec<PeerLinkView>>,
     busy_action: RwSignal<TranscodeAction>,
-    on_save: Callback<(String, String)>,
+    on_save: Callback<(String, String, Vec<String>)>,
     on_run_parity: Callback<(String, String)>,
 ) -> impl IntoView {
     let context = app();
-    let link_id_store = StoredValue::new(link_id);
+    let link_id_store = StoredValue::new(link_id.clone());
 
     let worker = Memo::new(move |_| {
         link_id_store.with_value(|id| {
@@ -2702,6 +3283,14 @@ fn TranscodeWorkerCard(
                     .as_ref()
                     .and_then(|cfg| cfg.workers.iter().find(|w| w.link_id == *id).cloned())
             })
+        })
+    });
+    let has_worker = Memo::new(move |_| worker.with(Option::is_some));
+    let peer_name = Memo::new(move |_| {
+        worker.with(|w| {
+            w.as_ref()
+                .map(|cur| cur.peer_name.clone())
+                .unwrap_or_default()
         })
     });
     let live_peer = Memo::new(move |_| {
@@ -2714,531 +3303,702 @@ fn TranscodeWorkerCard(
                 .unwrap_or_default()
         })
     });
+    let weight_value = Memo::new(move |_| draft.with(|d| d.weight_input.clone()));
+    let max_jobs_value = Memo::new(move |_| draft.with(|d| d.max_jobs_input.clone()));
+    let draft_enabled = Memo::new(move |_| draft.with(|d| d.enabled));
     let is_dirty =
         Memo::new(move |_| link_id_store.with_value(|id| state.with(|s| s.is_worker_dirty(id))));
     let latest_parity = Memo::new(move |_| {
         link_id_store.with_value(|id| state.with(|s| s.parity_results.get(id).cloned()))
     });
+    let enable_allowed = Memo::new(move |_| {
+        worker.with(|w| {
+            w.as_ref()
+                .is_some_and(|cur| live_peer.with(|lp| can_enable_worker(cur, lp.as_ref())))
+        })
+    });
+    let parity_allowed = Memo::new(move |_| {
+        worker.with(|w| {
+            w.as_ref()
+                .is_some_and(|cur| live_peer.with(|lp| can_run_parity_test(cur, lp.as_ref())))
+        })
+    });
     let can_save = Memo::new(move |_| {
         worker.with(|w| {
             w.as_ref().is_some_and(|cur| {
-                let live = live_peer.get();
-                can_save_worker(cur, draft.get().enabled, live.as_ref())
+                live_peer.with(|lp| can_save_worker(cur, draft_enabled.get(), lp.as_ref()))
             })
         })
     });
-
-    let safe_dom = link_id_store.with_value(|id| dom_safe_id(id));
-    let enable_input_id = format!("cluster-transcode-worker-enabled-{safe_dom}");
-    let weight_input_id = format!("cluster-transcode-worker-weight-{safe_dom}");
-    let max_jobs_input_id = format!("cluster-transcode-worker-max-jobs-{safe_dom}");
-    let disabled_reason_id = format!("cluster-transcode-worker-reason-{safe_dom}");
-
-    view! {
-        {move || {
-            let current = worker.get()?;
-            let current_live_peer = live_peer.get();
-            let locale = crate::tabs::l10n::locale(context);
-            let peer_name = current.peer_name.clone();
-            let link_id_val = current.link_id.clone();
-            let (status_key, status_tone) = status_presentation(&current.link_state);
-            let (compat_key, compat_tone) = compatibility_presentation(&current.compatibility);
-            let (elig_key, elig_tone) = worker_eligibility_presentation(&current);
-            let (parity_key, parity_tone) = worker_parity_presentation(&current);
-            let grant_badge = if current.has_transcode_write_grant {
-                ("Cluster.transcodeGrantWriteBadge", "success")
-            } else {
-                ("Cluster.transcodeGrantMissingBadge", "warning")
-            };
-            let active_jobs_text = translate_with(
-                &locale,
-                "Cluster.transcodeActiveJobsCount",
-                &[
-                    ("active", &current.active_jobs.to_string()),
-                    ("max", &current.max_jobs.to_string()),
-                ],
-            );
-            let version_text = format_ffmpeg_version(
-                &locale,
-                current.package_version.as_deref(),
-                current.ffmpeg_version.as_deref(),
-            );
-            let render_node_text = current
-                .render_node
-                .as_deref()
+    let cap_reason = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        worker.with(|w| {
+            w.as_ref().and_then(|cur| {
+                live_peer.with(|lp| worker_capability_reason(&locale, cur, lp.as_ref()))
+            })
+        })
+    });
+    let disabled_reason = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        worker.with(|w| {
+            w.as_ref().and_then(|cur| {
+                live_peer.with(|lp| worker_control_disabled_reason(&locale, cur, lp.as_ref()))
+            })
+        })
+    });
+    let elig_state = Memo::new(move |_| {
+        worker.with(|w| {
+            w.as_ref()
+                .map(|cur| {
+                    let (key, tone) = worker_eligibility_presentation(cur);
+                    (key, v2_tone(tone))
+                })
+                .unwrap_or(("Cluster.transcodeEligibilityDisabled", "idle"))
+        })
+    });
+    let version_text = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        worker.with(|w| {
+            w.as_ref()
+                .map(|cur| {
+                    format_ffmpeg_version(
+                        &locale,
+                        cur.package_version.as_deref(),
+                        cur.ffmpeg_version.as_deref(),
+                    )
+                })
+                .unwrap_or_else(|| translate(&locale, "Not reported"))
+        })
+    });
+    let render_node_text = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        worker.with(|w| {
+            w.as_ref()
+                .and_then(|cur| cur.render_node.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| translate(&locale, "Not reported"));
-            let encoders_list = current.encoders.clone();
-            let hw_decoders_list = current.hw_decoders.clone();
-            let has_hw_decoders = !hw_decoders_list.is_empty();
-            let hw_encoders_verified = current.hw_encoders_verified;
-            let adapt_badge = adapt_backend_badge_key(current.adapt_backend_mode.as_deref());
-            let vulkan_compute = current.vulkan_compute == Some(true);
-            let vulkan_compute_title =
-                format_vulkan_compute_tooltip(current.vulkan_device.as_deref());
-            let vulkan_video = current.vulkan_video == Some(true);
-            let vulkan_video_title = format_vulkan_video_tooltip(
-                &current.vulkan_video_decode_codecs,
-                &current.vulkan_video_encode_codecs,
-            );
-            let worker_load = format_load_summary(
-                &locale,
-                current.cpu_usage_pct,
-                current.gpu_usage_pct,
-                current.rtt_ms,
-            );
-            let worker_load_testid = format!("transcode-worker-load-{link_id_val}");
-            let worker_hw_decoders_testid = format!("transcode-worker-hw-decoders-{link_id_val}");
-            let worker_vulkan_compute_testid =
-                format!("transcode-worker-vulkan-compute-badge-{link_id_val}");
-            let worker_vulkan_video_testid =
-                format!("transcode-worker-vulkan-video-badge-{link_id_val}");
-            let cap_reason = worker_capability_reason(&locale, &current, current_live_peer.as_ref());
-            let disabled_reason =
-                worker_control_disabled_reason(&locale, &current, current_live_peer.as_ref());
-            let ineligible_reason = current
-                .ineligible_reason
-                .clone()
-                .filter(|s| !s.trim().is_empty());
-            let unhealthy_until = current
-                .unhealthy_until
-                .clone()
-                .filter(|s| !s.trim().is_empty());
-            let parity_error = (!current.parity_ok)
-                .then(|| current.parity_error.clone())
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let mismatch_msg = current
-                .ffmpeg_mismatch
-                .then(|| current.ffmpeg_mismatch_message.clone())
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
+                .unwrap_or_else(|| translate(&locale, "Not reported"))
+        })
+    });
 
-            let enable_allowed = can_enable_worker(&current, current_live_peer.as_ref());
-            let parity_allowed = can_run_parity_test(&current, current_live_peer.as_ref());
+    let safe_dom = dom_safe_id(&link_id);
+    let card_testid = StoredValue::new(format!("transcode-worker-card-{link_id}"));
+    let worker_load_testid = StoredValue::new(format!("transcode-worker-load-{link_id}"));
+    let worker_hw_decoders_testid =
+        StoredValue::new(format!("transcode-worker-hw-decoders-{link_id}"));
+    let worker_vulkan_compute_testid =
+        StoredValue::new(format!("transcode-worker-vulkan-compute-badge-{link_id}"));
+    let worker_vulkan_video_testid =
+        StoredValue::new(format!("transcode-worker-vulkan-video-badge-{link_id}"));
+    let enable_input_id = StoredValue::new(format!("cluster-transcode-worker-enabled-{safe_dom}"));
+    let weight_input_id = StoredValue::new(format!("cluster-transcode-worker-weight-{safe_dom}"));
+    let max_jobs_input_id =
+        StoredValue::new(format!("cluster-transcode-worker-max-jobs-{safe_dom}"));
+    let clean_status_id = StoredValue::new(format!("cluster-transcode-worker-status-{safe_dom}"));
+    let disabled_reason_id =
+        StoredValue::new(format!("cluster-transcode-worker-reason-{safe_dom}"));
+    let last_edited_input_id = StoredValue::new(weight_input_id.get_value());
+    let is_saving_worker = Memo::new(move |_| {
+        link_id_store.with_value(|id| {
+            matches!(
+                busy_action.get(),
+                TranscodeAction::SaveWorker(ref active) if active == id
+            )
+        })
+    });
 
-            let link_for_submit = link_id_val.clone();
-            let peer_for_submit = peer_name.clone();
-            let link_for_parity = link_id_val.clone();
-            let peer_for_parity = peer_name.clone();
-            let link_for_enable_change = link_id_val.clone();
-            let link_for_weight_input = link_id_val.clone();
-            let link_for_max_jobs_input = link_id_val.clone();
-            let link_for_saving_label = link_id_val.clone();
-            let link_for_parity_label = link_id_val.clone();
-            let peer_for_save_aria = peer_name.clone();
-            let peer_for_parity_aria = peer_name.clone();
-            let peer_for_parity_banner = peer_name.clone();
-            let peer_for_menu = peer_name.clone();
-
-            let enable_id = enable_input_id.clone();
-            let enable_id_label = enable_input_id.clone();
-            let weight_id = weight_input_id.clone();
-            let weight_id_label = weight_input_id.clone();
-            let max_jobs_id = max_jobs_input_id.clone();
-            let max_jobs_id_label = max_jobs_input_id.clone();
-            let reason_id_el = disabled_reason_id.clone();
-            let parity_describedby = disabled_reason
-                .is_some()
-                .then(|| disabled_reason_id.clone());
-            let reason_title_parity = disabled_reason.clone().unwrap_or_default();
-            let reason_title_enable = disabled_reason.clone().unwrap_or_default();
-
-            Some(view! {
-                <article
-                    data-testid=format!("transcode-worker-card-{link_id_val}")
-                    class="af-row py-5 space-y-4 min-w-0"
-                >
-                    <div class="flex flex-wrap items-start justify-between gap-3">
-                        <div class="space-y-1.5 min-w-0">
-                            <div class="flex flex-wrap items-center gap-2">
-                                <h4 class="text-[15px] font-semibold leading-snug break-all">{peer_name}</h4>
-                                <Badge label=status_key tone=status_tone />
-                                <Badge label=compat_key tone=compat_tone />
-                                <Badge label=grant_badge.0 tone=grant_badge.1 />
-                                <Badge label=elig_key tone=elig_tone />
-                                <Badge label=parity_key tone=parity_tone />
-                                {hw_encoders_verified.then(|| {
-                                    view! {
-                                        <Badge label="Cluster.transcodeHwVerifiedBadge" tone="success" />
-                                    }
-                                })}
-                                {adapt_badge.map(|badge_key| {
-                                    view! {
-                                        <Badge label=badge_key tone="muted" />
-                                    }
-                                })}
-                                {vulkan_compute.then(|| {
-                                    view! {
-                                        <span
-                                            class="inline-flex"
-                                            data-testid=worker_vulkan_compute_testid
-                                            title=vulkan_compute_title
-                                        >
-                                            <Badge label="Cluster.transcodeVulkanComputeBadge" tone="success" />
-                                        </span>
-                                    }
-                                })}
-                                {vulkan_video.then(|| {
-                                    view! {
-                                        <span
-                                            class="inline-flex"
-                                            data-testid=worker_vulkan_video_testid
-                                            title=vulkan_video_title
-                                        >
-                                            <Badge label="Cluster.transcodeVulkanVideoBadge" tone="muted" />
-                                        </span>
-                                    }
-                                })}
-                                <Show when=move || is_dirty.get()>
-                                    <Badge label="Common.unsavedChanges" tone="warning" />
-                                </Show>
-                            </div>
-                        </div>
-                        <div class="flex flex-col items-end gap-0.5 shrink-0">
-                            <span class="text-xs font-mono text-slate-400">
-                                {active_jobs_text}
-                            </span>
-                            {worker_load.map(|load_text| {
+    // Keep the `<article>`, inputs, switch, Save button, and `⋯` ActionMenu mounted across
+    // 10s polls; volatile telemetry and status copy update inside leaf reactive closures.
+    view! {
+        <Show when=move || has_worker.get()>
+            <article
+                data-testid=card_testid.get_value()
+                class="af-cluster-worker"
+            >
+                <div class="af-cluster-worker-head">
+                    <h4 class="af-cluster-worker-name">{move || peer_name.get()}</h4>
+                    <span
+                        class="af-v2-chip af-cluster-chip-inline"
+                        data-tone=move || elig_state.get().1
+                    >
+                        <span class="af-v2-dot" data-tone=move || elig_state.get().1 aria-hidden="true"></span>
+                        {move || tt(context, elig_state.get().0)}
+                    </span>
+                    <span class="af-cluster-worker-meta">
+                        <span>
+                            {move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                worker
+                                    .with(|w| {
+                                        let current = w.as_ref()?;
+                                        let (status_key, _) =
+                                            status_presentation(&current.link_state);
+                                        let (compat_key, _) =
+                                            compatibility_presentation(&current.compatibility);
+                                        let (parity_key, _) =
+                                            worker_parity_presentation(current);
+                                        let grant_key = if current.has_transcode_write_grant {
+                                            "Cluster.transcodeGrantWriteBadge"
+                                        } else {
+                                            "Cluster.transcodeGrantMissingBadge"
+                                        };
+                                        let mut meta_parts = Vec::new();
+                                        if current.link_state != "active" {
+                                            meta_parts.push(translate(&locale, status_key));
+                                        }
+                                        meta_parts.push(translate(&locale, compat_key));
+                                        meta_parts.push(translate(&locale, grant_key));
+                                        meta_parts.push(translate(&locale, parity_key));
+                                        if current.hw_encoders_verified {
+                                            meta_parts.push(translate(
+                                                &locale,
+                                                "Cluster.transcodeHwVerifiedBadge",
+                                            ));
+                                        }
+                                        if let Some(badge_key) = adapt_backend_badge_key(
+                                            current.adapt_backend_mode.as_deref(),
+                                        ) {
+                                            meta_parts.push(translate(&locale, badge_key));
+                                        }
+                                        Some(meta_parts.join(" · "))
+                                    })
+                                    .unwrap_or_default()
+                            }}
+                        </span>
+                        {move || {
+                            let (show, title) = worker.with(|w| {
+                                w.as_ref()
+                                    .map(|cur| {
+                                        (
+                                            cur.vulkan_compute == Some(true),
+                                            format_vulkan_compute_tooltip(
+                                                cur.vulkan_device.as_deref(),
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or((false, None))
+                            });
+                            show.then(|| {
                                 view! {
+                                    <span aria-hidden="true">" · "</span>
                                     <span
-                                        data-testid=worker_load_testid
-                                        class="text-xs font-mono text-slate-300"
+                                        data-testid=worker_vulkan_compute_testid.get_value()
+                                        title=title
                                     >
-                                        {load_text}
+                                        {move || tt(context, "Cluster.transcodeVulkanComputeBadge")}
                                     </span>
                                 }
-                            })}
-                        </div>
-                    </div>
-
-                    {cap_reason.as_ref().cloned().map(|reason| {
-                        let same_as_disabled = disabled_reason.as_deref() == Some(reason.as_str());
-                        view! {
-                            <div
-                                id=same_as_disabled.then(|| reason_id_el.clone())
-                                role="status"
-                                data-testid="transcode-worker-compat-warning"
-                                class="af-notice af-notice-warn text-xs break-words"
-                            >
-                                {reason}
-                            </div>
-                        }
-                    })}
-
-                    {disabled_reason
-                        .as_ref()
-                        .filter(|r| cap_reason.as_deref() != Some(r.as_str()))
-                        .cloned()
-                        .map(|reason| {
-                            view! {
-                                <div
-                                    id=reason_id_el.clone()
-                                    role="status"
-                                    data-testid="transcode-worker-disabled-reason"
-                                    class="af-notice af-notice-warn text-xs break-words"
-                                >
-                                    {reason}
-                                </div>
+                            })
+                        }}
+                        {move || {
+                            let (show, title) = worker.with(|w| {
+                                w.as_ref()
+                                    .map(|cur| {
+                                        (
+                                            cur.vulkan_video == Some(true),
+                                            format_vulkan_video_tooltip(
+                                                &cur.vulkan_video_decode_codecs,
+                                                &cur.vulkan_video_encode_codecs,
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or((false, None))
+                            });
+                            show.then(|| {
+                                view! {
+                                    <span aria-hidden="true">" · "</span>
+                                    <span
+                                        data-testid=worker_vulkan_video_testid.get_value()
+                                        title=title
+                                    >
+                                        {move || tt(context, "Cluster.transcodeVulkanVideoBadge")}
+                                    </span>
+                                }
+                            })
+                        }}
+                    </span>
+                    <Show when=move || is_dirty.get()>
+                        <span class="af-v2-chip af-cluster-chip-inline" data-tone="warn">
+                            {move || tt(context, "Common.unsavedChanges")}
+                        </span>
+                    </Show>
+                    <div class="af-cluster-worker-jobs">
+                        <span
+                            class="af-v2-meter"
+                            // Load is not a health state: accent below capacity, warn when full.
+                            data-tone=move || {
+                                worker.with(|w| {
+                                    w.as_ref()
+                                        .filter(|cur| cur.max_jobs > 0 && cur.active_jobs >= cur.max_jobs)
+                                        .map(|_| "warn")
+                                })
                             }
-                        })}
+                            aria-hidden="true"
+                        >
+                            <i style:width=move || {
+                                let pct = worker.with(|w| {
+                                    w.as_ref()
+                                        .map(|cur| active_jobs_meter_pct(cur.active_jobs, cur.max_jobs))
+                                        .unwrap_or(0)
+                                });
+                                format!("{pct}%")
+                            }></i>
+                        </span>
+                        <span class="af-cluster-worker-jobs-count af-cluster-tabular">
+                            {move || {
+                                let locale = crate::tabs::l10n::locale(context);
+                                worker
+                                    .with(|w| {
+                                        let cur = w.as_ref()?;
+                                        Some(translate_with(
+                                            &locale,
+                                            "Cluster.transcodeActiveJobsCount",
+                                            &[
+                                                ("active", &cur.active_jobs.to_string()),
+                                                ("max", &cur.max_jobs.to_string()),
+                                            ],
+                                        ))
+                                    })
+                                    .unwrap_or_default()
+                            }}
+                        </span>
+                        {move || {
+                            let locale = crate::tabs::l10n::locale(context);
+                            worker
+                                .with(|w| {
+                                    let cur = w.as_ref()?;
+                                    format_load_summary(
+                                        &locale,
+                                        cur.cpu_usage_pct,
+                                        cur.gpu_usage_pct,
+                                        cur.rtt_ms,
+                                    )
+                                })
+                                .map(|load_text| {
+                                    view! {
+                                        <span
+                                            data-testid=worker_load_testid.get_value()
+                                            class="af-v2-mono af-cluster-worker-load"
+                                        >
+                                            {load_text}
+                                        </span>
+                                    }
+                                })
+                        }}
+                    </div>
+                </div>
 
-                    {mismatch_msg.map(|msg| {
-                        view! {
-                            <div role="status" class="af-notice af-notice-warn text-xs break-words">
-                                {msg}
-                            </div>
-                        }
-                    })}
+                {move || {
+                    let cap = cap_reason.get()?;
+                    let same_as_disabled = disabled_reason.get().as_deref() == Some(cap.as_str());
+                    Some(view! {
+                        <div
+                            id=same_as_disabled.then(|| disabled_reason_id.get_value())
+                            role="status"
+                            data-testid="transcode-worker-compat-warning"
+                            class="af-v2-callout af-cluster-worker-callout"
+                            data-tone="warn"
+                        >
+                            <Icon name=IconName::TriangleAlert />
+                            <p class="af-v2-callout-body">{cap}</p>
+                        </div>
+                    })
+                }}
 
-                    {ineligible_reason.map(|reason| {
-                        view! {
-                            <p role="status" class="text-xs text-amber-300 break-words">
-                                <span class="font-semibold">
-                                    {move || tt(context, "Cluster.transcodeIneligibleReasonLabel")}
-                                </span>
-                                ": "
-                                {reason}
-                            </p>
-                        }
-                    })}
+                {move || {
+                    let dis = disabled_reason.get()?;
+                    if cap_reason.get().as_deref() == Some(dis.as_str()) {
+                        return None;
+                    }
+                    Some(view! {
+                        <div
+                            id=disabled_reason_id.get_value()
+                            role="status"
+                            data-testid="transcode-worker-disabled-reason"
+                            class="af-v2-callout af-cluster-worker-callout"
+                            data-tone="warn"
+                        >
+                            <Icon name=IconName::TriangleAlert />
+                            <p class="af-v2-callout-body">{dis}</p>
+                        </div>
+                    })
+                }}
 
-                    {unhealthy_until.map(|until| {
-                        view! {
-                            <p class="text-xs text-amber-300 font-mono break-all">
-                                <span class="font-sans font-semibold">
-                                    {move || tt(context, "Cluster.transcodeUnhealthyUntilLabel")}
-                                </span>
-                                ": "
-                                {until}
-                            </p>
-                        }
-                    })}
+                {move || {
+                    let msg = worker.with(|w| {
+                        let cur = w.as_ref()?;
+                        cur.ffmpeg_mismatch
+                            .then(|| cur.ffmpeg_mismatch_message.clone())
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    })?;
+                    Some(view! {
+                        <div
+                            role="status"
+                            class="af-v2-callout af-cluster-worker-callout"
+                            data-tone="warn"
+                        >
+                            <Icon name=IconName::TriangleAlert />
+                            <p class="af-v2-callout-body">{msg}</p>
+                        </div>
+                    })
+                }}
 
-                    {parity_error.map(|err_msg| {
-                        view! {
-                            <p role="status" class="af-notice af-notice-danger text-xs break-words">
-                                <span class="font-semibold">
-                                    {move || tt(context, "Cluster.transcodeParityErrorLabel")}
-                                </span>
+                {move || {
+                    let reason = worker.with(|w| {
+                        w.as_ref()?
+                            .ineligible_reason
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                    })?;
+                    Some(view! {
+                        <p role="status" class="af-cluster-worker-note af-cluster-warn-note">
+                            <strong>{move || tt(context, "Cluster.transcodeIneligibleReasonLabel")}</strong>
+                            ": "
+                            {reason}
+                        </p>
+                    })
+                }}
+
+                {move || {
+                    let until = worker.with(|w| {
+                        w.as_ref()?
+                            .unhealthy_until
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                    })?;
+                    Some(view! {
+                        <p class="af-cluster-worker-note af-cluster-warn-note">
+                            <strong>{move || tt(context, "Cluster.transcodeUnhealthyUntilLabel")}</strong>
+                            ": "
+                            <span class="af-v2-mono">{until}</span>
+                        </p>
+                    })
+                }}
+
+                {move || {
+                    let err_msg = worker.with(|w| {
+                        let cur = w.as_ref()?;
+                        (!cur.parity_ok)
+                            .then(|| cur.parity_error.clone())
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    })?;
+                    Some(view! {
+                        <div
+                            role="status"
+                            class="af-v2-callout af-cluster-worker-callout"
+                            data-tone="bad"
+                        >
+                            <Icon name=IconName::CircleAlert />
+                            <p class="af-v2-callout-body">
+                                <strong>{move || tt(context, "Cluster.transcodeParityErrorLabel")}</strong>
                                 ": "
                                 {err_msg}
                             </p>
-                        }
-                    })}
+                        </div>
+                    })
+                }}
 
-                    {move || {
-                        latest_parity.get().map(|res| {
-                            let loc = crate::tabs::l10n::locale(context);
-                            let text = format_parity_result_banner(&loc, &peer_for_parity_banner, &res);
-                            if res.ok {
-                                view! {
-                                    <div
-                                        role="status"
-                                        data-testid="transcode-parity-result-ok"
-                                        class="af-notice af-notice-ok text-xs break-words"
-                                    >
-                                        {text}
-                                    </div>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <div
-                                        role="alert"
-                                        data-testid="transcode-parity-result-failed"
-                                        class="af-notice af-notice-danger text-xs break-words"
-                                    >
-                                        {text}
-                                    </div>
-                                }.into_any()
-                            }
-                        })
-                    }}
-
-                    <dl class=if has_hw_decoders {
-                        "grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs"
-                    } else {
-                        "grid sm:grid-cols-3 gap-3 text-xs"
-                    }>
-                        <div class="space-y-0.5 min-w-0">
-                            <dt class="text-slate-400">
-                                {move || tt(context, "Cluster.transcodeColFfmpegVersion")}
-                            </dt>
-                            <dd class="font-mono text-slate-200 break-all">{version_text}</dd>
-                        </div>
-                        <div class="space-y-0.5 min-w-0">
-                            <dt class="text-slate-400">
-                                {move || tt(context, "Cluster.transcodeColRenderNode")}
-                            </dt>
-                            <dd class="font-mono text-slate-200 break-all">{render_node_text}</dd>
-                        </div>
-                        <div class="space-y-0.5 min-w-0">
-                            <dt class="text-slate-400">
-                                {move || tt(context, "Cluster.transcodeColEncoders")}
-                            </dt>
-                            <dd class="text-slate-200">
-                                {if encoders_list.is_empty() {
-                                    view! {
-                                        <span class="text-slate-400">
-                                            {move || tt(context, "Not reported")}
-                                        </span>
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <div class="flex flex-wrap gap-x-3 gap-y-1">
-                                            {encoders_list
-                                                .into_iter()
-                                                .map(|enc| {
-                                                    view! {
-                                                        <span class="font-mono text-slate-200">
-                                                            {enc}
-                                                        </span>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </div>
-                                    }.into_any()
-                                }}
-                            </dd>
-                        </div>
-                        {has_hw_decoders.then(|| {
+                {move || {
+                    latest_parity.get().map(|res| {
+                        let loc = crate::tabs::l10n::locale(context);
+                        let name = peer_name.get();
+                        let text = format_parity_result_banner(&loc, &name, &res);
+                        if res.ok {
                             view! {
                                 <div
-                                    data-testid=worker_hw_decoders_testid
-                                    class="space-y-0.5 min-w-0"
+                                    role="status"
+                                    data-testid="transcode-parity-result-ok"
+                                    class="af-v2-callout af-cluster-worker-callout"
+                                    data-tone="ok"
                                 >
-                                    <dt class="text-slate-400">
-                                        {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
-                                    </dt>
-                                    <dd class="text-slate-200">
-                                        <div class="flex flex-wrap gap-x-3 gap-y-1">
-                                            {hw_decoders_list
-                                                .into_iter()
-                                                .map(|dec| {
-                                                    view! {
-                                                        <span class="font-mono text-slate-200">
-                                                            {dec}
-                                                        </span>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </div>
-                                    </dd>
+                                    <Icon name=IconName::Check />
+                                    <p class="af-v2-callout-body">{text}</p>
                                 </div>
                             }
-                        })}
-                    </dl>
-
-                    <form
-                        class="flex flex-wrap items-end justify-between gap-4"
-                        on:submit=move |event| {
-                            event.prevent_default();
-                            on_save.run((link_for_submit.clone(), peer_for_submit.clone()));
+                            .into_any()
+                        } else {
+                            view! {
+                                <div
+                                    role="alert"
+                                    data-testid="transcode-parity-result-failed"
+                                    class="af-v2-callout af-cluster-worker-callout"
+                                    data-tone="bad"
+                                >
+                                    <Icon name=IconName::CircleAlert />
+                                    <p class="af-v2-callout-body">{text}</p>
+                                </div>
+                            }
+                            .into_any()
                         }
-                    >
-                        <div class="flex flex-wrap items-end gap-4 min-w-0">
-                            <label
-                                for=enable_id_label
-                                class="flex items-center gap-2 text-xs font-medium text-slate-200 py-2 cursor-pointer"
-                                title=reason_title_enable
+                    })
+                }}
+
+                <form
+                    class="af-cluster-worker-fields"
+                    on:submit=move |event| {
+                        event.prevent_default();
+                        let candidates = vec![
+                            last_edited_input_id.get_value(),
+                            weight_input_id.get_value(),
+                            enable_input_id.get_value(),
+                            clean_status_id.get_value(),
+                        ];
+                        on_save.run((
+                            link_id_store.get_value(),
+                            peer_name.get_untracked(),
+                            candidates,
+                        ));
+                    }
+                >
+                    <div class="af-cluster-worker-facts">
+                        <div class="af-v2-field">
+                            <span class="af-v2-fact-label">
+                                {move || tt(context, "Cluster.transcodeColFfmpegVersion")}
+                            </span>
+                            <span
+                                class="af-v2-mono af-cluster-field-val"
+                                title=move || version_text.get()
                             >
-                                <input
-                                    id=enable_id
-                                    type="checkbox"
-                                    class="obs-checkbox"
-                                    disabled=move || {
-                                        busy_action.get() != TranscodeAction::Idle
-                                            || (!enable_allowed && !draft.get().enabled)
-                                    }
-                                    prop:checked=move || draft.get().enabled
-                                    on:change=move |event| {
-                                        let checked = event_target_checked(&event);
-                                        state.update(|s| {
-                                            s.update_worker_draft(&link_for_enable_change, |d| {
-                                                d.enabled = checked;
-                                            });
-                                        });
-                                    }
-                                />
-                                <span>{move || tt(context, "Cluster.transcodeWorkerEnableLabel")}</span>
-                            </label>
-
-                            <div class="space-y-1">
-                                <label
-                                    for=weight_id_label
-                                    class="block text-xs text-slate-300"
-                                >
-                                    {move || tt(context, "Cluster.transcodeWorkerWeightLabel")}
-                                </label>
-                                <input
-                                    id=weight_id
-                                    type="number"
-                                    min=WORKER_WEIGHT_MIN.to_string()
-                                    max=WORKER_WEIGHT_MAX.to_string()
-                                    inputmode="numeric"
-                                    class="af-input w-24 text-sm font-mono"
-                                    disabled=move || {
-                                        busy_action.get() != TranscodeAction::Idle || !can_save.get()
-                                    }
-                                    prop:value=move || draft.get().weight_input
-                                    on:input=move |event| {
-                                        let value = event_target_value(&event);
-                                        state.update(|s| {
-                                            s.update_worker_draft(&link_for_weight_input, |d| {
-                                                d.weight_input = value;
-                                            });
-                                        });
-                                    }
-                                />
-                            </div>
-
-                            <div class="space-y-1">
-                                <label
-                                    for=max_jobs_id_label
-                                    class="block text-xs text-slate-300"
-                                >
-                                    {move || tt(context, "Cluster.transcodeWorkerMaxJobsLabel")}
-                                </label>
-                                <input
-                                    id=max_jobs_id
-                                    type="number"
-                                    min=WORKER_MAX_JOBS_MIN.to_string()
-                                    max=WORKER_MAX_JOBS_MAX.to_string()
-                                    inputmode="numeric"
-                                    class="af-input w-24 text-sm font-mono"
-                                    disabled=move || {
-                                        busy_action.get() != TranscodeAction::Idle || !can_save.get()
-                                    }
-                                    prop:value=move || draft.get().max_jobs_input
-                                    on:input=move |event| {
-                                        let value = event_target_value(&event);
-                                        state.update(|s| {
-                                            s.update_worker_draft(&link_for_max_jobs_input, |d| {
-                                                d.max_jobs_input = value;
-                                            });
-                                        });
-                                    }
-                                />
-                            </div>
+                                {move || version_text.get()}
+                            </span>
                         </div>
 
-                        <div class="af-actions af-actions-end shrink-0">
-                            <button
-                                type="submit"
-                                class="af-btn"
-                                data-tone="accent"
-                                aria-label=move || {
-                                    tt_with(
-                                        context,
-                                        "Cluster.transcodeWorkerSaveAria",
-                                        &[("peer", &peer_for_save_aria)],
-                                    )
+                        <div class="af-v2-field">
+                            <span class="af-v2-fact-label">
+                                {move || tt(context, "Cluster.transcodeColRenderNode")}
+                            </span>
+                            <span
+                                class="af-v2-mono af-cluster-field-val"
+                                title=move || render_node_text.get()
+                            >
+                                {move || render_node_text.get()}
+                            </span>
+                        </div>
+
+                        <div class="af-v2-field">
+                            <span class="af-v2-fact-label">
+                                {move || tt(context, "Cluster.transcodeColEncoders")}
+                            </span>
+                            {move || {
+                                let encoders = worker.with(|w| {
+                                    w.as_ref().map(|cur| cur.encoders.clone()).unwrap_or_default()
+                                });
+                                if encoders.is_empty() {
+                                    view! {
+                                        <span class="af-cluster-faint">
+                                            {move || tt(context, "Not reported")}
+                                        </span>
+                                    }
+                                    .into_any()
+                                } else {
+                                    let title = encoders.join(", ");
+                                    view! {
+                                        <div class="af-cluster-field-val" title=title>
+                                            <div class="af-v2-inline-list af-v2-mono">
+                                                {encoders
+                                                    .into_iter()
+                                                    .map(|encoder| view! { <span>{encoder}</span> })
+                                                    .collect_view()}
+                                            </div>
+                                        </div>
+                                    }
+                                    .into_any()
                                 }
+                            }}
+                            {move || {
+                                let decoders = worker.with(|w| {
+                                    w.as_ref()
+                                        .map(|cur| cur.hw_decoders.clone())
+                                        .filter(|list| !list.is_empty())
+                                })?;
+                                Some(view! {
+                                    <div
+                                        data-testid=worker_hw_decoders_testid.get_value()
+                                        class="af-cluster-submeta"
+                                    >
+                                        {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
+                                        ":"
+                                        <div class="af-v2-inline-list af-v2-mono">
+                                            {decoders
+                                                .into_iter()
+                                                .map(|decoder| view! { <span>{decoder}</span> })
+                                                .collect_view()}
+                                        </div>
+                                    </div>
+                                })
+                            }}
+                        </div>
+                    </div>
+
+                    <div class="af-cluster-worker-controls">
+                        <div class="af-v2-field af-cluster-num-field af-cluster-worker-num-field">
+                            <label for=weight_input_id.get_value()>
+                                {move || tt(context, "Cluster.transcodeWorkerWeightLabel")}
+                            </label>
+                            <input
+                                id=weight_input_id.get_value()
+                                type="number"
+                                min=WORKER_WEIGHT_MIN.to_string()
+                                max=WORKER_WEIGHT_MAX.to_string()
+                                inputmode="numeric"
+                                class="af-v2-input af-cluster-num-input af-cluster-worker-num-input"
                                 disabled=move || {
                                     busy_action.get() != TranscodeAction::Idle || !can_save.get()
                                 }
-                            >
-                                {move || {
-                                    if busy_action.get()
-                                        == TranscodeAction::SaveWorker(link_for_saving_label.clone())
-                                    {
-                                        tt(context, "Cluster.transcodeWorkerSaving")
-                                    } else {
-                                        tt(context, "Cluster.transcodeWorkerSaveAction")
+                                prop:value=move || weight_value.get()
+                                on:input=move |event| {
+                                    let value = event_target_value(&event);
+                                    last_edited_input_id.set_value(weight_input_id.get_value());
+                                    link_id_store.with_value(|id| {
+                                        state.update(|s| {
+                                            s.update_worker_draft(id, |d| {
+                                                d.weight_input = value;
+                                            });
+                                        });
+                                    });
+                                }
+                            />
+                        </div>
+
+                        <div class="af-v2-field af-cluster-num-field af-cluster-worker-num-field">
+                            <label for=max_jobs_input_id.get_value()>
+                                {move || tt(context, "Cluster.transcodeWorkerMaxJobsLabel")}
+                            </label>
+                            <input
+                                id=max_jobs_input_id.get_value()
+                                type="number"
+                                min=WORKER_MAX_JOBS_MIN.to_string()
+                                max=WORKER_MAX_JOBS_MAX.to_string()
+                                inputmode="numeric"
+                                class="af-v2-input af-cluster-num-input af-cluster-worker-num-input"
+                                disabled=move || {
+                                    busy_action.get() != TranscodeAction::Idle || !can_save.get()
+                                }
+                                prop:value=move || max_jobs_value.get()
+                                on:input=move |event| {
+                                    let value = event_target_value(&event);
+                                    last_edited_input_id.set_value(max_jobs_input_id.get_value());
+                                    link_id_store.with_value(|id| {
+                                        state.update(|s| {
+                                            s.update_worker_draft(id, |d| {
+                                                d.max_jobs_input = value;
+                                            });
+                                        });
+                                    });
+                                }
+                            />
+                        </div>
+
+                        <div class="af-cluster-worker-ctl">
+                            <label for=enable_input_id.get_value() class="sr-only">
+                                {move || tt(context, "Cluster.transcodeWorkerEnableLabel")}
+                            </label>
+                            <input
+                                id=enable_input_id.get_value()
+                                type="checkbox"
+                                role="switch"
+                                class="af-v2-switch"
+                                title=move || disabled_reason.get().unwrap_or_default()
+                                aria-checked=move || {
+                                    if draft_enabled.get() { "true" } else { "false" }
+                                }
+                                disabled=move || {
+                                    busy_action.get() != TranscodeAction::Idle
+                                        || (!enable_allowed.get() && !draft_enabled.get())
+                                }
+                                prop:checked=move || draft_enabled.get()
+                                on:change=move |event| {
+                                    let checked = event_target_checked(&event);
+                                    last_edited_input_id.set_value(enable_input_id.get_value());
+                                    link_id_store.with_value(|id| {
+                                        state.update(|s| {
+                                            s.update_worker_draft(id, |d| {
+                                                d.enabled = checked;
+                                            });
+                                        });
+                                    });
+                                }
+                            />
+                            <Show
+                                when=move || is_dirty.get() || is_saving_worker.get()
+                                fallback=move || {
+                                    view! {
+                                        <span
+                                            id=clean_status_id.get_value()
+                                            role="status"
+                                            tabindex="-1"
+                                            class="af-cluster-clean-status"
+                                        >
+                                            {move || tt(context, "Common.upToDate")}
+                                        </span>
                                     }
-                                }}
-                            </button>
+                                }
+                            >
+                                <button
+                                    type="submit"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    aria-label=move || {
+                                        let name = peer_name.get();
+                                        tt_with(
+                                            context,
+                                            "Cluster.transcodeWorkerSaveAria",
+                                            &[("peer", &name)],
+                                        )
+                                    }
+                                    disabled=move || {
+                                        busy_action.get() != TranscodeAction::Idle || !can_save.get()
+                                    }
+                                >
+                                    {move || {
+                                        if is_saving_worker.get() {
+                                            tt(context, "Cluster.transcodeWorkerSaving")
+                                        } else {
+                                            tt(context, "Cluster.transcodeWorkerSaveAction")
+                                        }
+                                    }}
+                                </button>
+                            </Show>
                             <ActionMenu label=Signal::derive(move || {
-                                tt_with(context, "More actions for {name}", &[("name", &peer_for_menu)])
+                                let name = peer_name.get();
+                                tt_with(context, "More actions for {name}", &[("name", &name)])
                             })>
                                 <button
                                     type="button"
                                     class="af-btn"
-                                    title=reason_title_parity
-                                    aria-describedby=parity_describedby
+                                    title=move || disabled_reason.get().unwrap_or_default()
+                                    aria-describedby=move || {
+                                        disabled_reason
+                                            .with(Option::is_some)
+                                            .then(|| disabled_reason_id.get_value())
+                                    }
                                     aria-label=move || {
+                                        let name = peer_name.get();
                                         tt_with(
                                             context,
                                             "Cluster.transcodeRunParityAria",
-                                            &[("peer", &peer_for_parity_aria)],
+                                            &[("peer", &name)],
                                         )
                                     }
                                     disabled=move || {
-                                        busy_action.get() != TranscodeAction::Idle || !parity_allowed
+                                        busy_action.get() != TranscodeAction::Idle
+                                            || !parity_allowed.get()
                                     }
                                     on:click=move |_| {
-                                        on_run_parity.run((
-                                            link_for_parity.clone(),
-                                            peer_for_parity.clone(),
-                                        ));
+                                        on_run_parity
+                                            .run((link_id_store.get_value(), peer_name.get_untracked()));
                                     }
                                 >
                                     {move || {
-                                        if busy_action.get()
-                                            == TranscodeAction::RunParity(link_for_parity_label.clone())
-                                        {
+                                        let running = link_id_store.with_value(|id| {
+                                            matches!(
+                                                busy_action.get(),
+                                                TranscodeAction::RunParity(ref active) if active == id
+                                            )
+                                        });
+                                        if running {
                                             tt(context, "Cluster.transcodeRunningParity")
                                         } else {
                                             tt(context, "Cluster.transcodeRunParityAction")
@@ -3247,10 +4007,10 @@ fn TranscodeWorkerCard(
                                 </button>
                             </ActionMenu>
                         </div>
-                    </form>
-                </article>
-            })
-        }}
+                    </div>
+                </form>
+            </article>
+        </Show>
     }
 }
 
@@ -3801,10 +4561,7 @@ mod tests {
             ),
             "420 ms"
         );
-        assert_eq!(
-            format_job_duration("en", "2026-11-24T03:00:00Z", None),
-            "Running"
-        );
+        assert_eq!(format_job_duration("en", "2026-11-24T03:00:00Z", None), "—");
         assert_eq!(
             job_exit_presentation("en", None, None),
             ("Running".to_string(), "success")
@@ -4422,5 +5179,144 @@ mod tests {
             serde_json::from_str(r#"{"jellyfin_dropin_enabled":true}"#).unwrap();
         assert_eq!(parsed.jellyfin_running_ffmpeg, None);
         assert_eq!(parsed.shim_access_issue, None);
+    }
+
+    #[test]
+    fn compute_strip_summary_aggregates_workers_and_local_capacity() {
+        let cfg = TranscodeConfigResponse {
+            enabled: true,
+            dispatcher_active: true,
+            dispatch_policy: "remote_first".to_string(),
+            local_max_jobs: 2,
+            local_active_jobs: 0,
+            workers: vec![
+                TranscodeWorkerView {
+                    link_id: "w-vega".to_string(),
+                    peer_name: "vega".to_string(),
+                    enabled: true,
+                    eligible: true,
+                    max_jobs: 6,
+                    active_jobs: 2,
+                    ..TranscodeWorkerView::default()
+                },
+                TranscodeWorkerView {
+                    link_id: "w-nova".to_string(),
+                    peer_name: "nova".to_string(),
+                    enabled: true,
+                    eligible: true,
+                    max_jobs: 4,
+                    active_jobs: 1,
+                    ..TranscodeWorkerView::default()
+                },
+                TranscodeWorkerView {
+                    link_id: "w-orion".to_string(),
+                    peer_name: "orion".to_string(),
+                    enabled: false,
+                    eligible: false,
+                    max_jobs: 8,
+                    active_jobs: 0,
+                    ..TranscodeWorkerView::default()
+                },
+            ],
+            ..TranscodeConfigResponse::default()
+        };
+
+        let summary = compute_strip_summary(&cfg);
+        assert_eq!(
+            summary,
+            TranscodeStripSummary {
+                dispatch_enabled: true,
+                dispatcher_active: true,
+                policy_key: "Cluster.transcodeDispatchPolicyRemoteFirst",
+                active_jobs: 3,
+                job_slots: 12,
+                eligible_workers: 2,
+                total_workers: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn compute_strip_summary_handles_split_local_jobs_and_policies() {
+        let cfg = TranscodeConfigResponse {
+            enabled: false,
+            dispatcher_active: false,
+            dispatch_policy: "balanced".to_string(),
+            local_max_jobs: 0, // falls back to DEFAULT_LOCAL_MAX_JOBS (2)
+            local_active_jobs: 1,
+            local_active_gpu_jobs: Some(1),
+            local_active_cpu_jobs: Some(2),
+            workers: vec![TranscodeWorkerView {
+                link_id: "w-1".to_string(),
+                enabled: true,
+                eligible: false,
+                max_jobs: 3,
+                active_jobs: 1,
+                ..TranscodeWorkerView::default()
+            }],
+            ..TranscodeConfigResponse::default()
+        };
+
+        let summary = compute_strip_summary(&cfg);
+        assert!(!summary.dispatch_enabled);
+        assert!(!summary.dispatcher_active);
+        assert_eq!(
+            summary.policy_key,
+            "Cluster.transcodeDispatchPolicyBalanced"
+        );
+        assert_eq!(summary.active_jobs, 4); // 1 enabled worker + max(1, 1+2) local
+        assert_eq!(summary.job_slots, 7); // 3 enabled worker + 2 default local GPU + 2 default local CPU
+        assert_eq!(summary.eligible_workers, 0);
+        assert_eq!(summary.total_workers, 1);
+
+        assert_eq!(
+            dispatch_policy_label_key("local_first"),
+            "Cluster.transcodeDispatchPolicyLocalFirst"
+        );
+        assert_eq!(
+            dispatch_policy_label_key("unknown"),
+            "Cluster.transcodeDispatchPolicyRemoteFirst"
+        );
+        assert_eq!(active_jobs_meter_pct(0, 0), 0);
+        assert_eq!(active_jobs_meter_pct(2, 6), 33);
+        assert_eq!(active_jobs_meter_pct(10, 4), 100);
+    }
+
+    #[test]
+    fn compute_strip_summary_counts_split_cpu_gpu_caps_and_excludes_disabled_workers() {
+        // "5 of 2 slots" scenario: GPU cap 2, CPU cap 4, 2 GPU + 3 CPU active,
+        // no workers -> 5 of 6 slots (active_jobs never exceeds job_slots).
+        let local_only = TranscodeConfigResponse {
+            enabled: true,
+            dispatcher_active: true,
+            dispatch_policy: "local_first".to_string(),
+            local_max_jobs: 2,
+            local_max_cpu_jobs: 4,
+            local_active_jobs: 5,
+            local_active_gpu_jobs: Some(2),
+            local_active_cpu_jobs: Some(3),
+            workers: vec![],
+            ..TranscodeConfigResponse::default()
+        };
+        let summary = compute_strip_summary(&local_only);
+        assert_eq!(summary.active_jobs, 5);
+        assert_eq!(summary.job_slots, 6);
+        assert!(summary.active_jobs <= summary.job_slots);
+
+        // Disabled workers' active jobs and max_jobs are both excluded from the strip totals.
+        let mut with_disabled_worker = local_only;
+        with_disabled_worker.workers.push(TranscodeWorkerView {
+            link_id: "w-disabled".to_string(),
+            enabled: false,
+            eligible: false,
+            max_jobs: 4,
+            active_jobs: 2,
+            ..TranscodeWorkerView::default()
+        });
+        let summary_disabled = compute_strip_summary(&with_disabled_worker);
+        assert_eq!(summary_disabled.active_jobs, 5);
+        assert_eq!(summary_disabled.job_slots, 6);
+        assert_eq!(summary_disabled.total_workers, 1);
+        assert_eq!(summary_disabled.eligible_workers, 0);
     }
 }

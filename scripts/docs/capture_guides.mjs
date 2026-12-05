@@ -40,9 +40,9 @@ const __filename = fileURLToPath(import.meta.url);
 // The dashboard has no cards: content sits on the page in sections, tiles and
 // rows. These XPath helpers find the nearest such container around a control.
 const hasClass = (name) => `contains(concat(" ",normalize-space(@class)," ")," ${name} ")`;
-const SECTION_ANCESTOR = `xpath=ancestor-or-self::*[${hasClass('af-section')}][1]`;
-const ROW_ANCESTOR = `xpath=ancestor::*[${hasClass('af-row')}][1]`;
-const SURFACE_ANCESTOR = `xpath=ancestor::*[${hasClass('af-section')} or ${hasClass('af-tile')} or ${hasClass('af-row')} or ${hasClass('af-svc-card')} or ${hasClass('af-mkt-card')} or ${hasClass('af-v2-panel')}][1]`;
+const SECTION_ANCESTOR = `xpath=ancestor-or-self::*[${hasClass('af-section')} or ${hasClass('af-v2-section')}][1]`;
+const ROW_ANCESTOR = `xpath=ancestor::*[${hasClass('af-row')} or ${hasClass('af-v2-row')}][1]`;
+const SURFACE_ANCESTOR = `xpath=ancestor::*[${hasClass('af-section')} or ${hasClass('af-v2-section')} or ${hasClass('af-tile')} or ${hasClass('af-v2-tile')} or ${hasClass('af-row')} or ${hasClass('af-v2-row')} or ${hasClass('af-v2-callout')} or ${hasClass('af-svc-card')} or ${hasClass('af-mkt-card')} or ${hasClass('af-v2-panel')}][1]`;
 
 // Rows and tiles show one action; the rest are in the "More actions" menu.
 // Opens that menu so a guide step can point at an item inside it.
@@ -1253,7 +1253,11 @@ const GUIDE_STEPS = [
 
         const novaCard = main.locator('[role="listitem"]').filter({ hasText: 'nova.example.com' }).first();
         const statusBadge = novaCard.getByText('Linked, healthy').first();
-        await novaCard.locator('summary').filter({ hasText: 'Access and peer details' }).click();
+        await novaCard
+          .getByRole('button', { name: 'Access and peer details', exact: true })
+          .or(novaCard.locator('summary').filter({ hasText: 'Access and peer details' }))
+          .first()
+          .click();
         const versionEl = novaCard.getByText(/4\.0\.\d+.*protocol v1/i).first();
         const rttEl = novaCard.getByText('4.2 ms').first();
 
@@ -1497,6 +1501,11 @@ const GUIDE_STEPS = [
       const { context, page } = await openFreshContext(browser, fixtures, unmockedLog, consoleErrors);
       try {
         await page.goto(`${baseUrl}/?tab=cluster`, { waitUntil: 'domcontentloaded' });
+        await page.getByRole('button', { name: 'Pair with a server', exact: true }).waitFor({ state: 'visible', timeout: 20_000 });
+        const tcTab = page.getByRole('tab', { name: /^Transcoding(?:\s+\d+)?$/ }).first();
+        if (await tcTab.isVisible().catch(() => false)) {
+          await tcTab.click();
+        }
         const section = page.locator('[data-testid="cluster-transcode-section"]').first();
         await section.waitFor({ state: 'visible', timeout: 20_000 });
         await section.scrollIntoViewIfNeeded();
@@ -2118,7 +2127,7 @@ const GUIDE_STEPS = [
         await dlBtn.waitFor({ state: 'visible', timeout: 15_000 });
         await waitForSettle(page);
 
-        const qrBox = exportDialog.locator('.bg-white:has(svg)').first();
+        const qrBox = exportDialog.locator('.af-net-qr-tile:has(svg), .bg-white:has(svg)').first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [

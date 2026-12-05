@@ -397,13 +397,13 @@ test('pairing window keeps focus across view swaps and fences stale open/close c
   await dialog.getByRole('button', { name: 'Open pairing window' }).click();
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveValue(secret0);
   await expect(dialog.getByRole('button', { name: 'Copy pairing string' })).toBeFocused();
-  await expect(page.getByText('Pairing window win-0')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pairing window win-0', exact: true })).toBeVisible();
 
   // Closing the window swaps back to the form and restores focus to the endpoint picker.
   await dialog.getByRole('button', { name: 'Close window', exact: true }).click();
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveCount(0);
   await expect(endpointSelect).toBeFocused();
-  await expect(page.getByText('Pairing window win-0')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Pairing window win-0', exact: true })).toHaveCount(0);
 
   // Dismiss via Escape while POST #1 is in flight, reopen, and start POST #2.
   await dialog.getByRole('button', { name: 'Open pairing window' }).click();
@@ -424,13 +424,13 @@ test('pairing window keeps focus across view swaps and fences stale open/close c
   await expect.poll(() => listReads).toBeGreaterThan(readsBeforeStaleOpen);
   await expect(busySubmit).toBeDisabled();
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveCount(0);
-  await expect(page.getByText('Pairing window win-1')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pairing window win-1', exact: true })).toBeVisible();
 
   // Current POST #2 completes and displays its own secret with focus on Copy.
   open2Gate.resolve();
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveValue(secret2);
   await expect(dialog.getByRole('button', { name: 'Copy pairing string' })).toBeFocused();
-  await expect(page.getByText('Pairing window win-2')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pairing window win-2', exact: true })).toBeVisible();
 
   // Dismiss via X button while DELETE for win-2 is in flight, reopen, and start POST for win-3.
   await dialog.getByRole('button', { name: 'Close window', exact: true }).click();
@@ -448,12 +448,12 @@ test('pairing window keeps focus across view swaps and fences stale open/close c
   close2Gate.resolve();
   await expect.poll(() => listReads).toBeGreaterThan(readsBeforeStaleCloseBusy);
   await expect(busySubmit).toBeDisabled();
-  await expect(page.getByText('Pairing window win-2')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Pairing window win-2', exact: true })).toHaveCount(0);
 
   open3Gate.resolve();
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveValue(secret3);
   await expect(dialog.getByRole('button', { name: 'Copy pairing string' })).toBeFocused();
-  await expect(page.getByText('Pairing window win-3')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pairing window win-3', exact: true })).toBeVisible();
 
   // Stale DELETE for win-3 (dismissed via Escape) does not wipe a newly opened win-4.
   await dialog.getByRole('button', { name: 'Close window', exact: true }).click();
@@ -465,14 +465,14 @@ test('pairing window keeps focus across view swaps and fences stale open/close c
   await dialog.getByRole('button', { name: 'Open pairing window' }).click();
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveValue(secret4);
   await expect(dialog.getByRole('button', { name: 'Copy pairing string' })).toBeFocused();
-  await expect(page.getByText('Pairing window win-4')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pairing window win-4', exact: true })).toBeVisible();
 
   const readsBeforeStaleCloseOpen = listReads;
   close3Gate.resolve();
   await expect.poll(() => listReads).toBeGreaterThan(readsBeforeStaleCloseOpen);
   await expect(dialog.getByRole('textbox', { name: 'Pairing string' })).toHaveValue(secret4);
-  await expect(page.getByText('Pairing window win-3')).toHaveCount(0);
-  await expect(page.getByText('Pairing window win-4')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pairing window win-3', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Pairing window win-4', exact: true })).toBeVisible();
 });
 
 test('start pairing fences stale success and error completions across close button and Escape', async ({ page }) => {
@@ -731,11 +731,12 @@ test('endpoint edit and revoke modals fence stale completions across target swit
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Saving…' })).toBeDisabled();
   await expect(hostInput).toHaveValue('192.0.2.92');
-  await expect(page.getByText('192.0.2.91:51821 · 10.231.0.21')).toBeVisible();
+  await expect(page.getByText('192.0.2.91:51821', { exact: true })).toBeVisible();
+  await expect(page.getByText('10.231.0.21', { exact: true }).first()).toBeVisible();
 
   editBGate.resolve();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByText('192.0.2.92:51821 · 10.231.0.21')).toBeVisible();
+  await expect(page.getByText('192.0.2.92:51821', { exact: true })).toBeVisible();
 
   // Stale peer-a edit error dismissed via X does not leak into peer-b's reopened Edit dialog.
   await clickAction(page.getByRole('button', { name: 'Edit endpoint for Media server', includeHidden: true }));
@@ -818,8 +819,11 @@ test('peer row preserves keyboard focus and updates live data across 10s health 
   });
 
   await page.goto('/?tab=cluster');
-  await expect(page.getByText('8.0 ms', { exact: true })).toBeVisible();
-  await expect(page.getByText('192.0.2.21:51821 · 10.231.0.21')).toBeVisible();
+  const peersPanel = page.getByRole('tabpanel', { name: 'Peers', exact: true });
+  await expect(page.getByTestId('cluster-summary-rtt')).toContainText('8.0 ms');
+  await expect(peersPanel.getByText('8.0 ms', { exact: true })).toBeVisible();
+  await expect(peersPanel.getByText('192.0.2.21:51821', { exact: true })).toBeVisible();
+  await expect(peersPanel.getByText('10.231.0.21', { exact: true })).toBeVisible();
 
   const editButton = page.getByRole('button', { name: 'Edit endpoint for Media server', includeHidden: true });
   await revealAction(editButton);
@@ -837,10 +841,17 @@ test('peer row preserves keyboard focus and updates live data across 10s health 
   await expect.poll(() => listReads).toBeGreaterThan(readsBefore);
 
   // Live fields updated in place without dropping focus on the row control.
-  const rtt = page.getByRole('definition').filter({ hasText: 'High latency' });
+  const rtt = page.getByRole('definition').filter({ hasText: 'above 120 ms' });
   await expect(rtt).toContainText('145.5 ms');
-  await expect(page.getByText('High latency (above 120 ms threshold)')).toBeVisible();
-  await expect(page.getByText('192.0.2.44:51821 · 10.231.0.21')).toBeVisible();
+  await expect(rtt).toContainText('above 120 ms');
+  await expect(rtt.locator('[title="High latency (above 120 ms threshold)"]')).toHaveCount(1);
+  // 6.1h / 4.4: accessible full sentence is rendered via sr-only text, not aria-label on a generic span.
+  await expect(
+    rtt.getByText('High latency (above 120 ms threshold)', { exact: true }),
+    '6.1h: High-latency note must expose its full text via sr-only text rather than aria-label on a generic span',
+  ).toBeAttached();
+  await expect(page.getByText('192.0.2.44:51821', { exact: true })).toBeVisible();
+  await expect(page.getByText('10.231.0.21', { exact: true })).toBeVisible();
   await expect(page.getByText('Link down').first()).toBeVisible();
   await expect(page.getByText('WireGuard handshake stale')).toBeVisible();
   await expect(editButton).toBeFocused();
@@ -1004,35 +1015,59 @@ test('grant editor enforces link gating, directional wording, presets, contracts
   const outboundSection = dialog.locator('section[aria-labelledby="cluster-grant-outbound-heading"]');
   await expect(outboundSection.locator('select')).toHaveCount(0);
   await expect(outboundSection.getByText('Read-only (everything)')).toBeVisible();
+  // WO-r4 5.3: permission levels in the read-only summary are plain text, never a status or selection chip.
+  await expect(outboundSection.locator('dd.af-cluster-grant-ro-value').first()).toBeVisible();
+  await expect(outboundSection.locator('dd .af-v2-chip, dd [data-tone]')).toHaveCount(0);
+
+  // WO-r5 5.1: the presets are one-shot actions, two secondary buttons 8px apart rather than a segmented control.
+  for (const preset of [readOnlyPreset, readWritePreset]) {
+    await expect(preset).toHaveClass(/(^|\s)af-v2-btn(\s|$)/);
+    await expect(preset).not.toHaveAttribute('aria-pressed');
+    expect(await preset.evaluate((node) => node.closest('.af-v2-seg') === null), 'preset sits in a segmented control').toBe(true);
+  }
+  await expect(dialog.getByRole('group', { name: 'Presets', exact: true }).getByRole('button')).toHaveCount(2);
+  const roBox = (await readOnlyPreset.boundingBox())!;
+  const rwBox = (await readWritePreset.boundingBox())!;
+  // Same row: 8px beside each other. Wrapped: 8px under each other.
+  const presetGap = Math.abs(roBox.y - rwBox.y) <= 1
+    ? rwBox.x - (roBox.x + roBox.width)
+    : rwBox.y - (roBox.y + roBox.height);
+  expect(Math.abs(presetGap - 8), `preset buttons are ${presetGap}px apart`).toBeLessThanOrEqual(0.5);
 
   // Presets fill all eight fields without auto-submitting (verify keyboard Tab + Enter flow too).
   const areas = ['services', 'marketplace', 'settings', 'files', 'users', 'network', 'updates', 'transcoding'];
   await page.keyboard.press('Enter');
-  await expect(readOnlyPreset).toHaveAttribute('aria-pressed', 'true');
+  await expect(readOnlyPreset).not.toHaveAttribute('aria-pressed');
   for (const area of areas) {
     await expect(dialog.locator(`#cluster-grant-area-${area}`)).toHaveValue('read');
   }
   await page.keyboard.press('Tab');
   await expect(readWritePreset).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(readWritePreset).toHaveAttribute('aria-pressed', 'true');
+  await expect(readWritePreset).not.toHaveAttribute('aria-pressed');
   for (const area of areas) {
     await expect(dialog.locator(`#cluster-grant-area-${area}`)).toHaveValue('write');
   }
   await page.keyboard.press('Tab');
   await expect(dialog.locator('#cluster-grant-area-services')).toBeFocused();
 
-  // Custom area tweaks clear preset pressed state and save via PUT /grant.
+  // Custom area tweaks on top of a preset save via PUT /grant.
   await dialog.locator('#cluster-grant-area-services').selectOption('read');
   await dialog.locator('#cluster-grant-area-users').selectOption('none');
-  await expect(readWritePreset).toHaveAttribute('aria-pressed', 'false');
+  await expect(readWritePreset).not.toHaveAttribute('aria-pressed');
+  expect(savedPayload, 'a preset or a tweak must not submit by itself').toBeNull();
   await dialog.locator('#cluster-grant-save').click();
 
   await expect(dialog.getByText('Saved access grant for Media server on this server.')).toBeVisible();
   expect(savedPayload).toEqual({
     access: makeAccessMap('write', { services: 'read', users: 'none' }),
   });
-  await expect(dialog.locator('#cluster-grant-save')).toBeFocused();
+  // Clean dialog: Save grant stays rendered but disabled, with no status text, and focus moves to the primary preset.
+  await expect(dialog.locator('#cluster-grant-save')).toBeDisabled();
+  await expect(dialog.locator('#cluster-grant-clean-status')).toHaveCount(0);
+  await expect(dialog.getByText('Up to date', { exact: true })).toHaveCount(0);
+  await expect(dialog.locator('#cluster-grant-discard')).toHaveCount(0);
+  await expect(readOnlyPreset).toBeFocused();
   await expect(dialog.getByText(/Revoking removes Media server's access to this server\. Both servers can still check the WireGuard link/i)).toBeVisible();
 
   // Two-way informational offer sends POST /grant-offer with no body and states no auto-grant.
@@ -1071,6 +1106,7 @@ test('grant editor enforces link gating, directional wording, presets, contracts
   const offlineDialog = page.getByRole('dialog', { name: 'Access grants for Offline granted' });
   await expect(offlineDialog.getByText(/Update Offline granted to use missing capabilities/)).toBeVisible();
   await expect(offlineDialog.locator('#cluster-grant-save')).toBeDisabled();
+  await expect(offlineDialog.locator('#cluster-grant-preset-ro')).toBeDisabled();
   await expect(offlineDialog.locator('#cluster-grant-offer')).toBeDisabled();
   await expect(offlineDialog.locator('#cluster-grant-revoke-open')).toBeFocused();
 });
@@ -1121,9 +1157,10 @@ test('grant editor retains form draft on typed PeerError and blocks all-none sav
   const dialog = page.getByRole('dialog');
   await expect(dialog.locator('#cluster-grant-preset-ro')).toBeVisible();
 
-  // Saving with all 8 areas set to none shows local validation without firing PUT.
-  await dialog.locator('#cluster-grant-save').click();
-  await expect(dialog.getByText('Select read or write access for at least one area before saving.')).toBeVisible();
+  // When ungranted and clean (all 8 areas set to none), Save grant is disabled, shows no status text and fires no PUT.
+  await expect(dialog.locator('#cluster-grant-save')).toBeDisabled();
+  await expect(dialog.locator('#cluster-grant-clean-status')).toHaveCount(0);
+  await expect(dialog.getByText('Up to date', { exact: true })).toHaveCount(0);
   expect(putCalls).toBe(0);
 
   // Customize areas and trigger typed backend error; every edited field stays intact.
@@ -1150,6 +1187,16 @@ test('grant editor retains form draft on typed PeerError and blocks all-none sav
     files: 'write',
     transcoding: 'write',
   }));
+
+  // Clearing an existing grant back to all-none dirties the form and shows local validation without firing PUT.
+  await dialog.locator('#cluster-grant-area-services').selectOption('none');
+  await dialog.locator('#cluster-grant-area-files').selectOption('none');
+  await dialog.locator('#cluster-grant-area-transcoding').selectOption('none');
+  await dialog.locator('#cluster-grant-save').click();
+  await expect(
+    dialog.getByText("Select read or write access for at least one area, or revoke Media server's inbound grant below."),
+  ).toBeVisible();
+  expect(putCalls).toBe(2);
 });
 
 async function mountGrantRace(page: Page, scenario: 'fetch' | 'save' | 'revoke') {
@@ -1768,6 +1815,17 @@ test('storage uses catalog mount IDs, explicit write opt-in, and interior librar
   // Only expose the interior library path (/library), never the bare mount root.
   const modalLibraryPath = dialog.getByTestId('storage-mount-library-path');
   await expect(modalLibraryPath).toHaveText('/mnt/af-peers/media-server/movies/library');
+  // WO-r4 5.2: mounts are a named list of stacked items, and paths never break inside a segment.
+  const mountsList = dialog.getByTestId('cluster-storage-mounts-list');
+  await expect(mountsList).toHaveRole('list');
+  await expect(mountsList).toHaveAccessibleName(/Folders mounted on this server/);
+  await expect(mountsList.locator('> li.af-cluster-mount-item')).toHaveCount(1);
+  const pathSegments = mountsList.locator('.af-cluster-path-seg');
+  expect(await pathSegments.count()).toBeGreaterThan(0);
+  expect(
+    await pathSegments.evaluateAll((nodes) => nodes.filter((n) => n.getClientRects().length > 1).map((n) => n.textContent)),
+    'path segments split across lines',
+  ).toEqual([]);
   const dialogText = await dialog.innerText();
   const mountPathsInDialog = dialogText.match(/\/mnt\/af-peers\/[^\s)·,]+/g) ?? [];
   expect(mountPathsInDialog.length).toBeGreaterThan(0);
@@ -1888,7 +1946,7 @@ test('storage keeps stored exports and mounts manageable when remote catalog is 
 
   // Open the peer's access and storage details before checking its live mount.
   await page.locator('[role="listitem"]').filter({ has: page.getByRole('heading', { name: 'Media server', exact: true }) })
-    .getByText('Access and peer details', { exact: true }).click();
+    .getByRole('button', { name: 'Access and peer details', exact: true }).click();
   const rowSummary = page.getByTestId('peer-storage-summary-peer-a');
   await expect(rowSummary).toBeVisible();
   await expect(rowSummary.getByText('Mounted', { exact: true })).toBeVisible();
@@ -2186,4 +2244,841 @@ test('storage modal fences stale fetches and mutations across close and peer swi
   postBExportGate.resolve();
   await expect.poll(() => listReads).toBeGreaterThan(readsBefore);
   await expect(dialog.getByText('Exported /srv/new-b to Backup server.')).toBeVisible();
+});
+
+test.describe('Cluster UI v2 interactions', () => {
+  function makeTranscodePayload() {
+    return {
+      enabled: true,
+      worker_service_enabled: true,
+      worker_service_active: true,
+      dispatcher_active: true,
+      dispatcher_socket: '/run/aetherflow/transcode.sock',
+      shim_installed: true,
+      shim_path: '/usr/local/lib/aetherflow/bin/af-transcode',
+      jellyfin_dropin_enabled: true,
+      jellyfin_reported_ffmpeg: '/usr/local/lib/aetherflow/bin/af-transcode',
+      dispatch_policy: 'remote_first',
+      local_max_jobs: 2,
+      local: {
+        server_name: 'atlas.example.com',
+        ffmpeg_version: '7.1.1-7',
+        package_name: 'jellyfin-ffmpeg8',
+        package_version: '8.1.3-1-trixie',
+        encoders: ['h264_nvenc', 'hevc_nvenc'],
+        render_nodes: [{ path: '/dev/dri/renderD128', vendor_id: '0x10de', vendor: 'NVIDIA' }],
+        primary_render_node: '/dev/dri/renderD128',
+        transcoding_temp_path: '/mnt/nvme-cache/transcodes',
+        tmp_dir: '/mnt/nvme-cache/tmp',
+      },
+      workers: [
+        {
+          link_id: 'peer-vega',
+          peer_name: 'vega.example.com',
+          link_state: 'active',
+          compatibility: 'compatible',
+          supports_transcode: true,
+          has_transcode_write_grant: true,
+          has_updates_write_grant: true,
+          enabled: true,
+          eligible: true,
+          ineligible_reason: null,
+          weight: 100,
+          max_jobs: 6,
+          active_jobs: 2,
+          unhealthy_until: null,
+          ffmpeg_version: '7.1.1-7',
+          package_version: '8.1.3-1-trixie',
+          ffmpeg_mismatch: false,
+          ffmpeg_mismatch_message: null,
+          align_target: null,
+          encoders: ['h264_nvenc', 'hevc_nvenc'],
+          render_node: '/dev/dri/renderD128',
+          parity_ok: true,
+          parity_error: null,
+        },
+      ],
+      recent_jobs: [
+        {
+          id: 'tc-9841',
+          link_id: 'peer-vega',
+          peer_name: 'vega.example.com',
+          started_at: '2026-12-03T10:40:00Z',
+          ended_at: '2026-12-03T10:52:00Z',
+          exit_code: 0,
+          request_id: 'req-tc-9841',
+          ran_locally: false,
+        },
+      ],
+    };
+  }
+
+  test('summary tiles switch between Peers and Transcoding tabs with aria-current and keep Transcode summary live', async ({ page }) => {
+    const peer = makePeer('peer-vega', 'vega.example.com', '203.0.113.42', {
+      rtt_ms: 11.8,
+      high_latency: false,
+    });
+    await mountCluster(page, () => ({
+      ...peerList(),
+      capabilities: ['links', 'grants', 'storage', 'transcode'],
+      peers: [peer],
+    }));
+    await page.route(`**${peerApi}/transcode`, route => route.fulfill({ json: makeTranscodePayload() }));
+
+    await page.goto('/?tab=cluster');
+
+    const peersTab = page.getByRole('tab', { name: 'Peers', exact: true });
+    const tcTab = page.getByRole('tab', { name: 'Transcoding', exact: true });
+    const peersTile = page.getByTestId('cluster-summary-peers');
+    const rttTile = page.getByTestId('cluster-summary-rtt');
+    const pairingTile = page.getByTestId('cluster-summary-pairing');
+    const storageTile = page.getByTestId('cluster-summary-storage');
+    const tcTile = page.getByTestId('cluster-summary-transcode');
+    const jobsTile = page.getByTestId('cluster-summary-jobs');
+    const allTiles = [peersTile, rttTile, pairingTile, storageTile, tcTile, jobsTile];
+
+    const expectOnlyTileCurrent = async (activeTile: ReturnType<Page['getByTestId']>) => {
+      for (const tile of allTiles) {
+        await expect(tile).not.toHaveAttribute('aria-pressed');
+        if (tile === activeTile) {
+          await expect(tile).toHaveAttribute('aria-current', 'true');
+        } else {
+          await expect(tile).not.toHaveAttribute('aria-current');
+        }
+      }
+    };
+
+    await expect(peersTab).toHaveAttribute('aria-selected', 'true');
+    await expect(tcTab).toHaveAttribute('aria-selected', 'false');
+    await expectOnlyTileCurrent(peersTile);
+
+    // TranscodeSection remains mounted while hidden and populates the strip tiles.
+    await expect(tcTile).toContainText('Dispatching');
+    await expect(jobsTile).toContainText('2');
+
+    // Click Transcoding summary tile -> selects Transcoding tab and updates aria-current.
+    await tcTile.click();
+    await expect(tcTab).toHaveAttribute('aria-selected', 'true');
+    await expect(peersTab).toHaveAttribute('aria-selected', 'false');
+    await expectOnlyTileCurrent(tcTile);
+    await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
+
+    // Click Round-trip tile -> returns to Peers tab and updates aria-current.
+    await rttTile.click();
+    await expect(peersTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(peersTile);
+
+    // Click Active jobs tile -> opens Transcoding tab.
+    await jobsTile.click();
+    await expect(tcTab).toHaveAttribute('aria-selected', 'true');
+    await expectOnlyTileCurrent(tcTile);
+  });
+
+  test('supports Cluster Peers/Transcoding tabs keyboard navigation and consumes tab:transcode deep link', async ({ page }) => {
+    const peer = makePeer('peer-vega', 'vega.example.com', '203.0.113.42');
+    await mountCluster(page, () => ({
+      ...peerList(),
+      capabilities: ['links', 'grants', 'storage', 'transcode'],
+      peers: [peer],
+    }));
+    await page.route(`**${peerApi}/transcode`, route => route.fulfill({ json: makeTranscodePayload() }));
+
+    // Direct deep link via subtab=tab:transcode opens on Transcoding tab and consumes ?subtab= from URL.
+    await page.goto('/?tab=cluster&subtab=tab:transcode');
+    const peersTab = page.getByRole('tab', { name: 'Peers', exact: true });
+    const tcTab = page.getByRole('tab', { name: 'Transcoding', exact: true });
+    await expect(tcTab).toHaveAttribute('aria-selected', 'true');
+    await expect(peersTab).toHaveAttribute('aria-selected', 'false');
+    await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.has('subtab')).toBe(false);
+    expect(new URL(page.url()).searchParams.get('tab')).toBe('cluster');
+
+    // ArrowLeft / ArrowRight / Home / End keyboard navigation on Cluster tablist.
+    await tcTab.focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(peersTab).toBeFocused();
+    await expect(peersTab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.af-tab-content').getByText('vega.example.com', { exact: true }).first()).toBeVisible();
+
+    await page.keyboard.press('End');
+    await expect(tcTab).toBeFocused();
+    await expect(tcTab).toHaveAttribute('aria-selected', 'true');
+
+    await page.keyboard.press('Home');
+    await expect(peersTab).toBeFocused();
+    await expect(peersTab).toHaveAttribute('aria-selected', 'true');
+
+    // Navigating away and back to Cluster must NOT snap back to Transcoding because ?subtab= was consumed.
+    await page.getByTestId('nav-overview').click();
+    await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+    await page.getByTestId('nav-cluster').click();
+    await expect(peersTab).toHaveAttribute('aria-selected', 'true');
+    await expect(tcTab).toHaveAttribute('aria-selected', 'false');
+  });
+
+  test('pairing callouts show both From and Endpoint and expose cancel request and close window actions', async ({ page }) => {
+    const expiresAt = Math.floor(Date.now() / 1000) + 600;
+    const attempt = {
+      id: 'pending-cancel-1',
+      window_id: 'window-open-1',
+      remote_name: 'Staging server',
+      remote_pubkey: wgPublicKey,
+      remote_tunnel_ip: '10.231.0.24',
+      remote_endpoint: '203.0.113.48:51821',
+      source_ip: '198.51.100.77',
+      status: 'pending',
+      comparison_code: '482177',
+      expires_at: expiresAt,
+      created_at: new Date().toISOString(),
+    };
+    let attempts = [attempt];
+    let windows = [{ id: 'win-4821', expires_at: expiresAt }];
+    let cancelCalls = 0;
+    let closeWindowCalls = 0;
+
+    await mountCluster(page, () => ({
+      ...peerList(),
+      pairing_windows: [...windows],
+      pairing_attempts: [...attempts],
+    }));
+    await page.route(`**${peerApi}/pairing/${attempt.id}`, async route => {
+      expect(route.request().method()).toBe('DELETE');
+      cancelCalls += 1;
+      attempts = [];
+      await route.fulfill({ json: { cancelled: true, attempt_id: attempt.id } });
+    });
+    await page.route(`**${peerApi}/pairing-window/win-4821`, async route => {
+      expect(route.request().method()).toBe('DELETE');
+      closeWindowCalls += 1;
+      windows = [];
+      await route.fulfill({ json: { closed: true, window_id: 'win-4821' } });
+    });
+
+    await page.goto('/?tab=cluster');
+    await expect(page.getByText('482177', { exact: true })).toBeVisible();
+    // Both observed source_ip ("From") and self-reported remote_endpoint ("Endpoint") must appear (item 4.1).
+    await expect(page.getByText('198.51.100.77', { exact: true })).toBeVisible();
+    await expect(page.getByText('203.0.113.48:51821', { exact: true })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Pairing window win-4821', exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Cancel request', exact: true }).click();
+    await expect.poll(() => cancelCalls).toBe(1);
+    await expect(page.getByText('482177', { exact: true })).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Close window', exact: true }).click();
+    await expect.poll(() => closeWindowCalls).toBe(1);
+    await expect(page.getByRole('region', { name: 'Pairing window win-4821', exact: true })).toHaveCount(0);
+  });
+
+  test('wide scrollable Cluster tables expose a single keyboard focus stop and accessible names without page overflow', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const peer = makePeer('peer-vega', 'vega.example.com', '203.0.113.42');
+    await mountCluster(page, () => ({
+      ...peerList(),
+      capabilities: ['links', 'grants', 'storage', 'transcode'],
+      peers: [peer],
+    }));
+    await page.route(`**${peerApi}/transcode`, route => route.fulfill({ json: makeTranscodePayload() }));
+
+    await page.goto('/?tab=cluster&subtab=tab:transcode');
+    await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
+    await expect(page.getByTestId('transcode-version-alignment')).toBeVisible();
+    await expect(page.getByTestId('transcode-recent-jobs')).toBeVisible();
+
+    const audit = await page.evaluate(() => {
+      const main = document.querySelector('main[data-dashboard-main]');
+      const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+      const mainOverflow = main ? main.scrollWidth - main.clientWidth : 0;
+      const tables = Array.from(document.querySelectorAll('#main-content table')).filter((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      const issues: string[] = [];
+      for (const table of tables) {
+        let scrollHost: HTMLElement | null = null;
+        let cur: HTMLElement | null = table.parentElement;
+        while (cur && cur !== main) {
+          const overflowX = getComputedStyle(cur).overflowX;
+          if ((overflowX === 'auto' || overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth + 1) {
+            scrollHost = cur;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        const tableEl = table as HTMLElement;
+        const wrapFocusable = Boolean(scrollHost && scrollHost.tabIndex >= 0);
+        const tableFocusable = tableEl.tabIndex >= 0;
+        if (wrapFocusable && tableFocusable) {
+          issues.push(`doubled focus stop: both wrapper (${scrollHost?.className}) and <table> have tabindex>=0`);
+        }
+        if (tableFocusable && scrollHost && scrollHost.getAttribute('role') === 'region') {
+          issues.push(`redundant role="region" on scroll wrapper around focusable <table>`);
+        }
+        if (!scrollHost) continue;
+        const focusable = wrapFocusable
+          ? scrollHost
+          : scrollHost.querySelector<HTMLElement>('[role="grid"][tabindex="0"], [tabindex="0"]');
+        if (!focusable) {
+          issues.push(`scrollable Cluster table wrapper lacks tabindex="0": ${scrollHost.className || scrollHost.tagName}`);
+          continue;
+        }
+        const hasName = Boolean(
+          (focusable.getAttribute('aria-label') || '').trim()
+          || (focusable.getAttribute('aria-labelledby') || '').trim()
+          || (table.getAttribute('aria-label') || '').trim()
+          || (table.getAttribute('aria-labelledby') || '').trim(),
+        );
+        if (!hasName) {
+          issues.push(`scrollable Cluster table container lacks accessible name: ${focusable.tagName}`);
+        }
+        focusable.focus();
+        if (document.activeElement !== focusable) {
+          issues.push(`scrollable Cluster table container could not receive focus: ${focusable.tagName}`);
+        }
+      }
+      return { docOverflow, mainOverflow, issues };
+    });
+
+    expect(audit.docOverflow, 'Cluster Transcoding doc overflow at 390px').toBeLessThanOrEqual(1);
+    expect(audit.mainOverflow, 'Cluster Transcoding main overflow at 390px').toBeLessThanOrEqual(1);
+    expect(audit.issues, 'Cluster scrollable table focusability').toEqual([]);
+  });
+
+  test('focused worker Max jobs input keeps typed value and focus on the same node across two changing polls', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    let transcodePolls = 0;
+    let peersPolls = 0;
+
+    await mountCluster(page, () => {
+      peersPolls += 1;
+      const peer = makePeer('peer-vega', 'vega.example.com', '203.0.113.42', {
+        capabilities: ['links', 'grants', 'storage', 'transcode'],
+        rtt_ms: 11.8 + peersPolls * 1.4,
+        high_latency: false,
+      });
+      return {
+        ...peerList(),
+        capabilities: ['links', 'grants', 'storage', 'transcode'],
+        peers: [peer],
+      };
+    });
+
+    await page.route(`**${peerApi}/transcode`, (route) => {
+      transcodePolls += 1;
+      const poll = transcodePolls;
+      const payload = makeTranscodePayload();
+      const worker = payload.workers[0] as Record<string, unknown>;
+      worker.cpu_usage_pct = 24.5 + poll * 8.0;
+      worker.gpu_usage_pct = 19.0 + poll * 9.5;
+      worker.rtt_ms = 11.8 + poll * 1.4;
+      worker.active_jobs = 1 + (poll % 2);
+      (payload as Record<string, unknown>).local_active_jobs = poll % 2;
+      return route.fulfill({ json: payload });
+    });
+
+    await page.goto('/?tab=cluster');
+    const tcTab = page.getByRole('tab', { name: 'Transcoding', exact: true });
+    await expect(tcTab).toBeVisible();
+    await tcTab.click();
+    await expect(page.getByTestId('cluster-transcode-section')).toBeVisible();
+
+    const maxJobs = page.locator('#cluster-transcode-worker-max-jobs-peer-vega');
+    const loadEl = page.getByTestId('transcode-worker-load-peer-vega');
+    await expect(maxJobs).toBeVisible();
+    await expect(maxJobs).toBeEnabled();
+    await expect(loadEl).toBeVisible();
+    await expect.poll(() => transcodePolls).toBeGreaterThanOrEqual(1);
+
+    await maxJobs.focus();
+    await maxJobs.fill('11');
+    await expect(maxJobs).toBeFocused();
+    await expect(maxJobs).toHaveValue('11');
+
+    await page.evaluate(() => {
+      const input = document.activeElement as HTMLInputElement | null;
+      const article = input?.closest('article') ?? null;
+      const menu = article?.querySelector<HTMLElement>('.af-menu') ?? null;
+      (window as unknown as Record<string, unknown>).__afMaxJobsBefore = {
+        input,
+        menu,
+        menuId: menu?.id ?? null,
+      };
+    });
+
+    const beforePolls = transcodePolls;
+    const loadText0 = (await loadEl.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => transcodePolls).toBeGreaterThanOrEqual(beforePolls + 1);
+    await expect.poll(async () => (await loadEl.textContent()) ?? '').not.toBe(loadText0);
+    const loadText1 = (await loadEl.textContent()) ?? '';
+    await page.clock.runFor(11_000);
+    await expect.poll(() => transcodePolls).toBeGreaterThanOrEqual(beforePolls + 2);
+    await expect.poll(async () => (await loadEl.textContent()) ?? '').not.toBe(loadText1);
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, {
+        input: HTMLInputElement | null;
+        menu: HTMLElement | null;
+        menuId: string | null;
+      }>).__afMaxJobsBefore;
+      return {
+        connected: Boolean(saved.input?.isConnected),
+        sameFocusNode: document.activeElement === saved.input,
+        value: saved.input?.value ?? null,
+        activeTag: document.activeElement?.tagName ?? null,
+        menuConnected: Boolean(saved.menu?.isConnected),
+        menuIdBefore: saved.menuId,
+        menuIdAfter: saved.menu?.id ?? null,
+      };
+    });
+
+    expect(after.connected, 'Worker Max jobs input must stay mounted across changing polls').toBe(true);
+    expect(after.sameFocusNode, `Worker Max jobs focus dropped to <${after.activeTag}> across polls`).toBe(true);
+    expect(after.menuConnected, 'Worker card ActionMenu must stay mounted across changing polls').toBe(true);
+    expect(after.menuIdAfter, 'Worker card ActionMenu must not be recreated on telemetry poll').toBe(after.menuIdBefore);
+    await expect(maxJobs).toHaveValue('11');
+  });
+
+  test('6.1f: Transcode version alignment keeps focused Update to match button bound to the same peer when a worker is inserted above it', async ({ page }) => {
+    const baseTimeMs = Date.parse('2026-12-03T12:00:00Z');
+    await page.clock.install({ time: baseTimeMs });
+
+    let transcodePolls = 0;
+    let insertAlphaAbove = false;
+
+    const vegaPeer = makePeer('peer-vega', 'vega.example.com', '203.0.113.42', {
+      capabilities: ['links', 'grants', 'storage', 'transcode'],
+      rtt_ms: 11.8,
+      high_latency: false,
+    });
+    const alphaPeer = makePeer('peer-alpha', 'alpha.example.com', '203.0.113.41', {
+      capabilities: ['links', 'grants', 'storage', 'transcode'],
+      rtt_ms: 9.4,
+      high_latency: false,
+    });
+
+    await mountCluster(page, () => ({
+      ...peerList(),
+      capabilities: ['links', 'grants', 'storage', 'transcode'],
+      peers: insertAlphaAbove ? [alphaPeer, vegaPeer] : [vegaPeer],
+    }));
+
+    await page.route(`**${peerApi}/transcode`, (route) => {
+      transcodePolls += 1;
+      const payload = makeTranscodePayload();
+      const baseWorker = payload.workers[0] as Record<string, unknown>;
+      const vegaWorker = {
+        ...baseWorker,
+        link_id: 'peer-vega',
+        peer_name: 'vega.example.com',
+        package_version: '8.1.2-1-trixie',
+        ffmpeg_version: '7.1.1-6',
+        ffmpeg_mismatch: true,
+        ffmpeg_mismatch_message: 'Peer is behind local jellyfin-ffmpeg.',
+        align_target: 'peer',
+        has_updates_write_grant: true,
+        link_state: 'active',
+      };
+      const alphaWorker = {
+        ...vegaWorker,
+        link_id: 'peer-alpha',
+        peer_name: 'alpha.example.com',
+        package_version: '8.1.1-1-trixie',
+        ffmpeg_version: '7.1.1-5',
+      };
+      (payload as Record<string, unknown>).workers = insertAlphaAbove ? [alphaWorker, vegaWorker] : [vegaWorker];
+      return route.fulfill({ json: payload });
+    });
+
+    await page.goto('/?tab=cluster&subtab=tab:transcode');
+    await expect(page.getByTestId('cluster-transcode-section')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => transcodePolls, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    const vegaAlignBtn = page.getByTestId('transcode-align-peer-peer-vega');
+    await expect(vegaAlignBtn).toBeVisible({ timeout: 15_000 });
+    await expect(vegaAlignBtn).toBeEnabled();
+    await vegaAlignBtn.focus();
+    await expect(vegaAlignBtn).toBeFocused();
+
+    await page.evaluate(() => {
+      const btn = document.activeElement as HTMLElement | null;
+      (window as unknown as Record<string, unknown>).__afAlignFocusBefore = {
+        btn,
+        row: btn?.closest('tr') ?? null,
+      };
+    });
+
+    // Next 10s poll inserts peer-alpha above peer-vega in the version-alignment table.
+    insertAlphaAbove = true;
+    const beforePolls = transcodePolls;
+    await page.clock.runFor(11_000);
+    await expect.poll(() => transcodePolls).toBeGreaterThanOrEqual(beforePolls + 1);
+    await expect(page.getByTestId('transcode-version-row-peer-alpha')).toBeVisible();
+    await expect(page.getByTestId('transcode-version-row-peer-vega')).toBeVisible();
+
+    const after = await page.evaluate(() => {
+      const saved = (window as unknown as Record<string, {
+        btn: HTMLElement | null;
+        row: HTMLElement | null;
+      }>).__afAlignFocusBefore;
+      const active = document.activeElement as HTMLElement | null;
+      const activeRow = active?.closest('tr') ?? null;
+      return {
+        btnConnected: Boolean(saved.btn?.isConnected),
+        sameFocusNode: active === saved.btn,
+        activeTestId: active?.getAttribute('data-testid') ?? null,
+        activeAria: active?.getAttribute('aria-label') ?? '',
+        activeRowTestId: activeRow?.getAttribute('data-testid') ?? null,
+        activeRowText: (activeRow?.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      };
+    });
+
+    expect(after.btnConnected, '6.1f: Focused Update to match button must stay mounted').toBe(true);
+    expect(after.sameFocusNode, '6.1f: Focus must stay on the same Update to match button node').toBe(true);
+    expect(after.activeTestId, '6.1f: Focused Update to match button was rebound to another peer').toBe(
+      'transcode-align-peer-peer-vega',
+    );
+    expect(after.activeRowTestId, '6.1f: Focused button row was rebound to another peer').toBe(
+      'transcode-version-row-peer-vega',
+    );
+    expect(after.activeRowText, '6.1f: Focused row must still belong to vega.example.com').toContain(
+      'vega.example.com',
+    );
+  });
+
+  test.describe('Cluster UI v2 layout and focus, round 4', () => {
+    function mismatchedTranscodePayload() {
+      const payload = makeTranscodePayload() as Record<string, unknown> & {
+        local: Record<string, unknown>;
+        workers: Array<Record<string, unknown>>;
+      };
+      payload.local.encoders = ['h264_nvenc', 'hevc_nvenc', 'av1_nvenc', 'h264_vaapi', 'hevc_vaapi'];
+      const base = payload.workers[0];
+      const worker = (id: string, name: string) => ({
+        ...base,
+        link_id: id,
+        peer_name: name,
+        package_version: '8.1.2-1-trixie',
+        ffmpeg_version: '7.1.1-6',
+        ffmpeg_mismatch: true,
+        ffmpeg_mismatch_message: 'Peer is behind local jellyfin-ffmpeg.',
+        align_target: 'peer',
+        has_updates_write_grant: true,
+        encoders: ['h264_nvenc', 'hevc_nvenc', 'av1_nvenc'],
+      });
+      payload.workers = [worker('peer-vega', 'vega.example.com'), worker('peer-nova', 'nova.example.com')];
+      return payload;
+    }
+
+    for (const theme of ['dark', 'light'] as const) {
+      test(`6.1n: version-alignment table shows every Alignment cell at 1024 and 1280 (${theme})`, async ({ page }) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await mountCluster(page, () => ({
+          ...peerList(),
+          capabilities: ['links', 'grants', 'storage', 'transcode'],
+          peers: [
+            makePeer('peer-vega', 'vega.example.com', '203.0.113.42'),
+            makePeer('peer-nova', 'nova.example.com', '203.0.113.43'),
+          ],
+        }));
+        await page.route(`**${peerApi}/transcode`, (route) => route.fulfill({ json: mismatchedTranscodePayload() }));
+        // Registered after mountCluster: the shared mocks clear localStorage in their own init script.
+        await page.addInitScript((mode) => window.localStorage.setItem('aetherflow-theme', mode), theme);
+        await page.goto('/?tab=cluster&subtab=tab:transcode');
+        await expect(page.locator(`html[data-theme="${theme}"]`)).toBeAttached();
+        const section = page.getByTestId('transcode-version-alignment');
+        await expect(section.getByTestId('transcode-version-row-peer-nova')).toBeVisible({ timeout: 15_000 });
+
+        for (const width of [1024, 1280]) {
+          await page.setViewportSize({ width, height: 768 });
+          const measure = () => section.evaluate((root) => {
+            const table = root.querySelector('table') as HTMLTableElement;
+            const wrap = table.parentElement as HTMLElement;
+            const panel = (table.closest('.af-v2-panel') ?? wrap) as HTMLElement;
+            const w = wrap.getBoundingClientRect();
+            const p = panel.getBoundingClientRect();
+            const left = Math.max(w.left + wrap.clientLeft, p.left);
+            const right = Math.min(w.left + wrap.clientLeft + wrap.clientWidth, p.right);
+            const rows = Array.from(table.tBodies[0].rows);
+            const outside: string[] = [];
+            for (const row of rows) {
+              const cell = row.cells[row.cells.length - 1];
+              const boxes = [cell, ...Array.from(cell.querySelectorAll<HTMLElement>('.af-v2-status, button'))];
+              for (const el of boxes) {
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.left < left - 1 || r.right > right + 1) {
+                  outside.push(`${row.dataset.testid}: ${el.tagName} ${Math.round(r.left)}..${Math.round(r.right)} outside ${Math.round(left)}..${Math.round(right)}`);
+                }
+              }
+            }
+            const head = table.tHead?.rows[0];
+            return {
+              rows: rows.length,
+              lastHeader: head?.cells[head.cells.length - 1]?.textContent?.trim() ?? '',
+              outside,
+              scrollOverflow: wrap.scrollWidth - wrap.clientWidth,
+            };
+          });
+          await expect.poll(async () => (await measure()).rows).toBe(3);
+          const result = await measure();
+          expect(result.lastHeader).toBe('Alignment');
+          expect(result.outside, `6.1n: Alignment cells outside the panel at ${width}px`).toEqual([]);
+          expect(result.scrollOverflow, `6.1n: alignment table scrolls sideways at ${width}px`).toBeLessThanOrEqual(1);
+        }
+      });
+    }
+
+    test('6.1o: light theme shows an accent border on the focused export path input in the storage dialog', async ({ page }) => {
+      const { storageTrigger, dialog } = await mountStorageControls(page);
+      await page.locator('header.af-header').getByRole('button', { name: 'Toggle theme', exact: true }).click();
+      await expect(page.locator('html[data-theme="light"]')).toBeAttached();
+      await clickAction(storageTrigger);
+      const input = dialog.getByLabel('Local folder to export', { exact: true });
+      await expect(input).toBeEnabled();
+
+      await input.evaluate((el: HTMLElement) => el.blur());
+      const resting = await input.evaluate((el) => getComputedStyle(el).borderTopColor);
+      await input.focus();
+      await expect(input).toBeFocused();
+      const accent = await input.evaluate((el) => {
+        const probe = document.createElement('span');
+        probe.style.setProperty('color', 'var(--af-v2-accent)');
+        el.parentElement!.appendChild(probe);
+        const color = getComputedStyle(probe).color;
+        probe.remove();
+        return color;
+      });
+      // Poll: the border colour may transition.
+      await expect.poll(
+        () => input.evaluate((el) => getComputedStyle(el).borderTopColor),
+        { message: '6.1o: focused input keeps its resting border instead of the accent' },
+      ).toBe(accent);
+      expect(accent).not.toBe(resting);
+    });
+  });
+
+  test.describe('Cluster UI v2 peer card and menu, round 4', () => {
+    test('a high-latency linked peer reads "Linked, high latency" in the warn tone; a healthy one stays green', async ({ page }) => {
+      await mountCluster(page, () => ({
+        ...peerList(),
+        rtt_warn_ms: 25,
+        peers: [
+          makePeer('peer-slow', 'slow.example.com', '203.0.113.51', { rtt_ms: 48.6, high_latency: true }),
+          makePeer('peer-fast', 'fast.example.com', '203.0.113.52', { rtt_ms: 9.2, high_latency: false }),
+        ],
+      }));
+      await page.goto('/?tab=cluster');
+      const cards = page.locator('.af-tab-content [role="listitem"]');
+      const slow = cards.filter({ hasText: 'slow.example.com' }).first();
+      const fast = cards.filter({ hasText: 'fast.example.com' }).first();
+      const slowChip = slow.locator('.af-v2-chip').filter({ hasText: /^\s*Linked/ }).first();
+      await expect(slowChip).toHaveText('Linked, high latency');
+      await expect(slowChip).toHaveAttribute('data-tone', 'warn');
+      const fastChip = fast.locator('.af-v2-chip').filter({ hasText: /^\s*Linked/ }).first();
+      await expect(fastChip).toHaveText('Linked, healthy');
+      await expect(fastChip).toHaveAttribute('data-tone', 'ok');
+    });
+
+    test('peer row menu items carry icons and a separator sits before Revoke link', async ({ page }) => {
+      await mountCluster(page, () => ({
+        ...peerList(),
+        capabilities: ['links', 'grants', 'storage'],
+        peers: [makePeer('peer-vega', 'vega.example.com', '203.0.113.42', { capabilities: ['links', 'grants', 'storage'] })],
+      }));
+      await page.goto('/?tab=cluster');
+      await page.getByRole('button', { name: 'More actions for vega.example.com', exact: true }).click();
+      const menu = page.locator('.af-menu:popover-open').first();
+      await expect(menu).toBeVisible();
+      const items = menu.locator('button');
+      const count = await items.count();
+      expect(count).toBeGreaterThanOrEqual(3);
+      for (let i = 0; i < count; i += 1) {
+        await expect(items.nth(i).locator('svg.af-icon'), `menu item ${i} has one icon`).toHaveCount(1);
+      }
+      await expect(menu.locator('.af-v2-menu-sep')).toHaveCount(1);
+      const beforeRevoke = await menu.evaluate((root) => {
+        const revoke = Array.from(root.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('Revoke link'));
+        const sep = root.querySelector('.af-v2-menu-sep');
+        if (!revoke || !sep) return false;
+        const ordered = Array.from(root.querySelectorAll('button, .af-v2-menu-sep'));
+        return ordered.indexOf(sep) === ordered.indexOf(revoke) - 1;
+      });
+      expect(beforeRevoke, 'separator must sit immediately before Revoke link').toBe(true);
+    });
+
+    test('the Peers tab count stays untoned while it counts peers and a pairing request is pending', async ({ page }) => {
+      const peers = ['vega', 'nova', 'orion'].map((name, i) => makePeer(`peer-${name}`, `${name}.example.com`, `203.0.113.${60 + i}`));
+      await mountCluster(page, () => ({
+        ...peerList(),
+        peers,
+        pairing_attempts: [{
+          id: 'pending-tone-1',
+          window_id: 'window-tone-1',
+          remote_name: 'Staging server',
+          remote_pubkey: wgPublicKey,
+          remote_tunnel_ip: '10.231.0.24',
+          remote_endpoint: '203.0.113.48:51821',
+          source_ip: '198.51.100.77',
+          status: 'pending',
+          comparison_code: '482177',
+          expires_at: Math.floor(Date.now() / 1000) + 600,
+          created_at: new Date().toISOString(),
+        }],
+      }));
+      await page.goto('/?tab=cluster');
+      await expect(page.getByRole('button', { name: 'Approve & link' })).toBeVisible();
+      const count = page.getByRole('tab', { name: 'Peers', exact: true }).locator('.af-v2-tab-count');
+      await expect(count).toHaveText('3');
+      await expect(count).not.toHaveAttribute('data-tone', 'warn');
+    });
+  });
+});
+
+test.describe('Cluster UI v2 dialogs, round 5', () => {
+  // Let a resolved request render, including any zero-delay focus retry it schedules.
+  const settle = (page: Page) => page.evaluate(
+    () => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(() => resolve(), 50))),
+  );
+
+  test('6.1p: the grant dialog load leaves focus where the user moved it', async ({ page }) => {
+    const gates: ReturnType<typeof deferred<void>>[] = [];
+    const statuses = [200, 200, 502, 502];
+    await mountCluster(page, () => ({
+      ...peerList(),
+      peers: [makePeer('peer-a', 'Media server', '192.0.2.21')],
+    }));
+    await page.route(`**${peerApi}/peer-a/grant`, async route => {
+      expect(route.request().method()).toBe('GET');
+      const status = statuses[gates.length];
+      const gate = deferred();
+      gates.push(gate);
+      await gate.promise;
+      if (status === 200) {
+        await route.fulfill({ json: { inbound: null, outbound: null } });
+        return;
+      }
+      await route.fulfill({
+        status,
+        json: {
+          code: 'LINK_DOWN',
+          server: 'Media server',
+          step: 'get_peer_grant',
+          message: 'Could not load grants from Media server.',
+          action: 'Retry loading.',
+        },
+      });
+    });
+    await page.goto('/?tab=cluster');
+    const open = page.getByRole('button', { name: 'Manage access grants for Media server', includeHidden: true });
+    const dialog = page.getByRole('dialog', { name: 'Access grants for Media server' });
+    const close = dialog.locator('#cluster-grant-close');
+
+    const openWhileLoading = async (read: number) => {
+      await clickAction(open);
+      await expect(dialog.getByText('Loading access grants…')).toBeVisible();
+      await expect.poll(() => gates.length).toBe(read);
+    };
+    const finishLoad = async (read: number) => {
+      gates[read - 1].resolve();
+      await expect(dialog.getByText('Loading access grants…')).toHaveCount(0);
+      await settle(page);
+    };
+    const dismiss = async () => {
+      await close.click();
+      await expect(dialog).toHaveCount(0);
+    };
+
+    // 1. The user moves to Close before a successful response: focus stays there.
+    await openWhileLoading(1);
+    await close.focus();
+    await expect(close).toBeFocused();
+    await finishLoad(1);
+    await expect(dialog.locator('#cluster-grant-preset-ro')).toBeVisible();
+    await expect(close, '6.1p: the finished grants load pulled focus off Close').toBeFocused();
+    await dismiss();
+
+    // 2. No user move: focus still lands on the first preset.
+    await openWhileLoading(2);
+    await finishLoad(2);
+    await expect(
+      dialog.locator('#cluster-grant-preset-ro'),
+      '6.1p: an undisturbed load must still focus the preset',
+    ).toBeFocused();
+    await dismiss();
+
+    // 3. The user moves to Close before a failed response: focus stays there.
+    await openWhileLoading(3);
+    await close.focus();
+    await expect(close).toBeFocused();
+    await finishLoad(3);
+    await expect(dialog.locator('#cluster-grant-retry')).toBeVisible();
+    await expect(close, '6.1p: the failed grants load pulled focus off Close').toBeFocused();
+    await dismiss();
+
+    // 4. No user move on failure: focus still lands on Retry.
+    await openWhileLoading(4);
+    await finishLoad(4);
+    await expect(
+      dialog.locator('#cluster-grant-retry'),
+      '6.1p: an undisturbed failed load must still focus Retry',
+    ).toBeFocused();
+  });
+
+  test('6.1r: the Edit endpoint dialog keeps Update endpoint disabled until a field differs', async ({ page }) => {
+    let puts = 0;
+    await mountCluster(page, () => ({
+      ...peerList(),
+      peers: [makePeer('peer-a', 'Media server', '192.0.2.21')],
+    }));
+    await page.route(`**${peerApi}/peer-a/endpoint`, async route => {
+      puts += 1;
+      await route.fulfill({ status: 500, json: { error: 'unexpected endpoint update' } });
+    });
+    await page.goto('/?tab=cluster');
+    await clickAction(page.getByRole('button', { name: 'Edit endpoint for Media server', includeHidden: true }));
+    const dialog = page.getByRole('dialog');
+    const host = dialog.locator('#cluster-edit-endpoint-host');
+    const port = dialog.locator('#cluster-edit-endpoint-port');
+    const update = dialog.getByRole('button', { name: 'Update endpoint', exact: true });
+    await expect(host).toHaveValue('192.0.2.21');
+    await expect(port).toHaveValue('51821');
+
+    await expect(update, '6.1r: a clean Edit endpoint dialog offers an enabled primary').toBeDisabled();
+    await expect(dialog.getByText('Up to date', { exact: true })).toHaveCount(0);
+    // Implicit submission from a clean form sends nothing.
+    await host.press('Enter');
+    await settle(page);
+    expect(puts, '6.1r: a clean form must not send a PUT').toBe(0);
+
+    await host.fill('192.0.2.22');
+    await expect(update).toBeEnabled();
+    await host.fill('192.0.2.21');
+    await expect(update).toBeDisabled();
+
+    await port.fill('51999');
+    await expect(update).toBeEnabled();
+    await port.fill('51821');
+    await expect(update).toBeDisabled();
+    // A blank port keeps the current one (the request omits it), so it is not a change.
+    await port.fill('');
+    await expect(update).toBeDisabled();
+    await port.fill('51821');
+    await expect(dialog.getByText('Up to date', { exact: true })).toHaveCount(0);
+    expect(puts).toBe(0);
+  });
+
+  test('pairing countdowns read m:ss with no leading zero in the tile and the callouts', async ({ page }) => {
+    const expiresAt = Math.floor(Date.now() / 1000) + 250;
+    await mountCluster(page, () => ({
+      ...peerList(),
+      pairing_windows: [{ id: 'win-4825', expires_at: expiresAt }],
+    }));
+    await page.goto('/?tab=cluster');
+    await expect(page.getByTestId('cluster-summary-pairing')).toContainText(/Expires in [34]:[0-5]\d(?!\d)/);
+    const callout = page.getByRole('region', { name: 'Pairing window win-4825', exact: true });
+    await expect(callout).toContainText(/(?<![\d:])[34]:[0-5]\d remaining/);
+    await expect(page.locator('#main-content')).not.toContainText(/0\d:[0-5]\d remaining/);
+  });
 });

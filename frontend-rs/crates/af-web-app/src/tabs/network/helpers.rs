@@ -1,17 +1,12 @@
 use super::*;
-use crate::tabs::l10n::{locale, SearchInput};
-use af_web_ui::{
-    cell_display, cell_text, column_width_percentages, grid_comfortable_width, use_element_size,
-    use_grid_rows, GridWidth,
-};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use gloo_events::{EventListener, EventListenerOptions};
+use std::collections::HashSet;
+use std::hash::Hash;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 pub(super) const WG_CONNECTED_SECS: f64 = 180.0;
 pub(super) const TAILSCALE_KEY_EXPIRY_WARN_SECS: f64 = 14.0 * 86_400.0;
-
-static NEXT_NET_GRID: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinkState {
@@ -138,6 +133,37 @@ pub(super) fn runner_unavailable_message(status: &Value) -> String {
     String::new()
 }
 
+/// Splits a runner error into plain runs and absolute paths (such as the runner
+/// socket), so the paths can be set in mono. The runs join back to the message.
+pub(super) fn split_path_runs(message: &str) -> Vec<(String, bool)> {
+    let opens = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '[');
+    let closes = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',');
+    let mut runs = Vec::new();
+    let mut plain_from = 0;
+    let mut search_from = 0;
+    while let Some(found) = message[search_from..].find('/') {
+        let start = search_from + found;
+        let end = message[start..]
+            .find(closes)
+            .map_or(message.len(), |len| start + len);
+        // Sentence punctuation after a path is not part of it.
+        let path = message[start..end].trim_end_matches(['.', ':', ';']);
+        let at_boundary = message[..start].chars().next_back().is_none_or(opens);
+        if at_boundary && path.len() > 1 {
+            if start > plain_from {
+                runs.push((message[plain_from..start].to_string(), false));
+            }
+            runs.push((path.to_string(), true));
+            plain_from = start + path.len();
+        }
+        search_from = end;
+    }
+    if plain_from < message.len() {
+        runs.push((message[plain_from..].to_string(), false));
+    }
+    runs
+}
+
 pub(super) fn copy_to_clipboard(context: crate::state::AppContext, value: String) {
     if value.trim().is_empty() {
         return;
@@ -188,16 +214,6 @@ pub(super) fn wireguard_listen(value: &Value) -> String {
         format!("{} / UDP", status.listen_port)
     }
 }
-#[allow(dead_code)]
-pub(super) fn wireguard_addresses(value: &Value) -> String {
-    let status = crate::tabs::contracts::decode::<crate::tabs::contracts::WireGuardStatus>(value);
-    let addresses = status.addresses.joined();
-    if addresses.is_empty() {
-        "None assigned".into()
-    } else {
-        addresses
-    }
-}
 pub(super) fn wireguard_public_key(value: &Value) -> String {
     let key =
         crate::tabs::contracts::decode::<crate::tabs::contracts::WireGuardStatus>(value).public_key;
@@ -207,38 +223,585 @@ pub(super) fn wireguard_public_key(value: &Value) -> String {
         key
     }
 }
-/// A backend boolean as the viewer's "Yes"/"No"; an unreported value is a dash.
-#[allow(dead_code)]
-pub(super) fn yes_no(context: crate::state::AppContext, value: &Value) -> String {
-    match value.as_bool() {
-        Some(true) => tt(context, "Grid.yes"),
-        Some(false) => tt(context, "Grid.no"),
-        None => fmt_or_dash(""),
-    }
-}
-/// Maps a backend daemon/service state string to its sentence-case catalog key
-/// and status badge CSS class (D4).
-pub(super) fn service_state_meta(state: &str) -> (&'static str, &'static str) {
+
+/// Maps a backend daemon/service state string (including ingress aliases
+/// `"running"`, `"stopped"`, `"error"`) to its sentence-case catalog key and
+/// UI v2 status tone (`ok` / `warn` / `bad` / `idle`).
+pub(super) fn service_state_v2_meta(state: &str) -> (&'static str, &'static str) {
     match state.trim().to_ascii_lowercase().as_str() {
-        "active" => ("Active", "af-status af-status-ok"),
-        "activating" | "reloading" => ("Starting", "af-status af-status-warn"),
-        "inactive" => ("Inactive", "af-tag"),
-        "failed" => ("Failed", "af-status af-status-bad"),
-        "not_installed" | "not-found" => ("Not installed", "af-tag"),
-        _ => ("Unknown", "af-tag"),
+        "active" | "running" => ("Active", "ok"),
+        "activating" | "reloading" => ("Starting", "warn"),
+        "inactive" | "stopped" => ("Inactive", "idle"),
+        "failed" | "error" => ("Failed", "bad"),
+        "not_installed" | "not-found" => ("Not installed", "idle"),
+        _ => ("Unknown", "idle"),
     }
 }
 
-/// A backend state word through the catalog, or a dash when nothing is reported.
-#[allow(dead_code)]
-pub(super) fn state_word(context: crate::state::AppContext, value: &Value, key: &str) -> String {
-    let raw = text(value, key);
-    if raw.trim().is_empty() {
-        fmt_or_dash("")
-    } else {
-        tt(context, &raw)
+/// Parses a Tailscale RFC3339 `key_expiry` timestamp and returns whole days
+/// remaining relative to `now_ms`, rounded down (floored) and clamped to a
+/// minimum of `0`. Returns `None` for empty, Go zero-time (`0001-01-01...`),
+/// non-positive, or unparseable timestamps, or non-finite `now_ms`.
+pub(super) fn tailscale_key_expiry_days(expiry: &str, now_ms: f64) -> Option<i64> {
+    let trimmed = expiry.trim();
+    if trimmed.is_empty() || trimmed.starts_with("0001-01-01") || !now_ms.is_finite() {
+        return None;
+    }
+    let expiry_ms = af_web_core::charts::parse_utc_timestamp_str_ms(trimmed)?;
+    if !expiry_ms.is_finite() || expiry_ms <= 0.0 {
+        return None;
+    }
+    let remaining_secs = (expiry_ms - now_ms) / 1000.0;
+    Some(((remaining_secs / 86_400.0).floor() as i64).max(0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TailscaleKeyExpiryKind {
+    /// Already expired (`key_expired == true` or `expiry <= now_ms`).
+    Expired,
+    /// Expires in `< 1` day (`0 < remaining_secs < 86_400`, `days == 0`).
+    Today,
+    /// Expires in `days >= 1` whole days (floored via `tailscale_key_expiry_days`).
+    InDays(i64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TailscaleKeyExpiry {
+    pub kind: TailscaleKeyExpiryKind,
+    /// `true` when expired or strictly within `TAILSCALE_KEY_EXPIRY_WARN_SECS` (14 days).
+    pub is_warn: bool,
+    /// Trimmed raw `key_expiry` timestamp from `self_node` (for tooltips).
+    pub raw: String,
+}
+
+impl TailscaleKeyExpiry {
+    /// Whole days remaining (floored, minimum 0).
+    #[cfg(test)]
+    pub(super) fn days(&self) -> i64 {
+        match self.kind {
+            TailscaleKeyExpiryKind::Expired | TailscaleKeyExpiryKind::Today => 0,
+            TailscaleKeyExpiryKind::InDays(days) => days,
+        }
+    }
+
+    /// UI v2 tone: `Some("bad")` when expired, `Some("warn")` within 14 days, else `None`.
+    pub(super) fn v2_tone(&self) -> Option<&'static str> {
+        match self.kind {
+            TailscaleKeyExpiryKind::Expired => Some("bad"),
+            _ if self.is_warn => Some("warn"),
+            _ => None,
+        }
+    }
+
+    /// Catalog key and optional `{n}` parameter for tile notes, chips, and callouts:
+    /// `"Key expired"`, `"Key expires today"`, `"Key expires in 1 day"`,
+    /// or `"Key expires in {n} days"`.
+    pub(super) fn summary_key(&self) -> (&'static str, Option<i64>) {
+        match self.kind {
+            TailscaleKeyExpiryKind::Expired => ("Key expired", None),
+            TailscaleKeyExpiryKind::Today => ("Key expires today", None),
+            TailscaleKeyExpiryKind::InDays(1) => ("Key expires in 1 day", None),
+            TailscaleKeyExpiryKind::InDays(days) => ("Key expires in {n} days", Some(days)),
+        }
+    }
+
+    /// Catalog key and optional `{n}` parameter for the compact "Key expiry" fact cell:
+    /// `"Expired"`, `"Today"`, `"In 1 day"`, or `"In {n} days"`.
+    pub(super) fn fact_key(&self) -> (&'static str, Option<i64>) {
+        match self.kind {
+            TailscaleKeyExpiryKind::Expired => ("Expired", None),
+            TailscaleKeyExpiryKind::Today => ("Today", None),
+            TailscaleKeyExpiryKind::InDays(1) => ("In 1 day", None),
+            TailscaleKeyExpiryKind::InDays(days) => ("In {n} days", Some(days)),
+        }
+    }
+
+    pub(super) fn render_summary(&self, context: crate::state::AppContext) -> String {
+        let (key, count) = self.summary_key();
+        match count {
+            Some(n) => tt_with(context, key, &[("n", &n.to_string())]),
+            None => tt(context, key),
+        }
+    }
+
+    pub(super) fn render_fact(&self, context: crate::state::AppContext) -> String {
+        let (key, count) = self.fact_key();
+        match count {
+            Some(n) => tt_with(context, key, &[("n", &n.to_string())]),
+            None => tt(context, key),
+        }
     }
 }
+
+/// Classifies a Tailscale `self` node's key expiry using the single shared
+/// whole-days rounding (`tailscale_key_expiry_days`).
+pub(super) fn tailscale_key_expiry_status(
+    self_node: &Value,
+    now_ms: f64,
+) -> Option<TailscaleKeyExpiry> {
+    if !self_node.is_object() {
+        return None;
+    }
+    let raw = text(self_node, "key_expiry").trim().to_string();
+    if self_node["key_expired"].as_bool() == Some(true) {
+        return Some(TailscaleKeyExpiry {
+            kind: TailscaleKeyExpiryKind::Expired,
+            is_warn: true,
+            raw,
+        });
+    }
+    let days = tailscale_key_expiry_days(&raw, now_ms)?;
+    let expiry_ms = af_web_core::charts::parse_utc_timestamp_str_ms(&raw)?;
+    let remaining_secs = (expiry_ms - now_ms) / 1000.0;
+    if remaining_secs <= 0.0 {
+        return Some(TailscaleKeyExpiry {
+            kind: TailscaleKeyExpiryKind::Expired,
+            is_warn: true,
+            raw,
+        });
+    }
+    let is_warn = remaining_secs < TAILSCALE_KEY_EXPIRY_WARN_SECS;
+    let kind = if days == 0 {
+        TailscaleKeyExpiryKind::Today
+    } else {
+        TailscaleKeyExpiryKind::InDays(days)
+    };
+    Some(TailscaleKeyExpiry { kind, is_warn, raw })
+}
+
+/// Splits a leading ASCII integer prefix from a localized metric label so the
+/// number can be emphasized while keeping exact `textContent` and locale grammar.
+/// Returns `None` if the localized string does not start with an ASCII digit.
+pub(super) fn split_leading_number(value: &str) -> Option<(&str, &str)> {
+    let split = value
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if split == 0 || split == value.len() {
+        return None;
+    }
+    let (num, rest) = value.split_at(split);
+    if rest.trim().is_empty() {
+        None
+    } else {
+        Some((num, rest))
+    }
+}
+
+/// Picks a decorative device icon for a WireGuard peer row from its display name.
+pub(super) fn wg_peer_device_icon(name: &str) -> af_web_ui::IconName {
+    let lower = name.trim().to_ascii_lowercase();
+    if [
+        "phone", "mobile", "iphone", "android", "pixel", "ipad", "tablet", "ios",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        af_web_ui::IconName::Smartphone
+    } else if [
+        "gateway", "server", "router", "node", "nas", "host", "vps", "relay",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        af_web_ui::IconName::Server
+    } else {
+        af_web_ui::IconName::Laptop
+    }
+}
+
+/// Sums real reported `transfer_rx` and `transfer_tx` byte counters across
+/// WireGuard peers. Returns `None` when there are no peers or no valid numeric
+/// counters, so the UI never fabricates traffic totals.
+pub(super) fn wg_total_traffic_bytes(peers: &[Value]) -> Option<(f64, f64)> {
+    let mut rx_total = 0.0f64;
+    let mut tx_total = 0.0f64;
+    let mut any_reported = false;
+    for peer in peers {
+        for (field, acc) in [
+            ("transfer_rx", &mut rx_total),
+            ("transfer_tx", &mut tx_total),
+        ] {
+            let raw = text(peer, field);
+            if let Ok(count) = raw.trim().parse::<f64>() {
+                if count.is_finite() && count >= 0.0 {
+                    *acc += count;
+                    any_reported = true;
+                }
+            }
+        }
+    }
+    any_reported.then_some((rx_total, tx_total))
+}
+
+/// The shared keyboard-hint renderer (`{arrows}` / `{enter}` keycaps), re-exported
+/// so the network grids and `DataGrid` footers cannot drift apart.
+pub(super) use af_web_ui::render_kbd_hint;
+
+/// Resolves a configured Tailscale `exit_node` IP/target to the matching
+/// peer's hostname (or short DNS label), falling back to the trimmed target.
+/// Returns an empty string when `exit_node` is blank.
+pub(super) fn resolve_exit_node_label(ts: &Value, exit_node: &str) -> String {
+    let target = exit_node.trim();
+    if target.is_empty() {
+        return String::new();
+    }
+    if let Some(peers) = ts["peers"].as_array() {
+        if let Some(matched) = peers.iter().find(|peer| {
+            text(peer, "tailscale_ip").trim() == target
+                || peer["tailscale_ips"].as_array().is_some_and(|ips| {
+                    ips.iter()
+                        .any(|ip| ip.as_str().map(str::trim) == Some(target))
+                })
+        }) {
+            let host = text(matched, "hostname");
+            if !host.trim().is_empty() {
+                return host.trim().to_string();
+            }
+            let dns = short_dns_label(&text(matched, "dns_name"));
+            if !dns.is_empty() {
+                return dns;
+            }
+        }
+    }
+    target.to_string()
+}
+
+/// Builds a collision-free HTML element `id` from a static prefix and a stable
+/// row key (such as a WireGuard public key or Outline key id) so `id` and
+/// `aria-activedescendant` stay invariant across row reorders and inserts.
+pub(super) fn stable_row_dom_id(prefix: &str, key: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(prefix.len() + 1 + key.len());
+    out.push_str(prefix);
+    out.push('-');
+    for byte in key.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "_{byte:02x}");
+        }
+    }
+    out
+}
+
+/// Reconciles a live-sorted list of row keys against the previously displayed
+/// order.
+///
+/// `live` is the filtered, sorted list; `present` holds every key that still
+/// exists in the unfiltered data. While `engaged` is true and `reset` is false,
+/// previously displayed keys keep their order and stay as long as they are in
+/// `present` (or `live`), even when they no longer match a filter or query.
+/// Keys that are really gone drop out, and newly matching keys are appended at
+/// the end in live order. When `engaged` is false, `reset` is true (user sort or
+/// filter change), or `previous` is empty, `live` is returned directly, which
+/// re-applies the filter and the sort.
+pub(super) fn reconcile_held_order<K: Eq + Hash + Clone>(
+    previous: &[K],
+    live: &[K],
+    present: &[K],
+    engaged: bool,
+    reset: bool,
+) -> Vec<K> {
+    if !engaged || reset || previous.is_empty() {
+        return live.to_vec();
+    }
+    let still_present: HashSet<&K> = present.iter().chain(live).collect();
+    let mut out = Vec::with_capacity(previous.len() + live.len());
+    let mut placed: HashSet<&K> = HashSet::with_capacity(previous.len() + live.len());
+    for key in previous {
+        if still_present.contains(key) && placed.insert(key) {
+            out.push(key.clone());
+        }
+    }
+    for key in live {
+        if placed.insert(key) {
+            out.push(key.clone());
+        }
+    }
+    out
+}
+
+/// Holds displayed row order and membership while `engaged` is true so
+/// background polls never move or remove `<tr>` nodes (closing open row
+/// popovers or shifting keyboard rows).
+///
+/// - `live_keys` is the filtered, sorted list; `present_keys` is every key in
+///   the unfiltered data. Row data must therefore be looked up in the
+///   unfiltered rows, because a held key may no longer be in `live_keys`.
+/// - Changing `reset_key` (e.g. sort column/direction, filter query, or server
+///   epoch) re-applies `live_keys` immediately even while engaged.
+/// - Releasing `engaged` (`true -> false`) re-applies `live_keys` immediately.
+pub(super) fn use_held_order<K, R, RS>(
+    live_keys: Signal<Vec<K>>,
+    present_keys: Signal<Vec<K>>,
+    engaged: Signal<bool>,
+    reset_key: RS,
+) -> Memo<Vec<K>>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    R: PartialEq + Clone + Send + Sync + 'static,
+    RS: Get<Value = R> + Copy + Send + Sync + 'static,
+{
+    let state = Memo::new(move |prev: Option<&(R, Vec<K>)>| {
+        let reset_val = reset_key.get();
+        let is_engaged = engaged.get();
+        let live = live_keys.get();
+        let present = present_keys.get();
+        let next = match prev {
+            Some((prev_reset, prev_keys)) => reconcile_held_order(
+                prev_keys,
+                &live,
+                &present,
+                is_engaged,
+                *prev_reset != reset_val,
+            ),
+            None => live,
+        };
+        (reset_val, next)
+    });
+    Memo::new(move |_| state.with(|(_, keys)| keys.clone()))
+}
+
+fn is_engaged_focus_node(
+    node: &web_sys::Node,
+    table: Option<&web_sys::Element>,
+    tbody: &web_sys::Element,
+) -> bool {
+    if let Some(table_el) = table {
+        if node == table_el.unchecked_ref::<web_sys::Node>() {
+            return true;
+        }
+    }
+    tbody.contains(Some(node))
+}
+
+fn has_open_popover(tbody: &web_sys::Element, excluding: Option<&web_sys::EventTarget>) -> bool {
+    let Ok(list) = tbody.query_selector_all("[popover]:popover-open") else {
+        return false;
+    };
+    let len = list.length();
+    for i in 0..len {
+        if let Some(node) = list.item(i) {
+            if let Some(excluded) = excluding {
+                if node.unchecked_ref::<web_sys::EventTarget>() == excluded {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Reactive table-engagement handle returned by [`use_table_engagement`].
+///
+/// `engaged` is `true` while keyboard focus sits on the `<table role="grid">`
+/// itself or inside `<tbody>`, or while any row popover menu inside `<tbody>`
+/// is open. Focus on `<thead>` sort headers does not count as engaged.
+#[derive(Clone, Copy)]
+pub(super) struct TableEngagement {
+    pub focus_engaged: RwSignal<bool>,
+    pub menu_open: RwSignal<bool>,
+    pub engaged: Signal<bool>,
+    table_ref: NodeRef<leptos::html::Table>,
+    tbody_ref: NodeRef<leptos::html::Tbody>,
+}
+
+impl TableEngagement {
+    /// Clears engagement state immediately (for example on server switch).
+    pub(super) fn reset(&self) {
+        self.focus_engaged.set(false);
+        self.menu_open.set(false);
+    }
+
+    /// Re-synchronizes engagement flags against live DOM state (`activeElement`
+    /// and open `[popover]:popover-open` descendants).
+    pub(super) fn sync_dom(&self) {
+        if self.focus_engaged.try_get_untracked().is_none() {
+            return;
+        }
+        let Some(tbody) = self.tbody_ref.try_get_untracked().flatten() else {
+            self.focus_engaged.set(false);
+            self.menu_open.set(false);
+            return;
+        };
+        let tbody_el: &web_sys::Element = tbody.as_ref();
+        let table_el = self.table_ref.try_get_untracked().flatten();
+        let active_inside = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .is_some_and(|active| {
+                is_engaged_focus_node(
+                    active.unchecked_ref::<web_sys::Node>(),
+                    table_el.as_deref().map(AsRef::as_ref),
+                    tbody_el,
+                )
+            });
+        self.focus_engaged.set(active_inside);
+        self.menu_open.set(has_open_popover(tbody_el, None));
+    }
+
+    /// Watches `held_keys` and re-syncs DOM engagement on the next animation
+    /// frame whenever rows are added or removed while engaged, so disconnecting
+    /// a focused or menu-open row never leaves engagement stuck `true`.
+    pub(super) fn watch_keys<K: Send + Sync + 'static>(&self, held_keys: Memo<Vec<K>>) {
+        let engagement = *self;
+        Effect::new(move |_| {
+            held_keys.track();
+            if !engagement.engaged.get_untracked() {
+                return;
+            }
+            engagement.sync_dom_next_frame();
+        });
+    }
+
+    /// Runs [`Self::sync_dom`] on the next animation frame.
+    fn sync_dom_next_frame(self) {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let callback = Closure::once_into_js(move || {
+            self.sync_dom();
+        });
+        let _ = window.request_animation_frame(callback.unchecked_ref());
+    }
+}
+
+/// Tracks whether a managed grid table is currently engaged by the user via
+/// `focusin`/`focusout` on `table_ref` (checking `table` itself or `tbody_ref`
+/// descendants via `relatedTarget`, or `document.activeElement` on the next
+/// frame when there is no `relatedTarget`) plus capture-phase `beforetoggle`/`toggle`
+/// listeners on `tbody_ref` for native row popovers (`ActionMenu`).
+pub(super) fn use_table_engagement(
+    table_ref: NodeRef<leptos::html::Table>,
+    tbody_ref: NodeRef<leptos::html::Tbody>,
+) -> TableEngagement {
+    let focus_engaged = RwSignal::new(false);
+    let menu_open = RwSignal::new(false);
+    let engaged = Signal::derive(move || focus_engaged.get() || menu_open.get());
+    let engagement = TableEngagement {
+        focus_engaged,
+        menu_open,
+        engaged,
+        table_ref,
+        tbody_ref,
+    };
+    let listeners = StoredValue::new_local(Vec::<EventListener>::new());
+    on_cleanup(move || listeners.update_value(Vec::clear));
+
+    Effect::new(move |_| {
+        listeners.update_value(Vec::clear);
+        let Some(table) = table_ref.get() else {
+            focus_engaged.set(false);
+            menu_open.set(false);
+            return;
+        };
+        let Some(tbody) = tbody_ref.get() else {
+            focus_engaged.set(false);
+            menu_open.set(false);
+            return;
+        };
+
+        let table_el: web_sys::Element = table.unchecked_into();
+        let tbody_el: web_sys::Element = tbody.unchecked_into();
+
+        let focusin = EventListener::new(&table_el, "focusin", {
+            let table_el = table_el.clone();
+            let tbody_el = tbody_el.clone();
+            move |event| {
+                let inside = event
+                    .target()
+                    .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
+                    .is_some_and(|node| is_engaged_focus_node(&node, Some(&table_el), &tbody_el));
+                focus_engaged.set(inside);
+            }
+        });
+
+        let focusout = EventListener::new(&table_el, "focusout", {
+            let table_el = table_el.clone();
+            let tbody_el = tbody_el.clone();
+            move |event| {
+                let related = event
+                    .dyn_ref::<web_sys::FocusEvent>()
+                    .and_then(web_sys::FocusEvent::related_target)
+                    .and_then(|target| target.dyn_into::<web_sys::Node>().ok());
+                match related {
+                    Some(node) => {
+                        focus_engaged.set(is_engaged_focus_node(&node, Some(&table_el), &tbody_el))
+                    }
+                    // A window blur sends no `relatedTarget` while focus stays
+                    // on the row control: keep the hold and decide from
+                    // `document.activeElement` on the next frame.
+                    None => engagement.sync_dom_next_frame(),
+                }
+            }
+        });
+
+        let beforetoggle = EventListener::new_with_options(
+            &tbody_el,
+            "beforetoggle",
+            EventListenerOptions::run_in_capture_phase(),
+            {
+                let tbody_el = tbody_el.clone();
+                move |event| {
+                    let is_popover = event
+                        .target()
+                        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                        .is_some_and(|el| el.has_attribute("popover"));
+                    if !is_popover {
+                        return;
+                    }
+                    let new_state = js_sys::Reflect::get(event, &JsValue::from_str("newState"))
+                        .ok()
+                        .and_then(|val| val.as_string());
+                    match new_state.as_deref() {
+                        Some("open") => menu_open.set(true),
+                        Some("closed") => {
+                            menu_open.set(has_open_popover(&tbody_el, event.target().as_ref()));
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        );
+
+        let toggle = EventListener::new_with_options(
+            &tbody_el,
+            "toggle",
+            EventListenerOptions::run_in_capture_phase(),
+            {
+                let tbody_el = tbody_el.clone();
+                move |_| {
+                    menu_open.set(has_open_popover(&tbody_el, None));
+                }
+            },
+        );
+
+        listeners.update_value(|vec| {
+            vec.push(focusin);
+            vec.push(focusout);
+            vec.push(beforetoggle);
+            vec.push(toggle);
+        });
+
+        let active_inside = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .is_some_and(|active| {
+                is_engaged_focus_node(
+                    active.unchecked_ref::<web_sys::Node>(),
+                    Some(&table_el),
+                    &tbody_el,
+                )
+            });
+        focus_engaged.set(active_inside);
+        menu_open.set(has_open_popover(&tbody_el, None));
+    });
+
+    engagement
+}
+
 pub(crate) fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= 253
@@ -261,13 +824,6 @@ pub(super) fn safe_login_url(input: &str) -> bool {
             && url.path().starts_with("/a/")
             && url.path().len() > 3
     })
-}
-#[allow(dead_code)]
-pub(super) fn handshake_age(context: crate::state::AppContext, peer: &Value) -> String {
-    match age_secs(&peer["latest_handshake"], now_ms()) {
-        Some(secs) => relative_age(context, secs),
-        None => tt(context, "Never"),
-    }
 }
 pub(super) fn peer_form(status: &Value) -> Value {
     let host = web_sys::window()
@@ -317,388 +873,42 @@ pub(super) fn client_config(
     Ok(config)
 }
 
-/// Network-scoped DataGrid matching `af_web_ui::DataGrid`, with optional status
-/// tone styling (`.af-status` / `.af-tag`) on a designated status column.
-#[component]
-pub(super) fn ToneDataGrid(
-    #[prop(into)] columns: Signal<Vec<GridColumn>>,
-    #[prop(into)] rows: Signal<Vec<Value>>,
-    #[prop(optional)] on_select: Option<Callback<Value>>,
-    #[prop(optional, into)] label: Signal<String>,
-    status_key: &'static str,
-    tone_key: &'static str,
-) -> impl IntoView {
-    let context = app();
-    let scroll = RwSignal::new(0.0f64);
-    let sort = RwSignal::new((String::new(), false));
-    let focused = RwSignal::new(0usize);
-    let query = RwSignal::new(String::new());
-    let grid_id = NEXT_NET_GRID.fetch_add(1, Ordering::Relaxed);
-    // Same index as the shared DataGrid: raw and displayed text per column.
-    let filtered = use_grid_rows(rows, query.into(), columns);
-    let has_rows = Memo::new(move |_| rows.with(|rows| !rows.is_empty()));
-    let cell_open = RwSignal::new(false);
-    let cell_detail = RwSignal::new((String::new(), String::new()));
-    let viewport = NodeRef::<leptos::html::Div>::new();
-    let keyboard_target = NodeRef::<leptos::html::Table>::new();
-    let size = use_element_size(viewport, (800.0, 440.0));
-    let sorted = Memo::new(move |_| {
-        let (key, descending) = sort.get();
-        let mut data = filtered.get();
-        let numeric = columns.with(|columns| {
-            columns
-                .iter()
-                .find(|column| column.key == key)
-                .is_some_and(|column| column.numeric)
-        });
-        if !key.is_empty() {
-            data.sort_by(|a, b| {
-                let order = if numeric {
-                    a[&key]
-                        .as_f64()
-                        .unwrap_or_default()
-                        .total_cmp(&b[&key].as_f64().unwrap_or_default())
-                } else {
-                    cell_text(a, &key)
-                        .to_lowercase()
-                        .cmp(&cell_text(b, &key).to_lowercase())
-                };
-                if descending {
-                    order.reverse()
-                } else {
-                    order
-                }
-            });
-        }
-        data
-    });
-    Effect::new(move |_| {
-        let len = sorted.with(Vec::len);
-        if len == 0 {
-            focused.set(0);
-        } else if focused.get_untracked() >= len {
-            focused.set(len - 1);
-        }
-    });
-    let window = Memo::new(move |_| {
-        let len = sorted.with(Vec::len);
-        let start = ((scroll.get() / 44.0).floor() as usize)
-            .saturating_sub(5)
-            .min(len);
-        let end = (start + (size.get().1 / 44.0).ceil() as usize + 12).min(len);
-        (start, end)
-    });
-    view! {
-        <div class="min-w-0 max-w-full space-y-3">
-            <Show when=move || has_rows.get()>
-                <SearchInput value=query placeholder="Grid.filterRows" />
-            </Show>
-            <div
-                node_ref=viewport
-                class="af-grid obs-scroller max-h-[440px] overflow-auto"
-                on:scroll=move |_| {
-                    if let Some(node) = viewport.get() {
-                        scroll.set(node.scroll_top() as f64);
-                    }
-                }
-            >
-                <table
-                    node_ref=keyboard_target
-                    class=move || {
-                        format!(
-                            "w-full text-sm border-separate border-spacing-0 af-grid-cols-{}",
-                            columns.with(Vec::len).min(16)
-                        )
-                    }
-                    style=("--af-grid-comfortable", move || {
-                        format!(
-                            "{}px",
-                            columns.with(|columns| grid_comfortable_width(columns))
-                        )
-                    })
-                    role="grid"
-                    aria-label=move || tt(context, &label.get())
-                    aria-rowcount=move || sorted.with(Vec::len) + 1
-                    aria-activedescendant=move || {
-                        let total = sorted.with(Vec::len);
-                        let idx = focused.get();
-                        let (start, end) = window.get();
-                        (total > 0 && idx >= start && idx < end)
-                            .then(|| format!("af-net-grid-{grid_id}-row-{idx}"))
-                    }
-                    tabindex="0"
-                    on:keydown=move |event| {
-                        let Some(target) = event.target() else {
-                            return;
-                        };
-                        let Some(table) = keyboard_target.get() else {
-                            return;
-                        };
-                        if &target != table.unchecked_ref::<web_sys::EventTarget>() {
-                            return;
-                        }
-                        let len = sorted.with(Vec::len);
-                        if len == 0 {
-                            return;
-                        }
-                        let current = focused.get_untracked().min(len - 1);
-                        let next = match event.key().as_str() {
-                            "ArrowDown" => (current + 1).min(len - 1),
-                            "ArrowUp" => current.saturating_sub(1),
-                            "Home" => 0,
-                            "End" => len - 1,
-                            "Enter" if on_select.is_some() => {
-                                if event.cancelable() {
-                                    event.prevent_default();
-                                }
-                                if let Some(callback) = on_select {
-                                    if let Some(row) = sorted.with(|rows| rows.get(current).cloned())
-                                    {
-                                        callback.run(row);
-                                    }
-                                }
-                                return;
-                            }
-                            _ => return,
-                        };
-                        if event.cancelable() {
-                            event.prevent_default();
-                        }
-                        focused.set(next);
-                        if let Some(node) = viewport.get() {
-                            let y = next as i32 * 44;
-                            if y < node.scroll_top() {
-                                node.set_scroll_top(y);
-                            } else if y + 88 > node.scroll_top() + node.client_height() {
-                                node.set_scroll_top(y + 88 - node.client_height());
-                            }
-                        }
-                    }
-                >
-                    <colgroup>{move || columns.with(|columns| {
-                        column_width_percentages(columns)
-                            .into_iter()
-                            .map(|width| view! { <col style:width=format!("{width:.3}%") /> })
-                            .collect_view()
-                    })}</colgroup>
-                    <thead class="sticky top-0 z-10">
-                        <tr role="row">{move || columns.get().into_iter().map(|column| {
-                            let key = column.key.clone();
-                            let sort_key = column.key.clone();
-                            let indicator_key = column.key.clone();
-                            view! {
-                                <th
-                                    role="columnheader"
-                                    scope="col"
-                                    class="text-left px-3 py-2.5 whitespace-nowrap overflow-hidden text-ellipsis"
-                                    aria-sort=move || {
-                                        let (current, descending) = sort.get();
-                                        if current != key {
-                                            "none"
-                                        } else if descending {
-                                            "descending"
-                                        } else {
-                                            "ascending"
-                                        }
-                                    }
-                                >
-                                    <button
-                                        class="flex items-center"
-                                        on:click=move |_| sort.update(|(current, descending)| {
-                                            if *current == sort_key {
-                                                *descending = !*descending;
-                                            } else {
-                                                *current = sort_key.clone();
-                                                *descending = false;
-                                            }
-                                        })
-                                    >
-                                        <span class="truncate">{move || tt(context, &column.label)}</span>
-                                        <span class="af-grid-sort shrink-0" aria-hidden="true">{move || {
-                                            let (current, descending) = sort.get();
-                                            if current != indicator_key {
-                                                "↕"
-                                            } else if descending {
-                                                "↓"
-                                            } else {
-                                                "↑"
-                                            }
-                                        }}</span>
-                                    </button>
-                                </th>
-                            }
-                        }).collect_view()}</tr>
-                    </thead>
-                    <tbody>
-                        <tr role="row" aria-hidden="true" data-grid-spacer="true">
-                            <td role="gridcell" colspan=move || columns.with(Vec::len) class="p-0 border-0">
-                                <svg
-                                    width="1"
-                                    height=move || (window.get().0 * 44).to_string()
-                                    class="block"
-                                    aria-hidden="true"
-                                ></svg>
-                            </td>
-                        </tr>
-                        {move || {
-                            let (start, end) = window.get();
-                            let active_locale = locale(context);
-                            sorted.with(|data| {
-                                data[start..end]
-                                    .iter()
-                                    .cloned()
-                                    .enumerate()
-                                    .map(|(offset, row)| {
-                                        let index = start + offset;
-                                        let selected = row.clone();
-                                        let row_locale = active_locale.clone();
-                                        view! {
-                                            <tr
-                                                role="row"
-                                                id=format!("af-net-grid-{grid_id}-row-{index}")
-                                                aria-rowindex=index + 2
-                                                aria-selected=move || (focused.get() == index).to_string()
-                                                class="h-11"
-                                                class:cursor-pointer=on_select.is_some()
-                                                on:click=move |_| {
-                                                    focused.set(index);
-                                                    if let Some(callback) = on_select {
-                                                        callback.run(selected.clone());
-                                                    }
-                                                }
-                                            >
-                                                {columns.get().into_iter().enumerate().map(|(col_index, column)| {
-                                                    let shown = cell_display(&row, &column, &row_locale);
-                                                    let empty = shown.is_empty();
-                                                    let value = if empty {
-                                                        af_web_core::format::EMPTY_VALUE.to_owned()
-                                                    } else {
-                                                        shown
-                                                    };
-                                                    let tone = (!empty && column.key == status_key)
-                                                        .then(|| cell_text(&row, tone_key))
-                                                        .filter(|cls| !cls.trim().is_empty());
-                                                    let body = if col_index == 0 && on_select.is_some() {
-                                                        let name = format!("{} · {}", tt(context, "Details"), value);
-                                                        view! {
-                                                            <button type="button" class="af-grid-detail" aria-label=name>
-                                                                <span class="truncate">{value}</span>
-                                                                <span aria-hidden="true">"›"</span>
-                                                            </button>
-                                                        }
-                                                        .into_any()
-                                                    } else if let Some(tone_cls) = tone {
-                                                        view! {
-                                                            <span class=format!("{tone_cls} max-w-full")>
-                                                                <span class="min-w-0 truncate">{value}</span>
-                                                            </span>
-                                                        }
-                                                        .into_any()
-                                                    } else if on_select.is_none()
-                                                        && !empty
-                                                        && column.width == GridWidth::Wide
-                                                    {
-                                                        let detail = (column.label.clone(), value.clone());
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class="af-grid-value truncate"
-                                                                aria-haspopup="dialog"
-                                                                on:click=move |_| {
-                                                                    cell_detail.set(detail.clone());
-                                                                    cell_open.set(true);
-                                                                }
-                                                            >
-                                                                {value}
-                                                            </button>
-                                                        }
-                                                        .into_any()
-                                                    } else {
-                                                        value.into_any()
-                                                    };
-                                                    view! {
-                                                        <td
-                                                            role="gridcell"
-                                                            class="px-3 py-2 truncate"
-                                                            class:af-grid-empty-cell=empty
-                                                            class:tabular-nums=column.numeric
-                                                            title=cell_text(&row, &column.key)
-                                                        >
-                                                            {body}
-                                                        </td>
-                                                    }
-                                                }).collect_view()}
-                                            </tr>
-                                        }
-                                    })
-                                    .collect_view()
-                            })
-                        }}
-                        <tr role="row" aria-hidden="true" data-grid-spacer="true">
-                            <td role="gridcell" colspan=move || columns.with(Vec::len) class="p-0 border-0">
-                                <svg
-                                    width="1"
-                                    height=move || {
-                                        (sorted.with(Vec::len).saturating_sub(window.get().1) * 44)
-                                            .to_string()
-                                    }
-                                    class="block"
-                                    aria-hidden="true"
-                                ></svg>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-                <Show when=move || sorted.with(Vec::is_empty)>
-                    <div class="af-grid-empty">
-                        <EmptyState title=Signal::derive(move || {
-                            if has_rows.get() {
-                                "Grid.noMatchingRows"
-                            } else {
-                                "Grid.noRows"
-                            }
-                            .to_string()
-                        }) />
-                    </div>
-                </Show>
-            </div>
-            <Show when=move || has_rows.get()>
-                <p class="text-xs text-slate-400">
-                    {move || {
-                        let count = sorted.with(Vec::len);
-                        tt_with(
-                            context,
-                            match (on_select.is_some(), count) {
-                                (true, 1) => "Grid.footerSummaryOne",
-                                (true, _) => "Grid.footerSummary",
-                                (false, 1) => "Grid.readOnlyOne",
-                                (false, _) => "Grid.readOnly",
-                            },
-                            &[("count", &count.to_string())],
-                        )
-                    }}
-                </p>
-            </Show>
-            <Show when=move || {
-                on_select.is_none()
-                    && columns.with(|cols| cols.iter().any(|column| column.width == GridWidth::Wide))
-            }>
-                <Modal
-                    open=cell_open
-                    title=Signal::derive(move || cell_detail.with(|(label, _)| label.clone()))
-                >
-                    <p class="whitespace-pre-wrap break-words">
-                        {move || cell_detail.with(|(_, text)| text.clone())}
-                    </p>
-                </Modal>
-            </Show>
-        </div>
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_errors_mark_only_paths_and_keep_every_character() {
+        let message = "Privileged VPN runner is unavailable: connect /run/aetherflow/runner.sock: no such file or directory. Check aetherflow-runner in Services.";
+        let runs = split_path_runs(message);
+        let paths: Vec<&str> = runs
+            .iter()
+            .filter(|(_, is_path)| *is_path)
+            .map(|(run, _)| run.as_str())
+            .collect();
+        assert_eq!(paths, ["/run/aetherflow/runner.sock"]);
+        let joined: String = runs.iter().map(|(run, _)| run.as_str()).collect();
+        assert_eq!(joined, message);
+
+        assert_eq!(
+            split_path_runs("socket '/tmp/a.sock'."),
+            [
+                ("socket '".to_string(), false),
+                ("/tmp/a.sock".to_string(), true),
+                ("'.".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            split_path_runs("/run/a.sock"),
+            [("/run/a.sock".to_string(), true)]
+        );
+        for plain in ["", "and/or", "TCP / UDP", "http://host/x", "no path here"] {
+            let runs = split_path_runs(plain);
+            assert!(runs.iter().all(|(_, is_path)| !is_path), "{plain}");
+            let joined: String = runs.iter().map(|(run, _)| run.as_str()).collect();
+            assert_eq!(joined, plain);
+        }
+    }
 
     #[test]
     fn age_secs_handles_unix_seconds_rfc3339_and_zero_values() {
@@ -792,36 +1002,376 @@ mod tests {
     }
 
     #[test]
-    fn service_state_meta_maps_all_known_and_unknown_states() {
+    fn service_state_v2_meta_maps_systemd_and_ingress_tones() {
+        assert_eq!(service_state_v2_meta("active"), ("Active", "ok"));
+        assert_eq!(service_state_v2_meta(" ACTIVE "), ("Active", "ok"));
+        assert_eq!(service_state_v2_meta("running"), ("Active", "ok"));
+        assert_eq!(service_state_v2_meta("activating"), ("Starting", "warn"));
+        assert_eq!(service_state_v2_meta("reloading"), ("Starting", "warn"));
+        assert_eq!(service_state_v2_meta("inactive"), ("Inactive", "idle"));
+        assert_eq!(service_state_v2_meta("stopped"), ("Inactive", "idle"));
+        assert_eq!(service_state_v2_meta("failed"), ("Failed", "bad"));
+        assert_eq!(service_state_v2_meta("error"), ("Failed", "bad"));
         assert_eq!(
-            service_state_meta("active"),
-            ("Active", "af-status af-status-ok")
+            service_state_v2_meta("not_installed"),
+            ("Not installed", "idle")
         );
         assert_eq!(
-            service_state_meta(" ACTIVE "),
-            ("Active", "af-status af-status-ok")
+            service_state_v2_meta("not-found"),
+            ("Not installed", "idle")
+        );
+        assert_eq!(service_state_v2_meta(""), ("Unknown", "idle"));
+        assert_eq!(service_state_v2_meta("   "), ("Unknown", "idle"));
+        assert_eq!(service_state_v2_meta("deactivating"), ("Unknown", "idle"));
+        assert_eq!(service_state_v2_meta("other"), ("Unknown", "idle"));
+    }
+
+    #[test]
+    fn tailscale_key_expiry_days_floors_whole_days_and_clamps_to_zero() {
+        let now_ms = af_web_core::charts::parse_utc_timestamp_str_ms("2026-12-02T12:00:00Z")
+            .expect("valid timestamp");
+        assert_eq!(tailscale_key_expiry_days("", now_ms), None);
+        assert_eq!(tailscale_key_expiry_days("   ", now_ms), None);
+        assert_eq!(
+            tailscale_key_expiry_days("0001-01-01T00:00:00Z", now_ms),
+            None
+        );
+        assert_eq!(tailscale_key_expiry_days("not-a-timestamp", now_ms), None);
+        assert_eq!(
+            tailscale_key_expiry_days("2026-12-11T12:00:00Z", f64::NAN),
+            None
+        );
+
+        // Exact 9 days remaining -> 9.
+        assert_eq!(
+            tailscale_key_expiry_days("2026-12-11T12:00:00Z", now_ms),
+            Some(9)
+        );
+        // 8 days + 23h59m59s remaining -> floors down to 8.
+        assert_eq!(
+            tailscale_key_expiry_days("2026-12-11T11:59:59Z", now_ms),
+            Some(8)
+        );
+        // 1 day + 6 hours -> floors down to 1.
+        assert_eq!(
+            tailscale_key_expiry_days("2026-12-03T18:00:00Z", now_ms),
+            Some(1)
+        );
+        // Under 1 day (6 hours left) -> 0 ("today").
+        assert_eq!(
+            tailscale_key_expiry_days("2026-12-02T18:00:00Z", now_ms),
+            Some(0)
+        );
+        // Past timestamp -> clamped to minimum 0.
+        assert_eq!(
+            tailscale_key_expiry_days("2026-11-20T12:00:00Z", now_ms),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn tailscale_key_expiry_status_classifies_expired_today_singular_plural_and_normal() {
+        let now_ms = af_web_core::charts::parse_utc_timestamp_str_ms("2026-12-02T12:00:00Z")
+            .expect("valid timestamp");
+        assert_eq!(tailscale_key_expiry_status(&Value::Null, now_ms), None);
+        assert_eq!(tailscale_key_expiry_status(&json!({}), now_ms), None);
+        assert_eq!(
+            tailscale_key_expiry_status(&json!({"key_expiry": "0001-01-01T00:00:00Z"}), now_ms),
+            None
+        );
+
+        let flagged = tailscale_key_expiry_status(&json!({"key_expired": true}), now_ms)
+            .expect("flagged expired");
+        assert_eq!(flagged.kind, TailscaleKeyExpiryKind::Expired);
+        assert!(flagged.is_warn);
+        assert_eq!(flagged.v2_tone(), Some("bad"));
+        assert_eq!(flagged.days(), 0);
+        assert_eq!(flagged.summary_key(), ("Key expired", None));
+        assert_eq!(flagged.fact_key(), ("Expired", None));
+
+        let past =
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-01T12:00:00Z"}), now_ms)
+                .expect("past expiry");
+        assert_eq!(past.kind, TailscaleKeyExpiryKind::Expired);
+        assert_eq!(past.v2_tone(), Some("bad"));
+
+        let today =
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-02T18:00:00Z"}), now_ms)
+                .expect("today expiry");
+        assert_eq!(today.kind, TailscaleKeyExpiryKind::Today);
+        assert!(today.is_warn);
+        assert_eq!(today.v2_tone(), Some("warn"));
+        assert_eq!(today.days(), 0);
+        assert_eq!(today.summary_key(), ("Key expires today", None));
+        assert_eq!(today.fact_key(), ("Today", None));
+
+        let one_day =
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-03T18:00:00Z"}), now_ms)
+                .expect("1 day expiry");
+        assert_eq!(one_day.kind, TailscaleKeyExpiryKind::InDays(1));
+        assert!(one_day.is_warn);
+        assert_eq!(one_day.v2_tone(), Some("warn"));
+        assert_eq!(one_day.days(), 1);
+        assert_eq!(one_day.summary_key(), ("Key expires in 1 day", None));
+        assert_eq!(one_day.fact_key(), ("In 1 day", None));
+
+        let nine_days =
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-11T12:00:00Z"}), now_ms)
+                .expect("9 day expiry");
+        assert_eq!(nine_days.kind, TailscaleKeyExpiryKind::InDays(9));
+        assert!(nine_days.is_warn);
+        assert_eq!(nine_days.v2_tone(), Some("warn"));
+        assert_eq!(nine_days.days(), 9);
+        assert_eq!(
+            nine_days.summary_key(),
+            ("Key expires in {n} days", Some(9))
+        );
+        assert_eq!(nine_days.fact_key(), ("In {n} days", Some(9)));
+
+        let normal =
+            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-20T12:00:00Z"}), now_ms)
+                .expect("18 day normal");
+        assert_eq!(normal.kind, TailscaleKeyExpiryKind::InDays(18));
+        assert!(!normal.is_warn);
+        assert_eq!(normal.v2_tone(), None);
+        assert_eq!(normal.days(), 18);
+        assert_eq!(normal.summary_key(), ("Key expires in {n} days", Some(18)));
+        assert_eq!(normal.fact_key(), ("In {n} days", Some(18)));
+    }
+
+    #[test]
+    fn split_leading_number_preserves_locale_grammar() {
+        assert_eq!(
+            split_leading_number("3 of 5 connected"),
+            Some(("3", " of 5 connected"))
         );
         assert_eq!(
-            service_state_meta("activating"),
-            ("Starting", "af-status af-status-warn")
+            split_leading_number("2 of 4 online"),
+            Some(("2", " of 4 online"))
+        );
+        assert_eq!(split_leading_number("3 public"), Some(("3", " public")));
+        assert_eq!(split_leading_number("已连接 3 / 5"), None);
+        assert_eq!(split_leading_number("42"), None);
+        assert_eq!(split_leading_number("—"), None);
+    }
+
+    #[test]
+    fn wg_peer_device_icon_classifies_common_names() {
+        assert_eq!(
+            wg_peer_device_icon("maya-mobile"),
+            af_web_ui::IconName::Smartphone
         );
         assert_eq!(
-            service_state_meta("reloading"),
-            ("Starting", "af-status af-status-warn")
-        );
-        assert_eq!(service_state_meta("inactive"), ("Inactive", "af-tag"));
-        assert_eq!(
-            service_state_meta("failed"),
-            ("Failed", "af-status af-status-bad")
+            wg_peer_device_icon("studio-gateway"),
+            af_web_ui::IconName::Server
         );
         assert_eq!(
-            service_state_meta("not_installed"),
-            ("Not installed", "af-tag")
+            wg_peer_device_icon("alex-workstation"),
+            af_web_ui::IconName::Laptop
         );
-        assert_eq!(service_state_meta("not-found"), ("Not installed", "af-tag"));
-        assert_eq!(service_state_meta(""), ("Unknown", "af-tag"));
-        assert_eq!(service_state_meta("   "), ("Unknown", "af-tag"));
-        assert_eq!(service_state_meta("deactivating"), ("Unknown", "af-tag"));
-        assert_eq!(service_state_meta("weird"), ("Unknown", "af-tag"));
+        assert_eq!(wg_peer_device_icon(""), af_web_ui::IconName::Laptop);
+    }
+
+    #[test]
+    fn wg_total_traffic_bytes_sums_real_counters_and_rejects_empty() {
+        assert_eq!(wg_total_traffic_bytes(&[]), None);
+        assert_eq!(wg_total_traffic_bytes(&[json!({"name": "a"})]), None);
+        assert_eq!(
+            wg_total_traffic_bytes(&[
+                json!({"transfer_rx": "100", "transfer_tx": 250}),
+                json!({"transfer_rx": 50, "transfer_tx": "50"}),
+                json!({"transfer_rx": "bad", "transfer_tx": -1}),
+            ]),
+            Some((150.0, 300.0))
+        );
+    }
+
+    #[test]
+    fn resolve_exit_node_label_matches_ip_list_and_falls_back() {
+        let ts = json!({
+            "peers": [
+                {
+                    "hostname": "exit-eu",
+                    "dns_name": "exit-eu.tailnet.ts.net.",
+                    "tailscale_ip": "100.64.0.10",
+                    "tailscale_ips": ["100.64.0.10", "fd7a:115c::10"]
+                },
+                {
+                    "hostname": "  ",
+                    "dns_name": "relay-us.tailnet.ts.net.",
+                    "tailscale_ips": ["100.64.0.20"]
+                }
+            ]
+        });
+        assert_eq!(resolve_exit_node_label(&ts, ""), "");
+        assert_eq!(resolve_exit_node_label(&ts, "   "), "");
+        assert_eq!(resolve_exit_node_label(&ts, "100.64.0.10"), "exit-eu");
+        assert_eq!(resolve_exit_node_label(&ts, " fd7a:115c::10 "), "exit-eu");
+        assert_eq!(resolve_exit_node_label(&ts, "100.64.0.20"), "relay-us");
+        assert_eq!(resolve_exit_node_label(&ts, "100.64.0.99"), "100.64.0.99");
+    }
+
+    #[test]
+    fn stable_row_dom_id_encodes_special_chars_without_collisions() {
+        let a = stable_row_dom_id("af-net-wg-peer-row", "pk:abc+123/==");
+        let b = stable_row_dom_id("af-net-wg-peer-row", "pk:abc_123/==");
+        let c = stable_row_dom_id("af-net-wg-peer-row", "pk:abc-123/==");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        assert!(a.starts_with("af-net-wg-peer-row-"));
+        assert!(a
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
+    }
+
+    #[test]
+    fn reconcile_held_order_holds_reorders_appends_inserts_drops_removals_and_resets() {
+        let prev = vec!["a", "b", "c"];
+        // Engaged poll: c overtakes a, b is removed, d is inserted -> keeps a before c, drops b, appends d.
+        assert_eq!(
+            reconcile_held_order(&prev, &["c", "d", "a"], &["c", "d", "a"], true, false),
+            vec!["a", "c", "d"]
+        );
+        // Release (engaged = false): immediately snaps to live order.
+        assert_eq!(
+            reconcile_held_order(&prev, &["c", "d", "a"], &["c", "d", "a"], false, false),
+            vec!["c", "d", "a"]
+        );
+        // User sort/filter change (reset = true): snaps immediately even while engaged.
+        assert_eq!(
+            reconcile_held_order(&prev, &["c", "b", "a"], &["c", "b", "a"], true, true),
+            vec!["c", "b", "a"]
+        );
+        // Empty previous list always adopts live order.
+        assert_eq!(
+            reconcile_held_order(&[], &["c", "a"], &["c", "a"], true, false),
+            vec!["c", "a"]
+        );
+    }
+
+    #[test]
+    fn reconcile_held_order_keeps_filtered_out_keys_until_release_or_removal() {
+        let prev = vec!["a", "b", "c"];
+        // Engaged: b stops matching the filter but still exists -> it stays in place.
+        assert_eq!(
+            reconcile_held_order(&prev, &["c", "a"], &["a", "b", "c"], true, false),
+            vec!["a", "b", "c"]
+        );
+        // Even when nothing matches any more, existing held rows stay.
+        assert_eq!(
+            reconcile_held_order(&prev, &[], &["a", "b", "c"], true, false),
+            vec!["a", "b", "c"]
+        );
+        // Really gone from the unfiltered data -> dropped.
+        assert_eq!(
+            reconcile_held_order(&prev, &["c", "a"], &["a", "c"], true, false),
+            vec!["a", "c"]
+        );
+        // A new row that does not match the filter never appears.
+        assert_eq!(
+            reconcile_held_order(&prev, &["a"], &["a", "b", "c", "z"], true, false),
+            vec!["a", "b", "c"]
+        );
+        // Release re-applies the filter and the sort.
+        assert_eq!(
+            reconcile_held_order(&prev, &["c", "a"], &["a", "b", "c"], false, false),
+            vec!["c", "a"]
+        );
+    }
+
+    #[test]
+    fn use_held_order_keeps_membership_while_engaged_and_refilters_on_release() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let live_keys = RwSignal::new(vec!["alex", "maya"]);
+            let present_keys = RwSignal::new(vec!["alex", "maya", "studio"]);
+            let engaged = RwSignal::new(false);
+            let filter = RwSignal::new("connected");
+
+            let held = use_held_order(
+                live_keys.into(),
+                present_keys.into(),
+                engaged.into(),
+                filter,
+            );
+            assert_eq!(held.get(), vec!["alex", "maya"]);
+
+            engaged.set(true);
+            assert_eq!(held.get(), vec!["alex", "maya"]);
+
+            // alex stops matching but still exists: stays.
+            live_keys.set(vec!["maya"]);
+            assert_eq!(held.get(), vec!["alex", "maya"]);
+
+            // maya is really removed: drops.
+            live_keys.set(Vec::new());
+            present_keys.set(vec!["alex", "studio"]);
+            assert_eq!(held.get(), vec!["alex"]);
+
+            // Release re-applies the filter.
+            engaged.set(false);
+            assert!(held.get().is_empty());
+        });
+    }
+
+    #[test]
+    fn use_held_order_holds_while_engaged_releases_and_snaps_on_sort_change() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let live_keys = RwSignal::new(vec![
+                "alex".to_string(),
+                "maya".to_string(),
+                "studio".to_string(),
+            ]);
+            let engaged = RwSignal::new(false);
+            let sort_key = RwSignal::new(("default".to_string(), false));
+
+            // No filter in this scenario: every present key is live.
+            let held = use_held_order(live_keys.into(), live_keys.into(), engaged.into(), sort_key);
+            assert_eq!(held.get(), vec!["alex", "maya", "studio"]);
+
+            // Engage the table (e.g. open row menu or keyboard focus on grid).
+            engaged.set(true);
+            assert_eq!(held.get(), vec!["alex", "maya", "studio"]);
+
+            // Poll reorders (maya overtakes alex), removes studio, inserts bob at the top:
+            // held order keeps alex before maya, drops studio, appends bob at the end.
+            live_keys.set(vec![
+                "bob".to_string(),
+                "maya".to_string(),
+                "alex".to_string(),
+            ]);
+            assert_eq!(held.get(), vec!["alex", "maya", "bob"]);
+
+            // A second reordering poll still holds existing order.
+            live_keys.set(vec![
+                "maya".to_string(),
+                "bob".to_string(),
+                "alex".to_string(),
+            ]);
+            assert_eq!(held.get(), vec!["alex", "maya", "bob"]);
+
+            // User changes sort while engaged -> re-applies live order immediately.
+            sort_key.set(("rx".to_string(), true));
+            live_keys.set(vec![
+                "maya".to_string(),
+                "alex".to_string(),
+                "bob".to_string(),
+            ]);
+            assert_eq!(held.get(), vec!["maya", "alex", "bob"]);
+
+            // Another poll while still engaged holds the post-sort order.
+            live_keys.set(vec![
+                "bob".to_string(),
+                "alex".to_string(),
+                "maya".to_string(),
+            ]);
+            assert_eq!(held.get(), vec!["maya", "alex", "bob"]);
+
+            // Disengage (menu closed and focus left table) -> re-applies live sort immediately.
+            engaged.set(false);
+            assert_eq!(held.get(), vec!["bob", "alex", "maya"]);
+        });
     }
 }

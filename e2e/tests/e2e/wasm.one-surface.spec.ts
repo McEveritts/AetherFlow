@@ -1,14 +1,16 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { aiCatalog, installAetherFlowMocks, installOutlineMocks } from './support/mockAetherFlow';
+import { clickAction } from './support/menus';
 
 // Runtime guard for the one-surface design (docs/design-system.md): page content
 // outside UI v2 subtrees (`[data-ui="v2"]`) is never boxed and never pill-shaped.
-// Inside `[data-ui="v2"]` ("Softened A"), surfaces stay flat (no gradients, no
-// non-overlay box-shadows, no text-shadow/drop-shadow/backdrop-filter), non-overlay
-// visible borders use only `--af-v2-border-subtle`, tone rule/hairline tokens, or
-// focus accent, and every painted corner radius must belong to the v2 radius scale
-// {0, 4px, 6px, 8px, 12px} or 50% on near-square circles (no pills). The static Rust
-// contract tests reject retired class names; this checks what the browser actually paints.
+// Inside `[data-ui="v2"]` ("Softened A" — FlowAI, Overview, Services, Marketplace,
+// Streaming, Network, Cluster), surfaces stay flat (no gradients, no non-overlay box-shadows,
+// no text-shadow/drop-shadow/backdrop-filter), non-overlay visible borders use only
+// `--af-v2-border-subtle`, tone rule/hairline tokens, or focus accent, and every painted
+// corner radius must belong to the v2 radius scale {0, 4px, 6px, 8px, 12px} or 50% on
+// near-square circles (no pills). The static Rust contract tests reject retired class
+// names; this checks what the browser actually paints.
 
 const TABS = [
   'overview', 'inbox', 'services', 'marketplace', 'mcbrowser', 'fileshare', 'streaming', 'mediaflow',
@@ -21,12 +23,38 @@ const SETTINGS_SUBTABS = ['Appearance & device', 'FlowAI', 'Notifications', 'Upd
 // Network sub-tabs that mount lazily inside TabPanel.
 const NETWORK_SUBTABS = ['WireGuard', 'Tailscale', 'Outline', 'External access', 'Diagnostics'];
 
+// Cluster v2 sub-tabs (Peers is default; Transcoding stays mounted with `hidden` when inactive).
+const CLUSTER_SUBTABS = ['Peers', 'Transcoding'];
+
 // Surfaces that are allowed to keep an edge or a tint on the page itself.
 const ALLOWED_BOXES = ['.af-topology-frame', '.af-code', '.af-thumb', '.af-editor', '.af-input'];
 
 type Finding = { tag: string; cls: string; text: string; size: string; why: string };
 
-function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: string[] }) {
+// One exact [selector, CSS property, value] triple whose painted line the box-line audit accepts.
+type LineExemption = readonly [selector: string, property: 'border-left' | 'border-left-color' | 'border-color', value: string];
+
+// Network/Cluster tone lines. Mirrors `NC_TONE_LINE_EXEMPTIONS` in
+// frontend-rs/crates/af-web-ui/tests/design_contract.rs entry for entry; change both together.
+// Only the Network/Cluster test passes this list. No selector, property or tone wildcards.
+const NC_ROOT = '[data-ui="v2"]:where(.af-network, .af-cluster)';
+const NC_TONE_LINE_EXEMPTIONS: LineExemption[] = [
+  [`${NC_ROOT} .af-v2-callout`, 'border-left', '2px solid var(--af-v2-callout-rule)'],
+  [`${NC_ROOT} .af-v2-callout-facts > *`, 'border-left', '1px solid var(--af-v2-callout-hairline)'],
+  [`${NC_ROOT} :is(.obs-checkbox, input[type="checkbox"]):not(.af-v2-switch):checked`, 'border-color', 'var(--af-v2-accent-strong)'],
+  [`${NC_ROOT} .af-notice`, 'border-left', '2px solid var(--af-v2-accent)'],
+  [`${NC_ROOT} .af-notice-ok`, 'border-left-color', 'var(--af-v2-ok-rule)'],
+  [`${NC_ROOT} .af-notice-info`, 'border-left-color', 'var(--af-v2-accent)'],
+];
+
+function auditPaintedSurfaces(
+  { scope, allowed, lineExemptions = [], allowDashboardLeftRules = true }: {
+    scope: string;
+    allowed: string[];
+    lineExemptions?: LineExemption[];
+    allowDashboardLeftRules?: boolean;
+  },
+) {
   const root = document.querySelector(scope);
   if (!root) {
     return {
@@ -171,8 +199,23 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
     resolveRootColor('--af-v2-ok-rule'),
     resolveRootColor('--af-v2-accent-rule'),
   ].filter((c): c is [number, number, number, number] => Boolean(c));
+  // The allowance above matches by colour, and --af-v2-accent-rule is --af-v2-accent, so it would
+  // also cover the Network/Cluster accent lines. That test turns it off and names its lines exactly.
+  if (!allowDashboardLeftRules) dashboardLeftRuleColors.length = 0;
   const v2AccentColor = resolveRootColor('--af-v2-accent');
   const v2DotRingColor = resolveRootColor('--af-fg-muted');
+  const isExemptLine = (el: Element, s: CSSStyleDeclaration, side: 'Top' | 'Right' | 'Bottom' | 'Left') =>
+    lineExemptions.some(([selector, property, value]) => {
+      if (property !== 'border-color' && side !== 'Left') return false;
+      if (!el.matches(selector)) return false;
+      const parts = value.match(/^(?:([\d.]+)px solid )?var\((--[a-z0-9-]+)\)$/);
+      if (!parts) return false;
+      const [, width, token] = parts;
+      if (width && (s[`border${side}Style`] !== 'solid'
+        || Math.abs(parseFloat(s[`border${side}Width`]) - Number(width)) > 0.5)) return false;
+      // Callout rule and hairline tokens are set per tone, so resolve them on the element.
+      return colorsMatch(parseColor(s[`border${side}Color`]), parseColor(getComputedStyle(el).getPropertyValue(token)));
+    });
   const checkV2BoxLines = (el: Element, s: CSSStyleDeclaration, isOverlay: boolean, prefix: string) => {
     if (isOverlay) return;
     // Matching the static rule in design_contract.rs: the only exempt dot outline is the
@@ -191,7 +234,8 @@ function auditPaintedSurfaces({ scope, allowed }: { scope: string; allowed: stri
       const matchesFocusAccent = isFocused && colorsMatch(parsed, v2AccentColor);
       const matchesDashboardLeftRule = side === 'Left'
         && dashboardLeftRuleColors.some((c) => colorsMatch(parsed, c));
-      if (!matchesAllowed && !matchesFocusAccent && !matchesDashboardLeftRule) {
+      if (!matchesAllowed && !matchesFocusAccent && !matchesDashboardLeftRule
+        && !(prefix === '' && isExemptLine(el, s, side))) {
         v2BoxLines.push(describe(
           el,
           `${prefix}non-overlay v2 border${side} color ${rawColor} is not --af-v2-border-subtle, a tone rule token, or transparent`,
@@ -1662,6 +1706,19 @@ test.describe('one-surface layout', () => {
           }
         }
       }
+      if (tab === 'cluster') {
+        for (const subtab of CLUSTER_SUBTABS) {
+          await page.setViewportSize({ width: 884, height: 842 });
+          const subtabBtn = page.getByRole('tab', { name: subtab, exact: true });
+          await expect(subtabBtn).toBeVisible();
+          await subtabBtn.click();
+          for (const width of [884, 768, 390, 320]) {
+            await page.setViewportSize({ width, height: 842 });
+            const overflow = await main.evaluate(el => el.scrollWidth - el.clientWidth);
+            expect.soft(overflow, `${tab}: ${subtab} at ${width}px`).toBeLessThanOrEqual(1);
+          }
+        }
+      }
     }
   });
 
@@ -1699,6 +1756,16 @@ test.describe('one-surface layout', () => {
           if (tab === 'network') {
             for (const subtab of NETWORK_SUBTABS) {
               await page.getByRole('tab', { name: subtab, exact: true }).click();
+              await page.waitForLoadState('networkidle');
+              await audit(`${tab}: ${subtab}`);
+            }
+            return;
+          }
+          if (tab === 'cluster') {
+            for (const subtab of CLUSTER_SUBTABS) {
+              const subtabBtn = page.getByRole('tab', { name: subtab, exact: true });
+              await expect(subtabBtn).toBeVisible();
+              await subtabBtn.click();
               await page.waitForLoadState('networkidle');
               await audit(`${tab}: ${subtab}`);
             }
@@ -1856,6 +1923,87 @@ test.describe('one-surface layout', () => {
         list.map(finding => ({ state: `${theme}-touch-drawer`, kind, ...finding })),
       );
       expect(drawerFindings).toEqual([]);
+    });
+
+    test(`Network and Cluster v2 enforce Softened A rules and zero overflow at 390, 1024, and 1600px in ${theme} mode`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+      await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+      await installOutlineMocks(page, { variant: 'running' });
+      await page.addInitScript((themeMode) => {
+        window.localStorage.setItem('aetherflow-theme', themeMode);
+      }, theme);
+
+      const main = page.locator('main[data-dashboard-main]');
+      const findings: Array<Finding & { scope: string; kind: string }> = [];
+
+      const checkV2AndOverflow = async (label: string) => {
+        for (const width of [1600, 1024, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          const overflow = await page.evaluate(() => {
+            const mainEl = document.querySelector('main[data-dashboard-main]');
+            return {
+              docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+              mainOverflow: mainEl ? mainEl.scrollWidth - mainEl.clientWidth : 0,
+            };
+          });
+          expect.soft(overflow.docOverflow, `${theme} ${label} doc overflow at ${width}px`).toBeLessThanOrEqual(1);
+          expect.soft(overflow.mainOverflow, `${theme} ${label} main overflow at ${width}px`).toBeLessThanOrEqual(1);
+        }
+        await page.setViewportSize({ width: 1600, height: 900 });
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+          lineExemptions: NC_TONE_LINE_EXEMPTIONS,
+          allowDashboardLeftRules: false,
+        });
+        for (const [kind, list] of Object.entries(result)) {
+          findings.push(...list.map(finding => ({ scope: `${theme}:${label}`, kind, ...finding })));
+        }
+      };
+
+      await page.goto('/?tab=network');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(main.locator('.af-network[data-ui="v2"]')).toBeVisible();
+      for (const subtab of NETWORK_SUBTABS) {
+        await page.getByRole('tab', { name: subtab, exact: true }).click();
+        await page.waitForLoadState('networkidle');
+        await checkV2AndOverflow(`network:${subtab}`);
+      }
+
+      // The sub-tabs above paint no info or ok tone line under these mocks. The Services
+      // "External access" shortcut focuses one application and renders an info callout,
+      // so NC_TONE_LINE_EXEMPTIONS is exercised. The shortcut needs a service with a web port.
+      await page.route('**/api/v1/auth/services', route => route.fulfill({ json: {
+        sonarr: {
+          id: 'sonarr', name: 'Sonarr', slug: 'sonarr', status: 'running',
+          managed_by: 'systemd', default_port: 8989, active_port: 8989,
+        },
+      } }));
+      await page.goto('/?tab=services');
+      await clickAction(
+        page
+          .locator('article')
+          .filter({ hasText: /sonarr/i })
+          .getByRole('button', { name: 'External access', exact: true, includeHidden: true }),
+      );
+      await expect(main.locator('.af-network .af-v2-callout[data-tone="info"]')).toContainText(
+        'Focused application: sonarr',
+      );
+      await page.waitForLoadState('networkidle');
+      await checkV2AndOverflow('network:External access, focused application');
+
+      await page.goto('/?tab=cluster');
+      await expect(main.locator('.af-cluster[data-ui="v2"]')).toBeVisible();
+      for (const subtab of CLUSTER_SUBTABS) {
+        const tabBtn = page.getByRole('tab', { name: subtab, exact: true });
+        await expect(tabBtn).toBeVisible();
+        await tabBtn.click();
+        await page.waitForLoadState('networkidle');
+        await checkV2AndOverflow(`cluster:${subtab}`);
+      }
+
+      expect(findings).toEqual([]);
     });
 
     test(`Services v2 populated state passes flat surface audit in ${theme} mode`, async ({ page }) => {
@@ -3225,6 +3373,15 @@ test.describe('one-surface layout', () => {
         if (tab === 'network') {
           for (const subtab of NETWORK_SUBTABS) {
             await page.getByRole('tab', { name: subtab, exact: true }).click();
+            await page.waitForLoadState('networkidle');
+          }
+          return;
+        }
+        if (tab === 'cluster') {
+          for (const subtab of CLUSTER_SUBTABS) {
+            const subtabBtn = page.getByRole('tab', { name: subtab, exact: true });
+            await expect(subtabBtn).toBeVisible();
+            await subtabBtn.click();
             await page.waitForLoadState('networkidle');
           }
           return;

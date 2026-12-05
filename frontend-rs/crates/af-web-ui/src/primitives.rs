@@ -511,7 +511,7 @@ pub fn ConfirmDialog(
     view! {
         <Modal open title>
             <p class="text-sm text-slate-300 mb-5">{move || ui_t(&message.get())}</p>
-            <div class="af-actions af-actions-end">
+            <div class="af-modal-footer af-actions af-actions-end">
                 <button
                     type="button"
                     class="af-btn"
@@ -614,48 +614,160 @@ fn render_tab_button(
     }
 }
 
+/// Optional count badge shown beside a tab label inside [`TabsBar`].
+///
+/// The count span carries `aria-hidden="true"` so a tab's accessible name
+/// remains its label alone across poll updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabCount {
+    pub text: String,
+    pub tone: Option<&'static str>,
+}
+
+impl TabCount {
+    pub fn neutral(count: impl ToString) -> Self {
+        Self {
+            text: count.to_string(),
+            tone: None,
+        }
+    }
+
+    pub fn warn(count: impl ToString) -> Self {
+        Self {
+            text: count.to_string(),
+            tone: Some("warn"),
+        }
+    }
+
+    pub fn bad(count: impl ToString) -> Self {
+        Self {
+            text: count.to_string(),
+            tone: Some("bad"),
+        }
+    }
+
+    pub fn with_tone(count: impl ToString, tone: Option<&'static str>) -> Self {
+        Self {
+            text: count.to_string(),
+            tone,
+        }
+    }
+}
+
+fn tabs_bar_classes(v2: bool) -> (&'static str, &'static str) {
+    if v2 {
+        ("af-v2-tabs", "af-v2-tab")
+    } else {
+        ("af-tabs", "af-tab")
+    }
+}
+
+fn resolve_tablist_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(ui_t(trimmed))
+    }
+}
+
+fn lookup_tab_count(counts: &[(String, TabCount)], tab_id: &str) -> Option<TabCount> {
+    counts
+        .iter()
+        .find(|(item_id, _)| item_id == tab_id)
+        .map(|(_, count)| count.clone())
+}
+
+fn tabs_bar_ids(tabs: &[(String, String)]) -> Vec<String> {
+    tabs.iter().map(|(id, _)| id.clone()).collect()
+}
+
+fn tabs_bar_fallback_active(available: &[String], selected: &str) -> Option<String> {
+    if available.iter().any(|id| id == selected) {
+        None
+    } else {
+        available.first().cloned()
+    }
+}
+
+fn tabs_bar_next_index(len: usize, current: usize, key: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let direction = match key {
+        "ArrowRight" => 1,
+        "ArrowLeft" => -1,
+        "Home" => -10000,
+        "End" => 10000,
+        _ => return None,
+    };
+    let index = if direction == -10000 {
+        0
+    } else if direction == 10000 {
+        len - 1
+    } else {
+        (current as i32 + direction).rem_euclid(len as i32) as usize
+    };
+    Some(index)
+}
+
+fn search_input_classes(v2: bool) -> (&'static str, &'static str, &'static str) {
+    if v2 {
+        (
+            "af-v2-search",
+            "af-v2-search-icon",
+            "af-input af-v2-search-input",
+        )
+    } else {
+        (
+            "af-search-input relative flex items-center min-w-0",
+            "pointer-events-none absolute left-3 text-slate-400",
+            "af-input obs-search-input pl-9 pr-3 min-w-0 w-full",
+        )
+    }
+}
+
 #[component]
 pub fn TabsBar(
     #[prop(into)] tabs: Signal<Vec<(String, String)>>,
     active: RwSignal<String>,
     #[prop(optional, into)] id_prefix: String,
-    #[prop(optional, into)] counts: Option<Signal<Vec<TabCountEntry>>>,
+    /// Count chips (`.af-v2-count`). Passing this selects the render path that rebuilds the buttons
+    /// when `tabs` changes. It wins over `tab_counts`, which is then ignored.
+    #[prop(optional, into)]
+    counts: Option<Signal<Vec<TabCountEntry>>>,
+    #[prop(optional, into)] aria_label: Signal<String>,
+    #[prop(optional)] v2: bool,
+    /// Tab badges (`.af-v2-tab-count`). Used only when `counts` is not passed: that render path keys the
+    /// buttons by tab id and keeps them mounted across label and count updates.
+    #[prop(optional, into)]
+    tab_counts: Option<Signal<Vec<(String, TabCount)>>>,
+    #[prop(optional)] tablist_ref: Option<NodeRef<leptos::html::Div>>,
 ) -> impl IntoView {
     let prefix = StoredValue::new(id_prefix);
+    let (list_class, tab_class) = tabs_bar_classes(v2);
+    let list_ref = tablist_ref.unwrap_or_default();
+    let tab_ids = Memo::new(move |_| tabs.with(|list| tabs_bar_ids(list)));
     Effect::new(move |_| {
-        let available = tabs.get();
+        let available = tab_ids.get();
         let selected = active.get();
-        if !available.iter().any(|(id, _)| *id == selected) {
-            if let Some((fallback, _)) = available.first() {
-                active.set(fallback.clone());
-            }
+        if let Some(fallback) = tabs_bar_fallback_active(&available, &selected) {
+            active.set(fallback);
         }
     });
     view! {
         <div
+            node_ref=list_ref
             role="tablist"
-            class="af-tabs"
+            aria-label=move || resolve_tablist_label(&aria_label.get())
+            class=list_class
             on:keydown=move |event| {
-                let direction = match event.key().as_str() {
-                    "ArrowRight" => 1,
-                    "ArrowLeft" => -1,
-                    "Home" => -10000,
-                    "End" => 10000,
-                    _ => return,
+                let keys = tab_ids.get_untracked();
+                let current = keys.iter().position(|key| *key == active.get_untracked()).unwrap_or(0);
+                let Some(index) = tabs_bar_next_index(keys.len(), current, event.key().as_str()) else {
+                    return;
                 };
                 event.prevent_default();
-                let keys = tabs.get_untracked().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-                if keys.is_empty() {
-                    return;
-                }
-                let current = keys.iter().position(|key| *key == active.get_untracked()).unwrap_or(0) as i32;
-                let index = if direction == -10000 {
-                    0
-                } else if direction == 10000 {
-                    keys.len() - 1
-                } else {
-                    (current + direction).rem_euclid(keys.len() as i32) as usize
-                };
                 active.set(keys[index].clone());
                 let target = prefix.with_value(|prefix| tab_dom_id(prefix, "tab", &keys[index]));
                 if let Some(element) = web_sys::window()
@@ -669,9 +781,93 @@ pub fn TabsBar(
                 }
             }
         >
-            {move || tabs.get().into_iter().map(|(id, label)| {
-                render_tab_button(id, label, active, prefix, counts)
-            }).collect_view()}
+            {match counts {
+                Some(counts) => (move || {
+                    tabs.get()
+                        .into_iter()
+                        .map(|(id, label)| {
+                            render_tab_button(id, label, active, prefix, Some(counts))
+                        })
+                        .collect_view()
+                })
+                .into_any(),
+                None => view! {
+                    <For
+                        each=move || tab_ids.get()
+                        key=|id| id.clone()
+                        children=move |id| {
+                            let selected = id.clone();
+                            let tab_index = id.clone();
+                            let ctrl_id = id.clone();
+                            let target = id.clone();
+                            let label_id = id.clone();
+                            let count_id = id.clone();
+                            let dom_id = prefix.with_value(|prefix| tab_dom_id(prefix, "tab", &id));
+                            let tab_count = tab_counts.map(|counts| {
+                                Memo::new(move |_| {
+                                    counts.with(|items| lookup_tab_count(items, &count_id))
+                                })
+                            });
+                            let label_text = move || {
+                                tabs.with(|list| {
+                                    list.iter()
+                                        .find(|(item_id, _)| item_id == &label_id)
+                                        .map(|(_, label)| ui_t(label))
+                                        .unwrap_or_default()
+                                })
+                            };
+                            view! {
+                                <button
+                                    type="button"
+                                    id=dom_id
+                                    aria-controls=move || {
+                                        (active.get() == ctrl_id).then(|| {
+                                            prefix.with_value(|prefix| tab_dom_id(prefix, "tabpanel", &ctrl_id))
+                                        })
+                                    }
+                                    role="tab"
+                                    class=tab_class
+                                    class:af-tab-active=move || !v2 && active.get() == selected
+                                    aria-selected=move || (active.get() == tab_index).to_string()
+                                    tabindex=move || if active.get() == id { 0 } else { -1 }
+                                    on:click=move |_| active.set(target.clone())
+                                >
+                                    {if v2 {
+                                        view! { <span>{label_text}</span> }.into_any()
+                                    } else {
+                                        label_text.into_any()
+                                    }}
+                                    {tab_count.map(|count_memo| {
+                                        view! {
+                                            <Show when=move || count_memo.with(Option::is_some)>
+                                                <span
+                                                    class="af-v2-tab-count"
+                                                    data-tone=move || {
+                                                        count_memo.with(|count| {
+                                                            count.as_ref().and_then(|c| c.tone)
+                                                        })
+                                                    }
+                                                    aria-hidden="true"
+                                                >
+                                                    {move || {
+                                                        count_memo.with(|count| {
+                                                            count
+                                                                .as_ref()
+                                                                .map(|c| c.text.clone())
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }}
+                                                </span>
+                                            </Show>
+                                        }
+                                    })}
+                                </button>
+                            }
+                        }
+                    />
+                }
+                .into_any(),
+            }}
         </div>
     }
 }
@@ -700,11 +896,13 @@ pub fn TabPanel(
 pub fn SearchInput(
     value: RwSignal<String>,
     #[prop(optional, into)] placeholder: Signal<String>,
+    #[prop(optional)] v2: bool,
 ) -> impl IntoView {
+    let (wrap_class, icon_class, input_class) = search_input_classes(v2);
     view! {
-        <div class="relative flex items-center min-w-0">
+        <div class=wrap_class>
             <svg
-                class="pointer-events-none absolute left-3 text-slate-400"
+                class=icon_class
                 width="16" height="16" viewBox="0 0 24 24" fill="none"
                 stroke="currentColor" stroke-width="1.85" stroke-linecap="round"
                 stroke-linejoin="round" aria-hidden="true"
@@ -716,7 +914,7 @@ pub fn SearchInput(
                 type="search"
                 aria-label=move || search_accessible_label(&placeholder.get())
                 placeholder=move || ui_t(&placeholder.get())
-                class="af-input obs-search-input pl-9 pr-3 min-w-0 w-full"
+                class=input_class
                 prop:value=move || value.get()
                 on:input=move |event| value.set(event_target_value(&event))
             />
@@ -1013,6 +1211,142 @@ mod tests {
                 prefix,
                 Some(memo_signal),
             );
+        });
+    }
+
+    #[test]
+    fn tabs_bar_helpers_preserve_v1_defaults_and_resolve_v2_counts_and_navigation() {
+        // Pure helper & props coverage (af-web-ui builds with Leptos `csr` only, so SSR
+        // `to_html` cannot execute component `Effect`s or `AnyView`; Playwright e2e 6.1d
+        // covers live DOM node stability across polls).
+        assert_eq!(tabs_bar_classes(false), ("af-tabs", "af-tab"));
+        assert_eq!(tabs_bar_classes(true), ("af-v2-tabs", "af-v2-tab"));
+        assert_eq!(resolve_tablist_label(""), None);
+        assert_eq!(resolve_tablist_label("   "), None);
+        assert_eq!(
+            resolve_tablist_label("Network sections"),
+            Some("Network sections".to_string())
+        );
+
+        let tabs = vec![
+            ("wireguard".to_string(), "WireGuard".to_string()),
+            ("tailscale".to_string(), "Tailscale".to_string()),
+            ("diagnostics".to_string(), "Diagnostics".to_string()),
+        ];
+        let ids = tabs_bar_ids(&tabs);
+        assert_eq!(ids, vec!["wireguard", "tailscale", "diagnostics"]);
+        assert_eq!(tabs_bar_fallback_active(&ids, "tailscale"), None);
+        assert_eq!(
+            tabs_bar_fallback_active(&ids, "removed"),
+            Some("wireguard".to_string())
+        );
+        assert_eq!(tabs_bar_fallback_active(&[], "wireguard"), None);
+
+        assert_eq!(tabs_bar_next_index(3, 0, "ArrowRight"), Some(1));
+        assert_eq!(tabs_bar_next_index(3, 2, "ArrowRight"), Some(0));
+        assert_eq!(tabs_bar_next_index(3, 0, "ArrowLeft"), Some(2));
+        assert_eq!(tabs_bar_next_index(3, 1, "Home"), Some(0));
+        assert_eq!(tabs_bar_next_index(3, 1, "End"), Some(2));
+        assert_eq!(tabs_bar_next_index(3, 1, "Enter"), None);
+        assert_eq!(tabs_bar_next_index(0, 0, "ArrowRight"), None);
+
+        let counts = vec![
+            ("wireguard".to_string(), TabCount::neutral(5)),
+            ("tailscale".to_string(), TabCount::warn(2)),
+            ("outline".to_string(), TabCount::bad(1)),
+        ];
+        assert_eq!(
+            lookup_tab_count(&counts, "wireguard"),
+            Some(TabCount {
+                text: "5".to_string(),
+                tone: None,
+            })
+        );
+        assert_eq!(
+            lookup_tab_count(&counts, "tailscale"),
+            Some(TabCount {
+                text: "2".to_string(),
+                tone: Some("warn"),
+            })
+        );
+        assert_eq!(
+            lookup_tab_count(&counts, "outline"),
+            Some(TabCount {
+                text: "1".to_string(),
+                tone: Some("bad"),
+            })
+        );
+        assert_eq!(lookup_tab_count(&counts, "diagnostics"), None);
+        assert_eq!(TabCount::with_tone("3", Some("warn")), TabCount::warn(3));
+
+        Owner::new().with(|| {
+            let active = RwSignal::new("wireguard".to_string());
+            let v1 = TabsBarProps::builder()
+                .tabs(tabs.clone())
+                .active(active)
+                .id_prefix("net")
+                .build();
+            assert!(!v1.v2);
+            assert!(v1.aria_label.get_untracked().is_empty());
+            assert!(v1.counts.is_none());
+            assert!(v1.tab_counts.is_none());
+            assert!(v1.tablist_ref.is_none());
+
+            let counts_sig = RwSignal::new(counts);
+            let v2 = TabsBarProps::builder()
+                .tabs(tabs)
+                .active(active)
+                .id_prefix("network")
+                .aria_label("Network sections")
+                .v2(true)
+                .tab_counts(counts_sig)
+                .tablist_ref(NodeRef::<leptos::html::Div>::new())
+                .build();
+            assert!(v2.v2);
+            assert_eq!(v2.aria_label.get_untracked(), "Network sections");
+            assert!(v2.tab_counts.is_some());
+            assert!(v2.tablist_ref.is_some());
+        });
+    }
+
+    #[test]
+    fn search_input_v1_stays_unchanged_and_v2_uses_dedicated_classes() {
+        let (v1_wrap, v1_icon, v1_input) = search_input_classes(false);
+        assert_eq!(
+            v1_wrap,
+            "af-search-input relative flex items-center min-w-0"
+        );
+        assert_eq!(
+            v1_icon,
+            "pointer-events-none absolute left-3 text-slate-400"
+        );
+        assert_eq!(
+            v1_input,
+            "af-input obs-search-input pl-9 pr-3 min-w-0 w-full"
+        );
+
+        let (v2_wrap, v2_icon, v2_input) = search_input_classes(true);
+        assert_eq!(v2_wrap, "af-v2-search");
+        assert_eq!(v2_icon, "af-v2-search-icon");
+        assert_eq!(v2_input, "af-input af-v2-search-input");
+        assert!(!v2_icon.contains("left-3"));
+        assert!(!v2_input.contains("pl-9"));
+
+        // SearchInput uses static class lookup; verify default v1 vs v2 props cleanly.
+        Owner::new().with(|| {
+            let value = RwSignal::new(String::new());
+            let v1 = SearchInputProps::builder()
+                .value(value)
+                .placeholder("Grid.filterRows")
+                .build();
+            assert!(!v1.v2);
+
+            let v2 = SearchInputProps::builder()
+                .value(value)
+                .placeholder("Grid.filterRows")
+                .v2(true)
+                .build();
+            assert!(v2.v2);
         });
     }
 

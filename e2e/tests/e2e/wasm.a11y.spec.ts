@@ -9,6 +9,7 @@ const tabs = [
 ];
 
 const networkSubtabs = ['WireGuard', 'Tailscale', 'Outline', 'External access', 'Diagnostics'];
+const clusterSubtabs = ['Peers', 'Transcoding'];
 
 test('empty and populated Network and Fileshare expose valid table semantics', async ({ page }, testInfo) => {
   test.setTimeout(60_000);
@@ -80,7 +81,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
 
     for (const theme of ['dark', 'light']) {
       test(`dashboard tabs meet automated WCAG checks in ${theme} mode`, async ({ page }, testInfo) => {
-        test.setTimeout(90_000);
+        test.setTimeout(120_000);
         const unhandled: string[] = [];
         await page.route('**/api/v1/**', route => {
           unhandled.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
@@ -188,6 +189,28 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
                 expect(subResult.testEngine.version).toBe('4.11.2');
                 failures.push(...subResult.violations.map(violation => ({ tab: `network: ${subtab}`, ...violation })));
                 observations.push({ tab: `network: ${subtab}`, violations: subResult.violations, incomplete: subResult.incomplete,
+                  passedRules: subResult.passes.map(rule => rule.id),
+                  inapplicableRules: subResult.inapplicable.map(rule => rule.id),
+                  aria: await page.locator('body').ariaSnapshot() });
+              }
+            }
+            if (tab === 'cluster') {
+              for (const subtab of clusterSubtabs) {
+                const subtabEl = page.getByRole('tab', { name: subtab, exact: true });
+                await expect(subtabEl).toBeVisible();
+                await subtabEl.click();
+                await expect(subtabEl).toHaveAttribute('aria-selected', 'true');
+                await page.waitForLoadState('networkidle');
+                await page.evaluate(axe.source);
+                const subResult = await page.evaluate(async () => {
+                  const analyzer = (window as unknown as { axe: typeof axe }).axe;
+                  return analyzer.run(document, {
+                    runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+                  });
+                });
+                expect(subResult.testEngine.version).toBe('4.11.2');
+                failures.push(...subResult.violations.map(violation => ({ tab: `cluster: ${subtab}`, ...violation })));
+                observations.push({ tab: `cluster: ${subtab}`, violations: subResult.violations, incomplete: subResult.incomplete,
                   passedRules: subResult.passes.map(rule => rule.id),
                   inapplicableRules: subResult.inapplicable.map(rule => rule.id),
                   aria: await page.locator('body').ariaSnapshot() });
