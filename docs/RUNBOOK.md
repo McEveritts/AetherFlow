@@ -215,7 +215,7 @@ AetherFlow includes a built-in OpenID Connect provider for downstream applicatio
 
 ## Backup & Staged Restore (`af-host`)
 
-1. **Create or download backups from the dashboard**: Open **Settings → Backups & restore** to trigger an online WAL-safe SQLite snapshot or start a password/TOTP re-authenticated backup download.
+1. **Create or download backups from the dashboard**: Open **Settings → Backups & restore** (under **Server**) to trigger an online WAL-safe SQLite snapshot (**Run backup now**), upload a `.sqlite` backup from another server (**Stage backup**, in the **Backups** header alongside the retention summary), or start a password/TOTP re-authenticated backup download. Restore CLI commands and the backup storage directory appear in the **Restore** section below.
 
    ![Step 1 — Create or download a WAL-safe backup in Settings → Backups & restore](assets/guides/backups/01-backups.png)
 

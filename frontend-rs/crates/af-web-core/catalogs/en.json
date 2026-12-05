@@ -1018,6 +1018,8 @@
   "Directory": "Directory",
   "Directory picker": "Directory picker",
   "Disable TOTP": "Disable TOTP",
+  "TOTP enabled": "TOTP enabled",
+  "TOTP not enabled": "TOTP not enabled",
   "Disable public access to {name}? Existing copies of the URL will stop working.": "Disable public access to {name}? Existing copies of the URL will stop working.",
   "Disable public access to {}? Existing copies of the URL will stop working.": "Disable public access to {}? Existing copies of the URL will stop working.",
   "Disable two-factor authentication?": "Disable two-factor authentication?",
@@ -1333,7 +1335,8 @@
     "sandboxPartial": "Partial: this kernel lacks some protections",
     "sandboxUnavailable": "Unavailable: this kernel does not support Landlock",
     "sandboxOff": "Off, turned off with AF_AI_CLI_SANDBOX",
-    "probeSkipped": "The status check was skipped because every CLI session is busy. Try again shortly."
+    "probeSkipped": "The status check was skipped because every CLI session is busy. Try again shortly.",
+    "availableToYou": "Available to you"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI conversation",
@@ -1549,7 +1552,6 @@
   "Local Anthropic endpoint": "Local Anthropic endpoint",
   "Local Storage": "Local storage",
   "Local model": "Local model",
-  "Local runtime": "Local runtime",
   "Location": "Location",
   "Log controls": "Log controls",
   "Log line count": "Log line count",
@@ -2279,7 +2281,8 @@
     "openPolicy": "Open policy",
     "changeInSettings": "Change in Settings",
     "ingressNoBaseDomain": "No base domain is set. Add one in Settings to build public addresses.",
-    "saveConflict": "Settings changed on the server while saving. Your changes are still here; check them and save again."
+    "saveConflict": "Settings changed on the server while saving. Your changes are still here; check them and save again.",
+    "saveBlocked": "{tab}: {reason}"
   },
   "SettingsAppearance": {
     "tab": "Appearance & device",
@@ -2316,7 +2319,13 @@
     "nightly": "Nightly",
     "nightlyDescription": "The newest changes from the nightly branch. Expect rough edges.",
     "saveBeforeInstall": "Save the channel before checking for or installing an update.",
-    "saveChannel": "Save channel"
+    "saveChannel": "Save channel",
+    "heroAvailable": "AetherFlow {version} is available",
+    "heroUpToDate": "AetherFlow {version} is up to date",
+    "heroOnVersion": "Currently running {version}.",
+    "heroInstalling": "Installing {version}…",
+    "heroInstallingUpdate": "Installing the update…",
+    "heroCheckFailed": "Couldn't check for updates"
   },
   "Settings saved": "Settings saved",
   "Severity": "Severity",
@@ -3185,7 +3194,28 @@
   "SettingsUi": {
     "copy": "Copy",
     "copied": "Copied",
-    "copyFailed": "Copy failed"
+    "copyFailed": "Copy failed",
+    "sectionsNav": "Settings sections",
+    "noChannels": "No delivery channels configured",
+    "noActiveSessions": "No active sessions",
+    "totpStepKey": "Or enter the setup key by hand:",
+    "navGroup": {
+      "server": "Server",
+      "you": "You"
+    },
+    "paneDesc": {
+      "general": "Defaults for everyone who uses this server.",
+      "providers": "Choose the assistant FlowAI uses and connect the providers it can reach.",
+      "notifications": "Where alerts are delivered, and which events raise them.",
+      "updates": "Signed releases for this server, verified before they install.",
+      "backups": "Snapshots of this server's configuration and app data.",
+      "profile": "Your profile, password, two-factor sign-in and active sessions.",
+      "metadata": "Enrich media files with titles, artwork and ratings."
+    },
+    "enableRuleNamed": "Enable alert rule {name}",
+    "authenticatorApp": "Authenticator app",
+    "authenticatorAppDesc": "Adds a six-digit code from your authenticator app at sign-in.",
+    "emailInvalid": "Enter a valid email address"
   },
   "SettingsBackups": {
     "appVersion": "App version",
@@ -3228,7 +3258,6 @@
     "onlyBackupNote": "The only remaining backup cannot be deleted.",
     "restoreTitle": "Restore",
     "retention": "AetherFlow keeps the {max} newest backups. Older ones are removed once they are more than {days} days old.",
-    "retentionTitle": "Retention",
     "runNow": "Run backup now",
     "samples": "Load samples: {count}",
     "scheduleIntro": "Backups are verified snapshots of the AetherFlow database. App data and media files are not included.",
@@ -3239,7 +3268,6 @@
     "smart": "Smart",
     "smartHint": "One backup a day at the quietest hour measured on this server.",
     "stageIntro": "Upload a .sqlite backup from another server. It is verified and added to the list. The live database is not replaced.",
-    "stageTitle": "Upload a backup",
     "status": "Status",
     "stepHealth": "Confirm the host is healthy.",
     "stepPreflight": "Preview the restore. Nothing is written and no service stops.",

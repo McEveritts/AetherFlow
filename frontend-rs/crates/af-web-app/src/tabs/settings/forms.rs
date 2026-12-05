@@ -1,6 +1,32 @@
 use super::*;
+use af_web_ui::{Icon, IconName};
 
 pub type JsonDraft = RwSignal<FormDraft<Value>>;
+
+/// Context the Settings page provides to its subtree. The widgets in this file are
+/// shared with v1 pages (Network, Quotas, Users, Tailscale…), whose markup must not
+/// change: inside this context they drop their Tailwind type and colour utilities so
+/// the scoped `[data-ui="v2"]` rules apply.
+#[derive(Clone, Copy)]
+pub struct SettingsV2;
+
+fn in_settings_v2() -> bool {
+    use_context::<SettingsV2>().is_some()
+}
+
+// v1-default-classes: begin (design_contract.rs allows colour utilities only between these markers)
+const V1_LOADING: &str = "text-sm text-[var(--af-fg-muted)] py-3";
+const V1_FIELD_LABEL: &str = "block text-xs text-[var(--af-fg-muted)] mb-1.5";
+const V1_ROW_HINT: &str = "text-xs text-[var(--af-fg-muted)] break-words";
+const V1_STATE_DIRTY: &str = "text-xs text-[var(--af-status-warn)] ms-2";
+const V1_STATE_CLEAN: &str = "text-xs text-[var(--af-fg-muted)] ms-2";
+// In a dialog on a phone the note takes its own line above the two buttons, ending on
+// the same edge they do.
+const V1_DIALOG_STATE_DIRTY: &str =
+    "text-xs text-[var(--af-status-warn)] basis-full text-end me-3 sm:basis-auto sm:me-2";
+const V1_DIALOG_STATE_CLEAN: &str =
+    "text-xs text-[var(--af-fg-muted)] basis-full text-end me-3 sm:basis-auto sm:me-2";
+// v1-default-classes: end
 
 static NEXT_SETTING_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -104,24 +130,57 @@ pub fn download_text(content: &str, filename: &str, mime: &str) -> Result<(), St
 #[component]
 pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
     let context = app();
+    let v2 = in_settings_v2();
+    let retry = move || {
+        view! {
+            <button type="button" class="af-btn" on:click=move |_| resource.refresh()>
+                {move || tt(context, "Common.retry")}
+            </button>
+        }
+    };
+    let message = move || {
+        resource
+            .error
+            .get()
+            .map(|error| tt(context, &error.message))
+    };
     view! {
         <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
-            <p role="status" class="text-sm text-[var(--af-fg-muted)] py-3">
+            <p role="status" class=if v2 { "af-set-loading" } else { V1_LOADING }>
                 {move || tt(context, "Common.loading")}
             </p>
         </Show>
         <Show when=move || resource.error.get().is_some()>
-            <div role="alert" class="af-notice af-notice-danger text-sm my-3 flex flex-wrap items-center gap-3">
-                {move || resource.error.get().map(|error| tt(context, &error.message))}
-                <button
-                    type="button"
-                    class="af-btn"
-                    on:click=move |_| resource.refresh()
-                >
-                    {move || tt(context, "Common.retry")}
-                </button>
-            </div>
+            {if v2 {
+                view! {
+                    <div
+                        role="alert"
+                        class="af-notice af-notice-danger af-v2-callout af-set-resource-error"
+                        data-tone="bad"
+                    >
+                        <Icon name=IconName::CircleAlert />
+                        <span>{message} {retry()}</span>
+                    </div>
+                }
+                    .into_any()
+            } else {
+                view! {
+                    <div role="alert" class="af-notice af-notice-danger text-sm my-3 flex flex-wrap items-center gap-3">
+                        {message}
+                        {retry()}
+                    </div>
+                }
+                    .into_any()
+            }}
         </Show>
+    }
+}
+/// The wrapper and label classes of a draft field; v1 pages keep their own markup.
+fn field_classes(v2: bool) -> (&'static str, &'static str) {
+    if v2 {
+        ("af-v2-field-compat block min-w-0", "af-v2-field-label")
+    } else {
+        ("block min-w-0", V1_FIELD_LABEL)
     }
 }
 #[component]
@@ -134,20 +193,28 @@ pub fn DraftInput(
     #[prop(optional, into)] placeholder: TextProp,
     #[prop(optional)] required: bool,
     #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(optional)] mono: bool,
 ) -> impl IntoView {
     let context = app();
+    let input_class = if mono {
+        "af-input af-v2-input--mono w-full min-w-0"
+    } else {
+        "af-input w-full min-w-0"
+    };
+    let (field_class, label_class) = field_classes(in_settings_v2());
     view! {
-        <label class="block min-w-0">
-            <span class="block text-xs text-[var(--af-fg-muted)] mb-1.5">
+        <label class=field_class>
+            <span class=label_class>
                 {move || tt(context, &label.get())}
             </span>
             <input
                 id=id
-                class="af-input w-full min-w-0"
+                class=input_class
                 type=kind
                 placeholder=move || tt(context, &placeholder.get())
                 required=required
                 autocomplete=if kind == "password" { "new-password" } else { "off" }
+                spellcheck=mono.then_some("false")
                 disabled=move || disabled.get()
                 prop:value=move || text(&draft_value(draft), field)
                 on:input=move |event| edit(draft, field, json!(event_target_value(&event)))
@@ -164,9 +231,10 @@ pub fn DraftSelect(
     #[prop(optional, into)] disabled: Signal<bool>,
 ) -> impl IntoView {
     let context = app();
+    let (field_class, label_class) = field_classes(in_settings_v2());
     view! {
-        <label class="block min-w-0">
-            <span class="block text-xs text-[var(--af-fg-muted)] mb-1.5">
+        <label class=field_class>
+            <span class=label_class>
                 {move || tt(context, &label.get())}
             </span>
             <select
@@ -222,8 +290,14 @@ pub fn DraftButtons(
     /// A dialog's action row hangs from the far edge and ends with its save.
     #[prop(optional)]
     dialog: bool,
+    /// Render as a Settings v2 panel footer (`.af-set-foot`): status with icon/dot
+    /// on the left, ghost Discard + Save on the right. Default `false` preserves
+    /// v1 pages (Quotas, Users, Network) unchanged.
+    #[prop(optional)]
+    footer: bool,
 ) -> impl IntoView {
     let context = app();
+    let v2_dialog = dialog && in_settings_v2();
     let save = view! {
         <button
             type="button"
@@ -256,27 +330,61 @@ pub fn DraftButtons(
         <button
             type="button"
             class="af-btn"
+            data-variant=(footer || v2_dialog).then_some("ghost")
             disabled=move || busy.get() || !draft.with(FormDraft::is_dirty)
             on:click=move |_| draft.update(FormDraft::reset)
         >
             {move || tt(context, "Common.discardChanges")}
         </button>
     };
+    if footer || v2_dialog {
+        let state = view! {
+            <span
+                role="status"
+                class="af-set-foot-state"
+                data-dirty=move || draft.with(FormDraft::is_dirty).then_some("true")
+            >
+                <Show
+                    when=move || draft.with(FormDraft::is_dirty)
+                    fallback=move || view! { <Icon name=IconName::Check /> }
+                >
+                    <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                </Show>
+                <span>
+                    {move || {
+                        if draft.with(FormDraft::is_dirty) {
+                            tt(context, "Common.unsavedChanges")
+                        } else {
+                            tt(context, "Common.upToDate")
+                        }
+                    }}
+                </span>
+            </span>
+        };
+        let row_class = if v2_dialog {
+            "af-actions af-actions-end af-set-modal-foot"
+        } else {
+            "af-actions af-set-foot"
+        };
+        return view! {
+            <div
+                class=row_class
+                data-dirty=move || draft.with(FormDraft::is_dirty).then_some("true")
+            >
+                {state} {discard} {save}
+            </div>
+        }
+        .into_any();
+    }
     let state = view! {
         <span
             role="status"
             class=move || {
                 match (draft.with(FormDraft::is_dirty), dialog) {
-                    (true, false) => "text-xs text-[var(--af-status-warn)] ms-2",
-                    (false, false) => "text-xs text-[var(--af-fg-muted)] ms-2",
-                    // In a dialog on a phone the note takes its own line above the two
-                    // buttons, ending on the same edge they do.
-                    (true, true) => {
-                        "text-xs text-[var(--af-status-warn)] basis-full text-end me-3 sm:basis-auto sm:me-2"
-                    }
-                    (false, true) => {
-                        "text-xs text-[var(--af-fg-muted)] basis-full text-end me-3 sm:basis-auto sm:me-2"
-                    }
+                    (true, false) => V1_STATE_DIRTY,
+                    (false, false) => V1_STATE_CLEAN,
+                    (true, true) => V1_DIALOG_STATE_DIRTY,
+                    (false, true) => V1_DIALOG_STATE_CLEAN,
                 }
             }
         >
@@ -297,6 +405,214 @@ pub fn DraftButtons(
     }
 }
 
+/// The classes of the parts of a [`SettingRow`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SettingRowClasses {
+    pub row: String,
+    pub text: &'static str,
+    pub title: &'static str,
+    pub hint: &'static str,
+    pub control: &'static str,
+}
+
+/// Pure helper computing the classes for [`SettingRow`]. The Settings hook classes
+/// exist only on the Settings v2 path: v1 pages keep their markup unchanged.
+pub(crate) fn setting_row_classes(v2: bool, switch_row: bool, extra: &str) -> SettingRowClasses {
+    let mut row = String::from("af-row af-setting-row");
+    if v2 {
+        row.push_str(" af-set-row");
+        if switch_row {
+            row.push_str(" af-set-row--switch");
+        }
+    }
+    let extra = extra.trim();
+    if !extra.is_empty() {
+        row.push(' ');
+        row.push_str(extra);
+    }
+    if v2 {
+        SettingRowClasses {
+            row,
+            text: "af-setting-text af-set-row-text",
+            title: "af-item-title af-set-row-title",
+            hint: "af-set-row-desc break-words",
+            control: "af-setting-control af-set-row-control",
+        }
+    } else {
+        SettingRowClasses {
+            row,
+            text: "af-setting-text",
+            title: "af-item-title",
+            hint: V1_ROW_HINT,
+            control: "af-setting-control",
+        }
+    }
+}
+
+/// A Settings v2 group: `<section class="af-section af-set-group">` with an
+/// `h4.af-section-title` heading (configurable via `heading_level`), optional
+/// faint description, optional right-aligned `tools` slot, and an `.af-v2-panel.af-set-list`
+/// body (pass `panel=false` when children manage their own panel layout).
+/// `description_view` replaces the text description when it needs markup, and
+/// `description_testid` names the description paragraph.
+#[component]
+pub fn SettingsGroup(
+    #[prop(optional, into)] title: TextProp,
+    #[prop(optional, into)] description: TextProp,
+    #[prop(optional)] description_view: Option<ViewFn>,
+    #[prop(optional)] description_testid: Option<&'static str>,
+    #[prop(optional, into)] tools: Option<ViewFn>,
+    #[prop(default = true)] panel: bool,
+    #[prop(default = 4)] heading_level: u8,
+    #[prop(optional, into)] class: String,
+    children: Children,
+) -> impl IntoView {
+    let context = app();
+    let section_class = if class.trim().is_empty() {
+        "af-section af-set-group min-w-0 max-w-full".to_string()
+    } else {
+        format!(
+            "af-section af-set-group min-w-0 max-w-full {}",
+            class.trim()
+        )
+    };
+    let level = match heading_level {
+        2..=6 => heading_level,
+        _ => 4,
+    };
+    let has_tools = tools.is_some();
+    let has_description_view = description_view.is_some();
+    let title_for_vis = title.clone();
+    let desc_for_vis = description.clone();
+    let head_visible = move || {
+        has_tools
+            || has_description_view
+            || !tt(context, &title_for_vis.get()).is_empty()
+            || !tt(context, &desc_for_vis.get()).is_empty()
+    };
+    let body = if panel {
+        view! { <div class="af-v2-panel af-set-list">{children()}</div> }.into_any()
+    } else {
+        children().into_any()
+    };
+    view! {
+        <section class=section_class>
+            <Show when=head_visible>
+                {
+                    let title = title.clone();
+                    let description = description.clone();
+                    let tools = tools.clone();
+                    let description_view = description_view.clone();
+                    view! {
+                        <div class="af-section-head af-set-group-head">
+                            <div class="af-set-group-head-text min-w-0">
+                                {move || {
+                                    let text = tt(context, &title.get());
+                                    (!text.is_empty()).then(|| match level {
+                                        2 => view! { <h2 class="af-section-title">{text}</h2> }.into_any(),
+                                        3 => view! { <h3 class="af-section-title">{text}</h3> }.into_any(),
+                                        5 => view! { <h5 class="af-section-title">{text}</h5> }.into_any(),
+                                        6 => view! { <h6 class="af-section-title">{text}</h6> }.into_any(),
+                                        _ => view! { <h4 class="af-section-title">{text}</h4> }.into_any(),
+                                    })
+                                }}
+                                {match description_view {
+                                    Some(render) => {
+                                        view! {
+                                            <p class="af-set-group-desc" data-testid=description_testid>
+                                                {render.run()}
+                                            </p>
+                                        }
+                                            .into_any()
+                                    }
+                                    None => {
+                                        (move || {
+                                            let text = tt(context, &description.get());
+                                            (!text.is_empty())
+                                                .then(|| {
+                                                    view! {
+                                                        <p
+                                                            class="af-set-group-desc"
+                                                            data-testid=description_testid
+                                                        >
+                                                            {text}
+                                                        </p>
+                                                    }
+                                                })
+                                        })
+                                            .into_any()
+                                    }
+                                }}
+                            </div>
+                            {tools
+                                .map(|render| view! { <div class="af-set-group-tools">{render.run()}</div> })}
+                        </div>
+                    }
+                }
+            </Show>
+            {body}
+        </section>
+    }
+}
+
+/// A UI v2 left-rule callout (`.af-v2-callout`) with a tone icon
+/// (`"accent"`, `"warn"`, `"bad"`, `"ok"`).
+#[component]
+pub fn SettingsCallout(
+    #[prop(default = "accent")] tone: &'static str,
+    #[prop(default = "status")] role: &'static str,
+    #[prop(optional)] testid: Option<&'static str>,
+    #[prop(optional, into)] class: String,
+    children: Children,
+) -> impl IntoView {
+    let icon = match tone {
+        "warn" | "bad" => IconName::CircleAlert,
+        "ok" => IconName::Check,
+        _ => IconName::Info,
+    };
+    let cls = if class.trim().is_empty() {
+        "af-v2-callout".to_string()
+    } else {
+        format!("af-v2-callout {}", class.trim())
+    };
+    let testid = testid.filter(|value| !value.is_empty());
+    let role = (!role.is_empty()).then_some(role);
+    view! {
+        <div role=role class=cls data-tone=tone data-testid=testid>
+            <Icon name=icon />
+            <div class="min-w-0">{children()}</div>
+        </div>
+    }
+}
+
+/// The one empty state of a Settings group: a quiet title (a heading at
+/// `heading_level` 3..=6, default 5, one below the group's `h4`) and an optional
+/// description. Put it inside the group's panel.
+#[component]
+pub fn SettingsEmpty(
+    #[prop(into)] title: TextProp,
+    #[prop(optional, into)] description: TextProp,
+    #[prop(default = 5)] heading_level: u8,
+) -> impl IntoView {
+    let context = app();
+    let heading = move || tt(context, &title.get());
+    let heading = match heading_level {
+        3 => view! { <h3 class="af-set-empty-title">{heading}</h3> }.into_any(),
+        4 => view! { <h4 class="af-set-empty-title">{heading}</h4> }.into_any(),
+        6 => view! { <h6 class="af-set-empty-title">{heading}</h6> }.into_any(),
+        _ => view! { <h5 class="af-set-empty-title">{heading}</h5> }.into_any(),
+    };
+    view! {
+        <div class="af-empty af-set-empty">
+            {heading}
+            {move || {
+                let text = tt(context, &description.get());
+                (!text.is_empty()).then(|| view! { <p>{text}</p> })
+            }}
+        </div>
+    }
+}
+
 /// One setting: a title and optional hint on the left, the control (`children`) on
 /// the right. Renders an `.af-row`; on a narrow container the control wraps below
 /// the text. `title` and `hint` are translated keys or literals (an empty hint is
@@ -311,17 +627,21 @@ pub fn SettingRow(
     #[prop(optional)] testid: Option<&'static str>,
     #[prop(optional, into)] title_id: String,
     #[prop(optional, into)] hint_id: String,
+    #[prop(optional)] switch_row: bool,
+    #[prop(optional, into)] class: String,
     children: Children,
 ) -> impl IntoView {
     let context = app();
+    let classes = setting_row_classes(in_settings_v2(), switch_row, &class);
+    let hint_class = classes.hint;
     let title_id = (!title_id.is_empty()).then_some(title_id);
     let hint_id = (!hint_id.is_empty()).then_some(hint_id);
     let id = id.filter(|value| !value.is_empty());
     let testid = testid.filter(|value| !value.is_empty());
     view! {
-        <div class="af-row af-setting-row" id=id data-testid=testid>
-            <div class="af-setting-text">
-                <p class="af-item-title" id=title_id>
+        <div class=classes.row id=id data-testid=testid>
+            <div class=classes.text>
+                <p class=classes.title id=title_id>
                     {move || tt(context, &title.get())}
                 </p>
                 {move || {
@@ -329,17 +649,14 @@ pub fn SettingRow(
                     (!hint.is_empty())
                         .then(|| {
                             view! {
-                                <p
-                                    class="text-xs text-[var(--af-fg-muted)] break-words"
-                                    id=hint_id.clone()
-                                >
+                                <p class=hint_class id=hint_id.clone()>
                                     {hint}
                                 </p>
                             }
                         })
                 }}
             </div>
-            <div class="af-setting-control">{children()}</div>
+            <div class=classes.control>{children()}</div>
         </div>
     }
 }
@@ -444,7 +761,15 @@ pub fn SwitchRow(
         String::new()
     };
     view! {
-        <SettingRow title hint id=id.unwrap_or("") testid=testid.unwrap_or("") title_id=title_id.clone() hint_id=hint_id>
+        <SettingRow
+            title
+            hint
+            id=id.unwrap_or("")
+            testid=testid.unwrap_or("")
+            title_id=title_id.clone()
+            hint_id=hint_id
+            switch_row=true
+        >
             <SettingSwitch
                 checked
                 on_toggle
@@ -473,23 +798,133 @@ pub fn DraftSwitch(
     view! { <SwitchRow title=label hint checked on_toggle disabled input_id=input_id.unwrap_or("") /> }
 }
 
+/// Characters a long value may wrap after.
+const BREAK_AFTER: [char; 7] = ['/', '_', '.', '?', '&', '=', ':'];
+/// The longest `--flag` or `<placeholder>` that is held on one line. Anything longer
+/// (a secret that happens to start with a dash) wraps like any other value.
+const KEEP_LIMIT: usize = 32;
+
+/// One run of a displayed value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ValuePart<'a> {
+    /// Whitespace, kept verbatim: always a break point.
+    Space(&'a str),
+    /// Moves to the next line whole; splits only when wider than the whole box.
+    Piece(&'a str),
+    /// A command flag or `<placeholder>`: never splits.
+    Keep(&'a str),
+}
+
+/// Splits `value` at the places it may wrap: whitespace, and after a run of
+/// [`BREAK_AFTER`] characters (outside `<…>`). A dot that follows a slash stays with
+/// the name it starts (`/.well-known`). Joining the parts gives `value` back.
+pub(crate) fn value_parts(value: &str) -> Vec<ValuePart<'_>> {
+    let mut parts = Vec::new();
+    let mut rest = value;
+    while let Some(first) = rest.chars().next() {
+        let space = first.is_whitespace();
+        let end = rest
+            .find(|c: char| c.is_whitespace() != space)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        if space {
+            parts.push(ValuePart::Space(run));
+        } else {
+            push_word(run, &mut parts);
+        }
+    }
+    parts
+}
+
+fn push_word<'a>(word: &'a str, parts: &mut Vec<ValuePart<'a>>) {
+    let mut start = 0;
+    let mut placeholder = false;
+    let mut previous = None;
+    let mut chars = word.char_indices().peekable();
+    while let Some((index, current)) = chars.next() {
+        match current {
+            '<' => placeholder = true,
+            '>' => placeholder = false,
+            _ => {}
+        }
+        let before = previous.replace(current);
+        if placeholder || !BREAK_AFTER.contains(&current) {
+            continue;
+        }
+        let Some(&(_, next)) = chars.peek() else {
+            continue;
+        };
+        // "com/" then ".well-known/"; otherwise a run of separators stays together.
+        let before_dot_name = current == '/' && next == '.';
+        let inside_run = BREAK_AFTER.contains(&next);
+        let dot_of_name = current == '.' && before == Some('/');
+        if !before_dot_name && (inside_run || dot_of_name) {
+            continue;
+        }
+        let end = index + current.len_utf8();
+        parts.push(value_part(&word[start..end], start == 0));
+        start = end;
+    }
+    if start < word.len() {
+        parts.push(value_part(&word[start..], start == 0));
+    }
+}
+
+fn value_part(piece: &str, starts_word: bool) -> ValuePart<'_> {
+    let flag = starts_word && piece.starts_with('-');
+    let placeholder = piece.contains('<') && piece.contains('>');
+    if (flag || placeholder) && piece.chars().count() <= KEEP_LIMIT {
+        ValuePart::Keep(piece)
+    } else {
+        ValuePart::Piece(piece)
+    }
+}
+
+/// The text of a value that must stay readable at any width, split so it wraps only
+/// between tokens. Put it inside an element with the `af-set-wrap` class; the
+/// element's `textContent` is exactly `value`.
+pub fn wrapped_value(value: &str) -> impl IntoView + use<> {
+    value_parts(value)
+        .into_iter()
+        .map(|part| match part {
+            ValuePart::Space(space) => space.to_string().into_any(),
+            ValuePart::Piece(piece) => {
+                view! { <span class="af-set-seg">{piece.to_string()}</span> }.into_any()
+            }
+            ValuePart::Keep(piece) => {
+                view! { <span class="af-set-seg af-set-seg--keep">{piece.to_string()}</span> }
+                    .into_any()
+            }
+        })
+        .collect_view()
+}
+
 /// A labelled read-only value with one quiet "Copy" action. Copies to the
 /// clipboard and toasts "Copied", or an error toast when the clipboard is
-/// unavailable. `mono` (default true) sets the value in the monospace face.
+/// unavailable. `mono` (default true) sets the value in the monospace face. The
+/// value is never cut: it wraps between tokens ([`wrapped_value`]). `icon_only`
+/// draws the button as an icon beside the value at every width.
 #[component]
 pub fn CopyField(
     #[prop(into)] label: TextProp,
     #[prop(into)] value: Signal<String>,
     #[prop(default = true)] mono: bool,
     #[prop(optional)] testid: Option<&'static str>,
+    #[prop(optional)] icon_only: bool,
 ) -> impl IntoView {
     let context = app();
     let testid = testid.filter(|value| !value.is_empty());
     let title_id = next_setting_id("copy-label");
     let value_class = if mono {
-        "min-w-0 flex-1 break-all text-sm font-mono text-[var(--af-fg-secondary)]"
+        "af-set-copy-value af-set-wrap"
     } else {
-        "min-w-0 flex-1 break-words text-sm text-[var(--af-fg-secondary)]"
+        "af-set-copy-value af-set-copy-value--text af-set-wrap"
+    };
+    let row_class = if icon_only {
+        "af-set-copy af-set-copy--icon"
+    } else {
+        "af-set-copy"
     };
     let copy = move |_| {
         let text = value.get_untracked();
@@ -508,64 +943,34 @@ pub fn CopyField(
         });
     };
     view! {
-        <div class="min-w-0" data-testid=testid>
-            <p class="block text-xs text-[var(--af-fg-muted)] mb-1.5" id=title_id.clone()>
+        <div class="af-v2-field min-w-0" data-testid=testid>
+            <p class="af-set-copy-label" id=title_id.clone()>
                 {move || tt(context, &label.get())}
             </p>
-            <div class="flex items-center gap-3 min-w-0">
-                <code class=value_class aria-labelledby=title_id>
-                    {move || value.get()}
+            <div class=row_class>
+                <code class=value_class role="group" tabindex="0" aria-labelledby=title_id>
+                    {move || value.with(|value| wrapped_value(value))}
                 </code>
                 <button
                     type="button"
-                    class="af-btn shrink-0"
+                    class="af-btn af-v2-btn--sm shrink-0"
+                    title=move || icon_only.then(|| tt(context, "SettingsUi.copy"))
                     disabled=move || value.with(String::is_empty)
                     on:click=copy
                 >
-                    {move || tt(context, "SettingsUi.copy")}
+                    <Icon name=IconName::Copy />
+                    <span class:sr-only=icon_only>{move || tt(context, "SettingsUi.copy")}</span>
                 </button>
             </div>
         </div>
     }
 }
 
-/// A page-top strip of facts: an `.af-hairline-grid` of [`SummaryTile`]s.
-#[component]
-pub fn SummaryStrip(children: Children) -> impl IntoView {
-    view! { <div class="af-hairline-grid grid-cols-2 xl:grid-cols-4 min-w-0">{children()}</div> }
-}
-
-/// One fact in a [`SummaryStrip`]: a small caps `label`, a `value`, and an optional
-/// muted `hint` (omitted when empty).
-#[component]
-pub fn SummaryTile(
-    #[prop(into)] label: TextProp,
-    #[prop(into)] value: Signal<String>,
-    #[prop(optional, into)] hint: TextProp,
-) -> impl IntoView {
-    let context = app();
-    view! {
-        <div class="af-tile">
-            <p class="af-caps">{move || tt(context, &label.get())}</p>
-            <p class="af-item-title mt-1 break-words">{move || value.get()}</p>
-            {move || {
-                let hint = tt(context, &hint.get());
-                (!hint.is_empty())
-                    .then(|| {
-                        view! {
-                            <p class="text-xs text-[var(--af-fg-muted)] mt-0.5 break-words">
-                                {hint}
-                            </p>
-                        }
-                    })
-            }}
-        </div>
-    }
-}
-
 #[cfg(test)]
 mod primitive_tests {
-    use super::next_setting_id;
+    use super::{
+        field_classes, next_setting_id, setting_row_classes, value_parts, ValuePart, V1_FIELD_LABEL,
+    };
 
     #[test]
     fn setting_ids_are_unique_and_prefixed() {
@@ -573,5 +978,124 @@ mod primitive_tests {
         let b = next_setting_id("setting-title");
         assert_ne!(a, b);
         assert!(a.starts_with("setting-title-"));
+    }
+
+    #[test]
+    fn v1_pages_get_their_own_markup_and_settings_gets_the_hooks() {
+        let v1 = setting_row_classes(false, true, "");
+        assert_eq!(v1.row, "af-row af-setting-row");
+        assert_eq!(v1.text, "af-setting-text");
+        assert_eq!(v1.title, "af-item-title");
+        assert_eq!(v1.hint, "text-xs text-[var(--af-fg-muted)] break-words");
+        assert_eq!(v1.control, "af-setting-control");
+        assert_eq!(field_classes(false), ("block min-w-0", V1_FIELD_LABEL));
+        assert!(!V1_FIELD_LABEL
+            .split_whitespace()
+            .any(|class| class.starts_with("af-")));
+
+        assert_eq!(
+            setting_row_classes(true, false, "").row,
+            "af-row af-setting-row af-set-row"
+        );
+        assert_eq!(
+            setting_row_classes(true, true, "").row,
+            "af-row af-setting-row af-set-row af-set-row--switch"
+        );
+        assert_eq!(
+            setting_row_classes(true, false, " custom ").row,
+            "af-row af-setting-row af-set-row custom"
+        );
+        assert_eq!(field_classes(true).1, "af-v2-field-label");
+    }
+
+    fn pieces(value: &str) -> Vec<&str> {
+        value_parts(value)
+            .into_iter()
+            .filter_map(|part| match part {
+                ValuePart::Space(_) => None,
+                ValuePart::Piece(piece) | ValuePart::Keep(piece) => Some(piece),
+            })
+            .collect()
+    }
+
+    fn kept(value: &str) -> Vec<&str> {
+        value_parts(value)
+            .into_iter()
+            .filter_map(|part| match part {
+                ValuePart::Keep(piece) => Some(piece),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn commands_keep_their_flags_and_placeholders_whole() {
+        let command = "sudo af backup restore <backup_file.name> --apply";
+        assert_eq!(
+            pieces(command),
+            [
+                "sudo",
+                "af",
+                "backup",
+                "restore",
+                "<backup_file.name>",
+                "--apply"
+            ]
+        );
+        assert_eq!(kept(command), ["<backup_file.name>", "--apply"]);
+        assert_eq!(pieces("--target=/srv/data"), ["--target=/", "srv/", "data"]);
+        assert_eq!(kept("--target=/srv/data"), ["--target=/"]);
+    }
+
+    #[test]
+    fn long_values_break_after_separators_only() {
+        assert_eq!(
+            pieces("https://atlas.example.com/.well-known/openid-configuration"),
+            [
+                "https://",
+                "atlas.",
+                "example.",
+                "com/",
+                ".well-known/",
+                "openid-configuration"
+            ]
+        );
+        assert_eq!(
+            pieces("aetherflow_backup_20261203_030000.sqlite"),
+            ["aetherflow_", "backup_", "20261203_", "030000.", "sqlite"]
+        );
+        assert_eq!(
+            pieces("/var/lib/aetherflow/ai-cli."),
+            ["/", "var/", "lib/", "aetherflow/", "ai-cli."]
+        );
+        assert_eq!(
+            pieces("OIDC_CLIENT_ID=af-1?a=b&c=d"),
+            ["OIDC_", "CLIENT_", "ID=", "af-1?", "a=", "b&", "c=", "d"]
+        );
+    }
+
+    #[test]
+    fn a_long_token_that_starts_with_a_dash_may_still_wrap() {
+        let secret = "-Zx9k2LmQ4rT7vB1nH6pS3dF8gJ0aW5cY-Zx9k2LmQ4rT7vB1nH6";
+        assert_eq!(value_parts(secret), [ValuePart::Piece(secret)]);
+    }
+
+    #[test]
+    fn the_parts_join_back_into_the_value() {
+        for value in [
+            "",
+            "  openid profile  email ",
+            "A=https://x.y/z\nB=é_ü.ß:\n",
+            "a/../b//c..d./.e",
+            "<open_without_close --x",
+        ] {
+            let joined: String = value_parts(value)
+                .into_iter()
+                .map(|part| match part {
+                    ValuePart::Space(text) | ValuePart::Piece(text) | ValuePart::Keep(text) => text,
+                })
+                .collect();
+            assert_eq!(joined, value);
+        }
     }
 }

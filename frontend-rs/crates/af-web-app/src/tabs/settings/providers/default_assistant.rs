@@ -4,6 +4,7 @@ use crate::tabs::ai_chat::catalog::{
     focus_element_by_id, format_model_option, ModelEntry, CUSTOM_MODEL_OPTION,
 };
 use af_models::ai_models::MODEL_PRESETS;
+use af_web_ui::{Icon, IconName};
 use std::collections::HashSet;
 
 /// The explicit default provider and a model that provider can't serve.
@@ -22,6 +23,15 @@ pub(in crate::tabs::settings) fn blocks_save<'a>(
 ) -> bool {
     default_model_issue(value).is_some()
         && dirty.any(|field| field == "/aiModel" || field == "/aiProvider")
+}
+
+/// An edited default model the shared save would turn down.
+pub(in crate::tabs::settings) fn edited_model_is_invalid<'a>(
+    value: &Value,
+    mut dirty: impl Iterator<Item = &'a str>,
+) -> bool {
+    !crate::tabs::ai_chat::valid_model(&text(value, "aiModel"))
+        && dirty.any(|field| field == "/aiModel")
 }
 
 /// The model to keep or substitute when the default provider changes.
@@ -124,7 +134,14 @@ fn choose_provider(panel: Panel, next: String, custom_mode: RwSignal<bool>) {
 }
 
 #[component]
-pub(super) fn DefaultAssistant(panel: Panel) -> impl IntoView {
+pub(super) fn DefaultAssistant(
+    panel: Panel,
+    busy: RwSignal<bool>,
+    on_save: Callback<()>,
+    blocked: Signal<bool>,
+    blocked_reason: Signal<String>,
+    rebind: Memo<bool>,
+) -> impl IntoView {
     let context = app();
     let draft = panel.draft;
     let selected = Memo::new(move |_| text(&draft_value(draft), "aiProvider"));
@@ -167,242 +184,357 @@ pub(super) fn DefaultAssistant(panel: Panel) -> impl IntoView {
             edit(draft, "localModel", json!(model));
         }
     };
-    view! {
-        <Section title=Signal::derive(move || tt(context, "FlowAISettings.defaultAssistant"))>
-            <div class="grid min-w-0 gap-x-5 gap-y-4 @min-[40rem]/dashboard:grid-cols-2 pt-3">
-                <label class="block min-w-0">
-                    <span class="block text-xs text-[var(--af-fg-muted)] mb-1.5">
-                        {move || tt(context, "FlowAISettings.defaultProvider")}
+    let render_mismatch = move || {
+        issue.get().map(|(provider, model)| {
+            view! {
+                <p role="alert" class="af-v2-hint af-set-prov-invalid" data-tone="bad">
+                    <Icon name=IconName::CircleAlert />
+                    <span>
+                        {move || tt_with(
+                            context,
+                            "FlowAISettings.modelMismatch",
+                            &[
+                                ("model", &model),
+                                ("provider", &provider_label(context, &provider)),
+                            ],
+                        )}
                     </span>
-                    <select
-                        id="flowai-default-provider"
-                        class="af-input w-full min-w-0"
-                        prop:value=move || selected.get()
-                        on:change=move |event| choose_provider(panel, event_target_value(&event), custom_mode)
-                    >
-                        <option value="" selected=move || selected.with(String::is_empty)>
-                            {move || tt(context, "FlowAISettings.automatic")}
-                        </option>
-                        {move || {
-                            PROVIDER_INFO
-                                .iter()
-                                .filter(|info| {
-                                    selected.with(|current| current == info.id)
-                                        || panel.available(info.id)
-                                })
-                                .map(|info| {
-                                    let id = info.id;
-                                    view! {
-                                        <option value=id selected=move || selected.with(|s| s == id)>
-                                            {move || {
-                                                format!(
-                                                    "{} — {}",
-                                                    provider_label(context, id),
-                                                    tt(context, panel.badge(id).0),
-                                                )
-                                            }}
-                                        </option>
-                                    }
-                                })
-                                .collect_view()
-                        }}
-                    </select>
-                </label>
-                <div class="min-w-0 space-y-2">
-                    <div class="min-w-0">
+                </p>
+            }
+        })
+    };
+    let invalid_model = Memo::new(move |_| {
+        draft.with(|d| edited_model_is_invalid(&d.value().unwrap_or(Value::Null), d.dirty_fields()))
+            && issue.with(Option::is_none)
+    });
+    let render_invalid = move || {
+        invalid_model.get().then(|| {
+            view! {
+                <p role="status" class="af-v2-hint af-set-prov-invalid" data-tone="bad">
+                    <Icon name=IconName::CircleAlert />
+                    <span>{move || tt(context, "Enter a model identifier")}</span>
+                </p>
+            }
+        })
+    };
+    // The model fields are invalid for exactly the reasons that disable Save,
+    // plus a stored mismatch the row already explains.
+    let model_invalid = move || (issue.with(Option::is_some) || invalid_model.get()).to_string();
+    view! {
+        <Section
+            title=Signal::derive(move || tt(context, "FlowAISettings.defaultAssistant"))
+            heading_level=4
+        >
+            <div class="af-v2-panel af-set-list af-set-prov-default">
+                <div class="af-row af-setting-row af-set-row">
+                    <div class="af-setting-text af-set-row-text">
+                        <label
+                            for="flowai-default-provider"
+                            class="af-item-title af-set-row-title"
+                        >
+                            {move || tt(context, "FlowAISettings.defaultProvider")}
+                        </label>
+                    </div>
+                    <div class="af-setting-control af-set-row-control">
+                        <select
+                            id="flowai-default-provider"
+                            class="af-input af-v2-select w-full min-w-0"
+                            prop:value=move || selected.get()
+                            on:change=move |event| {
+                                choose_provider(panel, event_target_value(&event), custom_mode)
+                            }
+                        >
+                            <option value="" selected=move || selected.with(String::is_empty)>
+                                {move || tt(context, "FlowAISettings.automatic")}
+                            </option>
+                            {move || {
+                                PROVIDER_INFO
+                                    .iter()
+                                    .filter(|info| {
+                                        selected.with(|current| current == info.id)
+                                            || panel.available(info.id)
+                                    })
+                                    .map(|info| {
+                                        let id = info.id;
+                                        view! {
+                                            <option
+                                                value=id
+                                                selected=move || selected.with(|s| s == id)
+                                            >
+                                                {move || {
+                                                    format!(
+                                                        "{} — {}",
+                                                        provider_label(context, id),
+                                                        tt(context, panel.badge(id).0),
+                                                    )
+                                                }}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </select>
+                    </div>
+                </div>
+
+                <div class="af-row af-setting-row af-set-row">
+                    <div class="af-setting-text af-set-row-text">
                         <label
                             for="flowai-default-model"
-                            class="block text-xs text-[var(--af-fg-muted)] mb-1.5"
+                            class="af-item-title af-set-row-title"
                         >
                             {move || tt(context, "FlowAISettings.defaultModel")}
                         </label>
-                        {move || {
-                            if has_options.get() {
-                                view! {
-                                    <select
-                                        id="flowai-default-model"
-                                        class="af-input w-full min-w-0"
-                                        aria-invalid=move || issue.with(Option::is_some).to_string()
-                                        prop:value=move || select_value.get()
-                                        on:change=move |event| {
-                                            let next = event_target_value(&event);
-                                            if next == CUSTOM_MODEL_OPTION {
-                                                custom_mode.set(true);
-                                                focus_element_by_id("flowai-default-model-custom");
-                                            } else {
-                                                custom_mode.set(false);
-                                                apply_model(next);
-                                            }
-                                        }
-                                    >
-                                        {move || {
-                                            let groups = option_groups.get();
-                                            let grouped = selected.with(String::is_empty);
-                                            if grouped {
-                                                groups
-                                                    .into_iter()
-                                                    .map(|(group_id, models)| {
-                                                        view! {
-                                                            <optgroup label=move || provider_label(context, group_id)>
-                                                                {models
-                                                                    .into_iter()
-                                                                    .map(|model| {
-                                                                        let id = model.id.clone();
-                                                                        let selected_id = id.clone();
-                                                                        let label = format_model_option(&model);
-                                                                        view! {
-                                                                            <option
-                                                                                value=id
-                                                                                selected=move || select_value.get() == selected_id
-                                                                            >
-                                                                                {label}
-                                                                            </option>
-                                                                        }
-                                                                    })
-                                                                    .collect_view()}
-                                                            </optgroup>
-                                                        }
-                                                    })
-                                                    .collect_view()
-                                                    .into_any()
-                                            } else {
-                                                groups
-                                                    .into_iter()
-                                                    .flat_map(|(_, models)| models)
-                                                    .map(|model| {
-                                                        let id = model.id.clone();
-                                                        let selected_id = id.clone();
-                                                        let label = format_model_option(&model);
-                                                        view! {
-                                                            <option
-                                                                value=id
-                                                                selected=move || select_value.get() == selected_id
-                                                            >
-                                                                {label}
-                                                            </option>
-                                                        }
-                                                    })
-                                                    .collect_view()
-                                                    .into_any()
-                                            }
-                                        }}
-                                        <option
-                                            value=CUSTOM_MODEL_OPTION
-                                            selected=move || show_custom_input.get()
-                                        >
-                                            {move || tt(context, "FlowAISettings.customModelOption")}
-                                        </option>
-                                    </select>
-                                }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <input
-                                        id="flowai-default-model"
-                                        class="af-input w-full min-w-0 font-mono"
-                                        autocomplete="off"
-                                        aria-invalid=move || issue.with(Option::is_some).to_string()
-                                        prop:value=move || current_model.get()
-                                        on:input=move |event| apply_model(event_target_value(&event))
-                                    />
-                                }
-                                .into_any()
-                            }
-                        }}
+                        <p class="af-set-row-desc">
+                            {move || tt(
+                                context,
+                                if selected.with(String::is_empty) {
+                                    "FlowAISettings.automaticHint"
+                                } else {
+                                    "FlowAISettings.modelHint"
+                                },
+                            )}
+                        </p>
                     </div>
-                    <Show when=move || has_options.get() && show_custom_input.get()>
-                        <div class="min-w-0">
+                    <div class="af-setting-control af-set-row-control">
+                        <div class="af-set-prov-field min-w-0">
+                            {move || {
+                                if has_options.get() {
+                                    view! {
+                                        <select
+                                            id="flowai-default-model"
+                                            class="af-input af-v2-select w-full min-w-0"
+                                            aria-invalid=model_invalid
+                                            prop:value=move || select_value.get()
+                                            on:change=move |event| {
+                                                let next = event_target_value(&event);
+                                                if next == CUSTOM_MODEL_OPTION {
+                                                    custom_mode.set(true);
+                                                    focus_element_by_id("flowai-default-model-custom");
+                                                } else {
+                                                    custom_mode.set(false);
+                                                    apply_model(next);
+                                                }
+                                            }
+                                        >
+                                            {move || {
+                                                let groups = option_groups.get();
+                                                let grouped = selected.with(String::is_empty);
+                                                if grouped {
+                                                    groups
+                                                        .into_iter()
+                                                        .map(|(group_id, models)| {
+                                                            view! {
+                                                                <optgroup label=move || provider_label(context, group_id)>
+                                                                    {models
+                                                                        .into_iter()
+                                                                        .map(|model| {
+                                                                            let id = model.id.clone();
+                                                                            let selected_id = id.clone();
+                                                                            let label = format_model_option(&model);
+                                                                            view! {
+                                                                                <option
+                                                                                    value=id
+                                                                                    selected=move || select_value.get() == selected_id
+                                                                                >
+                                                                                    {label}
+                                                                                </option>
+                                                                            }
+                                                                        })
+                                                                        .collect_view()}
+                                                                </optgroup>
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                        .into_any()
+                                                } else {
+                                                    groups
+                                                        .into_iter()
+                                                        .flat_map(|(_, models)| models)
+                                                        .map(|model| {
+                                                            let id = model.id.clone();
+                                                            let selected_id = id.clone();
+                                                            let label = format_model_option(&model);
+                                                            view! {
+                                                                <option
+                                                                    value=id
+                                                                    selected=move || select_value.get() == selected_id
+                                                                >
+                                                                    {label}
+                                                                </option>
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                        .into_any()
+                                                }
+                                            }}
+                                            <option
+                                                value=CUSTOM_MODEL_OPTION
+                                                selected=move || show_custom_input.get()
+                                            >
+                                                {move || tt(context, "FlowAISettings.customModelOption")}
+                                            </option>
+                                        </select>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <input
+                                            id="flowai-default-model"
+                                            class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                            autocomplete="off"
+                                            aria-invalid=model_invalid
+                                            prop:value=move || current_model.get()
+                                            on:input=move |event| apply_model(event_target_value(&event))
+                                        />
+                                    }
+                                    .into_any()
+                                }
+                            }}
+                            {move || {
+                                (!has_options.get() || !show_custom_input.get())
+                                    .then(render_mismatch)
+                            }}
+                            {move || {
+                                (!has_options.get() || !show_custom_input.get())
+                                    .then(render_invalid)
+                            }}
+                        </div>
+                    </div>
+                </div>
+
+                <Show when=move || has_options.get() && show_custom_input.get()>
+                    <div class="af-row af-setting-row af-set-row">
+                        <div class="af-setting-text af-set-row-text">
                             <label
                                 for="flowai-default-model-custom"
-                                class="block text-xs text-[var(--af-fg-muted)] mb-1.5"
+                                class="af-item-title af-set-row-title"
                             >
                                 {move || tt(context, "FlowAISettings.customModelLabel")}
                             </label>
+                        </div>
+                        <div class="af-setting-control af-set-row-control">
+                            <div class="af-set-prov-field min-w-0">
+                                <input
+                                    id="flowai-default-model-custom"
+                                    class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                    autocomplete="off"
+                                    placeholder=move || tt(
+                                        context,
+                                        "FlowAISettings.customModelPlaceholder",
+                                    )
+                                    aria-invalid=model_invalid
+                                    prop:value=move || current_model.get()
+                                    on:input=move |event| apply_model(event_target_value(&event))
+                                />
+                                {render_mismatch}
+                                {render_invalid}
+                            </div>
+                        </div>
+                    </div>
+                </Show>
+
+                <Show when=move || selected.with(String::is_empty)>
+                    <div class="af-row af-setting-row af-set-row">
+                        <div class="af-setting-text af-set-row-text">
+                            <label
+                                for="flowai-local-provider"
+                                class="af-item-title af-set-row-title"
+                            >
+                                {move || tt(context, "FlowAISettings.localRouting")}
+                            </label>
+                            <p class="af-set-row-desc">
+                                {move || tt(context, "FlowAISettings.localRoutingHint")}
+                            </p>
+                        </div>
+                        <div class="af-setting-control af-set-row-control">
+                            <select
+                                id="flowai-local-provider"
+                                class="af-input af-v2-select w-full min-w-0"
+                                prop:value=move || text(&draft_value(draft), "localProvider")
+                                on:change=move |event| {
+                                    edit(draft, "localProvider", json!(event_target_value(&event)))
+                                }
+                            >
+                                <option value="">{move || tt(context, "Cloud provider")}</option>
+                                <option value="ollama">{move || tt(context, "Ollama")}</option>
+                                <option value="lm-studio">{move || tt(context, "LM Studio")}</option>
+                                <option value="anthropic-local">
+                                    {move || tt(context, "FlowAISettings.anthropicCompatible")}
+                                </option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="af-row af-setting-row af-set-row">
+                        <div class="af-setting-text af-set-row-text">
+                            <label
+                                for="flowai-local-model"
+                                class="af-item-title af-set-row-title"
+                            >
+                                {move || tt(context, "Local model")}
+                            </label>
+                        </div>
+                        <div class="af-setting-control af-set-row-control">
                             <input
-                                id="flowai-default-model-custom"
-                                class="af-input w-full min-w-0 font-mono"
+                                id="flowai-local-model"
+                                type="text"
                                 autocomplete="off"
-                                placeholder=move || tt(context, "FlowAISettings.customModelPlaceholder")
-                                aria-invalid=move || issue.with(Option::is_some).to_string()
-                                prop:value=move || current_model.get()
-                                on:input=move |event| apply_model(event_target_value(&event))
+                                class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                placeholder=move || tt(context, "Installed model identifier")
+                                prop:value=move || text(&draft_value(draft), "localModel")
+                                on:input=move |event| {
+                                    edit(draft, "localModel", json!(event_target_value(&event)))
+                                }
                             />
                         </div>
-                    </Show>
-                </div>
-            </div>
-            <p class="text-xs text-[var(--af-fg-muted)] mt-2">
-                {move || tt(
-                    context,
-                    if selected.with(String::is_empty) {
-                        "FlowAISettings.automaticHint"
-                    } else {
-                        "FlowAISettings.modelHint"
-                    },
-                )}
-            </p>
-            {move || {
-                issue
-                    .get()
-                    .map(|(provider, model)| {
-                        view! {
-                            <p role="alert" class="af-notice af-notice-danger text-sm mt-2">
-                                {move || tt_with(
-                                    context,
-                                    "FlowAISettings.modelMismatch",
-                                    &[
-                                        ("model", &model),
-                                        ("provider", &provider_label(context, &provider)),
-                                    ],
-                                )}
-                            </p>
-                        }
-                    })
-            }}
-            <Show when=move || selected.with(String::is_empty)>
-                <details class="min-w-0 mt-2">
-                    <summary class="af-disclosure">
-                        {move || tt(context, "FlowAISettings.localRouting")}
-                    </summary>
-                    <p class="text-xs text-[var(--af-fg-muted)] mb-3">
-                        {move || tt(context, "FlowAISettings.localRoutingHint")}
-                    </p>
-                    <div class="grid min-w-0 gap-x-5 gap-y-4 @min-[40rem]/dashboard:grid-cols-2">
-                        <DraftSelect
-                            draft
-                            field="localProvider"
-                            label="Local runtime"
-                            options=vec![
-                                ("", "Cloud provider"),
-                                ("ollama", "Ollama"),
-                                ("lm-studio", "LM Studio"),
-                                ("anthropic-local", "FlowAISettings.anthropicCompatible"),
-                            ]
-                        />
-                        <DraftInput
-                            draft
-                            field="localModel"
-                            label="Local model"
-                            placeholder="Installed model identifier"
-                        />
                     </div>
-                </details>
-            </Show>
-            <details class="min-w-0 mt-2">
-                <summary class="af-disclosure">
-                    {move || tt(context, "FlowAISettings.systemPrompt")}
-                </summary>
-                <textarea
-                    id="flowai-system-prompt"
-                    rows="4"
-                    class="af-input w-full"
-                    aria-label=move || tt(context, "FlowAISettings.systemPrompt")
-                    prop:value=move || text(&draft_value(draft), "systemPrompt")
-                    on:input=move |event| {
-                        edit(draft, "systemPrompt", json!(event_target_value(&event)))
-                    }
-                ></textarea>
-            </details>
+                </Show>
+
+                <div class="af-row af-setting-row af-set-row af-set-row--wide">
+                    <div class="af-setting-text af-set-row-text">
+                        <label
+                            for="flowai-system-prompt"
+                            class="af-item-title af-set-row-title"
+                        >
+                            {move || tt(context, "FlowAISettings.systemPrompt")}
+                        </label>
+                    </div>
+                    <div class="af-setting-control af-set-row-control">
+                        <textarea
+                            id="flowai-system-prompt"
+                            rows="4"
+                            class="af-input af-v2-input af-set-prov-prompt w-full min-w-0"
+                            aria-label=move || tt(context, "FlowAISettings.systemPrompt")
+                            prop:value=move || text(&draft_value(draft), "systemPrompt")
+                            on:input=move |event| {
+                                edit(draft, "systemPrompt", json!(event_target_value(&event)))
+                            }
+                        ></textarea>
+                    </div>
+                </div>
+
+                <Show when=move || rebind.get()>
+                    <div
+                        role="alert"
+                        class="af-notice af-notice-warn af-v2-callout af-set-prov-rebind"
+                        data-tone="warn"
+                    >
+                        <Icon name=IconName::CircleAlert />
+                        <span>{move || tt(context, "FlowAISettings.endpointGuardRequired")}</span>
+                    </div>
+                </Show>
+
+                <DraftButtons
+                    draft
+                    busy
+                    on_save
+                    label="Settings.saveConfig"
+                    saving_label="Settings.saving"
+                    disabled=blocked
+                    title=blocked_reason
+                    footer=true
+                />
+            </div>
         </Section>
     }
 }
@@ -432,6 +564,18 @@ mod tests {
         ] {
             assert!(default_model_issue(&fine).is_none(), "{fine}");
         }
+    }
+
+    #[test]
+    fn only_an_edited_unusable_model_blocks_the_save() {
+        let empty = json!({"aiModel":""});
+        assert!(edited_model_is_invalid(&empty, ["/aiModel"].into_iter()));
+        assert!(!edited_model_is_invalid(
+            &empty,
+            ["/systemPrompt"].into_iter()
+        ));
+        let fine = json!({"aiModel":DEFAULT_OPENAI});
+        assert!(!edited_model_is_invalid(&fine, ["/aiModel"].into_iter()));
     }
 
     #[test]

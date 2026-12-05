@@ -33,40 +33,66 @@ pub(super) fn MemberSummary(draft: JsonDraft) -> impl IntoView {
             .data
             .with(|c| member_providers(c, &draft_value(draft)))
     });
+    let open_chat = ViewFn::from(move || {
+        view! {
+            <button
+                type="button"
+                class="af-btn af-v2-btn--sm"
+                on:click=move |_| context.select_tab(TabId::AiChat)
+            >
+                {move || tt(context, "FlowAISettings.openChat")}
+            </button>
+        }
+    });
     view! {
-        <Section title=Signal::derive(|| "FlowAI".to_string())>
-            <p class="text-sm text-[var(--af-fg-secondary)] py-3">
+        <div class="af-set-prov-member min-w-0">
+            <SettingsCallout tone="accent" class="af-notice af-notice-info">
                 {move || tt(context, crate::tabs::ai_chat::member_chat_help(&draft_value(draft)))}
-            </p>
-            <div class="af-provider-list" data-testid="flowai-member-providers">
-                <For each=move || providers.get() key=|id| *id let:id>
-                    <div class="af-provider min-w-0">
-                        <SettingRow
-                            title=move || provider_label(context, id)
-                            hint=move || {
-                                provider_info(id)
-                                    .map_or_else(String::new, |info| tt(context, kind_label_key(info.kind)))
-                            }
-                        >
-                            <Badge
-                                label=Signal::derive(move || tt(context, "FlowAISettings.statusAvailable"))
-                                tone="success"
-                            />
-                        </SettingRow>
-                    </div>
-                </For>
-            </div>
-            <div class="af-actions mt-3">
-                <button
-                    type="button"
-                    class="af-btn"
-                    data-tone="accent"
-                    on:click=move |_| context.select_tab(TabId::AiChat)
+            </SettingsCallout>
+            <SettingsGroup
+                title="FlowAISettings.availableToYou"
+                tools=open_chat
+                panel=false
+            >
+                <div
+                    class=move || {
+                        if providers.with(Vec::is_empty) {
+                            "af-provider-list"
+                        } else {
+                            "af-provider-list af-v2-panel af-set-list"
+                        }
+                    }
+                    data-testid="flowai-member-providers"
                 >
-                    {move || tt(context, "FlowAISettings.openChat")}
-                </button>
-            </div>
-        </Section>
+                    <For each=move || providers.get() key=|id| *id let:id>
+                        <div class="af-provider af-set-item min-w-0">
+                            <ProviderMarkBadge provider=id />
+                            <div class="af-set-item-body min-w-0">
+                                <div class="af-set-item-name">
+                                    <span class="af-item-title">
+                                        {move || provider_label(context, id)}
+                                    </span>
+                                    <ProviderChip
+                                        label=Signal::derive(move || {
+                                            tt(context, "FlowAISettings.statusAvailable")
+                                        })
+                                        tone=Signal::derive(|| Some("ok"))
+                                        dot=Signal::derive(|| true)
+                                    />
+                                </div>
+                                <p class="af-set-item-sub break-words">
+                                    {move || {
+                                        provider_info(id).map_or_else(String::new, |info| {
+                                            tt(context, kind_label_key(info.kind))
+                                        })
+                                    }}
+                                </p>
+                            </div>
+                        </div>
+                    </For>
+                </div>
+            </SettingsGroup>
+        </div>
     }
 }
 

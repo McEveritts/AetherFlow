@@ -1576,15 +1576,22 @@ const GUIDE_STEPS = [
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: channelChoice, placement: 'top-left' },
+            // In the gutter beside the choices, clear of the group's title and description.
+            { num: 1, locator: channelChoice, placement: 'left' },
             { num: 2, locator: checkBtn, placement: 'bottom-left' },
             { num: 3, locator: applyBtn, placement: 'bottom-right' },
           ],
-          contextLocator: page.locator('#main-content'),
-          minWidth: 1620,
+          // The content column only: the Settings sections and the open pane.
+          contextLocators: [
+            page.getByRole('heading', { name: 'Settings', exact: true, level: 2 }),
+            page.getByRole('tablist', { name: 'Settings sections', exact: true }),
+            page.locator('#main-content .af-set-pane'),
+          ],
+          cropTopLocator: page.locator('#main-content'),
+          minWidth: 1180,
           minHeight: 520,
-          padX: 60,
-          padY: 60,
+          padX: 32,
+          padY: 32,
         }, optimize);
       } finally {
         await context.close();
@@ -1639,17 +1646,28 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const card = receiptLine.locator(SECTION_ANCESTOR).first();
-        const progressLine = card.getByText(/Update in progress/i).first();
+        // The progress notice sits in the hero and the receipt at the foot of the
+        // card, so one box around both would cover the card: mark the status line
+        // that carries the receipt.
+        const statusLine = receiptLine.locator('xpath=ancestor-or-self::p[1]');
+        await card.getByText(/Update in progress/i).first().waitFor({ state: 'visible' });
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locators: [receiptLine, progressLine], placement: 'left' },
+            // In the gutter beside the card, so the badge covers no text.
+            { num: 1, locator: statusLine, placement: 'left' },
           ],
-          contextLocator: card,
-          minWidth: 1620,
+          // Framed like step 01: the whole content column, so no heading is cut.
+          contextLocators: [
+            page.getByRole('heading', { name: 'Settings', exact: true, level: 2 }),
+            page.getByRole('tablist', { name: 'Settings sections', exact: true }),
+            page.locator('#main-content .af-set-pane'),
+          ],
+          cropTopLocator: page.locator('#main-content'),
+          minWidth: 1180,
           minHeight: 520,
-          padX: 64,
-          padY: 60,
+          padX: 32,
+          padY: 32,
         }, optimize);
       } finally {
         await context.close();
@@ -1676,9 +1694,10 @@ const GUIDE_STEPS = [
 
         const card = modelInput.locator(SECTION_ANCESTOR).first();
         const providerSelect = card.locator('select').first();
-        const providerField = providerSelect.locator('xpath=ancestor::label[1]');
-        // The model select has its own <label for>, so its field is the nearest wrapping label or div.
-        const modelField = modelInput.locator('xpath=ancestor::*[self::label or self::div][1]');
+        // Both fields are settings rows: title and hint beside a `label[for]` control.
+        const SETTING_ROW = 'xpath=ancestor::div[contains(concat(" ",normalize-space(@class)," ")," af-set-row ")][1]';
+        const providerField = providerSelect.locator(SETTING_ROW);
+        const modelField = modelInput.locator(SETTING_ROW);
         const geminiRow = page.getByTestId('provider-row-gemini');
         await geminiRow.waitFor({ state: 'visible', timeout: 15_000 });
 
@@ -1695,8 +1714,9 @@ const GUIDE_STEPS = [
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: providerField, placement: 'top', pad: 7 },
-            { num: 2, locator: modelField, placement: 'top', pad: 7 },
+            // Adjacent rows: badges sit to the side so neither covers the other box.
+            { num: 1, locator: providerField, placement: 'right', pad: 1 },
+            { num: 2, locator: modelField, placement: 'right', pad: 1 },
             { num: 3, locator: geminiRow, placement: 'top', pad: 5 },
           ],
           contextLocators: [card, geminiRow],

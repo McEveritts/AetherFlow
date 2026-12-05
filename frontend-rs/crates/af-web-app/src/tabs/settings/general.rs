@@ -2,6 +2,7 @@
 //! live beside the feature they configure.
 use super::*;
 use crate::tabs::network::valid_domain;
+use af_web_ui::{Icon, IconName};
 
 /// Offered as suggestions; any IANA zone can still be typed.
 const TIME_ZONES: [&str; 36] = [
@@ -50,6 +51,96 @@ pub(super) fn normalize_base_domain(input: &str) -> Option<String> {
     (domain.is_empty() || valid_domain(&domain)).then_some(domain)
 }
 
+/// Whether a General field the browser can check holds an edit the save would
+/// reject. A stored value that was not edited never holds other edits hostage.
+pub(super) fn general_blocks_save<'a>(
+    value: &Value,
+    mut dirty: impl Iterator<Item = &'a str>,
+) -> bool {
+    dirty.any(|field| match field {
+        "/timezone" => !valid_time_zone(&text(value, "timezone")),
+        "/baseDomain" => normalize_base_domain(&text(value, "baseDomain")).is_none(),
+        _ => false,
+    })
+}
+
+/// What keeps the shared Settings draft from being saved. General, FlowAI and
+/// the Updates release channel all submit that one draft, so their Save buttons
+/// share this answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DraftBlock {
+    Timezone,
+    BaseDomain,
+    ModelRequired,
+    ModelMismatch,
+    EndpointRebind,
+}
+
+impl DraftBlock {
+    /// The label key of the subtab that holds the field.
+    fn subtab_key(self) -> &'static str {
+        match self {
+            Self::Timezone | Self::BaseDomain => "Settings.general",
+            Self::ModelRequired | Self::ModelMismatch | Self::EndpointRebind => "FlowAI",
+        }
+    }
+
+    fn reason_key(self) -> &'static str {
+        match self {
+            Self::Timezone => "Settings.timezoneInvalid",
+            Self::BaseDomain => "Enter a base domain without a scheme, port or path",
+            Self::ModelRequired => "Enter a model identifier",
+            Self::ModelMismatch => "FlowAISettings.fixModel",
+            Self::EndpointRebind => "FlowAISettings.endpointGuardRequired",
+        }
+    }
+}
+
+/// The first edit the shared save would turn down, in subtab order.
+pub(super) fn draft_block(draft: &FormDraft<Value>) -> Option<DraftBlock> {
+    let value = draft.value().unwrap_or(Value::Null);
+    let dirty = |field: &str| draft.dirty_fields().any(|edited| edited == field);
+    if general_blocks_save(&value, std::iter::once("/timezone").filter(|f| dirty(f))) {
+        Some(DraftBlock::Timezone)
+    } else if general_blocks_save(&value, std::iter::once("/baseDomain").filter(|f| dirty(f))) {
+        Some(DraftBlock::BaseDomain)
+    } else if edited_model_is_invalid(&value, draft.dirty_fields()) {
+        Some(DraftBlock::ModelRequired)
+    } else if blocks_save(&value, draft.dirty_fields()) {
+        Some(DraftBlock::ModelMismatch)
+    } else if anthropic_rebind_required(draft.baseline(), &value) {
+        Some(DraftBlock::EndpointRebind)
+    } else {
+        None
+    }
+}
+
+/// A Save button's `title`: why the viewer may not write, else what is invalid
+/// and on which subtab.
+pub(super) fn save_title(context: crate::state::AppContext, block: Option<DraftBlock>) -> String {
+    context
+        .area_block_reason(PeerArea::Settings, true)
+        .or_else(|| {
+            block.map(|block| {
+                tt_with(
+                    context,
+                    "Settings.saveBlocked",
+                    &[
+                        ("tab", &tt(context, block.subtab_key())),
+                        ("reason", &tt(context, block.reason_key())),
+                    ],
+                )
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the timezone field should show its error: an unknown zone, or an
+/// edit that emptied it.
+fn timezone_field_invalid(zone: &str, edited: bool) -> bool {
+    (edited || !zone.is_empty()) && !valid_time_zone(zone)
+}
+
 /// Whether the browser's time-zone database knows `zone`.
 pub(super) fn valid_time_zone(zone: &str) -> bool {
     if zone.is_empty() || zone.trim() != zone {
@@ -93,166 +184,218 @@ pub(super) fn GeneralSettings(
     let change = move |name: &'static str| {
         Callback::new(move |value: String| edit(draft, name, json!(value)))
     };
-    let unknown_zone = Memo::new(move |_| {
+    let invalid_zone = Memo::new(move |_| {
         let zone = text(&draft_value(draft), "timezone");
-        !zone.is_empty() && !valid_time_zone(&zone)
+        let edited = draft.with(|d| d.dirty_fields().any(|field| field == "/timezone"));
+        timezone_field_invalid(&zone, edited)
     });
+    let invalid_domain = Memo::new(move |_| {
+        normalize_base_domain(&text(&draft_value(draft), "baseDomain")).is_none()
+    });
+    let block = Memo::new(move |_| draft.with(draft_block));
     view! {
         <Show when=move || !context.is_admin()>
-            <p role="status" class="af-notice af-notice-info text-sm">
+            <SettingsCallout tone="accent" class="af-notice af-notice-info">
                 {move || tt(context, "Settings.nonAdminSettings")}
-            </p>
+            </SettingsCallout>
         </Show>
         <Show when=move || ready.get()>
-            <Section title=Signal::derive(move || tt(context, "Settings.serverSection"))>
-                <fieldset
-                    class="min-w-0"
-                    disabled=move || {
-                        !context.is_admin() || !context.can_write_area(PeerArea::Settings)
-                    }
-                >
-                    <SelectRow
-                        title="Settings.serverLanguage"
-                        hint="Settings.serverLanguageHint"
-                        id="settings-server-language"
-                        value=field("language")
-                        on_change=change("language")
+            <SettingsGroup title="Settings.serverSection" panel=false>
+                <div class="af-v2-panel af-set-list">
+                    <fieldset
+                        class="min-w-0 af-set-fieldset"
+                        disabled=move || {
+                            !context.is_admin() || !context.can_write_area(PeerArea::Settings)
+                        }
                     >
-                        {LANGUAGES
-                            .into_iter()
-                            .map(|(id, name)| view! { <option value=id>{name}</option> })
-                            .collect_view()}
-                    </SelectRow>
-                    <SettingRow
-                        title="Settings.timezone"
-                        hint="Settings.timezoneHint"
-                        title_id="settings-timezone-label"
-                        hint_id="settings-timezone-desc"
-                    >
-                        <input
-                            id="settings-timezone"
-                            class="af-input"
-                            list="settings-timezones"
-                            placeholder="Europe/Berlin"
-                            autocomplete="off"
-                            spellcheck="false"
-                            aria-labelledby="settings-timezone-label"
-                            aria-describedby="settings-timezone-desc"
-                            aria-invalid=move || unknown_zone.get().to_string()
-                            prop:value=move || text(&draft_value(draft), "timezone")
-                            on:input=move |event| {
-                                edit(draft, "timezone", json!(event_target_value(&event)))
-                            }
-                        />
-                        <datalist id="settings-timezones">
-                            {TIME_ZONES
+                        <SelectRow
+                            title="Settings.serverLanguage"
+                            hint="Settings.serverLanguageHint"
+                            id="settings-server-language"
+                            value=field("language")
+                            on_change=change("language")
+                        >
+                            {LANGUAGES
                                 .into_iter()
-                                .map(|zone| view! { <option value=zone></option> })
+                                .map(|(id, name)| view! { <option value=id>{name}</option> })
                                 .collect_view()}
-                        </datalist>
-                        <Show when=move || unknown_zone.get()>
-                            <p role="status" class="text-xs text-[var(--af-status-warn)] mt-1">
-                                {move || tt(context, "Settings.timezoneUnknown")}
-                            </p>
-                        </Show>
-                    </SettingRow>
-                    <SelectRow
-                        title="Settings.defaultDashboard"
-                        hint="Settings.defaultDashboardHint"
-                        id="settings-default-dashboard"
-                        value=field("defaultDashboard")
-                        on_change=change("defaultDashboard")
-                    >
-                        {move || {
-                            let admin = context.is_admin();
-                            let stored = context
-                                .settings
-                                .with(|settings| text(settings, "defaultDashboard"));
-                            let mut tabs = TabId::listed(admin).collect::<Vec<_>>();
-                            // A stored destination that is no longer listed stays
-                            // selectable until it is changed.
-                            let current = TabId::from_key(&stored);
-                            if current.key() == stored && !tabs.contains(&current) {
-                                tabs.push(current);
-                            }
-                            tabs.into_iter()
-                                .map(|tab| {
-                                    view! {
-                                        <option
-                                            value=tab.key()
-                                            selected=move || {
-                                                text(&draft_value(draft), "defaultDashboard")
-                                                    == tab.key()
-                                            }
-                                        >
-                                            {move || tab.localized_label(&context.locale.get())}
-                                        </option>
-                                    }
-                                })
-                                .collect_view()
-                        }}
-                    </SelectRow>
-                    <SettingRow
-                        title="Settings.baseDomain"
-                        hint="Settings.baseDomainHint"
-                        title_id="settings-base-domain-label"
-                        hint_id="settings-base-domain-desc"
-                    >
-                        <input
-                            id="settings-base-domain"
-                            class="af-input"
-                            placeholder="example.com"
-                            autocomplete="off"
-                            spellcheck="false"
-                            aria-labelledby="settings-base-domain-label"
-                            aria-describedby="settings-base-domain-desc"
-                            prop:value=move || text(&draft_value(draft), "baseDomain")
-                            on:input=move |event| {
-                                edit(draft, "baseDomain", json!(event_target_value(&event)))
-                            }
+                        </SelectRow>
+                        <SettingRow
+                            title="Settings.timezone"
+                            hint="Settings.timezoneHint"
+                            title_id="settings-timezone-label"
+                            hint_id="settings-timezone-desc"
+                        >
+                            <input
+                                id="settings-timezone"
+                                class="af-input af-v2-input"
+                                list="settings-timezones"
+                                placeholder="Europe/Berlin"
+                                autocomplete="off"
+                                spellcheck="false"
+                                aria-labelledby="settings-timezone-label"
+                                aria-describedby="settings-timezone-desc"
+                                aria-invalid=move || invalid_zone.get().to_string()
+                                prop:value=move || text(&draft_value(draft), "timezone")
+                                on:input=move |event| {
+                                    edit(draft, "timezone", json!(event_target_value(&event)))
+                                }
+                            />
+                            <datalist id="settings-timezones">
+                                {TIME_ZONES
+                                    .into_iter()
+                                    .map(|zone| view! { <option value=zone></option> })
+                                    .collect_view()}
+                            </datalist>
+                            <Show when=move || invalid_zone.get()>
+                                <p
+                                    role="status"
+                                    class="af-v2-hint af-set-field-err"
+                                    data-tone="bad"
+                                >
+                                    <Icon
+                                        name=IconName::CircleAlert
+                                        class="af-set-inline-icon"
+                                    />
+                                    <span>
+                                        {move || {
+                                            let empty = text(&draft_value(draft), "timezone")
+                                                .is_empty();
+                                            tt(
+                                                context,
+                                                if empty {
+                                                    "Settings.timezoneInvalid"
+                                                } else {
+                                                    "Settings.timezoneUnknown"
+                                                },
+                                            )
+                                        }}
+                                    </span>
+                                </p>
+                            </Show>
+                        </SettingRow>
+                        <SelectRow
+                            title="Settings.defaultDashboard"
+                            hint="Settings.defaultDashboardHint"
+                            id="settings-default-dashboard"
+                            value=field("defaultDashboard")
+                            on_change=change("defaultDashboard")
+                        >
+                            {move || {
+                                let admin = context.is_admin();
+                                let stored = context
+                                    .settings
+                                    .with(|settings| text(settings, "defaultDashboard"));
+                                let mut tabs = TabId::listed(admin).collect::<Vec<_>>();
+                                // A stored destination that is no longer listed stays
+                                // selectable until it is changed.
+                                let current = TabId::from_key(&stored);
+                                if current.key() == stored && !tabs.contains(&current) {
+                                    tabs.push(current);
+                                }
+                                tabs.into_iter()
+                                    .map(|tab| {
+                                        view! {
+                                            <option
+                                                value=tab.key()
+                                                selected=move || {
+                                                    text(&draft_value(draft), "defaultDashboard")
+                                                        == tab.key()
+                                                }
+                                            >
+                                                {move || tab.localized_label(&context.locale.get())}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </SelectRow>
+                        <SettingRow
+                            title="Settings.baseDomain"
+                            hint="Settings.baseDomainHint"
+                            title_id="settings-base-domain-label"
+                            hint_id="settings-base-domain-desc"
+                        >
+                            <input
+                                id="settings-base-domain"
+                                class="af-input af-v2-input af-v2-input--mono"
+                                aria-invalid=move || invalid_domain.get().to_string()
+                                placeholder="example.com"
+                                autocomplete="off"
+                                spellcheck="false"
+                                aria-labelledby="settings-base-domain-label"
+                                aria-describedby="settings-base-domain-desc"
+                                prop:value=move || text(&draft_value(draft), "baseDomain")
+                                on:input=move |event| {
+                                    edit(draft, "baseDomain", json!(event_target_value(&event)))
+                                }
+                            />
+                            <Show when=move || invalid_domain.get()>
+                                <p
+                                    role="status"
+                                    class="af-v2-hint af-set-field-err"
+                                    data-tone="bad"
+                                >
+                                    <Icon
+                                        name=IconName::CircleAlert
+                                        class="af-set-inline-icon"
+                                    />
+                                    <span>
+                                        {move || tt(
+                                            context,
+                                            "Enter a base domain without a scheme, port or path",
+                                        )}
+                                    </span>
+                                </p>
+                            </Show>
+                        </SettingRow>
+                    </fieldset>
+                    <Show when=move || context.is_admin()>
+                        <DraftButtons
+                            draft
+                            busy
+                            on_save
+                            label="Settings.saveSettings"
+                            footer=true
+                            disabled=Signal::derive(move || {
+                                !context.can_write_area(PeerArea::Settings) || block.get().is_some()
+                            })
+                            title=Signal::derive(move || save_title(context, block.get()))
                         />
-                    </SettingRow>
-                </fieldset>
+                    </Show>
+                </div>
                 <Show when=move || {
                     context.is_admin() && !context.can_write_area(PeerArea::Settings)
                 }>
-                    <p class="text-sm text-[var(--af-fg-muted)] mt-4">
+                    <SettingsCallout tone="warn" class="af-notice af-notice-warn">
                         {move || {
-                            context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()
+                            context
+                                .area_block_reason(PeerArea::Settings, true)
+                                .unwrap_or_default()
                         }}
-                    </p>
+                    </SettingsCallout>
                 </Show>
-                <Show when=move || context.is_admin()>
-                    <DraftButtons
-                        draft
-                        busy
-                        on_save
-                        label="Settings.saveSettings"
-                        disabled=Signal::derive(move || {
-                            !context.can_write_area(PeerArea::Settings)
-                        })
-                        title=Signal::derive(move || {
-                            context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()
-                        })
-                    />
-                </Show>
-            </Section>
+            </SettingsGroup>
         </Show>
         <Show when=move || context.is_admin()>
-            <Section title=Signal::derive(move || tt(context, "Settings.relatedSettings"))>
-                <SettingRow title="Settings.mcbrowserPolicy" hint="Settings.mcbrowserPolicyHint">
+            <SettingsGroup title="Settings.relatedSettings">
+                <SettingRow
+                    title="Settings.mcbrowserPolicy"
+                    hint="Settings.mcbrowserPolicyHint"
+                    switch_row=true
+                >
                     <button
                         type="button"
-                        class="af-btn"
-                        data-tone="accent"
+                        class="af-btn af-v2-btn"
                         on:click=move |_| {
                             context.navigate_to_subtab(TabId::McBrowser, "policy")
                         }
                     >
-                        {move || tt(context, "Settings.openPolicy")}
+                        <span>{move || tt(context, "Settings.openPolicy")}</span>
+                        <Icon name=IconName::ChevronRight class="af-set-btn-icon" />
                     </button>
                 </SettingRow>
-            </Section>
+            </SettingsGroup>
         </Show>
     }
 }
@@ -279,6 +422,71 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_an_edited_invalid_field_blocks_the_save() {
+        let value = json!({"timezone": "", "baseDomain": "https://example.com"});
+        assert!(general_blocks_save(&value, ["/timezone"].into_iter()));
+        assert!(general_blocks_save(&value, ["/baseDomain"].into_iter()));
+        assert!(!general_blocks_save(&value, ["/language"].into_iter()));
+        let value = json!({"timezone": "UTC", "baseDomain": " *.Example.com "});
+        assert!(!general_blocks_save(
+            &value,
+            ["/timezone", "/baseDomain"].into_iter()
+        ));
+    }
+
+    fn draft_with(edits: &[(&str, Value)]) -> FormDraft<Value> {
+        let mut draft = FormDraft::new(json!({
+            "timezone": "Mars/Olympus",
+            "baseDomain": "",
+            "language": "en",
+            "updateChannel": "stable",
+            "aiProvider": "",
+            "aiModel": "claude-sonnet-5-5",
+            "anthropicApiKey": "****1234",
+            "anthropicEndpoint": "",
+        }));
+        for (field, value) in edits {
+            draft.edit(field, value.clone()).unwrap();
+        }
+        draft
+    }
+
+    #[test]
+    fn one_predicate_covers_every_subtab_of_the_shared_draft() {
+        // A stored value nobody edited never holds another subtab's save hostage.
+        assert_eq!(draft_block(&draft_with(&[])), None);
+        assert_eq!(
+            draft_block(&draft_with(&[("updateChannel", json!("nightly"))])),
+            None
+        );
+        for (field, value, expected) in [
+            ("timezone", json!(""), DraftBlock::Timezone),
+            ("baseDomain", json!("https://x.io"), DraftBlock::BaseDomain),
+            ("aiModel", json!(""), DraftBlock::ModelRequired),
+            ("aiProvider", json!("openai"), DraftBlock::ModelMismatch),
+            (
+                "anthropicEndpoint",
+                json!("https://proxy.example.com"),
+                DraftBlock::EndpointRebind,
+            ),
+        ] {
+            // The edit blocks even when the save is for an unrelated channel change.
+            let draft = draft_with(&[("updateChannel", json!("nightly")), (field, value)]);
+            assert_eq!(draft_block(&draft), Some(expected), "{field}");
+        }
+        assert_eq!(DraftBlock::Timezone.subtab_key(), "Settings.general");
+        assert_eq!(DraftBlock::ModelRequired.subtab_key(), "FlowAI");
+    }
+
+    #[test]
+    fn an_emptied_timezone_shows_the_field_error() {
+        assert!(timezone_field_invalid("", true));
+        assert!(!timezone_field_invalid("", false));
+        assert!(timezone_field_invalid(" UTC", false));
+        assert!(!timezone_field_invalid("UTC", true));
     }
 
     #[test]

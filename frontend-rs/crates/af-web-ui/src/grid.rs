@@ -664,6 +664,18 @@ fn v2_grid_cells(
         .collect()
 }
 
+/// The empty state with its heading at `level`, otherwise shaped like
+/// [`crate::EmptyState`].
+fn grid_empty_heading(level: u8, title: Signal<String>) -> AnyView {
+    let text = move || ui_t(&title.get());
+    let heading = match level {
+        4 => view! { <h4 class="text-sm font-medium">{text}</h4> }.into_any(),
+        6 => view! { <h6 class="text-sm font-medium">{text}</h6> }.into_any(),
+        _ => view! { <h5 class="text-sm font-medium">{text}</h5> }.into_any(),
+    };
+    view! { <div class="af-empty py-6 min-w-0 max-w-full">{heading}</div> }.into_any()
+}
+
 /// The width a regular column is designed for, in pixels.
 const REGULAR_COLUMN_WIDTH: usize = 136;
 
@@ -681,6 +693,54 @@ pub fn grid_comfortable_width(columns: &[GridColumn]) -> usize {
     let comfortable = (weights * REGULAR_COLUMN_WIDTH as f64).ceil() as usize;
     comfortable.max(grid_min_width(columns.len()))
 }
+
+/// A page opts a grid into narrow-width behaviour from CSS, by setting
+/// `--af-grid-adapt: 1` on `.af-grid`: rows stack into label/value cards when
+/// the table would scroll sideways, and values that are cut short are marked
+/// `data-clipped`. Every other grid keeps its markup and behaviour.
+fn grid_adapts(viewport: &web_sys::Element) -> bool {
+    web_sys::window()
+        .and_then(|window| window.get_computed_style(viewport).ok().flatten())
+        .and_then(|style| style.get_property_value("--af-grid-adapt").ok())
+        .is_some_and(|value| value.trim() == "1")
+}
+
+/// Whether a container this wide is too narrow for the table's columns.
+fn grid_stacks(width: f64, columns_len: usize) -> bool {
+    width < grid_min_width(columns_len) as f64
+}
+
+/// Whether a stacked card gives this cell the whole row: the first column names
+/// the card, and longer text does not fit half of a phone.
+fn card_cell_spans(index: usize, width: GridWidth) -> bool {
+    index == 0 || matches!(width, GridWidth::Medium | GridWidth::Wide)
+}
+
+/// Marks each value that is cut short, so the page can draw its cue on those only.
+fn mark_clipped_values(viewport: &web_sys::Element) {
+    let Ok(values) = viewport.query_selector_all(".af-grid-value") else {
+        return;
+    };
+    for index in 0..values.length() {
+        let Some(value) = values
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+        else {
+            continue;
+        };
+        let _ = if value.scroll_width() > value.client_width() {
+            value.set_attribute("data-clipped", "")
+        } else {
+            value.remove_attribute("data-clipped")
+        };
+    }
+}
+
+/// Page-supplied content for one body cell: `(column key, row)` returns the view
+/// that replaces the default text (a switch, a status chip), or `None` to keep
+/// the default cell. A control placed here stops its own click from reaching the
+/// row, so it does not also activate it.
+pub type GridCellView = Callback<(String, Value), Option<AnyView>>;
 
 #[cfg(test)]
 mod tests {
@@ -779,6 +839,21 @@ mod tests {
         ];
         assert_eq!(grid_comfortable_width(&slim), 544);
         assert_eq!(grid_comfortable_width(&[]), 544);
+    }
+    #[test]
+    fn an_opted_in_grid_stacks_exactly_when_it_would_scroll_sideways() {
+        for columns in [3, 5, 6] {
+            let fit = grid_min_width(columns) as f64;
+            assert!(grid_stacks(fit - 1.0, columns));
+            assert!(!grid_stacks(fit, columns));
+        }
+        // A phone panel stacks even the narrowest table.
+        assert!(grid_stacks(356.0, 1));
+        assert!(card_cell_spans(0, GridWidth::Narrow));
+        assert!(card_cell_spans(2, GridWidth::Wide));
+        assert!(card_cell_spans(1, GridWidth::Medium));
+        assert!(!card_cell_spans(1, GridWidth::Narrow));
+        assert!(!card_cell_spans(3, GridWidth::Regular));
     }
     #[test]
     fn column_widths_follow_their_weights_and_fill_the_table() {
@@ -1155,6 +1230,11 @@ pub fn DataGrid(
     /// than the position.
     #[prop(optional, into)]
     row_key: Option<String>,
+    #[prop(optional)] cell_view: Option<GridCellView>,
+    /// Heading level (4 to 6) of the empty state, for a grid under a section
+    /// heading. Unset keeps [`crate::EmptyState`].
+    #[prop(optional)]
+    empty_heading_level: u8,
 ) -> impl IntoView {
     let scroll = RwSignal::new(0.0f64);
     let sort = RwSignal::new((String::new(), false));
@@ -1169,6 +1249,14 @@ pub fn DataGrid(
     let viewport = NodeRef::<leptos::html::Div>::new();
     let keyboard_target = NodeRef::<leptos::html::Table>::new();
     let size = use_element_size(viewport, (800.0, 440.0));
+    // Re-read whenever the container is measured, once it is in the document.
+    // Card stacking belongs to the v1 markup; a `v2` grid never opts in.
+    let adapts = Memo::new(move |_| {
+        size.track();
+        !v2 && viewport.get().is_some_and(|node| grid_adapts(&node))
+    });
+    let stacked =
+        Memo::new(move |_| adapts.get() && grid_stacks(size.get().0, columns.with(Vec::len)));
     let sorted = Memo::new(move |_| {
         let (key, descending) = sort.get();
         let mut data = filtered.get();
@@ -1243,11 +1331,30 @@ pub fn DataGrid(
     });
     let window = Memo::new(move |_| {
         let len = sorted.with(Vec::len);
+        // Stacked cards have no fixed row height, so every row is drawn.
+        if stacked.get() {
+            return (0, len);
+        }
         let start = ((scroll.get() / 44.0).floor() as usize)
             .saturating_sub(5)
             .min(len);
         let end = (start + (size.get().1 / 44.0).ceil() as usize + 12).min(len);
         (start, end)
+    });
+    Effect::new(move |_| {
+        if !adapts.get() {
+            return;
+        }
+        size.track();
+        window.track();
+        sorted.track();
+        locale.track();
+        stacked.track();
+        request_animation_frame(move || {
+            if let Some(node) = viewport.try_get_untracked().flatten() {
+                mark_clipped_values(&node);
+            }
+        });
     });
     let handle_keydown = move |event: web_sys::KeyboardEvent| {
         let Some(target) = event.target() else {
@@ -1296,7 +1403,19 @@ pub fn DataGrid(
         if keyed {
             tracked_key.set(keys.with_untracked(|keys| keys.get(next).cloned()));
         }
-        if let Some(node) = viewport.get() {
+        if stacked.get_untracked() {
+            // Cards differ in height: let the browser find the row.
+            if let Some(row) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| {
+                    document.get_element_by_id(&format!("af-grid-{grid_id}-row-{next}"))
+                })
+            {
+                let options = web_sys::ScrollIntoViewOptions::new();
+                options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                row.scroll_into_view_with_scroll_into_view_options(&options);
+            }
+        } else if let Some(node) = viewport.get() {
             let y = next as i32 * 44;
             if y < node.scroll_top() {
                 node.set_scroll_top(y);
@@ -1563,6 +1682,7 @@ pub fn DataGrid(
             <div
                 node_ref=viewport
                 class="af-grid obs-scroller max-h-[440px] overflow-auto"
+                class:af-grid-stacked=move || stacked.get()
                 on:scroll=move |_| {
                     if let Some(node) = viewport.get() { scroll.set(node.scroll_top() as f64); }
                 }
@@ -1661,6 +1781,27 @@ pub fn DataGrid(
                                         }
                                     >
                                         {columns.get().into_iter().enumerate().map(|(col_index, column)| {
+                                            // The column's name and width travel with the cell only
+                                            // while its row is a card; a table cell carries neither.
+                                            let heading = column.label.clone();
+                                            let card_label = move || stacked.get().then(|| ui_t(&heading));
+                                            let spans = card_cell_spans(col_index, column.width);
+                                            let card_span = move || (spans && stacked.get()).then_some("full");
+                                            if let Some(body) = cell_view.and_then(|render| render.run((column.key.clone(), row.clone()))) {
+                                                // Not truncated, and no raw-value tooltip: the
+                                                // content is the page's own control or chip.
+                                                return view! {
+                                                    <td
+                                                        role="gridcell"
+                                                        data-grid-col=column.key.clone()
+                                                        class="px-3 py-2 af-grid-custom"
+                                                        data-grid-label=card_label
+                                                        data-grid-span=card_span
+                                                    >
+                                                        {body}
+                                                    </td>
+                                                }.into_any();
+                                            }
                                             let raw = cell_text(&row, &column.key);
                                             let raw_attr = cell_raw_attr(&raw, &column);
                                             let locale_now = locale.get();
@@ -1694,10 +1835,12 @@ pub fn DataGrid(
                                                     class:af-grid-empty-cell=empty
                                                     class:tabular-nums=column.numeric
                                                     title=raw
+                                                    data-grid-label=card_label
+                                                    data-grid-span=card_span
                                                 >
                                                     {body}
                                                 </td>
-                                            }
+                                            }.into_any()
                                         }).collect_view()}
                                     </tr>
                                 }
@@ -1712,9 +1855,15 @@ pub fn DataGrid(
                 </table>
                 <Show when=move || sorted.with(Vec::is_empty)>
                     <div class="af-grid-empty">
-                        <crate::EmptyState title=Signal::derive(move || {
-                            if has_rows.get() { "Grid.noMatchingRows" } else { "Grid.noRows" }.to_string()
-                        }) />
+                        {
+                            let title = Signal::derive(move || {
+                                if has_rows.get() { "Grid.noMatchingRows" } else { "Grid.noRows" }.to_string()
+                            });
+                            match empty_heading_level {
+                                4..=6 => grid_empty_heading(empty_heading_level, title),
+                                _ => view! { <crate::EmptyState title /> }.into_any(),
+                            }
+                        }
                     </div>
                 </Show>
             </div>

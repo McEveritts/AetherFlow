@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { aiCatalog, installAetherFlowMocks, installOutlineMocks } from './support/mockAetherFlow';
+import { aiCatalog, installAetherFlowMocks, installOutlineMocks, installSettingsRichRoutes } from './support/mockAetherFlow';
 import { clickAction } from './support/menus';
 
 // Runtime guard for the one-surface design (docs/design-system.md): page content
@@ -18,7 +18,10 @@ const TABS = [
 ];
 
 // Settings pages that mount only when their subtab is open (General is the default).
-const SETTINGS_SUBTABS = ['Appearance & device', 'FlowAI', 'Notifications', 'Updates', 'Backups & restore', 'Single sign-on'];
+const SETTINGS_SUBTABS = [
+  'FlowAI', 'Notifications', 'Updates', 'Backups & restore', 'Single sign-on',
+  'Metadata', 'Appearance & device', 'Security & 2FA',
+];
 
 // Network sub-tabs that mount lazily inside TabPanel.
 const NETWORK_SUBTABS = ['WireGuard', 'Tailscale', 'Outline', 'External access', 'Diagnostics'];
@@ -1149,6 +1152,32 @@ const FLOWAI_LANDED_STYLES: Record<'dark' | 'light', Record<string, unknown>> = 
   },
 };
 
+async function setupSeededSettingsAudit(
+  page: Page,
+  options: { theme: 'dark' | 'light'; touchMode?: boolean },
+) {
+  await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await installOutlineMocks(page, { variant: 'running' });
+  await installSettingsRichRoutes(page, {
+    role: 'admin',
+    updateState: 'available',
+    backupState: 'populated',
+    totpEnabled: true,
+    oidcWithApps: true,
+    notificationsPopulated: true,
+    metadataPopulated: true,
+  });
+  await page.addInitScript(({ theme, touchMode }) => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.localStorage.setItem('aetherflow-theme', theme);
+    if (touchMode) {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    }
+  }, { theme: options.theme, touchMode: Boolean(options.touchMode) });
+}
+
 function buildSeededFlowAiAuditThreads() {
   const now = Date.now();
   const created = new Date(now - 10 * 60_000).toISOString();
@@ -1780,6 +1809,120 @@ test.describe('one-surface layout', () => {
         });
       }
       expect(findings).toEqual([]);
+    });
+
+    test(`Settings v2 populated state passes flat surface audit in ${theme} mode`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setupSeededSettingsAudit(page, { theme });
+      await page.goto('/?tab=settings');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 2 })).toBeVisible();
+      await page.waitForLoadState('networkidle');
+
+      const audit = async (label: string) => {
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const stateFindings: Array<Finding & { state: string; kind: string }> = [];
+        for (const [kind, list] of Object.entries(result)) {
+          stateFindings.push(...list.map(finding => ({ state: label, kind, ...finding })));
+        }
+        expect(stateFindings, `${theme} Settings v2 ${label}`).toEqual([]);
+      };
+
+      await audit('General');
+
+      // Audit General dirty + inline validation state, then discard cleanly.
+      const timezone = page.getByLabel('Timezone', { exact: true });
+      await timezone.fill('Mars/Olympus');
+      await expect(page.getByText('Not a recognised time zone.')).toBeVisible();
+      // The error border fades in; audit the settled colour, not a transition frame.
+      await timezone.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+      await audit('General (dirty/invalid)');
+      await page.getByRole('button', { name: 'Discard changes', exact: true }).click();
+
+      for (const subtab of SETTINGS_SUBTABS) {
+        await test.step(subtab, async () => {
+          await page.getByRole('tab', { name: subtab, exact: true }).click();
+          await page.waitForLoadState('networkidle');
+          await audit(subtab);
+
+          if (subtab === 'Notifications') {
+            const trigger = page.locator('.af-channel-row .af-menu-trigger').first();
+            await expect(trigger).toBeVisible();
+            await trigger.click();
+            await expect(page.getByRole('button', { name: 'Delete channel', exact: true })).toBeVisible();
+            await audit('Notifications (row menu open)');
+            await page.keyboard.press('Escape');
+          } else if (subtab === 'Single sign-on') {
+            await page.getByRole('button', { name: 'Add app', exact: true }).click();
+            const dialog = page.getByRole('dialog');
+            await expect(dialog).toBeVisible();
+            await audit('Single sign-on (Add app dialog open)');
+            await page.keyboard.press('Escape');
+            await expect(dialog).toBeHidden();
+          }
+        });
+      }
+    });
+
+    test(`Settings v2 populated state stays flat and overflow-free in ${theme} narrow Touch Mode`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await setupSeededSettingsAudit(page, { theme, touchMode: true });
+      await page.goto('/?tab=settings');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+      await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 2 })).toBeVisible();
+      await page.waitForLoadState('networkidle');
+
+      const auditSubtab = async (label: string) => {
+        const overflow = await page.evaluate(() => {
+          const main = document.querySelector('main[data-dashboard-main]');
+          return {
+            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            mainOverflow: main ? main.scrollWidth - main.clientWidth : 0,
+          };
+        });
+        expect(overflow.docOverflow, `${theme} 390px ${label} doc overflow`).toBeLessThanOrEqual(1);
+        expect(overflow.mainOverflow, `${theme} 390px ${label} main overflow`).toBeLessThanOrEqual(1);
+
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const findings = Object.entries(result).flatMap(([kind, list]) =>
+          list.map(finding => ({ state: `${theme}-touch-${label}`, kind, ...finding })),
+        );
+        expect(findings, `${theme} 390px ${label}`).toEqual([]);
+      };
+
+      await auditSubtab('General');
+      for (const subtab of SETTINGS_SUBTABS) {
+        await test.step(subtab, async () => {
+          await page.getByRole('tab', { name: subtab, exact: true }).click();
+          await page.waitForLoadState('networkidle');
+          await auditSubtab(subtab);
+
+          if (subtab === 'Notifications') {
+            const trigger = page.locator('.af-channel-row .af-menu-trigger').first();
+            await expect(trigger).toBeVisible();
+            await trigger.click();
+            await expect(page.getByRole('button', { name: 'Delete channel', exact: true })).toBeVisible();
+            await auditSubtab('Notifications (row menu open)');
+            await page.keyboard.press('Escape');
+          } else if (subtab === 'Security & 2FA') {
+            await page.getByRole('button', { name: 'Enroll authenticator', exact: true }).click();
+            const dialog = page.getByRole('dialog', { name: 'Enroll TOTP authenticator' });
+            await expect(dialog).toBeVisible();
+            await auditSubtab('Security & 2FA (TOTP dialog open)');
+            await page.keyboard.press('Escape');
+            await expect(dialog).toBeHidden();
+          }
+        });
+      }
     });
 
     test(`FlowAI v2 populated state passes flat surface audit in ${theme} mode`, async ({ page }) => {
@@ -3471,7 +3614,7 @@ test('phone notification text opens in full and channel actions align below each
   const channels = page.locator('.af-channel-row');
   await expect(channels).toHaveCount(3);
   const bounds = await channels.evaluateAll(rows => rows.map(row => ({
-    nameBottom: row.querySelector('h3')!.getBoundingClientRect().bottom,
+    nameBottom: row.querySelector('h5')!.getBoundingClientRect().bottom,
     actionsTop: row.querySelector('.af-actions')!.getBoundingClientRect().top,
     menuRight: row.querySelector('.af-menu-trigger')!.getBoundingClientRect().right,
   })));

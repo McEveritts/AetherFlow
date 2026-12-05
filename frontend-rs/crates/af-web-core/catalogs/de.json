@@ -1018,6 +1018,8 @@
   "Directory": "Verzeichnis",
   "Directory picker": "Verzeichnisauswahl",
   "Disable TOTP": "TOTP deaktivieren",
+  "TOTP enabled": "TOTP aktiviert",
+  "TOTP not enabled": "TOTP nicht aktiviert",
   "Disable public access to {name}? Existing copies of the URL will stop working.": "Öffentlichen Zugriff auf {name} deaktivieren? Vorhandene Kopien der URL funktionieren nicht mehr.",
   "Disable public access to {}? Existing copies of the URL will stop working.": "Öffentlichen Zugriff auf {} deaktivieren? Vorhandene Kopien der URL funktionieren nicht mehr.",
   "Disable two-factor authentication?": "Zwei-Faktor-Authentifizierung deaktivieren?",
@@ -1333,7 +1335,8 @@
     "sandboxPartial": "Teilweise: Diesem Kernel fehlen einige Schutzfunktionen",
     "sandboxUnavailable": "Nicht verfügbar: Dieser Kernel unterstützt Landlock nicht",
     "sandboxOff": "Aus, mit AF_AI_CLI_SANDBOX abgeschaltet",
-    "probeSkipped": "Die Statusprüfung wurde übersprungen, weil alle CLI-Sitzungen belegt sind. Versuchen Sie es gleich noch einmal."
+    "probeSkipped": "Die Statusprüfung wurde übersprungen, weil alle CLI-Sitzungen belegt sind. Versuchen Sie es gleich noch einmal.",
+    "availableToYou": "Für Sie verfügbar"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI-Unterhaltung",
@@ -1549,7 +1552,6 @@
   "Local Anthropic endpoint": "Lokaler Anthropic-Endpunkt",
   "Local Storage": "Lokaler Speicher",
   "Local model": "Lokales Modell",
-  "Local runtime": "Lokale Laufzeit",
   "Location": "Standort",
   "Log controls": "Protokollkontrollen",
   "Log line count": "Anzahl der Protokollzeilen",
@@ -2279,7 +2281,8 @@
     "openPolicy": "Richtlinie öffnen",
     "changeInSettings": "In den Einstellungen ändern",
     "ingressNoBaseDomain": "Keine Basisdomain festgelegt. Legen Sie sie in den Einstellungen fest, um öffentliche Adressen zu bilden.",
-    "saveConflict": "Die Einstellungen wurden beim Speichern auf dem Server geändert. Ihre Änderungen sind noch vorhanden; prüfen Sie sie und speichern Sie erneut."
+    "saveConflict": "Die Einstellungen wurden beim Speichern auf dem Server geändert. Ihre Änderungen sind noch vorhanden; prüfen Sie sie und speichern Sie erneut.",
+    "saveBlocked": "{tab} – {reason}"
   },
   "SettingsAppearance": {
     "tab": "Darstellung & Gerät",
@@ -2316,7 +2319,13 @@
     "nightly": "Nightly (täglich)",
     "nightlyDescription": "Die neuesten Änderungen aus dem Nightly-Zweig. Mit Ecken und Kanten ist zu rechnen.",
     "saveBeforeInstall": "Speichern Sie den Kanal, bevor Sie nach Updates suchen oder sie installieren.",
-    "saveChannel": "Kanal speichern"
+    "saveChannel": "Kanal speichern",
+    "heroAvailable": "AetherFlow {version} ist verfügbar",
+    "heroUpToDate": "AetherFlow {version} ist aktuell",
+    "heroOnVersion": "Derzeit läuft {version}.",
+    "heroInstalling": "{version} wird installiert…",
+    "heroInstallingUpdate": "Update wird installiert…",
+    "heroCheckFailed": "Suche nach Updates fehlgeschlagen"
   },
   "Settings saved": "Einstellungen gespeichert",
   "Severity": "Schwere",
@@ -3185,7 +3194,28 @@
   "SettingsUi": {
     "copy": "Kopieren",
     "copied": "Kopiert",
-    "copyFailed": "Kopieren fehlgeschlagen"
+    "copyFailed": "Kopieren fehlgeschlagen",
+    "sectionsNav": "Einstellungsbereiche",
+    "noChannels": "Keine Versandkanäle konfiguriert",
+    "noActiveSessions": "Keine aktiven Sitzungen",
+    "totpStepKey": "Oder geben Sie den Einrichtungsschlüssel manuell ein:",
+    "navGroup": {
+      "server": "Server",
+      "you": "Sie"
+    },
+    "paneDesc": {
+      "general": "Standardwerte für alle, die diesen Server nutzen.",
+      "providers": "Wählen Sie den von FlowAI genutzten Assistenten und verbinden Sie erreichbare Anbieter.",
+      "notifications": "Wohin Warnungen gesendet werden und welche Ereignisse sie auslösen.",
+      "updates": "Signierte Versionen für diesen Server, vor der Installation geprüft.",
+      "backups": "Schnappschüsse der Konfiguration und Anwendungsdaten dieses Servers.",
+      "profile": "Ihr Profil, Passwort, Zwei-Faktor-Anmeldung und aktive Sitzungen.",
+      "metadata": "Mediendateien mit Titeln, Covern und Bewertungen anreichern."
+    },
+    "enableRuleNamed": "Alarmregel {name} aktivieren",
+    "authenticatorApp": "Authentifizierungs-App",
+    "authenticatorAppDesc": "Bei der Anmeldung wird zusätzlich ein sechsstelliger Code aus Ihrer Authentifizierungs-App abgefragt.",
+    "emailInvalid": "Geben Sie eine gültige E-Mail-Adresse ein"
   },
   "SettingsBackups": {
     "appVersion": "App-Version",
@@ -3228,7 +3258,6 @@
     "onlyBackupNote": "Die einzige verbleibende Sicherung kann nicht gelöscht werden.",
     "restoreTitle": "Wiederherstellen",
     "retention": "AetherFlow behält die {max} neuesten Sicherungen. Ältere werden entfernt, sobald sie mehr als {days} Tage alt sind.",
-    "retentionTitle": "Aufbewahrung",
     "runNow": "Jetzt sichern",
     "samples": "Lastmesswerte: {count}",
     "scheduleIntro": "Sicherungen sind geprüfte Momentaufnahmen der AetherFlow-Datenbank. App-Daten und Mediendateien sind nicht enthalten.",
@@ -3239,7 +3268,6 @@
     "smart": "Intelligent",
     "smartHint": "Eine Sicherung pro Tag zur ruhigsten auf diesem Server gemessenen Stunde.",
     "stageIntro": "Laden Sie eine .sqlite-Sicherung von einem anderen Server hoch. Sie wird geprüft und zur Liste hinzugefügt. Die aktive Datenbank wird nicht ersetzt.",
-    "stageTitle": "Sicherung hochladen",
     "status": "Status",
     "stepHealth": "Prüfen Sie, ob der Host fehlerfrei läuft.",
     "stepPreflight": "Zeigen Sie eine Vorschau der Wiederherstellung an. Nichts wird geschrieben und kein Dienst angehalten.",

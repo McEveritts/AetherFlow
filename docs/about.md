@@ -30,7 +30,9 @@ AetherFlow enforces privilege separation and direct bare-metal integration ([Sys
 
 ### 1. Rust WebAssembly Dashboard (`frontend-rs`)
 
-Built on **Leptos Rust WebAssembly** across **16 dashboard tabs** (`Overview`, `Approval Inbox`, `Services`, `Marketplace`, `McBrowser`, `File Share`, `Streaming`, `MediaFlow`, `FlowAI`, `Network`, `Cluster`, `Users`, `Audit Trail`, `Settings`, `Notifications`, `Quotas`):
+Built on **Leptos Rust WebAssembly** across **15 dashboard tabs** (`Overview`, `Approval Inbox`, `Services`, `Marketplace`, `McBrowser`, `File Share`, `Streaming`, `MediaFlow`, `FlowAI`, `Network`, `Cluster`, `Users`, `Audit Trail`, `Settings`, `Quotas`):
+
+- **Grouped Settings Workspace**: Organizes configuration into a vertical grouped sidebar (**Server**: `General`, `FlowAI`, `Notifications`, `Updates`, `Backups & restore`, `Single sign-on`, `Metadata`; **You**: `Appearance & device`, `Security & 2FA`, collapsing to a horizontal strip below 1100px). Server forms show save state and **Save** / **Discard changes** actions in the panel footer, while **Appearance & device** applies browser-local preferences immediately with no save bar.
 
 - **Distinguishing McBrowser vs File Share**: **McBrowser** provides per-user tenant file management under `/var/lib/aetherflow/mcbrowser/user-<id>` with optional public share links ([McBrowser & Storage](./mcbrowser.md)), whereas **File Share** manages admin-staged uploaded files, folders, and expiring share transfers backed by `/var/lib/aetherflow/uploads` (`/api/v1/admin/fileshare/*` and `/api/v1/auth/fileshare/*`).
 - **MediaFlow**: Automated media scan and transcode approval workflow integrated with Peer Clustering queues.

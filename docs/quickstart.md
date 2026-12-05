@@ -86,12 +86,12 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
    ![Step 1 — Enter your administrator credentials in the login form and click Sign in](assets/guides/quickstart/01-sign-in.png)
 
-2. **Tour the Dashboard**: After signing in, locate the main shell controls: the **navigation sidebar (1)** across all 16 tabs, the **Active server switcher (2)** for local or paired peers, the **API status indicator (3)**, global **search (4)**, and the dark/light **theme toggle (5)**.
+2. **Tour the Dashboard**: After signing in, locate the main shell controls: the **navigation sidebar (1)** across all 15 tabs, the **Active server switcher (2)** for local or paired peers, the **API status indicator (3)**, global **search (4)**, and the dark/light **theme toggle (5)**.
 
    ![Step 2 — Overview workspace tour: sidebar (1), server switcher (2), API status indicator (3), search (4), and theme toggle (5)](assets/guides/quickstart/02-overview-tour.png)
 
-3. **Configure Base Domain**: In the Onboarding Wizard (`baseDomain` runtime UI setting, seeded if `--domain` / `AETHERFLOW_BASE_DOMAIN` is set) or **Settings → General**, set `baseDomain` (for example `example.com`) so enabled HTTP apps resolve at `<app>.example.com`.
-4. **Enroll TOTP 2FA (Recommended)**: In **Settings → Security & 2FA**, scan the QR code with an authenticator app and verify a 6-digit code.
+3. **Configure Base Domain**: In the Onboarding Wizard (`baseDomain` runtime UI setting, seeded if `--domain` / `AETHERFLOW_BASE_DOMAIN` is set) or **Settings → General** (under **Server**), set `baseDomain` (for example `example.com`) and click **Save settings** in the panel footer so enabled HTTP apps resolve at `<app>.example.com`.
+4. **Enroll TOTP 2FA (Recommended)**: In **Settings → Security & 2FA** (under **You**, alongside **Appearance & device**), scan the QR code with an authenticator app and verify a 6-digit code.
 
 > [!IMPORTANT]
 > **Store your recovery codes.** If you lose access to your authenticator device, you will need a recovery code (or root SQLite access on the host) to recover administrative login.

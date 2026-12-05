@@ -2,7 +2,7 @@
 use super::*;
 use crate::tabs::ai_chat::catalog::{kind_label_key, provider_label, Catalog};
 use crate::tabs::ai_chat::errors;
-use crate::tabs::l10n::{fmt_or_dash, fmt_time, ActionMenu, Badge};
+use crate::tabs::l10n::{fmt_or_dash, fmt_time, ActionMenu};
 use af_models::ai_models::{
     cloud_provider_for_model, model_matches_provider, provider_info, ProviderKind,
     PROVIDERS as PROVIDER_INFO, PROVIDER_ANTHROPIC, PROVIDER_ANTHROPIC_LOCAL, PROVIDER_CLAUDE_CLI,
@@ -10,12 +10,14 @@ use af_models::ai_models::{
     PROVIDER_OPENAI,
 };
 use af_web_core::api::ApiError;
+use af_web_ui::{Icon, IconName};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod default_assistant;
-pub(super) use default_assistant::blocks_save;
 use default_assistant::*;
+pub(super) use default_assistant::{blocks_save, edited_model_is_invalid};
 mod keys;
+pub(super) use keys::anthropic_rebind_required;
 use keys::*;
 mod member;
 use member::*;
@@ -300,6 +302,54 @@ pub(super) fn ProviderSettings(
     }
 }
 
+/// Splits a translated `FlowAISettings.runAs` template around `{user}` and
+/// `{home}` into `(text, is_mono)` segments, preserving every locale's word order.
+fn split_run_as(template: &str, user: &str, home: &str) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next_user = rest.find("{user}").map(|idx| (idx, "{user}", user));
+        let next_home = rest.find("{home}").map(|idx| (idx, "{home}", home));
+        let chosen = match (next_user, next_home) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((idx, token, value)) = chosen else {
+            segments.push((rest.to_string(), false));
+            break;
+        };
+        if idx > 0 {
+            segments.push((rest[..idx].to_string(), false));
+        }
+        segments.push((value.to_string(), true));
+        rest = &rest[idx + token.len()..];
+    }
+    segments
+}
+
+/// Moves the punctuation that directly follows a monospace value (the full stop
+/// after the home path) onto that segment, so it never wraps to a line of its own.
+/// Returns `(text, is_mono, tail)`; text and tails still join to the sentence.
+fn attach_tails(segments: Vec<(String, bool)>) -> Vec<(String, bool, String)> {
+    let mut joined: Vec<(String, bool, String)> = Vec::new();
+    for (mut part, is_mono) in segments {
+        if let Some((_, true, tail)) = joined.last_mut() {
+            if !is_mono {
+                let end = part
+                    .find(|c: char| c.is_whitespace() || c.is_alphanumeric())
+                    .unwrap_or(part.len());
+                *tail = part.drain(..end).collect();
+            }
+        }
+        if !part.is_empty() {
+            joined.push((part, is_mono, String::new()));
+        }
+    }
+    joined
+}
+
 #[component]
 fn AdminProviders(
     draft: JsonDraft,
@@ -407,24 +457,12 @@ fn AdminProviders(
         });
     };
     let can_write = Signal::derive(move || context.can_write_area(PeerArea::Settings));
-    let mismatch = Memo::new(move |_| {
-        draft.with(|d| blocks_save(&d.value().unwrap_or(Value::Null), d.dirty_fields()))
-    });
     let rebind = Memo::new(move |_| {
         draft.with(|d| anthropic_rebind_required(d.baseline(), &d.value().unwrap_or(Value::Null)))
     });
-    let blocked = Signal::derive(move || !can_write.get() || mismatch.get() || rebind.get());
-    let blocked_reason = Signal::derive(move || {
-        if let Some(reason) = context.area_block_reason(PeerArea::Settings, true) {
-            reason
-        } else if mismatch.get() {
-            tt(context, "FlowAISettings.fixModel")
-        } else if rebind.get() {
-            tt(context, "FlowAISettings.endpointGuardRequired")
-        } else {
-            String::new()
-        }
-    });
+    let block = Memo::new(move |_| draft.with(draft_block));
+    let blocked = Signal::derive(move || !can_write.get() || block.get().is_some());
+    let blocked_reason = Signal::derive(move || save_title(context, block.get()));
     let rows = move |kind: ProviderKind| {
         PROVIDER_INFO
             .iter()
@@ -432,86 +470,176 @@ fn AdminProviders(
             .map(|info| view! { <ProviderRow panel provider=info.id /> })
             .collect_view()
     };
+    // The run-as user and home are shown in monospace.
+    let cli_description = ViewFn::from(move || {
+        view! {
+            {move || {
+                let run_as = panel.status.data.with(|status| status["runAs"].clone());
+                let (user, home) = (text(&run_as, "user"), text(&run_as, "home"));
+                let intro = tt(context, "FlowAISettings.cliIntro");
+                if user.is_empty() || home.is_empty() {
+                    view! { <span>{intro}</span> }.into_any()
+                } else {
+                    let template = tt(context, "FlowAISettings.runAs");
+                    let segments = attach_tails(split_run_as(&template, &user, &home));
+                    view! {
+                        <span>
+                            {intro}
+                            " "
+                            {segments
+                                .into_iter()
+                                .map(|(part, is_mono, tail)| {
+                                    if !is_mono {
+                                        return view! { <span>{part}</span> }.into_any();
+                                    }
+                                    let value = view! {
+                                        <code class="af-set-prov-mono af-set-wrap">
+                                            {wrapped_value(&part)}
+                                        </code>
+                                    };
+                                    if tail.is_empty() {
+                                        value.into_any()
+                                    } else {
+                                        view! {
+                                            <span class="af-set-prov-tail">{value}{tail}</span>
+                                        }
+                                            .into_any()
+                                    }
+                                })
+                                .collect_view()}
+                        </span>
+                    }
+                    .into_any()
+                }
+            }}
+        }
+    });
+    let recheck_tool = ViewFn::from(move || {
+        view! {
+            <button
+                type="button"
+                class="af-btn af-v2-btn--sm"
+                disabled=move || rechecking.get()
+                on:click=move |_| recheck()
+            >
+                <Icon name=IconName::RefreshCw />
+                <span>
+                    {move || tt(
+                        context,
+                        if rechecking.get() {
+                            "FlowAISettings.statusChecking"
+                        } else {
+                            "FlowAISettings.recheck"
+                        },
+                    )}
+                </span>
+            </button>
+        }
+    });
     view! {
         <Show when=move || !can_write.get()>
-            <p class="af-notice af-notice-warn">
-                {move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}
-            </p>
+            <div class="af-notice af-notice-warn af-v2-callout" data-tone="warn">
+                <Icon name=IconName::CircleAlert />
+                <span>
+                    {move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}
+                </span>
+            </div>
         </Show>
-        <fieldset class="min-w-0 space-y-6" disabled=move || !can_write.get()>
-            <DefaultAssistant panel />
-            <Section>
-                <div class="af-section-head">
-                    <h2>{move || tt(context, kind_label_key(ProviderKind::Cli))}</h2>
-                    <div class="af-actions">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            data-tone="accent"
-                            disabled=move || rechecking.get()
-                            on:click=move |_| recheck()
-                        >
-                            {move || tt(
-                                context,
-                                if rechecking.get() {
-                                    "FlowAISettings.statusChecking"
-                                } else {
-                                    "FlowAISettings.recheck"
-                                },
-                            )}
-                        </button>
-                    </div>
-                </div>
-                <p class="text-xs text-[var(--af-fg-muted)] py-2">
-                    {move || {
-                        let run_as = panel.status.data.with(|status| status["runAs"].clone());
-                        let (user, home) = (text(&run_as, "user"), text(&run_as, "home"));
-                        let intro = tt(context, "FlowAISettings.cliIntro");
-                        if user.is_empty() || home.is_empty() {
-                            intro
-                        } else {
-                            format!(
-                                "{intro} {}",
-                                tt_with(
-                                    context,
-                                    "FlowAISettings.runAs",
-                                    &[("user", &user), ("home", &home)],
-                                ),
-                            )
-                        }
-                    }}
-                </p>
+        <fieldset class="af-set-prov-stack min-w-0" disabled=move || !can_write.get()>
+            <DefaultAssistant panel busy on_save blocked blocked_reason rebind />
+            <SettingsGroup
+                title=kind_label_key(ProviderKind::Cli)
+                description_view=cli_description
+                tools=recheck_tool
+                panel=false
+            >
                 <Show when=move || panel.status.error.with(Option::is_some)
                     && panel.status.data.with(Value::is_null)>
-                    <p role="status" class="af-notice af-notice-info text-sm">
-                        {move || tt(context, "FlowAISettings.statusUnavailable")}
-                    </p>
+                    <div role="status" class="af-notice af-notice-info af-v2-callout" data-tone="accent">
+                        <Icon name=IconName::Info />
+                        <span>{move || tt(context, "FlowAISettings.statusUnavailable")}</span>
+                    </div>
                 </Show>
-                <div class="af-provider-list">{rows(ProviderKind::Cli)}</div>
+                <div class="af-provider-list af-v2-panel af-set-list">{rows(ProviderKind::Cli)}</div>
+            </SettingsGroup>
+            <Section
+                title=Signal::derive(move || tt(context, kind_label_key(ProviderKind::Cloud)))
+                heading_level=4
+            >
+                <div class="af-provider-list af-v2-panel af-set-list">{rows(ProviderKind::Cloud)}</div>
             </Section>
-            <Section title=Signal::derive(move || tt(context, kind_label_key(ProviderKind::Cloud)))>
-                <p class="text-xs text-[var(--af-fg-muted)] py-2">
-                    {move || tt(context, "FlowAISettings.testHint")}
+            <Section
+                title=Signal::derive(move || tt(context, kind_label_key(ProviderKind::Local)))
+                heading_level=4
+            >
+                <div class="af-provider-list af-v2-panel af-set-list">{rows(ProviderKind::Local)}</div>
+                <p class="af-set-note">
+                    <Icon name=IconName::Info />
+                    <span>{move || tt(context, "FlowAISettings.testHint")}</span>
                 </p>
-                <div class="af-provider-list">{rows(ProviderKind::Cloud)}</div>
             </Section>
-            <Section title=Signal::derive(move || tt(context, kind_label_key(ProviderKind::Local)))>
-                <div class="af-provider-list">{rows(ProviderKind::Local)}</div>
-            </Section>
-            <Show when=move || rebind.get()>
-                <p role="alert" class="af-notice af-notice-danger text-sm">
-                    {move || tt(context, "FlowAISettings.endpointGuardRequired")}
-                </p>
-            </Show>
-            <DraftButtons
-                draft
-                busy
-                on_save
-                label="Settings.saveConfig"
-                saving_label="Settings.saving"
-                disabled=blocked
-                title=blocked_reason
-            />
         </fieldset>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attach_tails, split_run_as};
+
+    #[test]
+    fn punctuation_after_a_value_stays_with_it() {
+        let join = |template: &str| {
+            attach_tails(split_run_as(template, "af", "/srv/af"))
+                .into_iter()
+                .map(|(part, mono, tail)| format!("{part}|{mono}|{tail}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            join("Run as {user} with home {home}."),
+            [
+                "Run as |false|",
+                "af|true|",
+                " with home |false|",
+                "/srv/af|true|."
+            ]
+        );
+        assert_eq!(
+            join("{home}。{user} 身份"),
+            ["/srv/af|true|。", "af|true|", " 身份|false|"]
+        );
+    }
+
+    #[test]
+    fn run_as_template_marks_user_and_home_as_monospace() {
+        assert_eq!(
+            split_run_as(
+                "They run as {user} with home {home}.",
+                "aetherflow",
+                "/var/lib/aetherflow"
+            ),
+            vec![
+                ("They run as ".into(), false),
+                ("aetherflow".into(), true),
+                (" with home ".into(), false),
+                ("/var/lib/aetherflow".into(), true),
+                (".".into(), false),
+            ]
+        );
+        // Handles reversed placeholder order in other locales.
+        assert_eq!(
+            split_run_as("Home {home} ({user})", "af", "/srv/af"),
+            vec![
+                ("Home ".into(), false),
+                ("/srv/af".into(), true),
+                (" (".into(), false),
+                ("af".into(), true),
+                (")".into(), false),
+            ]
+        );
+        // Plain fallback when no placeholders exist.
+        assert_eq!(
+            split_run_as("Static text", "af", "/srv/af"),
+            vec![("Static text".into(), false)]
+        );
     }
 }

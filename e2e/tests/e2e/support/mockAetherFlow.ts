@@ -542,9 +542,13 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     await json(route, { status: 'idle', progress: 0 });
   });
 
-  // Settings → Backups & restore and Single sign-on read these as they mount.
+  // Settings → Backups & restore, Single sign-on, Security & 2FA, and Metadata read these as they mount.
   // Writes fall through so a spec has to say what each one returns.
   const settingsReads: Array<[RegExp, unknown]> = [
+    [/\/api\/v1\/auth\/sessions(?:\?.*)?$/, { sessions: [] }],
+    [/\/api\/v1\/auth\/user\/quota(?:\?.*)?$/, { configured: false, used_bytes: 0, quota_bytes: 0 }],
+    [/\/api\/v1\/admin\/ai\/metadata\/results(?:\?.*)?$/, []],
+    [/\/api\/v1\/admin\/ai\/metadata\/status(?:\?.*)?$/, { scanning: false, done: 0, total: 0, progress: 0 }],
     [/\/api\/v1\/admin\/backup\/list(?:\?.*)?$/, []],
     [/\/api\/v1\/admin\/backup\/overview(?:\?.*)?$/, {
       directory: '/var/lib/aetherflow/backups',
@@ -1109,3 +1113,5 @@ export async function stabilizeVisuals(page: Page) {
     }
   });
 }
+
+export * from './settingsFixtures';

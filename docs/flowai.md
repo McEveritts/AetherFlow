@@ -10,7 +10,7 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
 ## Step-by-Step Workflow
 
-1. **Configure an AI provider**: Open **Settings → FlowAI**, open a provider row (a subscription CLI, a cloud API such as Gemini, OpenAI or Anthropic, or a local runtime such as LM Studio, Ollama or Anthropic-compatible), enter its API key, endpoint or sign-in, click its **Test** button, and save. Choose the default assistant at the top of the page. See also [Configuration Reference](./configuration.md#flowai-multi-provider-engine) and [API Reference](./API.md#7-flowai-action-approval-gate--audit-log-apiv1authai-apiv1adminactions).
+1. **Configure an AI provider**: Open **Settings → FlowAI** (under **Server**), toggle a subscription CLI inline or open **Edit settings** from a cloud API (Gemini, OpenAI, Anthropic) or local runtime (LM Studio, Ollama, Anthropic-compatible) row menu, enter its API key, endpoint or sign-in, click its **Test** button, and save using **Save configuration** in the **Default assistant** panel footer at the top of the page. See also [Configuration Reference](./configuration.md#flowai-multi-provider-engine) and [API Reference](./API.md#7-flowai-action-approval-gate--audit-log-apiv1authai-apiv1adminactions).
 
    ![Step 1 — Configure an AI provider, API key or local endpoint, and test connectivity in Settings → FlowAI](assets/guides/flowai/01-providers.png)
 

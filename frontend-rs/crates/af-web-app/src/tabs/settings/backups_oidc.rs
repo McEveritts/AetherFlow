@@ -1,7 +1,6 @@
 use super::*;
-use crate::tabs::l10n::EmptyState;
 use af_web_core::api::api_url_for_server;
-use af_web_ui::ActionMenu;
+use af_web_ui::{ActionMenu, Icon, IconName};
 
 mod summary;
 use summary::*;
@@ -152,7 +151,7 @@ pub(super) fn RadioOptions(
             .collect::<Vec<_>>(),
     );
     view! {
-        <div role="radiogroup" class="space-y-1 min-w-0" aria-label=move || label.get()>
+        <div role="radiogroup" class="af-set-choices min-w-0" aria-label=move || label.get()>
             {choices
                 .into_iter()
                 .enumerate()
@@ -166,7 +165,7 @@ pub(super) fn RadioOptions(
                             type="button"
                             role="radio"
                             id=id
-                            class="af-option block w-full text-left px-3 py-2.5 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                            class="af-option af-set-choice aria-disabled:cursor-not-allowed"
                             aria-checked=move || (selected.get() == value).to_string()
                             aria-labelledby=labelled_by
                             aria-describedby=described_by
@@ -205,11 +204,14 @@ pub(super) fn RadioOptions(
                                 }
                             }
                         >
-                            <span class="af-item-title block" id=name_id>
-                                {move || tt(context, name)}
-                            </span>
-                            <span class="block text-xs text-[var(--af-fg-muted)] break-words" id=hint_id>
-                                {move || tt(context, hint)}
+                            <span class="af-set-radio" aria-hidden="true"></span>
+                            <span class="af-set-choice-body">
+                                <span class="af-item-title af-set-choice-title" id=name_id>
+                                    {move || tt(context, name)}
+                                </span>
+                                <span class="af-set-choice-desc" id=hint_id>
+                                    {move || tt(context, hint)}
+                                </span>
                             </span>
                         </button>
                     }
@@ -692,418 +694,563 @@ pub(super) fn BackupsSettings() -> impl IntoView {
     let schedule_known = Memo::new(move |_| matches!(mode.get().as_str(), "manual" | "smart"));
     let schedule_label = Signal::derive(move || tt(context, "SettingsBackups.scheduleTitle"));
     view! {
-        <div class="space-y-8 min-w-0">
-            <Show when=move || !can_read_settings.get()>
-                <p role="status" class="af-notice af-notice-warn text-xs">
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Settings, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
-            </Show>
-            <div data-testid="backup-summary">
-                <SummaryStrip>
-                    <SummaryTile
-                        label="SettingsBackups.lastBackup"
-                        value=Signal::derive(move || {
-                            overview.data.with(|data| last_backup_value(context, data, clock.get()))
-                        })
-                        hint=move || {
-                            overview
-                                .data
-                                .with(|data| optional_time(context, &data["latest"]["timestamp"]))
-                        }
-                    />
-                    <SummaryTile
-                        label="SettingsBackups.kept"
-                        value=Signal::derive(move || {
-                            overview.data.with(|data| kept_value(context, data))
-                        })
-                        hint=move || overview.data.with(|data| skipped_hint(context, data))
-                    />
-                    <SummaryTile
-                        label="SettingsBackups.totalSize"
-                        value=Signal::derive(move || {
-                            overview.data.with(|data| total_size_value(context, data))
-                        })
-                    />
-                    <SummaryTile
-                        label="SettingsBackups.nextRun"
-                        value=Signal::derive(move || {
-                            schedule.data.with(|data| next_run_value(context, data, clock.get()))
-                        })
-                        hint=move || schedule.data.with(|data| next_run_hint(context, data))
-                    />
-                </SummaryStrip>
+        // Without the settings grant nothing here is known, so nothing is claimed:
+        // the pane keeps its head and the one permission callout.
+        <Show when=move || can_read_settings.get()>
+        <div class="af-set-stack min-w-0">
+            <div class="af-v2-panel af-set-backup-summary" data-testid="backup-summary">
+                <dl class="af-set-facts">
+                    <div>
+                        <dt>{move || tt(context, "SettingsBackups.lastBackup")}</dt>
+                        <dd>
+                            <span>
+                                {move || {
+                                    overview
+                                        .data
+                                        .with(|data| last_backup_value(context, data, clock.get()))
+                                }}
+                            </span>
+                            {move || {
+                                let hint = overview
+                                    .data
+                                    .with(|data| optional_time(context, &data["latest"]["timestamp"]));
+                                (!hint.is_empty()).then(|| view! { <small>{hint}</small> })
+                            }}
+                        </dd>
+                    </div>
+                    <div>
+                        <dt>{move || tt(context, "SettingsBackups.kept")}</dt>
+                        <dd class="tabular-nums">
+                            <span>
+                                {move || overview.data.with(|data| kept_value(context, data))}
+                            </span>
+                            {move || {
+                                let hint = overview.data.with(|data| skipped_hint(context, data));
+                                (!hint.is_empty()).then(|| {
+                                    view! {
+                                        <small class="af-set-fact-chip">
+                                            <span
+                                                class="af-v2-chip af-v2-chip--sm"
+                                                data-tone="bad"
+                                            >
+                                                {hint}
+                                            </span>
+                                        </small>
+                                    }
+                                })
+                            }}
+                        </dd>
+                    </div>
+                    <div>
+                        <dt>{move || tt(context, "SettingsBackups.totalSize")}</dt>
+                        <dd class="tabular-nums">
+                            {move || overview.data.with(|data| total_size_value(context, data))}
+                        </dd>
+                    </div>
+                    <div>
+                        <dt>{move || tt(context, "SettingsBackups.nextRun")}</dt>
+                        <dd>
+                            <span>
+                                {move || {
+                                    schedule
+                                        .data
+                                        .with(|data| next_run_value(context, data, clock.get()))
+                                }}
+                            </span>
+                            {move || {
+                                let hint = schedule.data.with(|data| next_run_hint(context, data));
+                                (!hint.is_empty()).then(|| view! { <small>{hint}</small> })
+                            }}
+                        </dd>
+                    </div>
+                </dl>
             </div>
 
-            <Section title=Signal::derive(move || tt(context, "SettingsBackups.listTitle"))>
-                <div class="flex flex-wrap items-center gap-x-4 gap-y-2 mb-4">
-                    <button
-                        type="button"
-                        class="af-btn-primary"
-                        disabled=move || busy.get() || write_blocked.get()
-                        title=move || write_reason.get()
-                        on:click=move |_| create()
-                    >
-                        {move || tt(context, "SettingsBackups.runNow")}
-                    </button>
-                    <button
-                        type="button"
-                        class="af-btn"
-                        disabled=move || !can_read_settings.get()
-                        title=move || {
-                            context
-                                .area_block_reason(PeerArea::Settings, false)
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if can_read_settings.get_untracked() {
-                                refresh_inventory();
-                                schedule.refresh();
+            <SettingsGroup
+                class="af-set-backup-list"
+                title="SettingsBackups.listTitle"
+                description=move || overview.data.with(|data| retention_text(context, data))
+                description_testid="backup-retention"
+                panel=false
+                tools=move || {
+                    view! {
+                        <button
+                            type="button"
+                            class="af-btn af-v2-btn--sm af-set-backup-refresh"
+                            data-variant="ghost"
+                            disabled=move || !can_read_settings.get()
+                            title=move || {
+                                context
+                                    .area_block_reason(PeerArea::Settings, false)
+                                    .unwrap_or_default()
                             }
-                        }
-                    >
-                        {move || tt(context, "Common.refresh")}
-                    </button>
-                </div>
-                <ResourceFeedback resource=backups />
-                <Show when=move || {
-                    overview.data.with(|data| data["skipped"].as_u64().unwrap_or(0) > 0)
-                }>
-                    <p role="status" class="af-notice af-notice-warn text-sm mb-3">
-                        {move || {
-                            let count = overview
-                                .data
-                                .with(|data| data["skipped"].as_u64().unwrap_or(0))
-                                .to_string();
-                            tt_with(context, "SettingsBackups.skippedNotice", &[("count", &count)])
-                        }}
-                    </p>
-                </Show>
-                <Show when=move || {
-                    backups.data.with(Value::is_array) && rows.with(Vec::is_empty)
-                }>
-                    <EmptyState
-                        title="SettingsBackups.emptyTitle"
-                        description="SettingsBackups.emptyDescription"
-                    />
-                </Show>
-                <Show when=move || rows.with(|rows| !rows.is_empty())>
-                    <div class="af-grid obs-scroller overflow-x-auto">
-                        <table
-                            class="w-full text-sm border-separate border-spacing-0 af-grid-cols-6"
-                            aria-label=move || tt(context, "SettingsBackups.tableLabel")
+                            on:click=move |_| {
+                                if can_read_settings.get_untracked() {
+                                    refresh_inventory();
+                                    schedule.refresh();
+                                }
+                            }
                         >
-                            <colgroup>
-                                <col class="w-[30%]" />
-                                <col class="w-[12%]" />
-                                <col class="w-[13%]" />
-                                <col class="w-[17%]" />
-                                <col class="w-[12%]" />
-                                <col class="w-[16%]" />
-                            </colgroup>
-                            <thead>
-                                <tr>
-                                    <th scope="col" class="text-left px-3 py-2.5">
-                                        {move || tt(context, "SettingsBackups.created")}
-                                    </th>
-                                    <th scope="col" class="text-left px-3 py-2.5">
-                                        {move || tt(context, "SettingsBackups.size")}
-                                    </th>
-                                    <th scope="col" class="text-left px-3 py-2.5">
-                                        {move || tt(context, "SettingsBackups.appVersion")}
-                                    </th>
-                                    <th scope="col" class="text-left px-3 py-2.5">
-                                        {move || tt(context, "SettingsBackups.checksum")}
-                                    </th>
-                                    <th scope="col" class="text-left px-3 py-2.5">
-                                        {move || tt(context, "SettingsBackups.status")}
-                                    </th>
-                                    <th scope="col" class="text-right px-3 py-2.5">
-                                        <span class="sr-only">{move || tt(context, "Actions")}</span>
-                                    </th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {move || {
-                                    rows.get()
-                                        .into_iter()
-                                        .map(|row| {
-                                            let filename = text(&row, "filename");
-                                            let first_line = row.clone();
-                                            let second_line = row.clone();
-                                            let size = row["size"].as_f64().unwrap_or(0.0);
-                                            let version = row["app_version"]
-                                                .as_str()
-                                                .unwrap_or_default()
-                                                .to_string();
-                                            let checksum = text(&row, "checksum");
-                                            let shown_checksum = short_checksum(&checksum);
-                                            let copy_checksum = checksum.clone();
-                                            let verified = row["verified"] == true;
-                                            let download_row = row.clone();
-                                            let download_name = filename.clone();
-                                            let menu_name = filename.clone();
-                                            let remove_name = filename.clone();
-                                            let remove_checksum = checksum.clone();
-                                            view! {
-                                                <tr>
-                                                    <td class="px-3 py-2 align-top">
-                                                        <p>
-                                                            {move || {
-                                                                created_cell(context, &first_line, clock.get()).0
-                                                            }}
-                                                        </p>
-                                                        <p class="text-xs text-[var(--af-fg-muted)]">
-                                                            {move || {
-                                                                created_cell(context, &second_line, clock.get()).1
-                                                            }}
-                                                        </p>
-                                                        <p class="text-xs font-mono text-[var(--af-fg-muted)] break-all">
-                                                            {filename}
-                                                        </p>
-                                                    </td>
-                                                    <td class="px-3 py-2 align-top tabular-nums">
-                                                        {move || crate::tabs::l10n::fmt_bytes(context, size)}
-                                                    </td>
-                                                    <td class="px-3 py-2 align-top font-mono break-all">
-                                                        {crate::tabs::l10n::fmt_or_dash(&version)}
-                                                    </td>
-                                                    <td class="px-3 py-2 align-top font-mono" title=checksum>
-                                                        {crate::tabs::l10n::fmt_or_dash(&shown_checksum)}
-                                                    </td>
-                                                    <td class="px-3 py-2 align-top">
-                                                        {verified
-                                                            .then(|| {
-                                                                view! {
-                                                                    <af_web_ui::Badge
-                                                                        label=Signal::derive(move || {
-                                                                            tt(context, "SettingsBackups.verified")
-                                                                        })
-                                                                        tone="success"
-                                                                    />
-                                                                }
-                                                            })}
-                                                    </td>
-                                                    <td class="px-3 py-1 align-top text-right whitespace-nowrap">
-                                                        <button
-                                                            type="button"
-                                                            class="af-btn"
-                                                            data-tone="accent"
-                                                            disabled=move || write_blocked.get()
-                                                            title=move || write_reason.get()
-                                                            aria-label=move || {
-                                                                tt_with(
-                                                                    context,
-                                                                    "SettingsBackups.downloadNamed",
-                                                                    &[("name", &download_name)],
-                                                                )
-                                                            }
-                                                            on:click=move |_| {
-                                                                if write_blocked.get_untracked() {
-                                                                    return;
-                                                                }
-                                                                selected.set(download_row.clone());
-                                                                download_open.set(true);
+                            <Icon name=IconName::RefreshCw class="af-set-btn-icon" />
+                            <span class="af-set-backup-refresh-name">
+                                {move || tt(context, "Common.refresh")}
+                            </span>
+                        </button>
+                        <label
+                            class="af-btn af-v2-btn--sm af-set-file-trigger"
+                            title=move || write_reason.get()
+                        >
+                            <Icon name=IconName::Upload class="af-set-btn-icon" />
+                            <span>{move || tt(context, "Stage backup")}</span>
+                            <input
+                                type="file"
+                                accept=".sqlite"
+                                class="sr-only"
+                                disabled=move || busy.get() || write_blocked.get()
+                                on:change=move |event| {
+                                    let input = event_target::<web_sys::HtmlInputElement>(&event);
+                                    if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                                        upload_name.set(file.name());
+                                        upload.set_value(Some(file));
+                                        upload_open.set(true);
+                                    }
+                                    input.set_value("");
+                                }
+                            />
+                        </label>
+                        <button
+                            type="button"
+                            class="af-btn-primary af-v2-btn-primary--sm"
+                            disabled=move || busy.get() || write_blocked.get()
+                            title=move || write_reason.get()
+                            on:click=move |_| create()
+                        >
+                            <Icon name=IconName::Plus class="af-set-btn-icon" />
+                            <span>{move || tt(context, "SettingsBackups.runNow")}</span>
+                        </button>
+                    }
+                }
+            >
+                    <Show when=move || {
+                        !upload_name.with(String::is_empty) || (busy.get() && progress.get() > 0)
+                    }>
+                        <div class="af-v2-panel af-v2-panel--pad af-set-upload-bar">
+                            <Show when=move || !upload_name.with(String::is_empty)>
+                                <p class="af-set-upload-name af-set-wrap">
+                                    {move || upload_name.with(|name| wrapped_value(name))}
+                                </p>
+                            </Show>
+                            <Show when=move || { busy.get() && progress.get() > 0 }>
+                                <progress
+                                    max="100"
+                                    value=move || progress.get()
+                                    class="af-set-upload-progress"
+                                />
+                                <p role="status" class="af-set-upload-status">
+                                    {move || {
+                                        tt_with(
+                                            context,
+                                            "Staging: {pct}%",
+                                            &[("pct", &progress.get().to_string())],
+                                        )
+                                    }}
+                                </p>
+                            </Show>
+                        </div>
+                    </Show>
+                    <ResourceFeedback resource=backups />
+                    <Show when=move || { overview.data.with(skipped_count) > 0 }>
+                        <SettingsCallout tone="bad" class="af-notice af-notice-danger">
+                            {move || {
+                                let count = overview.data.with(skipped_count).to_string();
+                                tt_with(
+                                    context,
+                                    "SettingsBackups.skippedNotice",
+                                    &[("count", &count)],
+                                )
+                            }}
+                        </SettingsCallout>
+                    </Show>
+                    <Show when=move || {
+                        backups.data.with(Value::is_array) && rows.with(Vec::is_empty)
+                    }>
+                        <div class="af-v2-panel af-set-empty-panel">
+                            <SettingsEmpty
+                                title="SettingsBackups.emptyTitle"
+                                description="SettingsBackups.emptyDescription"
+                            />
+                        </div>
+                    </Show>
+                    <Show when=move || rows.with(|rows| !rows.is_empty())>
+                        <div class="af-v2-panel af-set-table-wrap af-v2-scroll">
+                            // Explicit roles: narrow panes lay each row out as a block,
+                            // which would otherwise drop the table semantics.
+                            <table
+                                role="table"
+                                class="af-v2-table af-set-backups-table"
+                                aria-label=move || tt(context, "SettingsBackups.tableLabel")
+                            >
+                                <thead role="rowgroup">
+                                    <tr role="row">
+                                        <th role="columnheader" scope="col">
+                                            {move || tt(context, "SettingsBackups.created")}
+                                        </th>
+                                        <th role="columnheader" scope="col" class="af-v2-table-num">
+                                            {move || tt(context, "SettingsBackups.size")}
+                                        </th>
+                                        <th role="columnheader" scope="col">
+                                            {move || tt(context, "SettingsBackups.appVersion")}
+                                        </th>
+                                        <th role="columnheader" scope="col">
+                                            {move || tt(context, "SettingsBackups.checksum")}
+                                        </th>
+                                        <th role="columnheader" scope="col">
+                                            {move || tt(context, "SettingsBackups.status")}
+                                        </th>
+                                        <th role="columnheader" scope="col" class="af-v2-table-num">
+                                            <span class="sr-only">{move || tt(context, "Actions")}</span>
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody role="rowgroup">
+                                    {move || {
+                                        rows.get()
+                                            .into_iter()
+                                            .map(|row| {
+                                                let filename = text(&row, "filename");
+                                                let first_line = row.clone();
+                                                let second_line = row.clone();
+                                                let size = row["size"].as_f64().unwrap_or(0.0);
+                                                let version = row["app_version"]
+                                                    .as_str()
+                                                    .unwrap_or_default()
+                                                    .to_string();
+                                                let checksum = text(&row, "checksum");
+                                                let shown_checksum = short_checksum(&checksum);
+                                                let copy_checksum = checksum.clone();
+                                                let verified = row["verified"] == true;
+                                                let download_row = row.clone();
+                                                let download_name = filename.clone();
+                                                let menu_name = filename.clone();
+                                                let remove_name = filename.clone();
+                                                let remove_checksum = checksum.clone();
+                                                view! {
+                                                    <tr role="row">
+                                                        <td role="cell" class="af-set-backup-created">
+                                                            <p class="af-set-backup-when">
+                                                                <span class="af-set-backup-primary">
+                                                                    {move || {
+                                                                        created_cell(context, &first_line, clock.get()).0
+                                                                    }}
+                                                                </span>
+                                                                " "
+                                                                <span class="af-set-backup-meta">
+                                                                    {move || {
+                                                                        created_cell(context, &second_line, clock.get()).1
+                                                                    }}
+                                                                </span>
+                                                            </p>
+                                                            <p
+                                                                class="af-set-backup-file"
+                                                                title=filename.clone()
+                                                            >
+                                                                {wrapped_value(&filename)}
+                                                            </p>
+                                                        </td>
+                                                        <td role="cell" class="af-v2-table-num af-set-backup-size">
+                                                            {move || crate::tabs::l10n::fmt_bytes(context, size)}
+                                                        </td>
+                                                        <td
+                                                            role="cell"
+                                                            class="af-set-backup-mono"
+                                                            data-label=move || {
+                                                                tt(context, "SettingsBackups.appVersion")
                                                             }
                                                         >
-                                                            {move || tt(context, "Common.download")}
-                                                        </button>
-                                                        <ActionMenu label=Signal::derive(move || {
-                                                            tt_with(
-                                                                context,
-                                                                "More actions for {name}",
-                                                                &[("name", &menu_name)],
-                                                            )
-                                                        })>
-                                                            <button
-                                                                type="button"
-                                                                class="af-btn"
-                                                                disabled=copy_checksum.is_empty()
-                                                                on:click=move |_| {
-                                                                    copy_to_clipboard(context, copy_checksum.clone())
-                                                                }
-                                                            >
-                                                                {move || tt(context, "SettingsBackups.copyChecksum")}
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                class="af-btn"
-                                                                data-tone="danger"
-                                                                disabled=move || {
-                                                                    busy.get() || write_blocked.get() || only_one.get()
-                                                                }
-                                                                title=move || {
-                                                                    if only_one.get() {
-                                                                        tt(context, "SettingsBackups.errorLastBackup")
-                                                                    } else {
-                                                                        write_reason.get()
+                                                            {crate::tabs::l10n::fmt_or_dash(&version)}
+                                                        </td>
+                                                        <td
+                                                            role="cell"
+                                                            class="af-set-backup-mono"
+                                                            title=checksum
+                                                            data-label=move || {
+                                                                tt(context, "SettingsBackups.checksum")
+                                                            }
+                                                        >
+                                                            <span class="af-set-backup-checksum">
+                                                                {crate::tabs::l10n::fmt_or_dash(&shown_checksum)}
+                                                            </span>
+                                                        </td>
+                                                        <td role="cell" class="af-set-backup-status">
+                                                            {verified
+                                                                .then(|| {
+                                                                    view! {
+                                                                        <af_web_ui::Badge
+                                                                            label=Signal::derive(move || {
+                                                                                tt(context, "SettingsBackups.verified")
+                                                                            })
+                                                                            tone="success"
+                                                                        />
                                                                     }
-                                                                }
-                                                                on:click=move |_| {
-                                                                    delete_name.set(remove_name.clone());
-                                                                    delete_checksum.set(remove_checksum.clone());
-                                                                    delete_open.set(true);
-                                                                }
-                                                            >
-                                                                {move || tt(context, "Delete")}
-                                                            </button>
-                                                        </ActionMenu>
-                                                    </td>
-                                                </tr>
-                                            }
-                                        })
-                                        .collect_view()
-                                }}
-                            </tbody>
-                        </table>
-                    </div>
-                    <Show when=move || only_one.get()>
-                        <p class="text-xs text-[var(--af-fg-muted)] mt-2">
-                            {move || tt(context, "SettingsBackups.onlyBackupNote")}
-                        </p>
+                                                                })}
+                                                        </td>
+                                                        <td role="cell" class="af-v2-table-num af-set-backup-actions">
+                                                            <div class="af-set-row-actions">
+                                                                <button
+                                                                    type="button"
+                                                                    class="af-btn af-v2-btn--sm"
+                                                                    data-variant="ghost"
+                                                                    disabled=move || write_blocked.get()
+                                                                    title=move || write_reason.get()
+                                                                    aria-label=move || {
+                                                                        tt_with(
+                                                                            context,
+                                                                            "SettingsBackups.downloadNamed",
+                                                                            &[("name", &download_name)],
+                                                                        )
+                                                                    }
+                                                                    on:click=move |_| {
+                                                                        if write_blocked.get_untracked() {
+                                                                            return;
+                                                                        }
+                                                                        selected.set(download_row.clone());
+                                                                        download_open.set(true);
+                                                                    }
+                                                                >
+                                                                    <Icon name=IconName::Download class="af-set-btn-icon" />
+                                                                    <span>{move || tt(context, "Common.download")}</span>
+                                                                </button>
+                                                                <ActionMenu label=Signal::derive(move || {
+                                                                    tt_with(
+                                                                        context,
+                                                                        "More actions for {name}",
+                                                                        &[("name", &menu_name)],
+                                                                    )
+                                                                })>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="af-btn"
+                                                                        disabled=copy_checksum.is_empty()
+                                                                        on:click=move |_| {
+                                                                            copy_to_clipboard(
+                                                                                context,
+                                                                                copy_checksum.clone(),
+                                                                            )
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::Copy class="af-set-btn-icon" />
+                                                                        <span>
+                                                                            {move || tt(context, "SettingsBackups.copyChecksum")}
+                                                                        </span>
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="af-btn"
+                                                                        data-tone="danger"
+                                                                        disabled=move || {
+                                                                            busy.get()
+                                                                                || write_blocked.get()
+                                                                                || only_one.get()
+                                                                        }
+                                                                        title=move || {
+                                                                            if only_one.get() {
+                                                                                tt(
+                                                                                    context,
+                                                                                    "SettingsBackups.errorLastBackup",
+                                                                                )
+                                                                            } else {
+                                                                                write_reason.get()
+                                                                            }
+                                                                        }
+                                                                        on:click=move |_| {
+                                                                            delete_name.set(remove_name.clone());
+                                                                            delete_checksum
+                                                                                .set(remove_checksum.clone());
+                                                                            delete_open.set(true);
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::Trash class="af-set-btn-icon" />
+                                                                        <span>{move || tt(context, "Delete")}</span>
+                                                                    </button>
+                                                                </ActionMenu>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                }
+                                            })
+                                            .collect_view()
+                                    }}
+                                </tbody>
+                            </table>
+                        </div>
+                        <Show when=move || only_one.get()>
+                            <p class="af-set-note">
+                                <Icon name=IconName::Info class="af-set-note-icon" />
+                                <span>{move || tt(context, "SettingsBackups.onlyBackupNote")}</span>
+                            </p>
+                        </Show>
                     </Show>
-                </Show>
-            </Section>
+                    <p class="af-set-note">
+                        <Icon name=IconName::Info class="af-set-note-icon" />
+                        <span>{move || tt(context, "SettingsBackups.stageIntro")}</span>
+                    </p>
+            </SettingsGroup>
 
             <div role="region" aria-label=move || schedule_label.get()>
-                <Section title=schedule_label>
-                    <p class="text-sm text-[var(--af-fg-muted)] mb-3">
-                        {move || tt(context, "SettingsBackups.scheduleIntro")}
-                    </p>
+                <SettingsGroup
+                    title="SettingsBackups.scheduleTitle"
+                    description="SettingsBackups.scheduleIntro"
+                    panel=false
+                >
                     <ResourceFeedback resource=schedule />
                     <Show when=move || schedule_known.get()>
-                        <RadioOptions
-                            label=schedule_label
-                            choices=vec![
-                                ("manual", "SettingsBackups.manual", "SettingsBackups.manualHint"),
-                                ("smart", "SettingsBackups.smart", "SettingsBackups.smartHint"),
-                            ]
-                            selected=mode
-                            on_select=change_schedule
-                            disabled=Signal::derive(move || {
-                                schedule_busy.get() || write_blocked.get()
-                                    || schedule.error.with(Option::is_some)
-                            })
-                            title=write_reason
-                        />
-                        <div class="text-sm text-[var(--af-fg-muted)] space-y-1 mt-4" data-testid="backup-window">
+                        <div class="af-v2-panel af-set-list">
+                            <RadioOptions
+                                label=schedule_label
+                                choices=vec![
+                                    (
+                                        "manual",
+                                        "SettingsBackups.manual",
+                                        "SettingsBackups.manualHint",
+                                    ),
+                                    (
+                                        "smart",
+                                        "SettingsBackups.smart",
+                                        "SettingsBackups.smartHint",
+                                    ),
+                                ]
+                                selected=mode
+                                on_select=change_schedule
+                                disabled=Signal::derive(move || {
+                                    schedule_busy.get() || write_blocked.get()
+                                        || schedule.error.with(Option::is_some)
+                                })
+                                title=write_reason
+                            />
                             {move || {
-                                schedule
+                                let mut facts = schedule
                                     .data
-                                    .with(|data| window_lines(context, data))
-                                    .into_iter()
-                                    .map(|line| view! { <p class="break-words">{line}</p> })
-                                    .collect_view()
-                            }}
-                            {move || {
+                                    .with(|data| window_facts(context, data));
+                                let reason = schedule
+                                    .data
+                                    .with(|data| window_reason(context, data));
                                 let last = overview
                                     .data
-                                    .with(|data| optional_time(context, &data["schedule"]["lastRunAt"]));
-                                (!last.is_empty())
+                                    .with(|data| {
+                                        optional_time(context, &data["schedule"]["lastRunAt"])
+                                    });
+                                if !last.is_empty() {
+                                    facts
+                                        .push(
+                                            fact(
+                                                context,
+                                                "SettingsBackups.lastScheduledRun",
+                                                "time",
+                                                &last,
+                                            ),
+                                        );
+                                }
+                                (!facts.is_empty() || reason.is_some())
                                     .then(|| {
                                         view! {
-                                            <p>
-                                                {tt_with(
-                                                    context,
-                                                    "SettingsBackups.lastScheduledRun",
-                                                    &[("time", &last)],
-                                                )}
-                                            </p>
+                                            <div
+                                                class="af-set-backup-window"
+                                                data-testid="backup-window"
+                                            >
+                                                <dl class="af-set-backup-window-facts">
+                                                    {facts
+                                                        .into_iter()
+                                                        .map(|fact| {
+                                                            view! {
+                                                                <div>
+                                                                    <dt>
+                                                                        {fact.label}
+                                                                        <span class="sr-only">{fact.separator}</span>
+                                                                    </dt>
+                                                                    <dd>{fact.value}</dd>
+                                                                </div>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </dl>
+                                                {reason
+                                                    .map(|reason| {
+                                                        view! {
+                                                            <p class="af-set-backup-window-reason">{reason}</p>
+                                                        }
+                                                    })}
+                                            </div>
                                         }
                                     })
                             }}
                         </div>
                     </Show>
-                </Section>
+                </SettingsGroup>
             </div>
 
-            <Section title=Signal::derive(move || tt(context, "SettingsBackups.restoreTitle"))>
-                <h3 class="af-item-title mb-1">{move || tt(context, "SettingsBackups.stageTitle")}</h3>
-                <p class="text-sm text-[var(--af-fg-muted)] mb-3">
-                    {move || tt(context, "SettingsBackups.stageIntro")}
-                </p>
-                <label class="block text-sm space-y-2 min-w-0" title=move || write_reason.get()>
-                    <span class="block text-xs text-[var(--af-fg-muted)]">
-                        {move || tt(context, "Stage backup")}
-                    </span>
-                    <input
-                        type="file"
-                        accept=".sqlite"
-                        class="block max-w-full text-sm text-[var(--af-fg-muted)]"
-                        disabled=move || busy.get() || write_blocked.get()
-                        on:change=move |event| {
-                            let input = event_target::<web_sys::HtmlInputElement>(&event);
-                            if let Some(file) = input.files().and_then(|files| files.get(0)) {
-                                upload_name.set(file.name());
-                                upload.set_value(Some(file));
-                                upload_open.set(true);
-                            }
-                            input.set_value("");
-                        }
-                    />
-                </label>
-                <p class="text-xs text-[var(--af-fg-muted)] break-all">{move || upload_name.get()}</p>
-                <Show when=move || { busy.get() && progress.get() > 0 }>
-                    <progress max="100" value=move || progress.get() class="w-full mt-2" />
-                    <p role="status" class="text-sm">
-                        {move || {
-                            tt_with(context, "Staging: {pct}%", &[("pct", &progress.get().to_string())])
-                        }}
-                    </p>
-                </Show>
-
-                <h3 class="af-item-title mt-6 mb-1">{move || tt(context, "SettingsBackups.hostTitle")}</h3>
-                <p class="text-sm text-[var(--af-fg-muted)] mb-3">
-                    {move || tt(context, "SettingsBackups.hostIntro")}
-                </p>
+            <SettingsGroup
+                title="SettingsBackups.restoreTitle"
+                description="SettingsBackups.hostIntro"
+                panel=false
+            >
                 <ResourceFeedback resource=overview />
-                <ol class="list-decimal ps-5 space-y-4" data-testid="backup-restore-steps">
-                    {move || {
-                        overview
-                            .data
-                            .with(|data| data["restore"]["steps"].as_array().cloned())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|step| {
-                                let id = text(&step, "id");
-                                let fallback = text(&step, "description");
-                                let command = text(&step, "command");
-                                view! {
-                                    <li>
-                                        <CopyField
-                                            label=move || match restore_step_key(&id) {
-                                                Some(key) => tt(context, key),
-                                                None => fallback.clone(),
-                                            }
-                                            value=Signal::stored(command)
-                                        />
-                                    </li>
-                                }
-                            })
-                            .collect_view()
-                    }}
-                </ol>
-
-                <h3 class="af-item-title mt-6 mb-1">
-                    {move || tt(context, "SettingsBackups.retentionTitle")}
-                </h3>
-                <p class="text-sm text-[var(--af-fg-muted)] mb-3" data-testid="backup-retention">
-                    {move || overview.data.with(|data| retention_text(context, data))}
-                </p>
-                <CopyField
-                    label="SettingsBackups.directory"
-                    value={Signal::<String>::derive(move || {
-                        overview.data.with(|data| {
-                            data["directory"].as_str().unwrap_or_default().to_string()
-                        })
-                    })}
-                    testid="backup-directory"
-                />
-            </Section>
+                <div class="af-v2-panel af-set-list">
+                    <div class="af-set-row af-set-row--wide">
+                        <div class="af-set-row-text">
+                            <div class="af-set-row-title">
+                                {move || tt(context, "SettingsBackups.hostTitle")}
+                            </div>
+                        </div>
+                        <ol
+                            class="af-set-steps"
+                            data-testid="backup-restore-steps"
+                        >
+                            {move || {
+                                overview
+                                    .data
+                                    .with(|data| data["restore"]["steps"].as_array().cloned())
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|step| {
+                                        let id = text(&step, "id");
+                                        let fallback = text(&step, "description");
+                                        let command = text(&step, "command");
+                                        view! {
+                                            <li>
+                                                <div class="af-set-step-body">
+                                                    <CopyField
+                                                        label=move || match restore_step_key(&id) {
+                                                            Some(key) => tt(context, key),
+                                                            None => fallback.clone(),
+                                                        }
+                                                        value=Signal::stored(command)
+                                                    />
+                                                </div>
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </ol>
+                    </div>
+                    <div class="af-set-row af-set-row--wide af-set-idp-row">
+                        <CopyField
+                            label="SettingsBackups.directory"
+                            value={Signal::<String>::derive(move || {
+                                overview.data.with(|data| {
+                                    data["directory"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string()
+                                })
+                            })}
+                            testid="backup-directory"
+                        />
+                    </div>
+                </div>
+            </SettingsGroup>
         </div>
+        </Show>
         <Modal
             open=download_open
             title=Signal::derive(move || {
@@ -1118,9 +1265,15 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                 )
             })
         >
-            <p class="text-sm break-all mb-4">{move || selected.with(|v| text(v, "filename"))}</p>
+            <div class="af-set-modal-file">
+                <CopyField
+                    label="File"
+                    value=Signal::derive(move || selected.with(|v| text(v, "filename")))
+                    testid="backup-download-file"
+                />
+            </div>
             <form
-                class="space-y-4"
+                class="af-set-modal-form"
                 on:submit=move |event| {
                     event.prevent_default();
                     download();
@@ -1130,9 +1283,10 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     when=move || !context.is_remote()
                     fallback=move || {
                         view! {
-                            <p
-                                data-testid="remote-backup-stepup-note"
-                                class="af-notice af-notice-info text-sm"
+                            <SettingsCallout
+                                role=""
+                                testid="remote-backup-stepup-note"
+                                class="af-notice af-notice-info"
                             >
                                 {move || {
                                     let server = context.active_server_name().unwrap_or_default();
@@ -1142,7 +1296,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                         &[("server", &server)],
                                     )
                                 }}
-                            </p>
+                            </SettingsCallout>
                         }
                     }
                 >
@@ -1154,14 +1308,16 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                         required=true
                     />
                 </Show>
-                <button
-                    type="submit"
-                    class="af-btn-primary"
-                    disabled=move || busy.get() || write_blocked.get()
-                    title=move || write_reason.get()
-                >
-                    {move || tt(context, "Download archive")}
-                </button>
+                <div class="af-actions af-actions-end af-set-modal-foot">
+                    <button
+                        type="submit"
+                        class="af-btn-primary"
+                        disabled=move || busy.get() || write_blocked.get()
+                        title=move || write_reason.get()
+                    >
+                        {move || tt(context, "Download archive")}
+                    </button>
+                </div>
             </form>
         </Modal>
         <ConfirmDialog

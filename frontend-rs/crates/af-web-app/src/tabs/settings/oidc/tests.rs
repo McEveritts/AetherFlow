@@ -203,6 +203,18 @@ fn connected_app_rows_summarise_only_known_facts() {
             "Public clients have no secret to rotate"
         );
         assert_eq!(client_error(context, None, "Disk full"), "Disk full");
+        assert_eq!(
+            client_type_chip(context, false),
+            ("Confidential".into(), None)
+        );
+        assert_eq!(
+            client_type_chip(context, true),
+            ("Public · PKCE".into(), Some("accent"))
+        );
+        assert_eq!(client_initial("Grafana"), "G");
+        assert_eq!(client_initial("  nextcloud"), "N");
+        assert_eq!(client_initial("---"), "A");
+        assert_eq!(client_initial(""), "A");
     });
 }
 

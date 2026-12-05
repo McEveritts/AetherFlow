@@ -1018,6 +1018,8 @@
   "Directory": "Mappe",
   "Directory picker": "Mappevælger",
   "Disable TOTP": "Deaktiver TOTP",
+  "TOTP enabled": "TOTP aktiveret",
+  "TOTP not enabled": "TOTP ikke aktiveret",
   "Disable public access to {name}? Existing copies of the URL will stop working.": "Deaktiver offentlig adgang til {name}? Eksisterende kopier af URL'en holder op med at virke.",
   "Disable public access to {}? Existing copies of the URL will stop working.": "Deaktiver offentlig adgang til {}? Eksisterende kopier af URL'en holder op med at virke.",
   "Disable two-factor authentication?": "Deaktivere tofaktorgodkendelse?",
@@ -1333,7 +1335,8 @@
     "sandboxPartial": "Delvis: Denne kerne mangler nogle beskyttelser",
     "sandboxUnavailable": "Ikke tilgængelig: Denne kerne understøtter ikke Landlock",
     "sandboxOff": "Fra, slået fra med AF_AI_CLI_SANDBOX",
-    "probeSkipped": "Statuskontrollen blev sprunget over, fordi alle CLI-sessioner er optaget. Prøv igen om lidt."
+    "probeSkipped": "Statuskontrollen blev sprunget over, fordi alle CLI-sessioner er optaget. Prøv igen om lidt.",
+    "availableToYou": "Tilgængeligt for dig"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI-samtale",
@@ -1549,7 +1552,6 @@
   "Local Anthropic endpoint": "Lokalt Anthropic-endepunkt",
   "Local Storage": "Lokalt lager",
   "Local model": "Lokal model",
-  "Local runtime": "Lokal køretid",
   "Location": "Beliggenhed",
   "Log controls": "Log kontrol",
   "Log line count": "Log linjeantal",
@@ -2279,7 +2281,8 @@
     "openPolicy": "Åbn politik",
     "changeInSettings": "Skift i Indstillinger",
     "ingressNoBaseDomain": "Der er ikke angivet et basisdomæne. Tilføj et i Indstillinger for at danne offentlige adresser.",
-    "saveConflict": "Indstillingerne blev ændret på serveren, mens du gemte. Dine ændringer er her stadig; kontrollér dem, og gem igen."
+    "saveConflict": "Indstillingerne blev ændret på serveren, mens du gemte. Dine ændringer er her stadig; kontrollér dem, og gem igen.",
+    "saveBlocked": "{tab} – {reason}"
   },
   "SettingsAppearance": {
     "tab": "Udseende & enhed",
@@ -2316,7 +2319,13 @@
     "nightly": "Nightly (natlig)",
     "nightlyDescription": "De nyeste ændringer fra nightly-grenen. Forvent småfejl.",
     "saveBeforeInstall": "Gem kanalen, før du søger efter eller installerer en opdatering.",
-    "saveChannel": "Gem kanal"
+    "saveChannel": "Gem kanal",
+    "heroAvailable": "AetherFlow {version} er tilgængelig",
+    "heroUpToDate": "AetherFlow {version} er opdateret",
+    "heroOnVersion": "Kører i øjeblikket {version}.",
+    "heroInstalling": "Installerer {version}…",
+    "heroInstallingUpdate": "Installerer opdateringen…",
+    "heroCheckFailed": "Kunne ikke søge efter opdateringer"
   },
   "Settings saved": "Indstillinger gemt",
   "Severity": "Sværhedsgrad",
@@ -3185,7 +3194,28 @@
   "SettingsUi": {
     "copy": "Kopiér",
     "copied": "Kopieret",
-    "copyFailed": "Kopiering mislykkedes"
+    "copyFailed": "Kopiering mislykkedes",
+    "sectionsNav": "Indstillingssektioner",
+    "noChannels": "Ingen leveringskanaler konfigureret",
+    "noActiveSessions": "Ingen aktive sessioner",
+    "totpStepKey": "Eller indtast opsætningsnøglen manuelt:",
+    "navGroup": {
+      "server": "Server",
+      "you": "Dig"
+    },
+    "paneDesc": {
+      "general": "Standardindstillinger for alle, der bruger denne server.",
+      "providers": "Vælg den assistent, som FlowAI bruger, og forbind de udbydere, den kan nå.",
+      "notifications": "Hvor advarsler leveres, og hvilke hændelser der udløser dem.",
+      "updates": "Signerede udgivelser til denne server, verificeret før installation.",
+      "backups": "Øjebliksbilleder af denne servers konfiguration og appdata.",
+      "profile": "Din profil, adgangskode, tofaktor-login og aktive sessioner.",
+      "metadata": "Berig mediefiler med titler, billedmateriale og bedømmelser."
+    },
+    "enableRuleNamed": "Aktiver advarselsregel {name}",
+    "authenticatorApp": "Godkendelsesapp",
+    "authenticatorAppDesc": "Tilføjer en sekscifret kode fra din godkendelsesapp ved login.",
+    "emailInvalid": "Indtast en gyldig e-mailadresse"
   },
   "SettingsBackups": {
     "appVersion": "Appversion",
@@ -3228,7 +3258,6 @@
     "onlyBackupNote": "Den eneste tilbageværende sikkerhedskopi kan ikke slettes.",
     "restoreTitle": "Gendannelse",
     "retention": "AetherFlow beholder de {max} nyeste sikkerhedskopier. Ældre fjernes, når de er mere end {days} dage gamle.",
-    "retentionTitle": "Opbevaring",
     "runNow": "Sikkerhedskopiér nu",
     "samples": "Belastningsmålinger: {count}",
     "scheduleIntro": "Sikkerhedskopier er verificerede øjebliksbilleder af AetherFlow-databasen. Appdata og mediefiler er ikke med.",
@@ -3239,7 +3268,6 @@
     "smart": "Smart",
     "smartHint": "Én sikkerhedskopi om dagen i den roligste time målt på denne server.",
     "stageIntro": "Upload en .sqlite-sikkerhedskopi fra en anden server. Den verificeres og føjes til listen. Den aktive database erstattes ikke.",
-    "stageTitle": "Upload en sikkerhedskopi",
     "status": "Status",
     "stepHealth": "Bekræft, at værten kører korrekt.",
     "stepPreflight": "Gennemse gendannelsen på forhånd. Intet skrives, og ingen tjeneste stoppes.",

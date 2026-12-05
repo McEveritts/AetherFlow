@@ -3131,16 +3131,17 @@ function buildFixtures(options = {}) {
       { id: 2, title: 'Nightly database snapshot verified', message: 'atlas-db-20261125-0300.sqlite.zst passed SHA-256 checksum audit.', level: 'success', read: true, created_at: isoAgo(6 * 3600_000) },
       { id: 1, title: 'Distributed transcode completed', message: 'vega.example.com finished NVENC job tc-9834 with 0 errors.', level: 'info', read: true, created_at: isoAgo(9 * 3600_000) },
     ],
+    // The server's shape: everything lives in `config`, and secrets come back masked.
     notificationChannels: [
-      { id: 1, name: 'Ops Discord (#atlas-alerts)', type: 'discord', enabled: true, config: { webhook_url: 'https://hooks.example.com/discord/atlas-ops' } },
-      { id: 2, name: 'On-Call Telegram Bot', type: 'telegram', enabled: true, config: { chat_id: '-100192837465' } },
-      { id: 3, name: 'Gotify Homelab Push', type: 'gotify', enabled: true, config: { webhook_url: 'https://push.atlas.example.com/message' } },
+      { id: 1, name: 'Ops Discord (#atlas-alerts)', type: 'discord', enabled: true, config: { webhook_url: '••••••••' } },
+      { id: 2, name: 'On-Call Telegram Bot', type: 'telegram', enabled: true, config: { bot_token: '••••••••', chat_id: '-100555014821' } },
+      { id: 3, name: 'Gotify Homelab Push', type: 'gotify', enabled: true, config: { webhook_url: '••••••••', token: '••••••••' } },
     ],
     notificationRules: [
       { id: 1, name: 'Core service health guard', condition_type: 'service_down', condition_value: 'jellyfin,aetherflow-runner', level: 'critical', enabled: true },
-      { id: 2, name: 'Media pool capacity alert', condition_type: 'disk_usage', condition_value: '85%', level: 'warning', enabled: true },
-      { id: 3, name: 'Sustained CPU saturation', condition_type: 'cpu_usage', condition_value: '90% (5m)', level: 'warning', enabled: true },
-      { id: 4, name: 'ECC memory pressure', condition_type: 'memory_usage', condition_value: '88%', level: 'critical', enabled: true },
+      { id: 2, name: 'Media pool capacity alert', condition_type: 'disk_usage', condition_value: '85', level: 'warning', enabled: true },
+      { id: 3, name: 'Sustained CPU saturation', condition_type: 'cpu_usage', condition_value: '90', level: 'warning', enabled: true },
+      { id: 4, name: 'ECC memory pressure', condition_type: 'memory_usage', condition_value: '88', level: 'critical', enabled: true },
     ],
     quotas: [
       { user_id: 1, username: 'alex', quota_bytes: 4 * 1024 ** 4, used_bytes: Math.round(1.84 * 1024 ** 4), soft_limit_bytes: Math.round(3.6 * 1024 ** 4), configured: true, status: 'active', source: 'runner', grace_status: null, updated_at: isoAgo(5 * 60_000) },

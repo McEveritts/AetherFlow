@@ -1,6 +1,48 @@
 use super::*;
 use crate::tabs::l10n::fmt_time;
+use af_web_ui::{Icon, IconName};
 use serde::Deserialize;
+
+fn session_device_icon(user_agent: &str) -> IconName {
+    let lower = user_agent.to_ascii_lowercase();
+    if lower.contains("iphone")
+        || lower.contains("ipad")
+        || lower.contains("android")
+        || lower.contains("mobile")
+        || lower.contains("phone")
+    {
+        IconName::Smartphone
+    } else {
+        IconName::Monitor
+    }
+}
+
+fn current_session_chip_label(translated: &str) -> String {
+    translated.trim_start_matches([' ', '·']).trim().to_string()
+}
+
+fn quota_meter_tone(percentage: f64) -> Option<&'static str> {
+    if percentage >= 95.0 {
+        Some("bad")
+    } else if percentage >= 80.0 {
+        Some("warn")
+    } else {
+        None
+    }
+}
+
+/// Whether "Update profile" may send this address: one `@` with text on both
+/// sides, no spaces and no empty domain label. The browser and the server check
+/// the rest.
+fn valid_email(value: &str) -> bool {
+    let value = value.trim();
+    !value.chars().any(char::is_whitespace)
+        && value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain.split('.').all(|label| !label.is_empty())
+        })
+}
 
 const MAX_AVATAR_URI_BYTES: usize = 2 * 1024 * 1024;
 
@@ -304,6 +346,78 @@ mod quota_tests {
     }
 }
 
+#[cfg(test)]
+mod security_ui_tests {
+    use super::*;
+
+    #[test]
+    fn session_device_icon_distinguishes_mobile_and_desktop_agents() {
+        assert_eq!(
+            session_device_icon("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"),
+            IconName::Smartphone
+        );
+        assert_eq!(
+            session_device_icon("Mozilla/5.0 (Linux; Android 15; Pixel 9)"),
+            IconName::Smartphone
+        );
+        assert_eq!(
+            session_device_icon(
+                "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
+            ),
+            IconName::Monitor
+        );
+        assert_eq!(session_device_icon(""), IconName::Monitor);
+    }
+
+    #[test]
+    fn profile_email_must_have_both_sides_of_one_at_sign() {
+        for address in [
+            "alex@example.com",
+            "admin@localhost",
+            " a.b+tag@sub.example.org ",
+            "jörg@bücher.example",
+        ] {
+            assert!(valid_email(address), "{address}");
+        }
+        for address in [
+            "",
+            "alex",
+            "alex@",
+            "@example.com",
+            "a@b@c",
+            "a b@example.com",
+            "alex@.com",
+            "alex@example.",
+            "alex@example..com",
+        ] {
+            assert!(!valid_email(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn current_session_chip_label_strips_leading_bullet_in_every_locale() {
+        assert_eq!(
+            current_session_chip_label(" · Current session"),
+            "Current session"
+        );
+        assert_eq!(
+            current_session_chip_label(" · Aktuelle Sitzung"),
+            "Aktuelle Sitzung"
+        );
+        assert_eq!(current_session_chip_label(" · 当前会话"), "当前会话");
+    }
+
+    #[test]
+    fn quota_meter_tone_escalates_at_warn_and_critical_thresholds() {
+        assert_eq!(quota_meter_tone(0.0), None);
+        assert_eq!(quota_meter_tone(79.9), None);
+        assert_eq!(quota_meter_tone(80.0), Some("warn"));
+        assert_eq!(quota_meter_tone(94.9), Some("warn"));
+        assert_eq!(quota_meter_tone(95.0), Some("bad"));
+        assert_eq!(quota_meter_tone(120.0), Some("bad"));
+    }
+}
+
 #[component]
 pub(super) fn ProfileSecurity() -> impl IntoView {
     let context = app();
@@ -312,11 +426,14 @@ pub(super) fn ProfileSecurity() -> impl IntoView {
             when=move || !context.is_remote()
             fallback=move || {
                 view! {
-                    <Section title=Signal::derive(move || {
-                        tt(context, "PeerSwitch.localSecurityOnlyTitle")
-                    })>
-                        <div class="space-y-4" data-testid="remote-security-local-only">
-                            <p class="text-sm text-[var(--af-fg-secondary)]">
+                    <SettingsGroup title="PeerSwitch.localSecurityOnlyTitle" panel=false>
+                        <SettingsCallout
+                            tone="accent"
+                            role=""
+                            testid="remote-security-local-only"
+                            class="af-notice af-notice-info af-set-callout-action"
+                        >
+                            <p class="af-set-callout-body">
                                 {move || {
                                     let server = context.active_server_name().unwrap_or_default();
                                     tt_with(
@@ -328,14 +445,13 @@ pub(super) fn ProfileSecurity() -> impl IntoView {
                             </p>
                             <button
                                 type="button"
-                                class="af-btn af-flush-start"
-                                data-tone="accent"
+                                class="af-btn af-v2-btn af-v2-btn--sm"
                                 on:click=move |_| context.exit_to_local_server()
                             >
                                 {move || tt(context, "PeerSwitch.exitToThisServer")}
                             </button>
-                        </div>
-                    </Section>
+                        </SettingsCallout>
+                    </SettingsGroup>
                 }
             }
         >
@@ -648,376 +764,661 @@ fn LocalProfileSecurity() -> impl IntoView {
             }
         });
     };
+    let email_dirty = Signal::derive(move || {
+        draft.with(|d| {
+            d.value().ok().and_then(|v| v.get("email").cloned())
+                != d.baseline().get("email").cloned()
+        })
+    });
+    // Only an edit is judged: an untouched address is simply "Up to date".
+    let email_invalid = Signal::derive(move || {
+        email_dirty.get() && !valid_email(&text(&draft_value(draft), "email"))
+    });
+    let email_saveable = Signal::derive(move || email_dirty.get() && !email_invalid.get());
+    let totp_enabled = Signal::derive(move || {
+        context.user.with(|u| {
+            u.as_ref()
+                .is_some_and(|u| u["totp_enabled"] == true || u["totp_enabled"] == 1)
+        })
+    });
+    let totp_off_title = move || (!totp_enabled.get()).then(|| tt(context, "TOTP not enabled"));
+    let session_rows = Memo::new(move |_| {
+        sessions
+            .data
+            .with(|data| data["sessions"].as_array().cloned().unwrap_or_default())
+    });
     view! {
-        <Section title=Signal::derive(move || tt(context, "Settings.profileSecurity"))>
-            <div class="flex flex-wrap items-center gap-4 mb-4">
-                {move || {
-                    let avatar = context.user.with(|user| user.as_ref().map(|user| text(user, "avatar_url")).unwrap_or_default());
-                    if let Some(src) = profile_avatar_src(&avatar) {
-                        view! { <img src=src alt=move || tt(context, "Profile avatar") class="af-thumb h-20 w-20 object-cover" /> }.into_any()
-                    } else {
-                        view! { <div role="img" aria-label=move || tt(context, "Profile avatar") class="af-thumb h-20 w-20 flex items-center justify-center text-xl">
-                            {move || context.user.with(|user| user.as_ref().and_then(|user| text(user, "username").chars().next()).map(|c| c.to_uppercase().to_string()).unwrap_or_default())}
-                        </div> }.into_any()
-                    }
-                }}
-                <div class="flex flex-wrap gap-x-4 gap-y-2 items-end min-w-0">
-                    <label class="block text-sm space-y-2 min-w-0">
-                        <span class="block text-[var(--af-fg-secondary)]">{move || tt(context, "Upload avatar")}</span>
-                        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="block max-w-full text-sm text-[var(--af-fg-muted)]" disabled=move || avatar_busy.get()
-                            on:change=move |event| {
-                                let input = event_target::<web_sys::HtmlInputElement>(&event);
-                                if let Some(file) = input.files().and_then(|files| files.get(0)) { update_avatar(Some(file)); }
-                                input.set_value("");
-                            } />
-                    </label>
-                    <button type="button" class="af-btn af-flush-start" disabled=move || avatar_busy.get() || context.user.with(|user| user.as_ref().is_none_or(|user| text(user, "avatar_url").is_empty()))
-                        on:click=move |_| update_avatar(None)>{move || tt(context, "Remove avatar")}</button>
-                </div>
-            </div>
-            <p class="text-sm text-[var(--af-fg-muted)] mb-5">
-                {move || {
-                    context
-                        .user
-                        .with(|u| {
-                            u.as_ref()
-                                .map(|u| {
-                                    format!(
-                                        "{} · {}",
-                                        text(u, "username"),
-                                        crate::tabs::l10n::fmt_label(&text(u, "role"))
-                                    )
-                                })
-                                .unwrap_or_default()
-                        })
-                }}
-            </p>
-            <form
-                class="space-y-4"
-                on:submit=move |e| {
-                    e.prevent_default();
-                    mutate("profile");
-                }
-            >
-                <DraftInput draft field="email" label="Email address" kind="email" required=true />
-                <button
-                    type="submit"
-                    class="af-btn-primary"
-                    disabled=move || busy.get()
-                >
-                    {move || tt(context, "Update profile")}
-                </button>
-            </form>
-            <form
-                class="grid sm:grid-cols-3 gap-4 mt-6"
-                on:submit=move |e| {
-                    e.prevent_default();
-                    mutate("password");
-                }
-            >
-                <DraftInput
-                    draft
-                    field="current_password"
-                    label="Current password"
-                    kind="password"
-                    required=true
-                />
-                <DraftInput
-                    draft
-                    field="new_password"
-                    label="New password"
-                    kind="password"
-                    required=true
-                />
-                <DraftInput
-                    draft
-                    field="confirm_password"
-                    label="Confirm new password"
-                    kind="password"
-                    required=true
-                />
-                <button
-                    type="submit"
-                    class="af-btn af-flush-start justify-self-start sm:col-span-3"
-                    data-tone="accent"
-                    disabled=move || busy.get()
-                >
-                    {move || tt(context, "Update password")}
-                </button>
-            </form>
-        </Section>
-        <Section title=Signal::derive(move || tt(context, "Settings.twoFactorAuthentication"))>
-            {move || {
-                let enabled = context.user.with(|u| {
-                    u.as_ref().is_some_and(|u| {
-                        u["totp_enabled"] == true || u["totp_enabled"] == 1
-                    })
-                });
-                view! {
-                    <p class=if enabled {
-                        "af-status af-status-ok text-sm mb-4"
-                    } else {
-                        "af-tag text-sm mb-4"
-                    }>
-                        {tt(context, if enabled { "TOTP enabled" } else { "TOTP not enabled" })}
-                    </p>
-                }
-            }}
-            <div class="af-actions">
-                <button
-                    type="button"
-                    class="af-btn"
-                    data-tone="accent"
-                    disabled=move || busy.get()
-                    on:click=move |_| mutate("setup")
-                >
-                    {move || tt(context, "Enroll authenticator")}
-                </button>
-                <button
-                    type="button"
-                    class="af-btn"
-                    data-tone="danger"
-                    on:click=move |_| disable.set(true)
-                >
-                    {move || tt(context, "Disable TOTP")}
-                </button>
-            </div>
-            <div class="grid sm:grid-cols-2 gap-4 mt-5">
-                <DraftInput draft field="code" label="Authenticator or recovery code" />
-                <DraftInput
-                    draft
-                    field="password"
-                    label="Password for security changes"
-                    kind="password"
-                />
-            </div>
-            <button
-                type="button"
-                class="af-btn af-flush-start mt-4"
-                disabled=move || busy.get()
-                on:click=move |_| mutate("regenerate")
-            >
-                {move || tt(context, "Regenerate recovery codes")}
-            </button>
-        </Section>
-        <section aria-label=move || tt(context, "Account Storage Quota")>
-        <Section title=Signal::derive(move || tt(context, "Account Storage Quota"))>
-            <ResourceFeedback resource=quota />
-            {move || {
-                summarize_personal_quota(&quota.data.get()).map(|summary| {
-                    let used = bytes(summary.used_bytes);
-                    let limit = if summary.configured {
-                        bytes(summary.quota_bytes)
-                    } else {
-                        tt(context, "No quota limit configured")
-                    };
-                    let pct_text = format!("{:.1}", summary.percentage);
-                    let pct_text_for_bar = pct_text.clone();
-                    let avail_text = bytes(summary.available_bytes);
-                    let bar_width = format!("{:.1}", summary.percentage.clamp(0.0, 100.0));
-                    let bar_class = if summary.percentage >= 95.0 {
-                        "fill-rose-400"
-                    } else if summary.percentage >= 80.0 {
-                        "fill-amber-500"
-                    } else {
-                        "fill-emerald-400"
-                    };
-                    let updated = if summary.updated_at.trim().is_empty() {
-                        tt(context, "Not reported")
-                    } else {
-                        fmt_time(context, &summary.updated_at)
-                    };
-                    let configured = summary.configured;
-                    let valuenow = summary.percentage.min(100.0);
-                    let status_text = summary.status.clone();
-                    let source_text = summary.source.clone();
-                    view! {
-                        <div class="space-y-3 text-sm">
-                            <p class="text-slate-200">
-                                {tt_with(
-                                    context,
-                                    "{used} used · {limit}",
-                                    &[("used", &used), ("limit", &limit)],
-                                )}
-                            </p>
-                            {configured.then(|| {
-                                view! {
-                                    <div
-                                        role="progressbar"
-                                        aria-label=move || tt(context, "Storage quota used")
-                                        aria-valuemin="0"
-                                        aria-valuemax="100"
-                                        aria-valuenow=valuenow
-                                        aria-valuetext=tt_with(
-                                            context,
-                                            "{pct}% used",
-                                            &[("pct", &pct_text_for_bar)],
-                                        )
-                                        class="af-meter"
-                                    >
-                                        <svg
-                                            viewBox="0 0 100 8"
-                                            preserveAspectRatio="none"
-                                            class="w-full h-full block bg-transparent"
-                                            aria-hidden="true"
+        <div class="af-set-sections min-w-0 max-w-full">
+            <SettingsGroup title="Settings.profileSecurity">
+                    <div class="af-set-row af-set-profile-row">
+                        <div class="af-set-profile-id">
+                            {move || {
+                                let avatar = context.user.with(|user| {
+                                    user.as_ref()
+                                        .map(|user| text(user, "avatar_url"))
+                                        .unwrap_or_default()
+                                });
+                                if let Some(src) = profile_avatar_src(&avatar) {
+                                    view! {
+                                        <img
+                                            src=src
+                                            alt=move || tt(context, "Profile avatar")
+                                            class="af-thumb af-v2-avatar af-v2-avatar--lg object-cover"
+                                        />
+                                    }
+                                        .into_any()
+                                } else {
+                                    view! {
+                                        <div
+                                            role="img"
+                                            aria-label=move || tt(context, "Profile avatar")
+                                            class="af-thumb af-v2-avatar af-v2-avatar--lg"
                                         >
-                                            <rect
-                                                x="0"
-                                                y="0"
-                                                height="8"
-                                                width=bar_width
-                                                class=bar_class
-                                            />
-                                        </svg>
-                                    </div>
-                                    <p class="text-xs text-[var(--af-fg-muted)]">
-                                        {tt_with(
-                                            context,
-                                            "{pct}% used · {available} available",
-                                            &[("pct", &pct_text), ("available", &avail_text)],
-                                        )}
-                                    </p>
+                                            {move || {
+                                                context.user.with(|user| {
+                                                    user.as_ref()
+                                                        .and_then(|user| {
+                                                            text(user, "username").chars().next()
+                                                        })
+                                                        .map(|c| c.to_uppercase().to_string())
+                                                        .unwrap_or_default()
+                                                })
+                                            }}
+                                        </div>
+                                    }
+                                        .into_any()
                                 }
-                            })}
-                            <p class="text-xs text-[var(--af-fg-muted)]">
-                                {tt_with(
-                                    context,
-                                    "Status: {status} · Source: {source} · Updated: {updated}",
-                                    &[
-                                        ("status", &tt(context, &status_text)),
-                                        ("source", &tt(context, &source_text)),
-                                        ("updated", &updated),
-                                    ],
-                                )}
-                            </p>
+                            }}
+                            <div class="af-set-row-text min-w-0">
+                                <p class="af-set-row-title break-words">
+                                    {move || {
+                                        context.user.with(|u| {
+                                            u.as_ref()
+                                                .map(|u| text(u, "username"))
+                                                .unwrap_or_default()
+                                        })
+                                    }}
+                                </p>
+                                <p class="af-set-row-desc break-words">
+                                    {move || {
+                                        context.user.with(|u| {
+                                            u.as_ref()
+                                                .map(|u| {
+                                                    let role = crate::tabs::l10n::fmt_label(&text(u, "role"));
+                                                    let email = text(u, "email");
+                                                    if email.trim().is_empty() {
+                                                        role
+                                                    } else {
+                                                        format!("{role} · {email}")
+                                                    }
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                    }}
+                                </p>
+                            </div>
                         </div>
+                        <div class="af-set-row-control af-set-row-control--end af-set-avatar-actions">
+                            <label class="af-btn af-v2-btn af-v2-btn--sm af-set-file-btn">
+                                <Icon name=IconName::Upload />
+                                <span>{move || tt(context, "Upload avatar")}</span>
+                                <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp,image/gif"
+                                    class="sr-only"
+                                    disabled=move || avatar_busy.get()
+                                    on:change=move |event| {
+                                        let input = event_target::<web_sys::HtmlInputElement>(&event);
+                                        if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                                            update_avatar(Some(file));
+                                        }
+                                        input.set_value("");
+                                    }
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                class="af-btn af-v2-btn af-v2-btn--sm"
+                                data-variant="ghost"
+                                disabled=move || {
+                                    avatar_busy.get()
+                                        || context.user.with(|user| {
+                                            user.as_ref().is_none_or(|user| {
+                                                text(user, "avatar_url").is_empty()
+                                            })
+                                        })
+                                }
+                                on:click=move |_| update_avatar(None)
+                            >
+                                {move || tt(context, "Remove avatar")}
+                            </button>
+                        </div>
+                    </div>
+                    <form
+                        class="af-set-inline-form"
+                        on:submit=move |e| {
+                            e.prevent_default();
+                            mutate("profile");
+                        }
+                    >
+                        <div class="af-set-row">
+                            <div class="af-set-row-text">
+                                <label for="settings-profile-email" class="af-set-row-title">
+                                    {move || tt(context, "Email address")}
+                                </label>
+                            </div>
+                            <div class="af-set-row-control">
+                                <input
+                                    id="settings-profile-email"
+                                    class="af-input af-v2-input"
+                                    type="email"
+                                    autocomplete="off"
+                                    required=true
+                                    aria-invalid=move || email_invalid.get().to_string()
+                                    aria-describedby=move || {
+                                        email_invalid.get().then_some("settings-profile-email-error")
+                                    }
+                                    prop:value=move || text(&draft_value(draft), "email")
+                                    on:input=move |event| {
+                                        edit(draft, "email", json!(event_target_value(&event)))
+                                    }
+                                />
+                                <Show when=move || email_invalid.get()>
+                                    <p
+                                        id="settings-profile-email-error"
+                                        role="status"
+                                        class="af-v2-hint af-set-field-err"
+                                        data-tone="bad"
+                                    >
+                                        <Icon name=IconName::CircleAlert class="af-set-inline-icon" />
+                                        <span>{move || tt(context, "SettingsUi.emailInvalid")}</span>
+                                    </p>
+                                </Show>
+                            </div>
+                        </div>
+                        <div class="af-actions af-set-foot af-set-profile-foot">
+                            <span
+                                role="status"
+                                class="af-set-foot-state"
+                                data-dirty=move || email_dirty.get().then_some("true")
+                            >
+                                <Show
+                                    when=move || email_dirty.get()
+                                    fallback=move || view! { <Icon name=IconName::Check /> }
+                                >
+                                    <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                </Show>
+                                <span>
+                                    {move || tt(
+                                        context,
+                                        if email_dirty.get() {
+                                            "Common.unsavedChanges"
+                                        } else {
+                                            "Common.upToDate"
+                                        },
+                                    )}
+                                </span>
+                            </span>
+                            <button
+                                type="submit"
+                                class=move || {
+                                    if email_saveable.get() {
+                                        "af-btn-primary af-v2-btn-primary"
+                                    } else {
+                                        "af-btn af-v2-btn"
+                                    }
+                                }
+                                disabled=move || busy.get() || !email_saveable.get()
+                                title=move || {
+                                    email_invalid.get().then(|| tt(context, "SettingsUi.emailInvalid"))
+                                }
+                            >
+                                {move || tt(context, "Update profile")}
+                            </button>
+                        </div>
+                    </form>
+                    <form
+                        class="af-set-inline-form"
+                        on:submit=move |e| {
+                            e.prevent_default();
+                            mutate("password");
+                        }
+                    >
+                        <div class="af-set-row af-set-row--wide">
+                            <div class="grid sm:grid-cols-3 gap-4">
+                                <DraftInput
+                                    draft
+                                    field="current_password"
+                                    label="Current password"
+                                    kind="password"
+                                    required=true
+                                />
+                                <DraftInput
+                                    draft
+                                    field="new_password"
+                                    label="New password"
+                                    kind="password"
+                                    required=true
+                                />
+                                <DraftInput
+                                    draft
+                                    field="confirm_password"
+                                    label="Confirm new password"
+                                    kind="password"
+                                    required=true
+                                />
+                            </div>
+                        </div>
+                        <div class="af-set-foot">
+                            <button
+                                type="submit"
+                                class="af-btn af-v2-btn"
+                                disabled=move || busy.get()
+                            >
+                                {move || tt(context, "Update password")}
+                            </button>
+                        </div>
+                    </form>
+            </SettingsGroup>
+            <SettingsGroup title="Settings.twoFactorAuthentication">
+                // What it is, then the two inputs, then the actions that use them.
+                <div class="af-set-item af-set-totp-row">
+                    <span class="af-set-item-mark" aria-hidden="true">
+                        <Icon name=IconName::Smartphone />
+                    </span>
+                    <div class="af-set-item-body min-w-0">
+                        <div class="af-set-item-name">
+                            <span>{move || tt(context, "SettingsUi.authenticatorApp")}</span>
+                            {move || {
+                                let enabled = totp_enabled.get();
+                                view! {
+                                    <span
+                                        class=if enabled {
+                                            "af-status af-status-ok af-v2-chip af-v2-chip--sm af-set-totp-chip"
+                                        } else {
+                                            "af-tag af-v2-chip af-v2-chip--sm af-set-totp-chip"
+                                        }
+                                        data-tone=enabled.then_some("ok")
+                                    >
+                                        {enabled.then(|| {
+                                            view! { <span class="af-v2-dot" aria-hidden="true"></span> }
+                                        })}
+                                        {tt(
+                                            context,
+                                            if enabled { "TOTP enabled" } else { "TOTP not enabled" },
+                                        )}
+                                    </span>
+                                }
+                            }}
+                        </div>
+                        <p class="af-set-item-sub">
+                            {move || tt(context, "SettingsUi.authenticatorAppDesc")}
+                        </p>
+                    </div>
+                </div>
+                <div class="af-set-row af-set-row--wide af-set-totp-fields">
+                    <div class="grid sm:grid-cols-2 gap-4">
+                        <DraftInput draft field="code" label="Authenticator or recovery code" />
+                        <DraftInput
+                            draft
+                            field="password"
+                            label="Password for security changes"
+                            kind="password"
+                        />
+                    </div>
+                </div>
+                <div class="af-actions af-set-foot af-set-totp-actions">
+                    <button
+                        type="button"
+                        class="af-btn af-v2-btn af-v2-btn--sm"
+                        disabled=move || busy.get()
+                        on:click=move |_| mutate("setup")
+                    >
+                        {move || tt(context, "Enroll authenticator")}
+                    </button>
+                    <button
+                        type="button"
+                        class="af-btn af-v2-btn af-v2-btn--sm"
+                        disabled=move || busy.get() || !totp_enabled.get()
+                        title=totp_off_title
+                        on:click=move |_| mutate("regenerate")
+                    >
+                        {move || tt(context, "Regenerate recovery codes")}
+                    </button>
+                    <button
+                        type="button"
+                        class="af-btn af-v2-btn af-v2-btn--sm"
+                        data-tone="danger"
+                        disabled=move || !totp_enabled.get()
+                        title=totp_off_title
+                        on:click=move |_| disable.set(true)
+                    >
+                        {move || tt(context, "Disable TOTP")}
+                    </button>
+                </div>
+            </SettingsGroup>
+            <SettingsGroup
+                title="Settings.sessionFamilies"
+                panel=false
+                tools=ViewFn::from(move || {
+                    view! {
+                        <button
+                            type="button"
+                            class="af-btn af-v2-btn af-v2-btn--sm"
+                            data-tone="danger"
+                            disabled=move || busy.get() || other_sessions.with(Vec::is_empty)
+                            on:click=revoke_others
+                        >
+                            {move || tt(context, "Revoke all other sessions")}
+                        </button>
                     }
                 })
-            }}
-        </Section>
-        </section>
-        <Section title=Signal::derive(move || tt(context, "Settings.sessionFamilies"))>
-            <ResourceFeedback resource=sessions />
-            <button type="button" class="af-btn af-flush-start mb-2" data-tone="danger" disabled=move || busy.get() || other_sessions.with(Vec::is_empty)
-                on:click=revoke_others>{move || tt(context, "Revoke all other sessions")}</button>
-            {move || {
-                sessions
-                    .data
-                    .with(|data| data["sessions"].as_array().cloned().unwrap_or_default())
-                    .into_iter()
-                    .map(move |session| {
-                        let title = format!(
-                            "{} · {}{}",
-                            text(&session, "ip_address"),
-                            text(&session, "jti"),
-                            if session["is_current"] == true { tt(context, " · Current session") } else { String::new() },
-                        );
-                        let activity = tt_with(context, "Last active: {last} · Expires: {expires}", &[("last", &fmt_time(context, &text(&session, "last_active"))), ("expires", &fmt_time(context, &text(&session, "expires_at")))]);
-                        let agent = text(&session, "user_agent");
-                        view! {
-                            <div class="af-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-                                <div class="min-w-0">
-                                    <p class="text-sm break-all">{title}</p>
-                                    <p class="text-xs text-[var(--af-fg-muted)] break-words">{agent}</p>
-                                    <p class="text-xs text-[var(--af-fg-muted)]">{activity}</p>
+            >
+                <ResourceFeedback resource=sessions />
+                <Show when=move || !session_rows.with(Vec::is_empty)>
+                    <div class="af-v2-panel af-set-list">
+                        {move || {
+                            session_rows
+                                .get()
+                                .into_iter()
+                                .map(move |session| {
+                                    let is_current = session["is_current"] == true;
+                                    let ip = text(&session, "ip_address");
+                                    let jti = text(&session, "jti");
+                                    let identity = format!("{ip} · {jti}");
+                                    let current_chip =
+                                        current_session_chip_label(&tt(context, " · Current session"));
+                                    let activity = tt_with(
+                                        context,
+                                        "Last active: {last} · Expires: {expires}",
+                                        &[
+                                            ("last", &fmt_time(context, &text(&session, "last_active"))),
+                                            ("expires", &fmt_time(context, &text(&session, "expires_at"))),
+                                        ],
+                                    );
+                                    let agent = text(&session, "user_agent");
+                                    let icon = session_device_icon(&agent);
+                                    view! {
+                                        <div class="af-row af-set-item">
+                                            <span class="af-set-item-mark" aria-hidden="true">
+                                                <Icon name=icon />
+                                            </span>
+                                            <div class="af-set-item-body min-w-0">
+                                                <div class="af-set-item-name">
+                                                    <span class="min-w-0 break-words">{identity}</span>
+                                                    {is_current.then(|| {
+                                                        view! {
+                                                            <span
+                                                                class="af-v2-chip af-v2-chip--sm"
+                                                                data-tone="accent"
+                                                            >
+                                                                {current_chip.clone()}
+                                                            </span>
+                                                        }
+                                                    })}
+                                                </div>
+                                                {(!agent.is_empty()).then(|| {
+                                                    view! {
+                                                        <p class="af-set-item-sub break-words">{agent}</p>
+                                                    }
+                                                })}
+                                                <p class="af-set-item-sub tabular-nums">{activity}</p>
+                                            </div>
+                                            <div class="af-set-item-actions">
+                                                <button
+                                                    type="button"
+                                                    class="af-btn af-v2-btn af-v2-btn--sm"
+                                                    data-variant="ghost"
+                                                    disabled=move || busy.get()
+                                                    on:click=move |_| revoke(session.clone())
+                                                >
+                                                    {move || tt(context, "Revoke session")}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </Show>
+                <Show when=move || !sessions.loading.get() && session_rows.with(Vec::is_empty)>
+                    <div class="af-v2-panel af-set-empty-panel">
+                        <SettingsEmpty title="SettingsUi.noActiveSessions" />
+                    </div>
+                </Show>
+            </SettingsGroup>
+            <section aria-label=move || tt(context, "Account Storage Quota")>
+                <SettingsGroup title="Account Storage Quota" panel=false>
+                    <ResourceFeedback resource=quota />
+                    {move || {
+                        summarize_personal_quota(&quota.data.get()).map(|summary| {
+                            let used = bytes(summary.used_bytes);
+                            let limit = if summary.configured {
+                                bytes(summary.quota_bytes)
+                            } else {
+                                tt(context, "No quota limit configured")
+                            };
+                            let pct_text = format!("{:.1}", summary.percentage);
+                            let pct_text_for_bar = pct_text.clone();
+                            let avail_text = bytes(summary.available_bytes);
+                            let bar_width_pct = format!("{:.1}%", summary.percentage.clamp(0.0, 100.0));
+                            let meter_tone = quota_meter_tone(summary.percentage);
+                            let updated = if summary.updated_at.trim().is_empty() {
+                                tt(context, "Not reported")
+                            } else {
+                                fmt_time(context, &summary.updated_at)
+                            };
+                            let configured = summary.configured;
+                            let valuenow = summary.percentage.min(100.0);
+                            let status_text = summary.status.clone();
+                            let source_text = summary.source.clone();
+                            view! {
+                                <div class="af-v2-panel af-set-quota-panel">
+                                    <div class="af-set-quota-head">
+                                        <span class="af-set-quota-label">
+                                            {move || tt(context, "Storage quota used")}
+                                        </span>
+                                        <span class="af-set-quota-value tabular-nums">
+                                            {tt_with(
+                                                context,
+                                                "{used} used · {limit}",
+                                                &[("used", &used), ("limit", &limit)],
+                                            )}
+                                        </span>
+                                    </div>
+                                    {configured.then(|| {
+                                        view! {
+                                            <div
+                                                role="progressbar"
+                                                aria-label=move || tt(context, "Storage quota used")
+                                                aria-valuemin="0"
+                                                aria-valuemax="100"
+                                                aria-valuenow=valuenow
+                                                aria-valuetext=tt_with(
+                                                    context,
+                                                    "{pct}% used",
+                                                    &[("pct", &pct_text_for_bar)],
+                                                )
+                                                class="af-meter af-v2-meter af-v2-meter--lg"
+                                            >
+                                                <span
+                                                    class="af-v2-meter-fill"
+                                                    data-tone=meter_tone
+                                                    style:width=bar_width_pct
+                                                ></span>
+                                            </div>
+                                            <p class="af-set-quota-meta tabular-nums">
+                                                {tt_with(
+                                                    context,
+                                                    "{pct}% used · {available} available",
+                                                    &[("pct", &pct_text), ("available", &avail_text)],
+                                                )}
+                                            </p>
+                                        }
+                                    })}
+                                    <p class="af-set-quota-meta">
+                                        {tt_with(
+                                            context,
+                                            "Status: {status} · Source: {source} · Updated: {updated}",
+                                            &[
+                                                ("status", &tt(context, &status_text)),
+                                                ("source", &tt(context, &source_text)),
+                                                ("updated", &updated),
+                                            ],
+                                        )}
+                                    </p>
                                 </div>
-                                <button
-                                    type="button"
-                                    class="af-btn af-flush-start af-flush-end"
-                                    data-tone="danger"
-                                    disabled=move || busy.get()
-                                    on:click=move |_| revoke(session.clone())
-                                >
-                                    {move || tt(context, "Revoke session")}
-                                </button>
+                            }
+                        })
+                    }}
+                </SettingsGroup>
+            </section>
+            <Modal open=enroll_open title="Enroll TOTP authenticator">
+                <div class="af-set-qr-row">
+                    <div class="af-set-qr">
+                        <QrCodeSvg
+                            payload=Signal::derive(move || {
+                                enrollment.with(|v| text(v, "otpauth_uri"))
+                            })
+                            label="Authenticator enrollment QR code"
+                        />
+                    </div>
+                    <ol class="af-set-steps">
+                        <li>
+                            <span class="af-set-step-n" aria-hidden="true">"1"</span>
+                            <div class="af-set-step-body">
+                                <p>
+                                    {move || tt(
+                                        context,
+                                        "Scan this QR code, then enter a six-digit code within five minutes.",
+                                    )}
+                                </p>
                             </div>
-                        }
-                    })
-                    .collect_view()
-            }}
-        </Section>
-        <Modal open=enroll_open title="Enroll TOTP authenticator">
-            <p class="text-sm text-[var(--af-fg-muted)] mb-4">
-                {move || tt(
-                    context,
-                    "Scan this QR code, then enter a six-digit code within five minutes.",
-                )}
-            </p>
-            <QrCodeSvg
-                payload=Signal::derive(move || enrollment.with(|v| text(v, "otpauth_uri")))
-                label="Authenticator enrollment QR code"
+                        </li>
+                        <li>
+                            <span class="af-set-step-n" aria-hidden="true">"2"</span>
+                            <div class="af-set-step-body">
+                                <p id="settings-totp-key-label">
+                                    {move || tt(context, "SettingsUi.totpStepKey")}
+                                </p>
+                                <div class="af-set-copy">
+                                    // Like `CopyField`: the key wraps instead of being cut.
+                                    <code
+                                        class="af-code af-set-copy-value af-set-wrap"
+                                        role="group"
+                                        tabindex="0"
+                                        aria-labelledby="settings-totp-key-label"
+                                    >
+                                        {move || enrollment.with(|v| wrapped_value(&text(v, "secret")))}
+                                    </code>
+                                    <button
+                                        type="button"
+                                        class="af-btn af-v2-btn af-v2-btn--sm"
+                                        on:click=move |_| {
+                                            let secret =
+                                                enrollment.with_untracked(|v| text(v, "secret"));
+                                            if let Some(window) = web_sys::window() {
+                                                let write =
+                                                    window.navigator().clipboard().write_text(&secret);
+                                                spawn_local(async move {
+                                                    if JsFuture::from(write).await.is_err() {
+                                                        context.toast(
+                                                            tt(context, "Clipboard unavailable"),
+                                                            true,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    >
+                                        <Icon name=IconName::Copy />
+                                        <span>{move || tt(context, "Copy setup key")}</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </li>
+                        <li>
+                            <span class="af-set-step-n" aria-hidden="true">"3"</span>
+                            <div class="af-set-step-body">
+                                <form
+                                    class="af-set-code-form"
+                                    on:submit=move |e| {
+                                        e.prevent_default();
+                                        mutate("verify");
+                                    }
+                                >
+                                    <DraftInput
+                                        draft
+                                        field="code"
+                                        label="Six-digit verification code"
+                                        required=true
+                                    />
+                                    <button
+                                        class="af-btn-primary af-v2-btn-primary"
+                                        type="submit"
+                                        disabled=move || busy.get()
+                                    >
+                                        {move || tt(context, "Verify and enable 2FA")}
+                                    </button>
+                                </form>
+                            </div>
+                        </li>
+                    </ol>
+                </div>
+            </Modal>
+            <Modal open=recovery_open title="Save recovery codes">
+                <div class="af-set-modal-form">
+                    <SettingsCallout tone="warn" class="af-notice af-notice-warn">
+                        {move || tt(
+                            context,
+                            "Save these one-time codes securely. Closing this dialog clears them from this view.",
+                        )}
+                    </SettingsCallout>
+                    <div class="af-code af-v2-code af-set-recovery-grid">
+                        {move || {
+                            recovery
+                                .get()
+                                .into_iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .map(|code| view! { <code class="af-set-recovery-code">{code}</code> })
+                                .collect_view()
+                        }}
+                    </div>
+                    <div class="af-actions af-actions-end af-set-modal-foot">
+                        <button
+                            type="button"
+                            class="af-btn af-v2-btn"
+                            on:click=move |_| {
+                                let content = recovery
+                                    .get_untracked()
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if let Err(error) = download_text(
+                                    &content,
+                                    "aetherflow-recovery-codes.txt",
+                                    "text/plain",
+                                ) {
+                                    context.toast(tt(context, &error), true);
+                                }
+                            }
+                        >
+                            <Icon name=IconName::Download />
+                            <span>{move || tt(context, "Download recovery codes")}</span>
+                        </button>
+                    </div>
+                </div>
+            </Modal>
+            <ConfirmDialog
+                open=disable
+                title="Disable two-factor authentication?"
+                danger=true
+                message="Your current authenticator or recovery code is required. Active session families may be revoked."
+                busy
+                on_confirm=Callback::new(move |()| mutate("disable"))
             />
-            <code class="af-code block break-all my-4 p-3 text-sm">
-                {move || enrollment.with(|v| text(v, "secret"))}
-            </code>
-            <button type="button" class="af-btn af-flush-start mb-4" on:click=move |_| {
-                let secret = enrollment.with_untracked(|v| text(v, "secret"));
-                if let Some(window) = web_sys::window() {
-                    let write = window.navigator().clipboard().write_text(&secret);
-                    spawn_local(async move {
-                        if JsFuture::from(write).await.is_err() { context.toast(tt(context, "Clipboard unavailable"), true); }
-                    });
-                }
-            }>{move || tt(context, "Copy setup key")}</button>
-            <form
-                class="space-y-4"
-                on:submit=move |e| {
-                    e.prevent_default();
-                    mutate("verify");
-                }
-            >
-                <DraftInput draft field="code" label="Six-digit verification code" required=true />
-                <button
-                    class="af-btn-primary"
-                    type="submit"
-                    disabled=move || busy.get()
-                >
-                    {move || tt(context, "Verify and enable 2FA")}
-                </button>
-            </form>
-        </Modal>
-        <Modal open=recovery_open title="Save recovery codes">
-            <p class="af-notice af-notice-warn text-sm mb-4">
-                {move || tt(
-                    context,
-                    "Save these one-time codes securely. Closing this dialog clears them from this view.",
-                )}
-            </p>
-            <pre class="af-code p-3 text-sm whitespace-pre-wrap">
-                {move || {
-                    recovery.get().iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
-                }}
-            </pre>
-            <button
-                type="button"
-                class="af-btn af-flush-start mt-4"
-                data-tone="accent"
-                on:click=move |_| {
-                    let content = recovery
-                        .get_untracked()
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if let Err(error) = download_text(
-                        &content,
-                        "aetherflow-recovery-codes.txt",
-                        "text/plain",
-                    ) {
-                        context.toast(tt(context, &error), true);
-                    }
-                }
-            >
-                {move || tt(context, "Download recovery codes")}
-            </button>
-        </Modal>
-        <ConfirmDialog
-            open=disable
-            title="Disable two-factor authentication?"
-            danger=true
-            message="Your current authenticator or recovery code is required. Active session families may be revoked."
-            busy
-            on_confirm=Callback::new(move |()| mutate("disable"))
-        />
+        </div>
     }
 }

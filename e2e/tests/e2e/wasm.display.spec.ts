@@ -1,6 +1,21 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settings';
+
+/**
+ * The computed min-height of the shared `TabsBar` tab (`.af-tab`). Settings draws its
+ * own section nav and Network's tabs are v2, so it is read on Approval Inbox; the view
+ * then returns to Appearance.
+ */
+async function sharedTabMinHeight(page: Page) {
+  await page.getByTestId('nav-inbox').click();
+  const tab = page.locator('#main-content .af-tab').first();
+  await expect(tab).toBeVisible();
+  const minHeight = await tab.evaluate(element => getComputedStyle(element).minHeight);
+  await page.getByTestId('nav-settings').click();
+  await selectSettingsSubtab(page, APPEARANCE);
+  return minHeight;
+}
 
 test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
   test('wires active display and touch controls to CSP-safe root selectors and computed CSS, retires atmosphere attributes, and persists across reload', async ({ page }) => {
@@ -38,7 +53,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
         const rootStyle = getComputedStyle(document.documentElement);
         const beforeStyle = getComputedStyle(document.body, '::before');
         const afterStyle = getComputedStyle(document.body, '::after');
-        const pill = document.querySelector('.af-tab');
+        const tab = document.querySelector('[role="tab"]');
         const durationMs = (name: string) => {
           const css = rootStyle.getPropertyValue(name).trim();
           return Math.round(Number.parseFloat(css) * (css.endsWith('ms') ? 1 : 1000));
@@ -48,7 +63,8 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
           durationCard: durationMs('--obs-duration-card'),
           bodyBeforeContent: beforeStyle.content,
           bodyAfterContent: afterStyle.content,
-          pillMinHeight: pill ? getComputedStyle(pill).minHeight : null,
+          tabMinHeight: tab ? getComputedStyle(tab).minHeight : null,
+          tabHeight: tab ? Math.round(tab.getBoundingClientRect().height) : null,
           inlineRootStyle: document.documentElement.getAttribute('style'),
         };
       });
@@ -78,18 +94,24 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       durationCard: 150,
     });
 
-    // 2. Touch mode: compact desktop (off -> 40px) vs >=44px touch targets (on -> 44px)
+    // 2. Touch mode: compact desktop (off -> <44px) vs >=44px touch targets (on -> >=44px)
     const touchSelect = page.getByLabel('Touch mode');
     await touchSelect.selectOption('off');
     await expect(html).toHaveAttribute('data-touch-preference', 'off');
     await expect(html).toHaveAttribute('data-touch-mode', 'false');
-    expect((await readComputedTokens()).pillMinHeight).toBe('40px');
+    const compactTokens = await readComputedTokens();
+    expect(compactTokens.tabHeight).toBeGreaterThan(0);
+    expect(compactTokens.tabHeight).toBeLessThan(44);
+    expect(await sharedTabMinHeight(page)).toBe('40px');
 
     await touchSelect.selectOption('on');
     await expect(html).toHaveAttribute('data-touch-preference', 'on');
     await expect(html).toHaveAttribute('data-touch-mode', 'true');
     await expect(page.getByTestId('settings-input-status')).toContainText('≥44px');
-    expect((await readComputedTokens()).pillMinHeight).toBe('44px');
+    const touchTokens = await readComputedTokens();
+    expect(touchTokens.tabMinHeight).toBe('44px');
+    expect(touchTokens.tabHeight).toBeGreaterThanOrEqual(44);
+    expect(await sharedTabMinHeight(page)).toBe('44px');
 
     // 3. Layout density & widget/haptic toggles
     const immersiveToggle = page.getByLabel('Immersive dashboard layout');
@@ -103,14 +125,16 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     await hapticToggle.uncheck();
     await expect(html).toHaveAttribute('data-density', 'immersive');
 
-    expect(await readComputedTokens()).toMatchObject({
+    const finalTokens = await readComputedTokens();
+    expect(finalTokens).toMatchObject({
       durationFast: 110,
       durationCard: 150,
       bodyBeforeContent: 'none',
       bodyAfterContent: 'none',
-      pillMinHeight: '44px',
+      tabMinHeight: '44px',
       inlineRootStyle: null,
     });
+    expect(finalTokens.tabHeight).toBeGreaterThanOrEqual(44);
 
     // Verify active flat keys and legacy envelope persist without writing retired atmosphere keys.
     const stored = await page.evaluate(() => ({
@@ -167,7 +191,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     expect(await readComputedTokens()).toMatchObject({
       durationFast: 110,
       durationCard: 150,
-      pillMinHeight: '44px',
+      tabMinHeight: '44px',
       inlineRootStyle: null,
     });
   });
@@ -260,11 +284,20 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     // Explicit Touch Mode = Off overrides coarse-pointer hardware detection.
     await page.getByLabel('Touch mode').selectOption('off');
     await expect(html).toHaveAttribute('data-touch-mode', 'false');
-    const pillMinHeight = await page.evaluate(() => {
-      const pill = document.querySelector('.af-tab');
-      return pill ? getComputedStyle(pill).minHeight : null;
+    const tabMetrics = await page.evaluate(() => {
+      const tab = document.querySelector('[role="tab"]');
+      return tab
+        ? {
+            minHeight: getComputedStyle(tab).minHeight,
+            height: Math.round(tab.getBoundingClientRect().height),
+          }
+        : null;
     });
-    expect(pillMinHeight).toBe('40px');
+    expect(tabMetrics).not.toBeNull();
+    expect(tabMetrics!.height).toBeGreaterThan(0);
+    expect(tabMetrics!.height).toBeLessThan(44);
+    expect(tabMetrics!.minHeight).not.toBe('44px');
+    expect(await sharedTabMinHeight(page)).toBe('40px');
 
     // Rollback safety: dormant legacy keys in localStorage are passively preserved untouched.
     const dormantLegacyKeys = await page.evaluate(() => ({
@@ -336,6 +369,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
       await expect(page.locator('#settings-touch-mode-label')).toHaveText(touchLabel);
       const mainText = (await page.locator('#main-content').textContent()) ?? '';
       expect(mainText).not.toContain('Settings.');
+      expect(mainText).not.toContain('SettingsUi.');
     }
   });
 
@@ -484,7 +518,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     expect(headerBounds!.height).toBeLessThanOrEqual(104);
 
     for (const control of [
-      page.locator('.af-tab').first(),
+      page.getByRole('tab').first(),
       header.getByRole('button', { name: 'Toggle theme', exact: true }),
       header.getByRole('button', { name: 'Account menu', exact: true }),
       page.locator('#settings-touch-mode'),

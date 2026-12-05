@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { aiCatalog, installAetherFlowMocks } from './support/mockAetherFlow';
+import { aiCatalog, installAetherFlowMocks, installSettingsRichRoutes, SETTINGS_PEER_ID } from './support/mockAetherFlow';
 import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settings';
 
 function deferred() {
@@ -72,18 +72,36 @@ test('General rejects an unknown time zone or base domain and stores the normali
   // The hidden onboarding dialog has its own "Base domain" field.
   const domain = page.locator('#main-content').getByLabel('Base domain', { exact: true });
   const save = page.getByRole('button', { name: 'Save settings', exact: true });
+  const discard = page.locator('#main-content').getByRole('button', { name: 'Discard changes', exact: true });
+  const fieldError = (text: string) =>
+    page.locator('#main-content p[role="status"].af-set-field-err').filter({ hasText: text });
   await timezone.fill('Mars/Olympus');
-  await expect(page.getByText('Not a recognised time zone.')).toBeVisible();
+  await expect(fieldError('Not a recognised time zone.')).toBeVisible();
   await expect(timezone).toHaveAttribute('aria-invalid', 'true');
-  await save.click();
-  await expect(page.getByText('Enter a time zone such as Europe/Berlin')).toBeVisible();
+  // An invalid field leaves nothing to press but Discard, and Save says why.
+  await expect(save).toBeDisabled();
+  await expect(save).toHaveAttribute('title', 'General: Enter a time zone such as Europe/Berlin');
+  await expect(discard).toBeEnabled();
+  // An emptied zone is just as invalid, and says so next to the field.
+  await timezone.fill('');
+  await expect(fieldError('Enter a time zone such as Europe/Berlin')).toBeVisible();
+  await expect(timezone).toHaveAttribute('aria-invalid', 'true');
+  await expect(save).toBeDisabled();
   await timezone.fill('Europe/Berlin');
   await expect(page.getByText('Not a recognised time zone.')).toHaveCount(0);
+  await expect(timezone).toHaveAttribute('aria-invalid', 'false');
+  await expect(save).toBeEnabled();
   await domain.fill('https://example.com/path');
-  await save.click();
-  await expect(page.getByText('Enter a base domain without a scheme, port or path')).toBeVisible();
+  await expect(fieldError('Enter a base domain without a scheme, port or path')).toBeVisible();
+  await expect(domain).toHaveAttribute('aria-invalid', 'true');
+  await expect(save).toBeDisabled();
+  await expect(save).toHaveAttribute('title', 'General: Enter a base domain without a scheme, port or path');
+  await expect(discard).toBeEnabled();
   expect(writes).toEqual([]);
   await domain.fill(' *.Media.Example.COM ');
+  await expect(fieldError('Enter a base domain')).toHaveCount(0);
+  await expect(save).toBeEnabled();
+  await expect(save).toHaveAttribute('title', '');
   await save.click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes[0]).toMatchObject({ baseDomain: 'media.example.com', timezone: 'Europe/Berlin' });
@@ -91,20 +109,217 @@ test('General rejects an unknown time zone or base domain and stores the normali
   await expect(save).toBeDisabled();
 });
 
+test('one validity rule covers the shared draft on General, FlowAI and the release channel', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: {
+    aiProvider: 'gemini', aiModel: 'gemini-4-neon', geminiApiKey: '****', configuredAiProviders: ['gemini'],
+    timezone: 'UTC', language: 'en', baseDomain: '', updateChannel: 'stable', setupCompleted: true,
+  } }));
+  const writes: unknown[] = [];
+  await page.route('**/api/v1/admin/settings', route => {
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.goto('/?tab=settings');
+  const main = page.locator('#main-content');
+  const saves = [
+    ['General', main.getByRole('button', { name: 'Save settings', exact: true })],
+    ['FlowAI', main.getByRole('button', { name: 'Save configuration' })],
+    ['Updates', main.getByRole('button', { name: 'Save channel', exact: true })],
+  ] as const;
+  const expectEverySave = async (title: string) => {
+    for (const [subtab, save] of saves) {
+      await selectSettingsSubtab(page, subtab);
+      if (title) await expect(save).toBeDisabled();
+      else await expect(save).toBeEnabled();
+      await expect(save).toHaveAttribute('title', title);
+    }
+  };
+
+  // An invalid model on FlowAI holds back General and the release channel too.
+  await selectSettingsSubtab(page, 'FlowAI');
+  await page.getByLabel('Default model').selectOption('custom model');
+  await page.getByLabel('Custom model ID').fill('');
+  await expect(main.getByRole('status').filter({ hasText: 'Enter a model identifier' }).first()).toBeVisible();
+  await expect(page.getByLabel('Custom model ID')).toHaveAttribute('aria-invalid', 'true');
+  await expectEverySave('FlowAI: Enter a model identifier');
+
+  // And the reverse: an emptied time zone on General.
+  await selectSettingsSubtab(page, 'General');
+  await main.getByRole('button', { name: 'Discard changes', exact: true }).click();
+  await main.getByLabel('Timezone', { exact: true }).fill('');
+  await expectEverySave('General: Enter a time zone such as Europe/Berlin');
+
+  await selectSettingsSubtab(page, 'General');
+  await main.getByLabel('Timezone', { exact: true }).fill('Europe/Berlin');
+  await expectEverySave('');
+  expect(writes).toEqual([]);
+});
+
 test('members see only their subtabs and hidden deep links fall back to Appearance', async ({ page }) => {
   await installAetherFlowMocks(page, { userRole: 'user' });
   await page.goto('/?tab=settings');
   const tabs = page.getByRole('tablist').getByRole('tab');
-  await expect(tabs).toHaveText(['General', APPEARANCE, 'FlowAI', 'Notifications', 'Security & 2FA']);
+  await expect(tabs).toHaveText(['General', 'FlowAI', 'Notifications', APPEARANCE, 'Security & 2FA']);
   await expect(page.getByRole('tab', { name: APPEARANCE, exact: true })).toHaveAttribute('aria-selected', 'true');
   await selectSettingsSubtab(page, 'General');
   await expect(page.getByText('An administrator can change the server settings.')).toBeVisible();
   await expect(page.getByLabel('Timezone', { exact: true })).toBeDisabled();
+  // Read-only values stay readable: nothing is faded out.
+  await expect(page.getByLabel('Timezone', { exact: true })).toHaveCSS('opacity', '1');
   await expect(page.getByRole('button', { name: 'Save settings' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Open policy' })).toHaveCount(0);
+  await selectSettingsSubtab(page, 'FlowAI');
+  const pane = page.locator('#main-content .af-set-pane');
+  await expect(pane.getByRole('heading', { name: 'Available to you', exact: true, level: 4 })).toBeVisible();
+  await expect(pane.getByRole('heading', { name: 'FlowAI', exact: true, level: 4 })).toHaveCount(0);
   await selectSettingsSubtab(page, 'Notifications');
   await expect(page.getByRole('heading', { name: 'Recent notifications', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Add channel' })).toHaveCount(0);
+});
+
+test('Settings navigation uses grouped order, roving keyboard focus, pane heads and h4 section groups', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.goto('/?tab=settings');
+
+  const nav = page.getByRole('tablist', { name: 'Settings sections', exact: true });
+  const tabs = nav.getByRole('tab');
+  const expectedOrder = [
+    'General',
+    'FlowAI',
+    'Notifications',
+    'Updates',
+    'Backups & restore',
+    'Single sign-on',
+    'Metadata',
+    APPEARANCE,
+    'Security & 2FA',
+  ];
+  await expect(tabs).toHaveText(expectedOrder);
+
+  const generalTab = nav.getByRole('tab', { name: 'General', exact: true });
+  const providersTab = nav.getByRole('tab', { name: 'FlowAI', exact: true });
+  const notificationsTab = nav.getByRole('tab', { name: 'Notifications', exact: true });
+  const securityTab = nav.getByRole('tab', { name: 'Security & 2FA', exact: true });
+  await expect(generalTab).toHaveAttribute('aria-selected', 'true');
+  await expect(generalTab).toHaveAttribute('tabindex', '0');
+  await expect(providersTab).toHaveAttribute('tabindex', '-1');
+
+  await generalTab.focus();
+  await generalTab.press('ArrowDown');
+  await expect(providersTab).toBeFocused();
+  await expect(providersTab).toHaveAttribute('aria-selected', 'true');
+  await expect(providersTab).toHaveAttribute('tabindex', '0');
+  await expect(generalTab).toHaveAttribute('tabindex', '-1');
+
+  await providersTab.press('ArrowRight');
+  await expect(notificationsTab).toBeFocused();
+  await expect(notificationsTab).toHaveAttribute('aria-selected', 'true');
+
+  await notificationsTab.press('ArrowLeft');
+  await expect(providersTab).toBeFocused();
+  await expect(providersTab).toHaveAttribute('aria-selected', 'true');
+
+  await providersTab.press('ArrowUp');
+  await expect(generalTab).toBeFocused();
+  await expect(generalTab).toHaveAttribute('aria-selected', 'true');
+
+  await generalTab.press('End');
+  await expect(securityTab).toBeFocused();
+  await expect(securityTab).toHaveAttribute('aria-selected', 'true');
+
+  await securityTab.press('Home');
+  await expect(generalTab).toBeFocused();
+  await expect(generalTab).toHaveAttribute('aria-selected', 'true');
+
+  for (const label of expectedOrder) {
+    await selectSettingsSubtab(page, label);
+    // Only the selected tab has a panel in the DOM, so only it points at one.
+    const controlling = nav.locator('[role="tab"][aria-controls]');
+    await expect(controlling).toHaveCount(1);
+    await expect(controlling).toHaveAttribute('aria-selected', 'true');
+    const panelId = await controlling.getAttribute('aria-controls');
+    expect(panelId).toMatch(/^settings-tabpanel-/);
+    await expect(page.locator(`#${panelId}`)).toHaveCount(1);
+    const pane = page.locator('#main-content .af-set-pane');
+    await expect(pane.locator('header.af-set-pane-head h3')).toHaveText(label);
+    const desc = (await pane.locator('header.af-set-pane-head p.af-set-pane-desc').textContent())?.trim() ?? '';
+    expect(desc.length, `${label} pane description`).toBeGreaterThan(0);
+    expect(desc, `${label} pane description must not leak raw keys`).not.toMatch(/^(Settings|SettingsUi|SettingsOidc)\./);
+    await expect(pane.locator('section.af-section h4.af-section-title').first()).toBeVisible();
+    // Role query: closed dialogs keep their h2 titles in the DOM but are not part of the outline.
+    await expect(pane.getByRole('heading', { level: 2 })).toHaveCount(0);
+  }
+});
+
+test('the section tablist reports the direction it is laid out in', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/?tab=settings');
+  const nav = page.getByRole('tablist', { name: 'Settings sections', exact: true });
+  await expect(nav).toHaveAttribute('aria-orientation', 'vertical');
+  // At 1100px and below the same tabs form one horizontal strip.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(nav).toHaveAttribute('aria-orientation', 'horizontal');
+  await page.setViewportSize({ width: 1101, height: 900 });
+  await expect(nav).toHaveAttribute('aria-orientation', 'vertical');
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await expect(nav).toHaveAttribute('aria-orientation', 'horizontal');
+  await page.reload();
+  await expect(nav).toHaveAttribute('aria-orientation', 'horizontal');
+});
+
+test('a linked server without a settings grant explains itself once and claims nothing is empty', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  const { refusedPeerRequests } = await installSettingsRichRoutes(page, { remotePeer: { settingsAccess: 'none' } });
+  const peerRequests: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith(`/api/v1/peers/${SETTINGS_PEER_ID}/`)) peerRequests.push(path);
+  });
+  await page.goto('/?tab=settings');
+  // The compact switcher is attached but not always visible at every width.
+  await page.getByTestId('server-switcher').selectOption(SETTINGS_PEER_ID, { force: true });
+  await expect(page.getByTestId('active-server-bar')).toBeVisible();
+  const pane = page.locator('#main-content .af-set-pane');
+  const text = 'No permission granted for settings on Atlas Lab.';
+  const reason = pane.getByText(text, { exact: true }).filter({ visible: true });
+  const falseEmpties =
+    /No delivery channels configured|No recent notifications|Nothing to show yet|No backups yet|No connected apps|Not configured/;
+  // The pane draws the one explanation; no subtab adds its own copy, a second
+  // warning, or a group that would claim there is nothing there.
+  for (const subtab of ['FlowAI', 'Notifications', 'Backups & restore', 'Single sign-on', 'Metadata']) {
+    await selectSettingsSubtab(page, subtab);
+    await expect(pane.getByRole('heading', { name: subtab, level: 3, exact: true })).toBeVisible();
+    await expect(reason).toHaveCount(1);
+    // That one callout is the polite status region.
+    await expect(pane.getByRole('status').filter({ has: page.getByText(text, { exact: true }) })).toHaveCount(1);
+    await expect(pane.locator('.af-v2-callout[data-tone="warn"]')).toHaveCount(0);
+    await expect(pane.getByRole('heading', { level: 4 })).toHaveCount(0);
+    await expect(pane.getByText(falseEmpties).filter({ visible: true })).toHaveCount(0);
+    await expect(pane.getByRole('checkbox')).toHaveCount(0);
+    for (const testid of ['backup-summary', 'oidc-endpoints', 'oidc-google', 'oidc-remote-readonly-note']) {
+      await expect(pane.getByTestId(testid)).toHaveCount(0);
+    }
+  }
+  // The updates grant is separate: its card stays, the stored channel does not.
+  await selectSettingsSubtab(page, 'Updates');
+  await expect(pane.getByRole('heading', { name: 'System updates', exact: true })).toBeVisible();
+  await expect(reason).toHaveCount(1);
+  await expect(pane.getByRole('heading', { name: 'Release channel', exact: true })).toHaveCount(0);
+  await expect(pane.locator('.af-set-facts dt')).toHaveText(['Current version', /^Latest/, /^Last checked/]);
+  await expect(pane.locator('.af-set-hero-title .af-v2-chip')).toHaveCount(0);
+  await expect.poll(() => peerRequests.some(path => path.endsWith('/auth/system/update/check'))).toBe(true);
+  // "You" is about this server and this device: no settings-grant callout there.
+  for (const subtab of [APPEARANCE, 'Security & 2FA']) {
+    await selectSettingsSubtab(page, subtab);
+    await expect(pane.getByRole('heading', { name: subtab, level: 3, exact: true })).toBeVisible();
+    await expect(pane.getByRole('heading', { level: 4 }).first()).toBeVisible();
+    await expect(reason).toHaveCount(0);
+  }
+  await expect(pane.getByTestId('remote-security-local-only')).toBeVisible();
+  // Nothing the missing grant covers was asked of the linked server.
+  expect(refusedPeerRequests).toEqual([]);
 });
 
 test('Notifications lives in Settings and old links still open it', async ({ page }) => {
@@ -189,6 +404,13 @@ test('Updates saves the channel, rechecks and offers one install action', async 
   await expect(page.getByText('Fixes the queue worker.')).toBeVisible();
   await expect(page.getByRole('radio')).toHaveCount(2);
   await expect(page.getByRole('radio', { name: 'Stable', exact: true })).toBeChecked();
+  // The native radio stays the control; the drawn glyph is its next sibling.
+  await expect(page.locator('#main-content input[type="radio"].af-set-radio-input + span.af-set-radio[aria-hidden="true"]')).toHaveCount(2);
+  // The chip names the channel in one neutral tone, and an idle updater has no details line.
+  const channelChip = page.locator('#main-content .af-set-hero-title .af-v2-chip');
+  await expect(channelChip).toHaveText('Stable');
+  expect(await channelChip.getAttribute('data-tone')).toBeNull();
+  await expect(page.locator('#main-content .af-set-updates-diag')).toHaveCount(0);
   const before = checks;
   await page.getByRole('radio', { name: 'Nightly', exact: true }).check();
   await expect(page.getByRole('button', { name: 'Install update', exact: true })).toBeDisabled();
@@ -354,6 +576,12 @@ test('FlowAI settings block a mismatched default model and a keyed endpoint move
   await page.getByLabel('Default provider').selectOption('gemini');
   await model.selectOption('custom model');
   const custom = page.getByLabel('Custom model ID');
+  await custom.fill('');
+  const required = page.locator('#main-content .af-set-prov-invalid').filter({ hasText: 'Enter a model identifier' });
+  await expect(required).toBeVisible();
+  await expect(required).toHaveAttribute('role', 'status');
+  await expect(custom).toHaveAttribute('aria-invalid', 'true');
+  await expect(save).toBeDisabled();
   await custom.fill('gpt-6.2-sol');
   await expect(custom).toHaveAttribute('aria-invalid', 'true');
   await expect(model).toHaveAttribute('aria-invalid', 'true');
@@ -681,6 +909,12 @@ test('enrolls the authenticator through the CSRF-protected setup action', async 
   await page.getByRole('button', { name: 'Enroll authenticator' }).click();
   const dialog = page.getByRole('dialog', { name: 'Enroll TOTP authenticator' });
   await expect(dialog.getByText('MOCK', {exact:true})).toBeVisible();
+  // A long setup key wraps; it stays a focusable group named after its step, with the exact text.
+  const key = dialog.locator('code.af-set-copy-value');
+  await expect(key).toHaveAttribute('tabindex', '0');
+  await expect(key).toHaveAttribute('role', 'group');
+  await expect(key).toHaveAccessibleName('Or enter the setup key by hand:');
+  expect(await key.textContent()).toBe('MOCK');
   await expect(dialog.locator('[role="img"] svg')).toBeVisible();
   expect(method).toBe('POST');
   expect(csrf).toBeTruthy();
@@ -724,6 +958,65 @@ test('bulk session revocation targets only explicitly non-current session famili
   await expect(revoke).toBeDisabled();
   await expect.poll(() => deleted).toEqual(['first', 'second']);
   await expect(page.getByText(/current.*Current session/)).toBeVisible();
+});
+
+test('the profile footer says whether the email edit is saved and only then offers the update', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page);
+  await openSettings(page, 'Security & 2FA');
+  const update = page.getByRole('button', { name: 'Update profile', exact: true });
+  const state = page.locator('#main-content .af-set-foot').filter({ has: update }).getByRole('status');
+  const email = page.getByLabel('Email address', { exact: true });
+  const error = page.locator('#settings-profile-email-error');
+  await expect(state).toHaveText('Up to date');
+  await expect(update).toBeDisabled();
+  await expect(update).not.toHaveClass(/af-btn-primary/);
+
+  await email.fill('alex.new@example.com');
+  await expect(state).toHaveText('Unsaved changes');
+  await expect(update).toBeEnabled();
+  await expect(update).toHaveClass(/af-btn-primary/);
+
+  await email.fill('alex.example.com');
+  await expect(update).toBeDisabled();
+  await expect(update).toHaveAttribute('title', 'Enter a valid email address');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(error).toHaveText('Enter a valid email address');
+  await expect(error).toHaveAttribute('role', 'status');
+
+  await email.fill('alex@example.com');
+  await expect(state).toHaveText('Up to date');
+  await expect(update).toBeDisabled();
+  await expect(error).toHaveCount(0);
+
+  // On a phone the state and the button share one row.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const stateBox = (await state.boundingBox())!;
+  const buttonBox = (await update.boundingBox())!;
+  expect(stateBox.y).toBeLessThan(buttonBox.y + buttonBox.height);
+  expect(buttonBox.y).toBeLessThan(stateBox.y + stateBox.height);
+});
+
+test('two-factor actions that need an authenticator are disabled while it is off', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { totpEnabled: false });
+  await openSettings(page, 'Security & 2FA');
+  const card = page.locator('section.af-section').filter({ has: page.locator('.af-set-totp-row') });
+  const title = card.getByText('Authenticator app', { exact: true });
+  await expect(title).toBeVisible();
+  await expect(card.locator('span.af-set-totp-chip')).toHaveText('TOTP not enabled');
+  const enroll = card.getByRole('button', { name: 'Enroll authenticator', exact: true });
+  await expect(enroll).toBeEnabled();
+  for (const name of ['Regenerate recovery codes', 'Disable TOTP']) {
+    const action = card.getByRole('button', { name, exact: true });
+    await expect(action).toBeDisabled();
+    await expect(action).toHaveAttribute('title', 'TOTP not enabled');
+  }
+  // What it is, then the inputs, then the actions that use them.
+  const code = card.getByLabel('Authenticator or recovery code', { exact: true });
+  const tops = await Promise.all([title, code, enroll].map(async part => (await part.boundingBox())!.y));
+  expect(tops[0]).toBeLessThan(tops[1]);
+  expect(tops[1]).toBeLessThan(tops[2]);
 });
 
 test('selects a metadata scan directory from server listings without starting a scan', async ({ page }) => {
@@ -850,6 +1143,9 @@ test('backups show retention facts, restore guidance and delete behind a confirm
   await expect(page.getByTestId('backup-restore-steps')).toContainText('sudo af backup restore <backup-filename> --apply');
   await expect(page.getByTestId('backup-retention')).toContainText('10 newest backups');
   await expect(page.getByTestId('backup-directory')).toContainText('/var/lib/aetherflow/backups');
+  // A manual schedule that never ran has no facts: the block is left out, not left empty.
+  await expect(page.getByRole('region', { name: 'Automatic backup schedule' })).toBeVisible();
+  await expect(page.getByTestId('backup-window')).toHaveCount(0);
 
   await table.getByRole('button', { name: `More actions for ${oldest.filename}` }).click();
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
@@ -921,6 +1217,14 @@ test('single sign-on adds an app from a preset, shows its secret once, then edit
   await page.getByRole('tab', { name: /Single sign-on|OIDC/ }).click();
 
   await expect(page.getByTestId('oidc-issuer')).toContainText('https://aetherflow.example.com');
+  // A value wraps instead of being cut, and stays a focusable group named by its label.
+  const issuer = page.getByTestId('oidc-issuer').locator('code.af-set-copy-value');
+  await expect(issuer).toHaveAttribute('tabindex', '0');
+  await expect(issuer).toHaveAttribute('role', 'group');
+  await expect(issuer).toHaveAccessibleName('Issuer');
+  // The pane's copy rows use one icon-only button that keeps its name.
+  await expect(page.getByTestId('oidc-issuer').getByRole('button', { name: 'Copy', exact: true }))
+    .toHaveAttribute('title', 'Copy');
   await expect(page.getByTestId('oidc-discovery-url')).toContainText('/.well-known/openid-configuration');
   await expect(page.getByTestId('oidc-google')).toContainText('Not configured');
   await expect(page.getByText('No connected apps')).toBeVisible();
@@ -946,7 +1250,14 @@ test('single sign-on adds an app from a preset, shows its secret once, then edit
   await expect(block).toContainText('OIDC_ISSUER=https://aetherflow.example.com');
   await expect(block).toContainText('OIDC_CLIENT_ID=client-1');
   await expect(block).toContainText('OIDC_SCOPES=openid profile email');
-  await wizard.getByRole('button', { name: 'Done', exact: true }).click();
+  const credentials = wizard.getByTestId('oidc-credentials');
+  const foot = credentials.locator('.af-set-modal-foot');
+  await expect(foot).toHaveCount(1);
+  for (const name of ['Copy configuration', 'Download credentials', 'Done']) {
+    await expect(foot.getByRole('button', { name, exact: true })).toBeVisible();
+  }
+  await expect(wizard.locator('.af-set-modal-foot').filter({ visible: true })).toHaveCount(1);
+  await credentials.getByRole('button', { name: 'Done', exact: true }).click();
   await expect(page.getByText('first-secret')).toHaveCount(0);
   expect(writes[0]).toEqual({ method: 'POST', path: '', body: {
     name: 'Grafana', redirect_uris: ['https://grafana.home.example.com/login/generic_oauth'], public: false,
@@ -987,4 +1298,234 @@ test('single sign-on adds an app from a preset, shows its secret once, then edit
   expect(writes.map(write => `${write.method} ${write.path}`)).toEqual([
     'POST ', 'PATCH /client-1', 'POST /client-1/rotate-secret', 'DELETE /client-1',
   ]);
+});
+
+test('a smart backup schedule lists its facts and keeps its two radios', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { backupState: 'populated' });
+  await openSettings(page, 'Backups & restore');
+  const schedule = page.getByRole('region', { name: 'Automatic backup schedule' });
+  await expect(schedule.getByRole('radio', { name: /^Smart/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(schedule.getByRole('radio', { name: /^Manual/ })).toHaveAttribute('aria-checked', 'false');
+  const facts = page.getByTestId('backup-window');
+  // The colon sits in a screen-reader-only span, so only the text content carries it.
+  await expect(facts.locator('dl')).toHaveCount(1);
+  await expect(facts).toContainText(/Quietest hour:\s*\S/);
+  await expect(facts).toContainText(/Last scheduled run:\s*\S/);
+  await expect(facts.locator('p')).toContainText('Lowest observed CPU');
+});
+
+test('phone backup rows keep their actions on screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { backupState: 'populated' });
+  await openSettings(page, 'Backups & restore');
+  const rows = page.getByRole('table', { name: 'Backup list' }).locator('tbody tr');
+  await expect(rows).toHaveCount(3);
+  for (const row of await rows.all()) {
+    const menu = row.getByRole('button', { name: /^More actions for / });
+    await menu.scrollIntoViewIfNeeded();
+    const box = (await menu.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+  }
+  expect(await page.getByRole('table', { name: 'Backup list' })
+    .evaluate(table => table.parentElement!.scrollWidth - table.parentElement!.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test('Settings chips stay chip-sized in Touch Mode while controls grow', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  await installSettingsRichRoutes(page, { totpEnabled: true });
+  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
+  await page.goto('/?tab=settings');
+  await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+
+  const expectChipHeights = async (subtab: string) => {
+    const chips = page.locator('#main-content span.af-v2-chip').filter({ visible: true });
+    await expect(chips.first()).toBeVisible();
+    const heights = await chips.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+    for (const height of heights) {
+      expect(height, `${subtab} chip`).toBeGreaterThanOrEqual(21.5);
+      expect(height, `${subtab} chip`).toBeLessThanOrEqual(24.5);
+    }
+  };
+  const expectTouchTarget = async (locator: import('@playwright/test').Locator) => {
+    await expect(locator).toBeVisible();
+    expect((await locator.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  };
+
+  await selectSettingsSubtab(page, 'Notifications');
+  await expect(page.getByRole('switch', { name: 'Enable alert rule High CPU alert' })).toBeVisible();
+  await expectChipHeights('Notifications');
+  await expectTouchTarget(page.getByRole('switch', { name: 'Enable alert rule High CPU alert' }));
+  await expectTouchTarget(page.locator('#main-content .af-channel-row .af-menu-trigger').first());
+
+  await selectSettingsSubtab(page, 'Security & 2FA');
+  await expect(page.locator('#main-content span.af-v2-chip').filter({ hasText: 'TOTP enabled' })).toBeVisible();
+  await expectChipHeights('Security & 2FA');
+
+  await selectSettingsSubtab(page, 'FlowAI');
+  await expect(page.getByTestId('provider-row-anthropic')).toBeVisible();
+  await expectChipHeights('FlowAI');
+  await expectTouchTarget(page.getByRole('button', { name: 'More actions for Anthropic Claude' }));
+});
+
+test('a failed update check says what failed and keeps the rollback note with the update card', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { updateState: 'check-failed' });
+  await openSettings(page, 'Updates');
+  const card = page.locator('section.af-section').filter({
+    has: page.getByRole('heading', { name: 'System updates', exact: true }),
+  });
+  await expect(card.locator('.af-set-hero-title')).toContainText("Couldn't check for updates");
+  await expect(card.locator('.af-set-hero .af-set-hero-callout').filter({
+    hasText: 'GitHub rate limit reached while looking up releases.',
+  })).toBeVisible();
+  await expect(card).toContainText('Rollback is managed by the host updater');
+  await expect(card.getByText('Release notes', { exact: true })).toHaveCount(0);
+});
+
+test('an install in progress is named in the hero and reports no empty details', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { updateState: 'in-progress' });
+  // A running job that has not reported a phase or a receipt yet.
+  await page.route('**/api/v1/auth/system/update/status*', route =>
+    route.fulfill({ json: { state: 'running', phase: '', operationId: '', error: '' } }));
+  await openSettings(page, 'Updates');
+  const hero = page.locator('#main-content .af-set-hero');
+  await expect(hero.locator('.af-set-hero-title')).toContainText('Installing v4.1.0…');
+  await expect(hero.locator('.af-set-hero-callout').filter({
+    hasText: 'Update in progress. Reconnecting automatically',
+  })).toBeVisible();
+  const details = page.locator('#main-content .af-set-updates-diag');
+  await expect(details).toContainText('State:');
+  await expect(details).not.toContainText('Phase:');
+  await expect(details).not.toContainText('Receipt:');
+});
+
+test('a failed metadata scan shows a chip and the whole message under the head', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { metadataError: true });
+  await openSettings(page, 'Metadata');
+  const pane = page.locator('#main-content .af-set-pane');
+  await expect(pane.locator('span.af-v2-chip[role="status"]')).toHaveText('Failed');
+  await expect(pane.getByRole('alert')).toContainText('permission denied while reading');
+  await expect(page.locator('#settings-metadata-path')).toBeVisible();
+  await expect(page.getByLabel('Media directory')).toHaveAttribute('id', 'settings-metadata-path');
+});
+
+test('an update check that cannot be reached reports it inside the update card head', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { updatesTransportError: true });
+  await openSettings(page, 'Updates');
+  const feedback = page.locator('#main-content .af-set-hero .af-set-hero-feedback');
+  await expect(feedback.getByRole('alert')).toBeVisible();
+  await expect(feedback.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+});
+
+test('empty Settings groups sit one heading level below their group', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { backupState: 'empty', oidcWithApps: false, metadataPopulated: false });
+  await openSettings(page, 'Backups & restore');
+  const pane = page.locator('#main-content .af-set-pane');
+  for (const [subtab, empty] of [
+    ['Backups & restore', 'No backups yet'],
+    ['Single sign-on', 'No connected apps'],
+    ['Metadata', 'Nothing to show yet'],
+  ]) {
+    await selectSettingsSubtab(page, subtab);
+    await expect(pane.getByRole('heading', { name: empty, level: 5, exact: true })).toBeVisible();
+    // The pane title is the only level-three heading.
+    await expect(pane.getByRole('heading', { level: 3 })).toHaveText([subtab]);
+  }
+});
+
+/** The pieces of a wrapped value that reach outside its field, or split a flag or placeholder. */
+async function wrappedValueFaults(value: import('@playwright/test').Locator) {
+  return value.evaluate(field => {
+    const frame = field.getBoundingClientRect();
+    const faults = Array.from(field.querySelectorAll('.af-set-seg'))
+      .filter(piece => Array.from(piece.getClientRects())
+        .some(box => box.left < frame.left - 1 || box.right > frame.right + 1)
+        || (piece.classList.contains('af-set-seg--keep') && piece.getClientRects().length !== 1))
+      .map(piece => piece.textContent ?? '');
+    if (field.scrollWidth > field.clientWidth) faults.push(`scrolls ${field.scrollWidth - field.clientWidth}px`);
+    return faults;
+  });
+}
+
+test('on a phone the restore commands and the download filename are shown whole', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  await installSettingsRichRoutes(page, { backupState: 'populated' });
+  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
+  await openSettings(page, 'Backups & restore');
+  const commands = page.getByTestId('backup-restore-steps').locator('code.af-set-copy-value');
+  await expect(commands).toHaveCount(2);
+  expect(await commands.allTextContents()).toEqual([
+    'sudo af backup restore <backup-filename>',
+    'sudo af backup restore <backup-filename> --apply',
+  ]);
+  for (const command of await commands.all()) {
+    expect(await wrappedValueFaults(command)).toEqual([]);
+    expect((await command.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  }
+  await expect(commands.nth(1).locator('.af-set-seg--keep', { hasText: '--apply' })).toBeVisible();
+  for (const copy of await page.getByTestId('backup-restore-steps').getByRole('button', { name: 'Copy', exact: true }).all()) {
+    expect((await copy.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  }
+
+  const filename = 'aetherflow_backup_20261203_030000.sqlite';
+  await page.getByRole('button', { name: `Download ${filename}`, exact: true }).click();
+  const field = page.getByRole('dialog', { name: 'Download verified backup' })
+    .getByTestId('backup-download-file').locator('code.af-set-copy-value');
+  await expect(field).toHaveAccessibleName('File');
+  expect(await field.textContent()).toBe(filename);
+  expect(await wrappedValueFaults(field)).toEqual([]);
+});
+
+test('on a phone single sign-on addresses are shown whole', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page);
+  await openSettings(page, 'Single sign-on');
+  await page.getByTestId('oidc-endpoints').locator('summary').click();
+  const values = page.locator('#main-content code.af-set-copy-value').filter({ visible: true });
+  await expect(values.filter({ hasText: '/oauth/device/code' })).toHaveCount(1);
+  for (const value of await values.all()) {
+    expect(await wrappedValueFaults(value), (await value.textContent()) ?? '').toEqual([]);
+  }
+  // Pieces of one word stay joined: a flex wrapper would space them apart ("GOOGLE_ CLIENT_ ID").
+  const spaced = await page.getByTestId('oidc-google').locator('.af-set-env-vars').evaluate(line =>
+    Array.from(line.querySelectorAll('.af-set-seg')).filter(piece => {
+      const next = piece.nextSibling;
+      if (!(next instanceof Element)) return false;
+      const a = piece.getBoundingClientRect();
+      const b = next.getBoundingClientRect();
+      return Math.abs(a.top - b.top) < 2 && b.left - a.right > 1;
+    }).map(piece => piece.textContent));
+  expect(spaced).toEqual([]);
+});
+
+test('on a phone the metadata results stack instead of being cut off', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page);
+  await openSettings(page, 'Metadata');
+  const grid = page.locator('#main-content .af-set-pane .af-grid');
+  await expect(grid).toHaveCount(1);
+  await expect(grid).toHaveClass(/af-grid-stacked/);
+  await expect(grid.getByRole('gridcell', { name: /Harbor Lights/ }).first()).toBeVisible();
+  const cut = await grid.evaluate(frame => {
+    const bounds = frame.getBoundingClientRect();
+    return Array.from(frame.querySelectorAll('thead th, tbody tr:not([data-grid-spacer]) > td'))
+      .filter(cell => {
+        const box = cell.getBoundingClientRect();
+        return box.width > 0 && (box.left < bounds.left - 1 || box.right > bounds.right + 1);
+      })
+      .map(cell => cell.textContent ?? '');
+  });
+  expect(cut).toEqual([]);
+  expect(await grid.evaluate(frame => frame.scrollWidth - frame.clientWidth)).toBeLessThanOrEqual(0);
 });

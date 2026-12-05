@@ -1018,6 +1018,8 @@
   "Directory": "Directorio",
   "Directory picker": "Selector de directorio",
   "Disable TOTP": "Desactivar TOTP",
+  "TOTP enabled": "TOTP activado",
+  "TOTP not enabled": "TOTP no activado",
   "Disable public access to {name}? Existing copies of the URL will stop working.": "¿Desactivar el acceso público a {name}? Las copias existentes de la URL dejarán de funcionar.",
   "Disable public access to {}? Existing copies of the URL will stop working.": "¿Desactivar el acceso público a {}? Las copias existentes de la URL dejarán de funcionar.",
   "Disable two-factor authentication?": "¿Desactivar la autenticación de dos factores?",
@@ -1333,7 +1335,8 @@
     "sandboxPartial": "Parcial: a este kernel le faltan algunas protecciones",
     "sandboxUnavailable": "No disponible: este kernel no admite Landlock",
     "sandboxOff": "Desactivado con AF_AI_CLI_SANDBOX",
-    "probeSkipped": "Se omitió la comprobación de estado porque todas las sesiones de CLI están ocupadas. Inténtalo de nuevo en breve."
+    "probeSkipped": "Se omitió la comprobación de estado porque todas las sesiones de CLI están ocupadas. Inténtalo de nuevo en breve.",
+    "availableToYou": "Disponible para ti"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "Conversación de FlowAI",
@@ -1549,7 +1552,6 @@
   "Local Anthropic endpoint": "Endpoint local de Anthropic",
   "Local Storage": "Almacenamiento local",
   "Local model": "modelo local",
-  "Local runtime": "tiempo de ejecución local",
   "Location": "Ubicación",
   "Log controls": "Controles de registro",
   "Log line count": "Recuento de líneas de registro",
@@ -2279,7 +2281,8 @@
     "openPolicy": "Abrir la política",
     "changeInSettings": "Cambiar en Configuración",
     "ingressNoBaseDomain": "No hay un dominio base. Añada uno en Configuración para crear direcciones públicas.",
-    "saveConflict": "Los ajustes cambiaron en el servidor mientras se guardaban. Sus cambios siguen aquí; revíselos y vuelva a guardar."
+    "saveConflict": "Los ajustes cambiaron en el servidor mientras se guardaban. Sus cambios siguen aquí; revíselos y vuelva a guardar.",
+    "saveBlocked": "{tab} – {reason}"
   },
   "SettingsAppearance": {
     "tab": "Apariencia y dispositivo",
@@ -2316,7 +2319,13 @@
     "nightly": "Nightly (diaria)",
     "nightlyDescription": "Los cambios más recientes de la rama nightly. Puede tener fallos.",
     "saveBeforeInstall": "Guarde el canal antes de buscar o instalar una actualización.",
-    "saveChannel": "Guardar canal"
+    "saveChannel": "Guardar canal",
+    "heroAvailable": "AetherFlow {version} está disponible",
+    "heroUpToDate": "AetherFlow {version} está actualizado",
+    "heroOnVersion": "Actualmente en ejecución: {version}.",
+    "heroInstalling": "Instalando {version}…",
+    "heroInstallingUpdate": "Instalando la actualización…",
+    "heroCheckFailed": "No se pudo buscar actualizaciones"
   },
   "Settings saved": "Configuración guardada",
   "Severity": "Gravedad",
@@ -3185,7 +3194,28 @@
   "SettingsUi": {
     "copy": "Copiar",
     "copied": "Copiado",
-    "copyFailed": "Error al copiar"
+    "copyFailed": "Error al copiar",
+    "sectionsNav": "Secciones de configuración",
+    "noChannels": "No hay canales de entrega configurados",
+    "noActiveSessions": "No hay sesiones activas",
+    "totpStepKey": "O introduzca la clave de configuración manualmente:",
+    "navGroup": {
+      "server": "Servidor",
+      "you": "Tú"
+    },
+    "paneDesc": {
+      "general": "Valores predeterminados para todos los que usan este servidor.",
+      "providers": "Elija el asistente que usa FlowAI y conecte los proveedores a los que puede acceder.",
+      "notifications": "Dónde se entregan las alertas y qué eventos las activan.",
+      "updates": "Versiones firmadas para este servidor, verificadas antes de instalarse.",
+      "backups": "Instantáneas de la configuración y los datos de aplicaciones de este servidor.",
+      "profile": "Su perfil, contraseña, inicio de sesión en dos pasos y sesiones activas.",
+      "metadata": "Enriquezca los archivos multimedia con títulos, carátulas y valoraciones."
+    },
+    "enableRuleNamed": "Habilitar regla de alerta {name}",
+    "authenticatorApp": "Aplicación de autenticación",
+    "authenticatorAppDesc": "Añade al inicio de sesión un código de seis dígitos de tu aplicación de autenticación.",
+    "emailInvalid": "Introduce una dirección de correo electrónico válida"
   },
   "SettingsBackups": {
     "appVersion": "Versión de la aplicación",
@@ -3228,7 +3258,6 @@
     "onlyBackupNote": "La única copia restante no se puede eliminar.",
     "restoreTitle": "Restauración",
     "retention": "AetherFlow conserva las {max} copias más recientes. Las anteriores se eliminan cuando tienen más de {days} días.",
-    "retentionTitle": "Retención",
     "runNow": "Hacer copia ahora",
     "samples": "Muestras de carga: {count}",
     "scheduleIntro": "Las copias son instantáneas verificadas de la base de datos de AetherFlow. No incluyen datos de aplicaciones ni archivos multimedia.",
@@ -3239,7 +3268,6 @@
     "smart": "Inteligente",
     "smartHint": "Una copia al día en la hora de menor actividad medida en este servidor.",
     "stageIntro": "Suba una copia .sqlite de otro servidor. Se verifica y se añade a la lista. La base de datos activa no se sustituye.",
-    "stageTitle": "Subir una copia de seguridad",
     "status": "Estado",
     "stepHealth": "Confirme que el host funciona correctamente.",
     "stepPreflight": "Previsualice la restauración. No se escribe nada ni se detiene ningún servicio.",

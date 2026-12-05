@@ -213,7 +213,7 @@ where
     }
 }
 
-pub(super) fn media_query(query: &str) -> Option<wasm_bindgen::JsValue> {
+pub(crate) fn media_query(query: &str) -> Option<wasm_bindgen::JsValue> {
     let window = web_sys::window()?;
     js_sys::Reflect::get(&window, &"matchMedia".into())
         .ok()?

@@ -9,6 +9,7 @@ Features:
 """
 
 import os
+import re
 
 from ..framework import TestCase, CodebaseInspector, AetherFlowApiClient
 
@@ -137,8 +138,11 @@ class TestB20MetadataEmptyScanPathRejected(TestCase):
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         meta = inspector.read_file(METADATA_RS)
+        # The scan form's path input itself: bound to the draft's `path` and required.
+        # A marker attribute or a `required` elsewhere in the file does not count.
+        path_input = re.search(r'<DraftInput\b(?:(?!/>).)*?\bfield="path"(?:(?!/>).)*?/>', meta or "", re.S)
         self.assert_true(
-            bool(meta and 'field="path"' in meta and "required=true" in meta),
+            bool(path_input and re.search(r"\brequired=true\b", path_input.group(0))),
             "B20: Metadata scan must require valid target directory",
         )
 

@@ -194,7 +194,9 @@ fn summary_tiles_describe_the_overview_and_schedule() {
         assert_eq!(last_backup_value(context, &overview, now), "3 h ago");
         assert_eq!(kept_value(context, &overview), "3 of 10");
         assert_eq!(total_size_value(context, &overview), "3.0 MiB");
+        assert_eq!(skipped_count(&overview), 1);
         assert_eq!(skipped_hint(context, &overview), "Failed verification: 1");
+        assert_eq!(skipped_count(&Value::Null), 0);
         assert_eq!(
             retention_text(context, &overview),
             "AetherFlow keeps the 10 newest backups. Older ones are removed once they are more than 7 days old."
@@ -215,19 +217,35 @@ fn summary_tiles_describe_the_overview_and_schedule() {
             "optimal_window":{"optimal_hour":4,"confidence":0.8,"sample_count":42,"reason":"Quiet hours"},
         });
         assert_eq!(next_run_value(context, &smart, now), "In 16 h");
+        let facts = window_facts(context, &smart);
         assert_eq!(
-            window_lines(context, &smart),
+            facts
+                .iter()
+                .map(|fact| format!("{}{}{}", fact.label, fact.separator, fact.value))
+                .collect::<Vec<_>>(),
             [
                 "Quietest hour: 04:00 UTC",
                 "Confidence: 80%",
-                "Load samples: 42",
-                "Quiet hours"
+                "Load samples: 42"
             ]
         );
+        assert_eq!(
+            facts
+                .iter()
+                .map(|fact| (fact.label.as_str(), fact.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Quietest hour", "04:00 UTC"),
+                ("Confidence", "80%"),
+                ("Load samples", "42")
+            ]
+        );
+        assert_eq!(window_reason(context, &smart).as_deref(), Some("Quiet hours"));
         let manual = json!({"mode":"manual"});
         assert_eq!(next_run_value(context, &manual, now), "Not scheduled");
         assert_eq!(next_run_hint(context, &manual), "Manual mode");
-        assert!(window_lines(context, &manual).is_empty());
+        assert!(window_facts(context, &manual).is_empty());
+        assert_eq!(window_reason(context, &manual), None);
         assert_eq!(next_run_value(context, &Value::Null, now), "—");
     });
 }
@@ -297,5 +315,30 @@ fn imported_rows_show_the_import_time_and_deletes_name_the_listed_checksum() {
             delete_path("nightly.sqlite", ""),
             "/api/v1/admin/backup/nightly.sqlite"
         );
+    });
+}
+
+#[test]
+fn schedule_facts_keep_each_locales_punctuation() {
+    Owner::new().with(|| {
+        let context = crate::state::AppContext::new();
+        for (locale, label, separator, value) in [
+            ("en", "Confidence", ": ", "80%"),
+            ("de", "Konfidenz", ": ", "80 %"),
+            ("fr", "Confiance", " : ", "80 %"),
+            ("zh", "置信度", "：", "80%"),
+        ] {
+            context.locale.set(locale.into());
+            let found = fact(context, "SettingsBackups.confidence", "percent", "80");
+            assert_eq!(
+                (
+                    found.label.as_str(),
+                    found.separator.as_str(),
+                    found.value.as_str()
+                ),
+                (label, separator, value),
+                "{locale}"
+            );
+        }
     });
 }

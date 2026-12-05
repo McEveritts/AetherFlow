@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 pub(crate) use preferences::fallback_locale;
 pub(crate) use preferences::hydrate_preferences_with;
+pub(crate) use preferences::media_query;
 #[allow(unused_imports)]
 pub(crate) use preferences::HydratedPreferences;
 pub use preferences::{

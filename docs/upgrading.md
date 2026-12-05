@@ -19,7 +19,7 @@ Nightly pre-releases use unique immutable tags such as `v4.0.4-nightly.85.1`, wi
 
 ### Updating from the Dashboard
 
-1. Open **Settings → Updates**, choose the release **channel (1)** (`stable` or `nightly`) and select **Save channel** if you changed it, click **Check for updates (2)**, and click **Install update (3)**.
+1. Open **Settings → Updates** (under **Server**), choose the release **channel (1)** (`stable` or `nightly`) and select **Save channel** in the **Release channel** panel footer if you changed it, click **Check for updates (2)**, and click **Install update (3)**.
 
    ![Step 1 — In Settings → Updates, select the release channel (1), check for updates (2), and click Install update (3)](assets/guides/self-update/01-system-updates.png)
 

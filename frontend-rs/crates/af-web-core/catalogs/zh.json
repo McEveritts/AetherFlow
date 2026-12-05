@@ -1018,6 +1018,8 @@
   "Directory": "目录",
   "Directory picker": "目录选择器",
   "Disable TOTP": "禁用 TOTP",
+  "TOTP enabled": "TOTP 已启用",
+  "TOTP not enabled": "TOTP 未启用",
   "Disable public access to {name}? Existing copies of the URL will stop working.": "禁用对 {name} 的公共访问？ URL 的现有副本将停止工作。",
   "Disable public access to {}? Existing copies of the URL will stop working.": "禁用对 {} 的公共访问？ URL 的现有副本将停止工作。",
   "Disable two-factor authentication?": "禁用双因素身份验证？",
@@ -1333,7 +1335,8 @@
     "sandboxPartial": "部分：此内核缺少部分保护",
     "sandboxUnavailable": "不可用：此内核不支持 Landlock",
     "sandboxOff": "已通过 AF_AI_CLI_SANDBOX 关闭",
-    "probeSkipped": "所有 CLI 会话都在使用中，已跳过状态检查。请稍后再试。"
+    "probeSkipped": "所有 CLI 会话都在使用中，已跳过状态检查。请稍后再试。",
+    "availableToYou": "可供您使用"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "FlowAI 对话",
@@ -1549,7 +1552,6 @@
   "Local Anthropic endpoint": "本地 Anthropic 端点",
   "Local Storage": "本地存储",
   "Local model": "本地模型",
-  "Local runtime": "本地运行时",
   "Location": "地点",
   "Log controls": "日志控制",
   "Log line count": "日志行数",
@@ -2279,7 +2281,8 @@
     "openPolicy": "打开策略",
     "changeInSettings": "在设置中更改",
     "ingressNoBaseDomain": "尚未设置基础域名。请在设置中添加，以生成公开地址。",
-    "saveConflict": "保存时服务器上的设置发生了变化。您的更改仍然保留，请检查后重新保存。"
+    "saveConflict": "保存时服务器上的设置发生了变化。您的更改仍然保留，请检查后重新保存。",
+    "saveBlocked": "{tab}：{reason}"
   },
   "SettingsAppearance": {
     "tab": "外观与设备",
@@ -2316,7 +2319,13 @@
     "nightly": "每夜版",
     "nightlyDescription": "来自 nightly 分支的最新改动，可能不够稳定。",
     "saveBeforeInstall": "检查或安装更新前请先保存频道。",
-    "saveChannel": "保存频道"
+    "saveChannel": "保存频道",
+    "heroAvailable": "AetherFlow {version} 可用",
+    "heroUpToDate": "AetherFlow {version} 已是最新",
+    "heroOnVersion": "当前运行 {version}。",
+    "heroInstalling": "正在安装 {version}…",
+    "heroInstallingUpdate": "正在安装更新…",
+    "heroCheckFailed": "无法检查更新"
   },
   "Settings saved": "设置已保存",
   "Severity": "严重性",
@@ -3185,7 +3194,28 @@
   "SettingsUi": {
     "copy": "复制",
     "copied": "已复制",
-    "copyFailed": "复制失败"
+    "copyFailed": "复制失败",
+    "sectionsNav": "设置分区",
+    "noChannels": "尚未配置发送渠道",
+    "noActiveSessions": "没有活动会话",
+    "totpStepKey": "或者手动输入设置密钥：",
+    "navGroup": {
+      "server": "服务器",
+      "you": "你"
+    },
+    "paneDesc": {
+      "general": "此服务器所有用户的默认设置。",
+      "providers": "选择 FlowAI 使用的助手，并连接其可访问的提供方。",
+      "notifications": "警报的发送位置，以及触发警报的事件。",
+      "updates": "此服务器的签名发布版本，安装前会先进行验证。",
+      "backups": "此服务器配置和应用数据的快照。",
+      "profile": "您的个人资料、密码、双重验证登录和活动会话。",
+      "metadata": "为媒体文件补充标题、封面和评分信息。"
+    },
+    "enableRuleNamed": "启用警报规则 {name}",
+    "authenticatorApp": "身份验证器应用",
+    "authenticatorAppDesc": "登录时还需输入身份验证器应用生成的六位验证码。",
+    "emailInvalid": "请输入有效的电子邮件地址"
   },
   "SettingsBackups": {
     "appVersion": "应用版本",
@@ -3228,7 +3258,6 @@
     "onlyBackupNote": "无法删除仅存的备份。",
     "restoreTitle": "恢复",
     "retention": "AetherFlow 保留最新的 {max} 个备份。更早的备份在超过 {days} 天后删除。",
-    "retentionTitle": "保留策略",
     "runNow": "立即备份",
     "samples": "负载样本数：{count}",
     "scheduleIntro": "备份是经过验证的 AetherFlow 数据库快照，不包含应用数据和媒体文件。",
@@ -3239,7 +3268,6 @@
     "smart": "智能",
     "smartHint": "每天在此服务器测得的最空闲时段备份一次。",
     "stageIntro": "从另一台服务器上传 .sqlite 备份。备份经验证后加入列表，不会替换正在使用的数据库。",
-    "stageTitle": "上传备份",
     "status": "状态",
     "stepHealth": "确认主机运行正常。",
     "stepPreflight": "预览恢复过程。不会写入任何内容，也不会停止任何服务。",

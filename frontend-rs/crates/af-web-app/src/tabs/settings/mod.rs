@@ -2,7 +2,7 @@ use crate::state::{
     app, json_rows, run_resource_read, use_api_when, ApiResource, PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{tt, tt_with};
-use crate::tabs::l10n::{ConfirmDialog, DataGrid, Modal, Section, TabPanel, TabsBar};
+use crate::tabs::l10n::{ConfirmDialog, DataGrid, Modal, Section, TabPanel};
 use crate::tabs::notifications::NotificationsSettings;
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{
@@ -10,7 +10,7 @@ use af_web_core::{
     draft::FormDraft,
     models::SelfUpdateJobStatus,
 };
-use af_web_ui::{GridColumn, QrCodeSvg};
+use af_web_ui::{tab_dom_id, GridColumn, Icon, IconName, QrCodeSvg};
 use futures::future::{select, Either};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -46,25 +46,143 @@ const LANGUAGES: [(&str, &str); 6] = [
     ("zh", "中文"),
 ];
 
-/// The Settings subtabs in display order: the id (the deep-link contract of
-/// `navigate_to_subtab`), the label key and whether only administrators see it.
-const SUBTABS: [(&str, &str, bool); 9] = [
-    ("general", "Settings.general", false),
-    ("appearance", "SettingsAppearance.tab", false),
-    ("providers", "FlowAI", false),
-    ("notifications", "Navigation.notifications", false),
-    ("updates", "SettingsUpdates.tab", true),
-    ("backups", "Settings.backupsRestore", true),
-    ("oidc", "Settings.singleSignOn", true),
-    ("profile", "Settings.security2fa", false),
-    ("metadata", "Settings.metadata", true),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubtabGroup {
+    Server,
+    You,
+}
+
+impl SubtabGroup {
+    const ALL: [Self; 2] = [Self::Server, Self::You];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Server => "SettingsUi.navGroup.server",
+            Self::You => "SettingsUi.navGroup.you",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubtabSpec {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    icon: IconName,
+    group: SubtabGroup,
+    admin_only: bool,
+}
+
+/// The Settings subtabs in grouped display order: the id (the deep-link contract of
+/// `navigate_to_subtab`), the label key, pane description key, nav icon, group and
+/// whether only administrators see it.
+const SUBTABS: [SubtabSpec; 9] = [
+    SubtabSpec {
+        id: "general",
+        label: "Settings.general",
+        description: "SettingsUi.paneDesc.general",
+        icon: IconName::SlidersHorizontal,
+        group: SubtabGroup::Server,
+        admin_only: false,
+    },
+    SubtabSpec {
+        id: "providers",
+        label: "FlowAI",
+        description: "SettingsUi.paneDesc.providers",
+        icon: IconName::Sparkles,
+        group: SubtabGroup::Server,
+        admin_only: false,
+    },
+    SubtabSpec {
+        id: "notifications",
+        label: "Navigation.notifications",
+        description: "SettingsUi.paneDesc.notifications",
+        icon: IconName::Bell,
+        group: SubtabGroup::Server,
+        admin_only: false,
+    },
+    SubtabSpec {
+        id: "updates",
+        label: "SettingsUpdates.tab",
+        description: "SettingsUi.paneDesc.updates",
+        icon: IconName::Download,
+        group: SubtabGroup::Server,
+        admin_only: true,
+    },
+    SubtabSpec {
+        id: "backups",
+        label: "Settings.backupsRestore",
+        description: "SettingsUi.paneDesc.backups",
+        icon: IconName::Archive,
+        group: SubtabGroup::Server,
+        admin_only: true,
+    },
+    SubtabSpec {
+        id: "oidc",
+        label: "Settings.singleSignOn",
+        description: "SettingsOidc.intro",
+        icon: IconName::KeyRound,
+        group: SubtabGroup::Server,
+        admin_only: true,
+    },
+    SubtabSpec {
+        id: "metadata",
+        label: "Settings.metadata",
+        description: "SettingsUi.paneDesc.metadata",
+        icon: IconName::Tag,
+        group: SubtabGroup::Server,
+        admin_only: true,
+    },
+    SubtabSpec {
+        id: "appearance",
+        label: "SettingsAppearance.tab",
+        description: "Settings.deviceImmediate",
+        icon: IconName::Palette,
+        group: SubtabGroup::You,
+        admin_only: false,
+    },
+    SubtabSpec {
+        id: "profile",
+        label: "Settings.security2fa",
+        description: "SettingsUi.paneDesc.profile",
+        icon: IconName::ShieldCheck,
+        group: SubtabGroup::You,
+        admin_only: false,
+    },
 ];
 
 fn visible_subtabs(is_admin: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
     SUBTABS
         .into_iter()
-        .filter(move |(_, _, admin_only)| is_admin || !admin_only)
-        .map(|(id, label, _)| (id, label))
+        .filter(move |spec| is_admin || !spec.admin_only)
+        .map(|spec| (spec.id, spec.label))
+}
+
+fn subtab_spec(id: &str) -> SubtabSpec {
+    SUBTABS
+        .into_iter()
+        .find(|spec| spec.id == id)
+        .unwrap_or(SUBTABS[0])
+}
+
+/// Whether `subtab` shows data held under the settings grant, so a viewer without it
+/// is told why the pane is empty. The "You" subtabs are about this server and this
+/// device and never need that notice.
+fn needs_settings_grant_notice(subtab: &str, can_read: bool) -> bool {
+    !can_read && subtab_spec(subtab).group == SubtabGroup::Server
+}
+
+fn next_nav_index(current: usize, len: usize, key: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match key {
+        "ArrowDown" | "ArrowRight" => Some((current + 1) % len),
+        "ArrowUp" | "ArrowLeft" => Some((current + len - 1) % len),
+        "Home" => Some(0),
+        "End" => Some(len - 1),
+        _ => None,
+    }
 }
 
 fn default_subtab(is_admin: bool) -> &'static str {
@@ -240,8 +358,185 @@ fn use_settings_resource(can_read: Signal<bool>) -> ApiResource {
     resource
 }
 
+/// The width below which `input.css` lays the section tabs out as one
+/// horizontal strip. Keep in step with that media query.
+const NAV_STRIP_QUERY: &str = "(max-width: 1100px)";
+
+/// Follows whether the section tabs are currently the horizontal strip.
+fn use_nav_strip() -> Signal<bool> {
+    let strip = RwSignal::new(false);
+    if let Some(query) = crate::state::media_query(NAV_STRIP_QUERY) {
+        let matches = |query: &wasm_bindgen::JsValue| {
+            js_sys::Reflect::get(query, &"matches".into())
+                .ok()
+                .and_then(|value| value.as_bool())
+                == Some(true)
+        };
+        strip.set(matches(&query));
+        if let Ok(target) = query.clone().dyn_into::<web_sys::EventTarget>() {
+            let listener = gloo_events::EventListener::new(&target, "change", move |_| {
+                let _ = strip.try_set(matches(&query));
+            });
+            // Removed together with the component that owns it.
+            StoredValue::new_local(listener);
+        }
+    }
+    strip.into()
+}
+
+/// How much of the neighbouring tab stays visible beside the open one in the strip.
+/// The strip's `scroll-padding-inline` in `input.css` is the same distance.
+const NAV_STRIP_PEEK: f64 = 48.0;
+
+/// How far the strip must scroll so a tab spanning `left..left + width` (measured
+/// from the strip's own left edge) keeps [`NAV_STRIP_PEEK`] on both sides.
+fn nav_strip_scroll_delta(left: f64, width: f64, strip_width: f64) -> f64 {
+    let right_limit = strip_width - NAV_STRIP_PEEK;
+    if left < NAV_STRIP_PEEK {
+        left - NAV_STRIP_PEEK
+    } else if left + width > right_limit {
+        // Never so far that the tab's own start leaves the strip.
+        (left + width - right_limit).min(left)
+    } else {
+        0.0
+    }
+}
+
+/// While the section tabs are a strip, keeps the open one in view. Only the strip
+/// scrolls: `scrollIntoView` would also move the page and the Tab starting point.
+fn keep_open_tab_in_strip(active: RwSignal<String>, strip: Signal<bool>, is_admin: Signal<bool>) {
+    Effect::new(move |_| {
+        is_admin.track();
+        let id = tab_dom_id("settings", "tab", &active.get());
+        if !strip.get() {
+            return;
+        }
+        // After layout: on first paint the tabs are not measured yet.
+        request_animation_frame(move || {
+            let Some(tab) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id(&id))
+            else {
+                return;
+            };
+            let Some(nav) = tab.parent_element() else {
+                return;
+            };
+            let bounds = nav.get_bounding_client_rect();
+            let item = tab.get_bounding_client_rect();
+            let delta =
+                nav_strip_scroll_delta(item.left() - bounds.left(), item.width(), bounds.width());
+            if delta != 0.0 {
+                nav.set_scroll_left(nav.scroll_left() + delta.round() as i32);
+            }
+        });
+    });
+}
+
+#[component]
+fn SettingsNav(active: RwSignal<String>, is_admin: Signal<bool>) -> impl IntoView {
+    let context = app();
+    let strip = use_nav_strip();
+    keep_open_tab_in_strip(active, strip, is_admin);
+    let on_keydown = move |event: web_sys::KeyboardEvent| {
+        let admin = is_admin.get_untracked();
+        let keys: Vec<&'static str> = visible_subtabs(admin).map(|(id, _)| id).collect();
+        let current = keys
+            .iter()
+            .position(|key| *key == active.get_untracked())
+            .unwrap_or(0);
+        let Some(next) = next_nav_index(current, keys.len(), &event.key()) else {
+            return;
+        };
+        event.prevent_default();
+        let next_id = keys[next];
+        active.set(next_id.to_string());
+        let dom_id = tab_dom_id("settings", "tab", next_id);
+        if let Some(element) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id(&dom_id))
+        {
+            if let Some(element) = element.dyn_ref::<web_sys::HtmlElement>() {
+                let _ = element.focus();
+            }
+        }
+    };
+    view! {
+        <nav
+            class="af-set-nav"
+            role="tablist"
+            aria-orientation=move || if strip.get() { "horizontal" } else { "vertical" }
+            aria-label=move || tt(context, "SettingsUi.sectionsNav")
+            on:keydown=on_keydown
+        >
+            {move || {
+                let admin = is_admin.get();
+                SubtabGroup::ALL
+                    .into_iter()
+                    .filter_map(move |group| {
+                        let items: Vec<SubtabSpec> = SUBTABS
+                            .into_iter()
+                            .filter(|spec| spec.group == group && (admin || !spec.admin_only))
+                            .collect();
+                        if items.is_empty() {
+                            return None;
+                        }
+                        let caption = view! {
+                            <div
+                                class="af-set-nav-cap"
+                                role="presentation"
+                                aria-hidden="true"
+                            >
+                                {move || tt(context, group.label_key())}
+                            </div>
+                        };
+                        let buttons = items
+                            .into_iter()
+                            .map(|spec| {
+                                let tab_id = tab_dom_id("settings", "tab", spec.id);
+                                let panel_id = tab_dom_id("settings", "tabpanel", spec.id);
+                                view! {
+                                    <button
+                                        type="button"
+                                        role="tab"
+                                        class="af-set-nav-item"
+                                        id=tab_id
+                                        aria-selected=move || {
+                                            if active.with(|a| a == spec.id) {
+                                                "true"
+                                            } else {
+                                                "false"
+                                            }
+                                        }
+                                        // Only the open panel exists in the DOM.
+                                        aria-controls=move || {
+                                            active
+                                                .with(|a| a == spec.id)
+                                                .then(|| panel_id.clone())
+                                        }
+                                        tabindex=move || {
+                                            if active.with(|a| a == spec.id) { 0 } else { -1 }
+                                        }
+                                        on:click=move |_| active.set(spec.id.to_string())
+                                    >
+                                        <Icon name=spec.icon />
+                                        <span>{move || tt(context, spec.label)}</span>
+                                    </button>
+                                }
+                            })
+                            .collect_view();
+                        Some(view! { {caption} {buttons} })
+                    })
+                    .collect_view()
+            }}
+        </nav>
+    }
+}
+
 #[component]
 pub fn SettingsTab() -> impl IntoView {
+    // Shared form widgets drop their v1 utility classes under this page.
+    provide_context(SettingsV2);
     let context = app();
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
     let settings = use_settings_resource(can_read_settings);
@@ -432,84 +727,101 @@ pub fn SettingsTab() -> impl IntoView {
     });
     // One subtab is mounted at a time; admin-only ones also require the role.
     let shows = move |subtab: &'static str| active.with(|active| active == subtab);
+    let active_spec = Signal::derive(move || subtab_spec(&active.get()));
     view! {
-        <section class="af-page">
+        <section class="af-page af-settings" data-ui="v2">
             <header class="af-page-intro">
                 <div class="min-w-0">
                     <h2 class="af-page-title">{move || tt(context, "Settings.title")}</h2>
                     <p class="af-page-lede">{move || tt(context, "Settings.lede")}</p>
                 </div>
             </header>
-            <TabsBar
-                id_prefix="settings"
-                active
-                tabs=Signal::derive(move || {
-                    visible_subtabs(context.is_admin())
-                        .map(|(id, label)| (id.to_string(), tt(context, label)))
-                        .collect::<Vec<_>>()
-                })
-            />
-            <Show when=move || !can_read_settings.get()>
-                <p
-                    role="status"
-                    class="af-notice af-notice-warn text-sm"
-                >
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Settings, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
-            </Show>
-            <ResourceFeedback resource=settings />
-            <TabPanel id_prefix="settings" id=Signal::derive(move || active.get())>
-                <div class="space-y-6">
-                    <Show when=move || shows("general")>
-                        <GeneralSettings draft busy on_save=save ready />
-                    </Show>
-                    <Show when=move || shows("appearance")>
-                        <AppearanceSettings />
-                    </Show>
-                    // Members get the read-only summary inside `ProviderSettings`.
-                    <Show when=move || shows("providers") && can_read_settings.get()>
-                        <ProviderSettings draft busy on_save=save focus_provider />
-                    </Show>
-                    <Show when=move || shows("providers") && !can_read_settings.get() && !context.is_admin()>
-                        <Section title=Signal::derive(move || tt(context, "Settings.flowAIProviders"))>
-                            <p class="text-sm text-[var(--af-fg-muted)]">{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
-                            <button type="button" class="af-btn mt-3" data-tone="accent" on:click=move |_| context.select_tab(TabId::AiChat)>
-                                {move || tt(context, "FlowAI")}
-                            </button>
-                        </Section>
-                    </Show>
-                    <Show when=move || shows("notifications")>
-                        <NotificationsSettings />
-                    </Show>
-                    <Show when=move || shows("updates") && context.is_admin()>
-                        <GrantInvalidationBoundary areas=&[PeerArea::Updates]>
-                            <SystemUpdates draft settings_busy=busy on_save=save />
-                        </GrantInvalidationBoundary>
-                    </Show>
-                    <Show when=move || shows("profile")>
-                        <ProfileSecurity />
-                    </Show>
-                    <Show when=move || shows("backups") && context.is_admin()>
-                        <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
-                            <BackupsSettings />
-                        </GrantInvalidationBoundary>
-                    </Show>
-                    <Show when=move || shows("oidc") && context.is_admin()>
-                        <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
-                            <OidcSettings />
-                        </GrantInvalidationBoundary>
-                    </Show>
-                    <Show when=move || shows("metadata") && context.is_admin()>
-                        <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
-                            <MetadataSettings />
-                        </GrantInvalidationBoundary>
-                    </Show>
-                </div>
-            </TabPanel>
+            <div class="af-set-layout">
+                <SettingsNav
+                    active
+                    is_admin=Signal::derive(move || context.is_admin())
+                />
+                <TabPanel id_prefix="settings" id=Signal::derive(move || active.get())>
+                    <div class="af-set-pane">
+                        <header class="af-set-pane-head">
+                            <h3 class="af-set-pane-title">
+                                {move || tt(context, active_spec.get().label)}
+                            </h3>
+                            <p class="af-set-pane-desc">
+                                {move || tt(context, active_spec.get().description)}
+                            </p>
+                        </header>
+                        <Show when=move || {
+                            active
+                                .with(|active| {
+                                    needs_settings_grant_notice(active, can_read_settings.get())
+                                })
+                        }>
+                            <SettingsCallout tone="accent" role="status">
+                                {move || {
+                                    context
+                                        .area_block_reason(PeerArea::Settings, false)
+                                        .unwrap_or_default()
+                                }}
+                            </SettingsCallout>
+                        </Show>
+                        <ResourceFeedback resource=settings />
+                        <Show when=move || shows("general")>
+                            <GeneralSettings draft busy on_save=save ready />
+                        </Show>
+                        <Show when=move || shows("appearance")>
+                            <AppearanceSettings />
+                        </Show>
+                        // Members get the read-only summary inside `ProviderSettings`.
+                        <Show when=move || shows("providers") && can_read_settings.get()>
+                            <ProviderSettings draft busy on_save=save focus_provider />
+                        </Show>
+                        <Show when=move || shows("providers") && !can_read_settings.get() && !context.is_admin()>
+                            <SettingsGroup title="FlowAISettings.availableToYou" panel=false>
+                                <SettingsCallout tone="accent" role="status">
+                                    <div class="af-set-callout-body">
+                                        <p>{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
+                                        <button
+                                            type="button"
+                                            class="af-btn af-v2-btn--sm"
+                                            data-tone="accent"
+                                            on:click=move |_| context.select_tab(TabId::AiChat)
+                                        >
+                                            {move || tt(context, "FlowAI")}
+                                        </button>
+                                    </div>
+                                </SettingsCallout>
+                            </SettingsGroup>
+                        </Show>
+                        <Show when=move || shows("notifications")>
+                            <NotificationsSettings />
+                        </Show>
+                        <Show when=move || shows("updates") && context.is_admin()>
+                            <GrantInvalidationBoundary areas=&[PeerArea::Updates]>
+                                <SystemUpdates draft settings_busy=busy on_save=save />
+                            </GrantInvalidationBoundary>
+                        </Show>
+                        <Show when=move || shows("profile")>
+                            <ProfileSecurity />
+                        </Show>
+                        <Show when=move || shows("backups") && context.is_admin()>
+                            <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
+                                <BackupsSettings />
+                            </GrantInvalidationBoundary>
+                        </Show>
+                        <Show when=move || shows("oidc") && context.is_admin()>
+                            <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
+                                <OidcSettings />
+                            </GrantInvalidationBoundary>
+                        </Show>
+                        <Show when=move || shows("metadata") && context.is_admin()>
+                            <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
+                                <MetadataSettings />
+                            </GrantInvalidationBoundary>
+                        </Show>
+                    </div>
+                </TabPanel>
+            </div>
         </section>
     }
 }
@@ -628,26 +940,55 @@ mod tests {
             ids(true),
             [
                 "general",
-                "appearance",
                 "providers",
                 "notifications",
                 "updates",
                 "backups",
                 "oidc",
-                "profile",
-                "metadata"
+                "metadata",
+                "appearance",
+                "profile"
             ]
         );
         assert_eq!(
             ids(false),
             [
                 "general",
-                "appearance",
                 "providers",
                 "notifications",
+                "appearance",
                 "profile"
             ]
         );
+    }
+
+    #[test]
+    fn settings_nav_keyboard_navigation_wraps_and_supports_both_axes() {
+        assert_eq!(next_nav_index(0, 5, "ArrowDown"), Some(1));
+        assert_eq!(next_nav_index(0, 5, "ArrowRight"), Some(1));
+        assert_eq!(next_nav_index(4, 5, "ArrowDown"), Some(0));
+        assert_eq!(next_nav_index(0, 5, "ArrowUp"), Some(4));
+        assert_eq!(next_nav_index(0, 5, "ArrowLeft"), Some(4));
+        assert_eq!(next_nav_index(3, 5, "Home"), Some(0));
+        assert_eq!(next_nav_index(1, 5, "End"), Some(4));
+        assert_eq!(next_nav_index(1, 5, "Enter"), None);
+        assert_eq!(next_nav_index(0, 0, "ArrowDown"), None);
+    }
+
+    #[test]
+    fn settings_nav_ids_and_specs_match_subtab_contract() {
+        assert_eq!(
+            tab_dom_id("settings", "tab", "general"),
+            "settings-tab-general"
+        );
+        assert_eq!(
+            tab_dom_id("settings", "tabpanel", "oidc"),
+            "settings-tabpanel-oidc"
+        );
+        assert_eq!(subtab_spec("appearance").group, SubtabGroup::You);
+        assert_eq!(subtab_spec("profile").group, SubtabGroup::You);
+        assert_eq!(subtab_spec("general").group, SubtabGroup::Server);
+        assert_eq!(subtab_spec("unknown").id, "general");
     }
 
     #[test]
@@ -660,6 +1001,30 @@ mod tests {
         assert_eq!(resolve_subtab("nowhere", false), "appearance");
         assert_eq!(resolve_subtab("general", false), "general");
         assert_eq!(resolve_subtab("notifications", false), "notifications");
+    }
+
+    #[test]
+    fn the_nav_strip_scrolls_so_a_neighbour_of_the_open_tab_peeks() {
+        // Comfortably inside: stay put.
+        assert_eq!(nav_strip_scroll_delta(120.0, 100.0, 358.0), 0.0);
+        // Cut off or flush on the right, or on the left.
+        assert_eq!(nav_strip_scroll_delta(300.0, 100.0, 358.0), 90.0);
+        assert_eq!(nav_strip_scroll_delta(258.0, 100.0, 358.0), 48.0);
+        assert_eq!(nav_strip_scroll_delta(-30.0, 100.0, 358.0), -78.0);
+        assert_eq!(nav_strip_scroll_delta(0.0, 100.0, 358.0), -48.0);
+        // A tab wider than the room between the peeks keeps its start in view.
+        assert_eq!(nav_strip_scroll_delta(60.0, 400.0, 358.0), 60.0);
+    }
+
+    #[test]
+    fn only_server_subtabs_explain_a_missing_settings_grant() {
+        for spec in SUBTABS {
+            let server = spec.group == SubtabGroup::Server;
+            assert_eq!(needs_settings_grant_notice(spec.id, false), server);
+            assert!(!needs_settings_grant_notice(spec.id, true));
+        }
+        assert!(!needs_settings_grant_notice("appearance", false));
+        assert!(!needs_settings_grant_notice("profile", false));
     }
 
     #[test]

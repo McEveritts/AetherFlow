@@ -98,11 +98,19 @@ pub enum IconName {
     Smartphone,
     Stethoscope,
     TriangleAlert,
+    // Settings v2 additions
+    Bell,
+    Folder,
+    KeyRound,
+    Mail,
+    Palette,
+    Tag,
+    Webhook,
 }
 
 impl IconName {
     /// Every icon, for tests and catalogs.
-    pub const ALL: [IconName; 87] = [
+    pub const ALL: [IconName; 94] = [
         IconName::Activity,
         IconName::Archive,
         IconName::ArrowDownUp,
@@ -192,6 +200,14 @@ impl IconName {
         IconName::Smartphone,
         IconName::Stethoscope,
         IconName::TriangleAlert,
+        // Settings v2 additions
+        IconName::Bell,
+        IconName::Folder,
+        IconName::KeyRound,
+        IconName::Mail,
+        IconName::Palette,
+        IconName::Tag,
+        IconName::Webhook,
     ];
 
     /// The icon's outline as SVG path data on a 24×24 grid. Circles and
@@ -584,6 +600,35 @@ impl IconName {
                 "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3",
                 "M12 9v4",
                 "M12 17h.01",
+            ],
+            IconName::Bell => &[
+                "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9",
+                "M10.3 21a1.94 1.94 0 0 0 3.4 0",
+            ],
+            IconName::Folder => &["M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"],
+            IconName::KeyRound => &[
+                "M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z",
+                "M16 7.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0",
+            ],
+            IconName::Mail => &[
+                "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+                "m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7",
+            ],
+            IconName::Palette => &[
+                "M13 6.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0",
+                "M17 10.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0",
+                "M8 7.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0",
+                "M6 12.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0",
+                "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z",
+            ],
+            IconName::Tag => &[
+                "M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z",
+                "M7 7.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0",
+            ],
+            IconName::Webhook => &[
+                "M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2",
+                "m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06",
+                "m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8",
             ],
         }
     }

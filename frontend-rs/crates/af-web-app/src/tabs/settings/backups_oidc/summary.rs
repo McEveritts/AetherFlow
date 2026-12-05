@@ -172,9 +172,13 @@ pub(super) fn kept_value(context: AppContext, overview: &Value) -> String {
     }
 }
 
+pub(super) fn skipped_count(overview: &Value) -> u64 {
+    overview["skipped"].as_u64().unwrap_or(0)
+}
+
 pub(super) fn skipped_hint(context: AppContext, overview: &Value) -> String {
-    match overview["skipped"].as_u64() {
-        Some(count) if count > 0 => tt_with(
+    match skipped_count(overview) {
+        count if count > 0 => tt_with(
             context,
             "SettingsBackups.skippedHint",
             &[("count", &count.to_string())],
@@ -211,42 +215,89 @@ pub(super) fn next_run_hint(context: AppContext, schedule: &Value) -> String {
     }
 }
 
-/// What the scheduler measured: the quietest hour, how sure it is, and why.
-pub(super) fn window_lines(context: AppContext, schedule: &Value) -> Vec<String> {
+/// One labelled value of the schedule footer. The label and its punctuation come
+/// from a translated "Label: {value}" sentence, so every locale keeps its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Fact {
+    pub(super) label: String,
+    /// The colon and spacing between label and value, read but not shown.
+    pub(super) separator: String,
+    pub(super) value: String,
+}
+
+/// Stands in for the value while a sentence is split into a [`Fact`].
+const VALUE_MARK: &str = "\u{1}";
+
+/// Splits a translated sentence whose `name` placeholder was filled with
+/// [`VALUE_MARK`]. A sentence without the mark stays whole in the value.
+fn split_fact(sentence: &str, value: &str) -> Fact {
+    let Some((before, after)) = sentence.split_once(VALUE_MARK) else {
+        return Fact {
+            label: String::new(),
+            separator: String::new(),
+            value: sentence.to_string(),
+        };
+    };
+    let label = before
+        .trim_end()
+        .trim_end_matches([':', '\u{ff1a}'])
+        .trim_end();
+    Fact {
+        label: label.to_string(),
+        separator: before[label.len()..].to_string(),
+        value: format!("{value}{after}"),
+    }
+}
+
+pub(super) fn fact(context: AppContext, key: &str, name: &str, value: &str) -> Fact {
+    split_fact(&tt_with(context, key, &[(name, VALUE_MARK)]), value)
+}
+
+/// What the scheduler measured: the quietest hour, how sure it is and how many
+/// samples it used.
+pub(super) fn window_facts(context: AppContext, schedule: &Value) -> Vec<Fact> {
     let window = &schedule["optimal_window"];
-    let mut lines = Vec::new();
+    let mut facts = Vec::new();
     if let Some(hour) = window["optimal_hour"]
         .as_u64()
         .or_else(|| window["hour"].as_u64())
         .filter(|hour| *hour < 24)
     {
-        lines.push(tt_with(
+        facts.push(fact(
             context,
             "SettingsBackups.window",
-            &[("window", &format!("{hour:02}:00 UTC"))],
+            "window",
+            &format!("{hour:02}:00 UTC"),
         ));
     }
     if let Some(confidence) = window["confidence"]
         .as_f64()
         .filter(|value| (0.0..=1.0).contains(value))
     {
-        lines.push(tt_with(
+        facts.push(fact(
             context,
             "SettingsBackups.confidence",
-            &[("percent", &format!("{:.0}", confidence * 100.0))],
+            "percent",
+            &format!("{:.0}", confidence * 100.0),
         ));
     }
     if let Some(samples) = window["sample_count"].as_u64() {
-        lines.push(tt_with(
+        facts.push(fact(
             context,
             "SettingsBackups.samples",
-            &[("count", &samples.to_string())],
+            "count",
+            &samples.to_string(),
         ));
     }
-    if let Some(reason) = window["reason"].as_str().filter(|text| !text.is_empty()) {
-        lines.push(tt(context, reason));
-    }
-    lines
+    facts
+}
+
+/// Why the scheduler chose that hour, as a sentence of its own.
+pub(super) fn window_reason(context: AppContext, schedule: &Value) -> Option<String> {
+    schedule["optimal_window"]["reason"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|reason| tt(context, reason))
 }
 
 pub(super) fn retention_text(context: AppContext, overview: &Value) -> String {

@@ -145,3 +145,80 @@ fn service_rules_require_a_name_and_target_without_percentage_parsing() {
     rule["condition_value"] = json!(" ");
     assert!(validate_rule(&rule).is_err());
 }
+
+#[test]
+fn channel_icons_and_provider_labels_cover_supported_types() {
+    assert_eq!(channel_icon("telegram"), IconName::Send);
+    assert_eq!(channel_icon("gotify"), IconName::Bell);
+    assert_eq!(channel_icon("email"), IconName::Mail);
+    assert_eq!(channel_icon("discord"), IconName::Webhook);
+    assert_eq!(channel_icon("slack"), IconName::Webhook);
+    assert_eq!(channel_icon("webhook"), IconName::Webhook);
+    assert_eq!(channel_icon("ntfy"), IconName::Webhook);
+    assert_eq!(channel_provider_label("telegram"), "Telegram");
+    assert_eq!(channel_provider_label("ntfy"), "Ntfy (webhook)");
+    assert_eq!(channel_provider_label("custom"), "custom");
+}
+
+#[test]
+fn channel_targets_come_only_from_readable_config_never_from_a_mask() {
+    // The server's real shape: secrets replaced by `SECRET_MASK`, chat id kept.
+    let telegram = json!({
+        "type": "telegram",
+        "config": { "chat_id": "44719876912", "bot_token": "••••••••" }
+    });
+    assert_eq!(channel_target(&telegram).as_deref(), Some("4471…912"));
+    for channel in [
+        json!({"type":"discord","config":{"webhook_url":"••••••••"}}),
+        json!({"type":"gotify","config":{"webhook_url":"••••••••","token":"••••••••"}}),
+        json!({"type":"webhook","config":{"url":"••••••••","service":"ntfy"}}),
+        json!({"type":"telegram","config":{"chat_id":"••••••••"}}),
+        json!({"type":"telegram","config":{"chat_id":"  "}}),
+        json!({"type":"discord","config":{}}),
+    ] {
+        assert_eq!(channel_target(&channel), None, "{channel}");
+    }
+}
+
+#[test]
+fn inline_rule_switch_sends_only_the_enabled_field() {
+    assert_eq!(rule_toggle_payload(true), json!({ "enabled": true }));
+    assert_eq!(rule_toggle_payload(false), json!({ "enabled": false }));
+}
+
+#[test]
+fn severity_tones_and_threshold_formatting_match_contract() {
+    assert_eq!(severity_chip_tone("critical"), Some("bad"));
+    assert_eq!(severity_chip_tone("warning"), Some("warn"));
+    assert_eq!(severity_chip_tone("info"), None);
+    assert_eq!(format_rule_threshold("cpu_usage", "85"), "85%");
+    assert_eq!(format_rule_threshold("memory_usage", " 87.5 "), "87.5%");
+    assert_eq!(format_rule_threshold("disk_usage", "90%"), "90%");
+    assert_eq!(format_rule_threshold("cpu_usage", "90% (5m)"), "90% (5m)");
+    // Only finite plain decimals take the sign.
+    for stored in [
+        "inf", "-inf", "NaN", "1e3", "+5", ".5", "5.", "1.2.3", "-", "",
+    ] {
+        assert_eq!(format_rule_threshold("cpu_usage", stored), stored);
+    }
+    let overflow = "9".repeat(400);
+    assert_eq!(format_rule_threshold("cpu_usage", &overflow), overflow);
+    assert_eq!(
+        format_rule_threshold("service_down", "jellyfin"),
+        "jellyfin"
+    );
+}
+
+#[test]
+fn read_items_stay_neutral_and_unread_items_take_the_accent() {
+    for row in [
+        json!({"read":true}),
+        json!({"read":1}),
+        json!({"status":"read"}),
+    ] {
+        assert_eq!(read_chip_tone(&row), None, "{row}");
+    }
+    for row in [json!({"read":false}), json!({"read":"0"}), json!({})] {
+        assert_eq!(read_chip_tone(&row), Some("accent"), "{row}");
+    }
+}

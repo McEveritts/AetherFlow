@@ -2309,7 +2309,8 @@ const STREAMING_EXCLUSION: &str = r#"[data-ui="v2"]:where(:not(.af-streaming))"#
 const UI_V2_FOUNDATION_END: &str = "/* === end UI v2 foundation (B1) === */";
 
 /// The start of every page's shared-additions marker. Every selector in another
-/// page's block must carry `STREAMING_EXCLUSION`.
+/// page's block must carry `STREAMING_EXCLUSION`, or require a class Streaming
+/// cannot render (a block scoped to its own page).
 const UI_V2_SHARED_ADDITIONS_PREFIX: &str = "/* === UI v2 shared additions (";
 
 /// Shared-additions blocks that must exist, so renaming a marker cannot switch the
@@ -2814,9 +2815,11 @@ fn streaming_scope_violations(raw_css: &str, render: &StreamingRenderClasses) ->
                     .iter()
                     .find(|(_, range)| in_range(line, *range))
                 {
-                    if !selector_excludes_streaming(sel) {
+                    if !selector_excludes_streaming(sel)
+                        && !selector_requires_class(sel, &|class: &str| !render.can_render(class))
+                    {
                         violations.push(format!(
-                            "[streaming-exclusion] frontend-rs/styles/input.css:{line} `{sel}` in `UI v2 shared additions ({name})` needs `{STREAMING_EXCLUSION}` on every `[data-ui=\"v2\"]` compound: Streaming was approved without other pages' shared rules (see {DESIGN_DOC_REF})"
+                            "[streaming-exclusion] frontend-rs/styles/input.css:{line} `{sel}` in `UI v2 shared additions ({name})` needs `{STREAMING_EXCLUSION}` on every `[data-ui=\"v2\"]` compound, or a class Streaming cannot render: Streaming was approved without other pages' shared rules (see {DESIGN_DOC_REF})"
                         ));
                     }
                 } else if !selector_excludes_streaming(sel)
@@ -2947,6 +2950,34 @@ fn streaming_scope_guard_reports_unscoped_rules() {
             "[streaming-exclusion] frontend-rs/styles/input.css:5 ",
         ),
     ];
+    // A later page's shared block: scoped to its own page it passes, unscoped it does not.
+    let new_block = |rule: &str| {
+        format!(
+            "/* === UI v2 shared additions (New B1) === */\n{rule} {{ color: red; }}\n/* === end UI v2 shared additions (New B1) === */"
+        )
+    };
+    let scoped_block = new_block(
+        "[data-ui=\"v2\"]:where(.af-newpage) .af-btn,\n[data-ui=\"v2\"].af-newpage .af-v2-callout",
+    );
+    let caught = fixture(good.0, good.1, good.2, good.3, &scoped_block);
+    assert!(
+        caught.is_empty(),
+        "a positively scoped new shared block must pass: {caught:#?}"
+    );
+    for unscoped in [
+        r#"[data-ui="v2"] .af-btn"#,
+        r#"[data-ui="v2"] .af-v2-btn:not(.af-newpage)"#,
+        r#"[data-ui="v2"]:is(.af-newpage, .af-streaming) .af-btn"#,
+    ] {
+        let caught = fixture(good.0, good.1, good.2, good.3, &new_block(unscoped));
+        assert!(
+            caught.len() == 1
+                && caught[0].starts_with("[streaming-exclusion] frontend-rs/styles/input.css:40 ")
+                && caught[0].contains("(New B1)"),
+            "`{unscoped}` in a new shared block must fail: {caught:#?}"
+        );
+    }
+
     let failures: Vec<String> = cases
         .iter()
         .filter_map(|(what, parts, expected)| {
@@ -4229,6 +4260,15 @@ fn filter_danger_hits<'a>(hits: &[DangerHit<'a>], theme: &str, state: &str) -> V
         .collect()
 }
 
+/// A v2 selector that the shared-skin cascade checks judge. Settings' own page rules are left out:
+/// the shared skins they guard never reach that page (see `settings_v2_css_is_scoped_and_other_pages_exclude_it`),
+/// so the page keeps its reviewed switch, menu and callout buttons.
+fn is_shared_skin_selector(sel: &str) -> bool {
+    !sel.is_empty()
+        && is_v2_scoped_selector(sel)
+        && !css_selector_requires_class(sel, &|class| class == "af-settings")
+}
+
 /// Inside `[data-ui="v2"] .af-menu`, a danger item is a rose label on a transparent row;
 /// the tint shows only on hover and focus-visible, and a disabled danger item looks like any other
 /// disabled item. An earlier revision broke this twice through specificity: the generic tonal
@@ -4247,7 +4287,7 @@ fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+            .filter(|s| is_shared_skin_selector(s))
         {
             if !sel.contains(r#"[data-tone="danger"]"#) {
                 continue;
@@ -4431,7 +4471,7 @@ fn check_v2_disabled_buttons_keep_fill(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+            .filter(|s| is_shared_skin_selector(s))
         {
             let subject = selector_subject(sel);
             let is_button = subject.contains(".af-btn") || subject.contains(".af-v2-btn");
@@ -4496,7 +4536,7 @@ const SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST: &[(&str, &str, &str, &str)] = 
         "hover fill (background-color, not a border) one step above --af-svc-outline-ctrl-bg on the dark v1 Network host; v2 dialog and light hosts reset it to surface-3",
     ),
     (
-        r#"[data-ui="v2"]:where(:not(.af-streaming))"#,
+        r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings))"#,
         "--af-chart-hover-stroke",
         "var(--af-v2-border-strong)",
         "Dashboard chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
@@ -4583,7 +4623,7 @@ fn svcmkt_v2_heavy_custom_properties_are_allow_listed() {
   --af-svc-outline-divider: var(--af-v2-border-default);
 }
 [data-ui="v2"] .af-mkt-card { --af-mkt-edge: var(--af-v2-border-strong); }
-[data-ui="v2"]:where(:not(.af-streaming)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 [data-ui="v2"]:where(.af-streaming) .af-chart { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 :root { --af-v2-border-default: #1f2937; }
 "#;
@@ -4869,7 +4909,7 @@ fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+            .filter(|s| is_shared_skin_selector(s))
         {
             let subject = selector_subject(sel);
             // Judge the subject by its positive part, so `:not(.af-btn-primary)` and
@@ -5096,11 +5136,11 @@ fn confirm_dialog_cancel_uses_the_shared_ghost_skin() {
 
 /// The zero-specificity guard every rule in the Svc/Mkt shared section carries on its subject
 /// compound. `:where` keeps cascade outcomes against the page sections unchanged, and a complex
-/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)` on the subject cannot be
+/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)` on the subject cannot be
 /// satisfied by some other `[data-ui="v2"]` ancestor. It keeps the generic skins off the signed-off
-/// v2 pages: FlowAI, the Dashboard (Overview), Network and Cluster.
+/// v2 pages: FlowAI, the Dashboard (Overview), Network, Cluster and Settings.
 const SVCMKT_V2_FLOWAI_GUARD: &str =
-    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *))";
+    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *))";
 const FLOWAI_PAGE_CSS_END_MARKER: &str = "/* === end FlowAI v2 (B3) === */";
 
 fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
@@ -5112,7 +5152,7 @@ fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
 
 /// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must carry `SVCMKT_V2_FLOWAI_GUARD` on its
 /// subject compound (before any pseudo-element), may not mention `.af-flowai`, `.af-overview`,
-/// `.af-network` or `.af-cluster` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
+/// `.af-network`, `.af-cluster` or `.af-settings` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
 /// specificity, and Services' fact grid relies on ours coming later.
 fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -5150,19 +5190,25 @@ fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
             checked += 1;
             let line = rule.selector_line;
             let unguarded = sel.replace(SVCMKT_V2_FLOWAI_GUARD, "");
-            if ["af-flowai", "af-overview", "af-network", "af-cluster"]
-                .iter()
-                .any(|page| unguarded.contains(page))
+            if [
+                "af-flowai",
+                "af-overview",
+                "af-network",
+                "af-cluster",
+                "af-settings",
+            ]
+            .iter()
+            .any(|page| unguarded.contains(page))
             {
                 violations.push(format!(
-                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network` or `.af-cluster` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
+                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster` or `.af-settings` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
                 ));
                 continue;
             }
             let subject = selector_subject(sel);
             match subject.find(SVCMKT_V2_FLOWAI_GUARD) {
                 None => violations.push(format!(
-                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network` or `.af-cluster`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
+                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster` or `.af-settings`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
                 )),
                 Some(at) => {
                     if subject.find("::").is_some_and(|pe| pe < at) {
@@ -5201,14 +5247,14 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         )
     };
     let good = wrap(
-        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { gap: 7px; }
-  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *))::-webkit-scrollbar { display: none; }
+        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { gap: 7px; }
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *))::-webkit-scrollbar { display: none; }
   html[data-touch-mode="true"] [data-ui="v2"] :is(
     .af-btn,
     .af-menu > button
-  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { min-height: 44px; }
+  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { min-height: 44px; }
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { color: red; }
+    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { color: red; }
   }"#,
     );
     let ok = check_svcmkt_shared_section_flowai_guard(&good);
@@ -5220,11 +5266,11 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) .af-v2-facts { display: grid; }"#,
+            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) .af-v2-facts { display: grid; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
@@ -5236,7 +5282,7 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { display: none; }"#,
+            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { display: none; }"#,
             "[v2-flowai-guard-after-pseudo-element]",
         ),
         // The FlowAI-only guard no longer suffices: the skin would still reach the Overview.
@@ -5249,12 +5295,16 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { display: grid; }"#,
+            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { display: grid; }"#,
             "[v2-flowai-guard-form]",
         ),
         // The two-page guard no longer suffices either: the skin would still reach Network and Cluster.
         (
             r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
         (
@@ -5511,7 +5561,7 @@ fn nc_page_section_ranges_cover_the_network_and_cluster_sections() {
         .iter()
         .position(|line| {
             line.trim()
-                == r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
+                == r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
         })
         .map(|idx| idx + 1)
         .expect("the Dashboard selected-row left rule is present");
@@ -6699,7 +6749,10 @@ fn check_other_pages_shared_skins_exclude_nc(
                 // A rule on `:root` itself declares tokens; `:root … .x` is checked like any other.
                 .filter(|s| !s.is_empty() && !selector_subject(s).starts_with(":root"))
             {
-                if is_dashboard && sel == NC_INERT_DASHBOARD_SELECTOR {
+                // Settings' root exclusion is `settings_v2_css_is_scoped_and_other_pages_exclude_it`'s
+                // to check; it does not change which selector this is.
+                let identity = sel.replace(SETTINGS_V2_ROOT_GUARD, "");
+                if is_dashboard && identity == NC_INERT_DASHBOARD_SELECTOR {
                     if rule
                         .declarations
                         .iter()
@@ -6730,10 +6783,10 @@ fn check_other_pages_shared_skins_exclude_nc(
                         .iter()
                         .any(|page| sel.contains(page));
                     if !carries_page_exclusion {
-                        unexcluded_found.push(normalize_selector_whitespace(sel));
+                        unexcluded_found.push(normalize_selector_whitespace(&identity));
                         continue;
                     }
-                    excluded_found.push(selector_without_page_exclusions(sel));
+                    excluded_found.push(selector_without_page_exclusions(&identity));
                 }
                 checked += 1;
                 if !selector_excludes_network_and_cluster(sel) {
@@ -6949,6 +7002,555 @@ fn v2_other_pages_shared_skin_check_rejects_missing_and_misplaced_exclusions() {
         assert!(
             caught.len() == 1 && caught[0].contains(tag),
             "{tag} expected for `{body}`: {caught:?}"
+        );
+    }
+}
+
+/// A Tailwind utility that paints a colour: a palette name (`text-rose-300`, `bg-white`)
+/// or an arbitrary colour value (`text-[var(--x)]`, `bg-[#fff]`, `border-[rgb(…)]`).
+/// `class_tokens` splits at `(` and `#`, so the arbitrary forms end in `[var`, `[rgb…` or `[`.
+fn is_tailwind_colour_utility(token: &str) -> bool {
+    const PREFIXES: [&str; 20] = [
+        "text-",
+        "bg-",
+        "border-",
+        "border-x-",
+        "border-y-",
+        "border-s-",
+        "border-e-",
+        "border-t-",
+        "border-r-",
+        "border-b-",
+        "border-l-",
+        "fill-",
+        "stroke-",
+        "from-",
+        "via-",
+        "to-",
+        "accent-",
+        "decoration-",
+        "divide-",
+        "placeholder-",
+    ];
+    const PALETTE: [&str; 24] = [
+        "slate", "gray", "zinc", "neutral", "stone", "red", "orange", "amber", "yellow", "lime",
+        "green", "emerald", "teal", "cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia",
+        "pink", "rose", "white", "black",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        let Some(value) = token.strip_prefix(prefix) else {
+            return false;
+        };
+        if let Some(arbitrary) = value.strip_prefix('[') {
+            return arbitrary.is_empty()
+                || ["var", "rgb", "hsl", "oklch", "color"]
+                    .iter()
+                    .any(|kind| arbitrary.starts_with(kind));
+        }
+        let name = value.split(['-', '/']).next().unwrap_or(value);
+        PALETTE.contains(&name)
+    })
+}
+
+#[test]
+fn v2_colour_utility_detection_matches_colours_only() {
+    for line in [
+        r#"class="text-[var(--af-fg-muted)]""#,
+        r#"class="hover:text-rose-300""#,
+        r#"class="bg-[#0d121c]""#,
+        r#"class="border-l-amber-400/40""#,
+        r#"class="bg-white""#,
+    ] {
+        assert!(class_tokens(line).any(is_tailwind_colour_utility), "{line}");
+    }
+    for line in [
+        r#"class="text-sm text-[13px] text-end border-0 bg-transparent""#,
+        r#"class="af-v2-chip border-separate accent-soft to-do""#,
+    ] {
+        assert!(
+            !class_tokens(line).any(is_tailwind_colour_utility),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn v2_templates_forbid_tailwind_radius_and_shadow_utilities() {
+    let mut violations = Vec::new();
+
+    for (rel, path) in all_template_rs_files() {
+        if rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs") {
+            continue;
+        }
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let is_v2_target = rel.contains("tabs/settings/")
+            || rel.ends_with("tabs/notifications.rs")
+            || src.contains(r#"data-ui="v2""#);
+        if !is_v2_target {
+            continue;
+        }
+
+        // The shared Settings widgets keep their v1 classes for v1 pages in one marked block.
+        let shared_widgets = rel.ends_with("tabs/settings/forms.rs");
+        let mut v1_defaults = false;
+
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("#[cfg(test)]") {
+                break;
+            }
+            if shared_widgets && trimmed.starts_with("// v1-default-classes:") {
+                v1_defaults = trimmed.contains(": begin");
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let line_no = idx + 1;
+            for token in class_tokens(line) {
+                if !v1_defaults && is_tailwind_colour_utility(token) {
+                    violations.push(format!(
+                        "[v2-no-tailwind-colour] frontend-rs/{rel}:{line_no} uses `{token}` in a UI v2 template — colours belong in scoped `[data-ui=\"v2\"]` CSS (see {DESIGN_DOC_REF})"
+                    ));
+                }
+                let forbidden = (token == "rounded" || token.starts_with("rounded-"))
+                    || ((token == "shadow" || token.starts_with("shadow-"))
+                        && token != "shadow-none")
+                    || token.starts_with("bg-gradient-")
+                    || token.starts_with("backdrop-")
+                    || ((token == "ring" || token.starts_with("ring-")) && token != "ring-0");
+                if forbidden {
+                    violations.push(format!(
+                        "[v2-no-tailwind-chrome] frontend-rs/{rel}:{line_no} uses `{token}` in a UI v2 template — radii, shadows, gradients, blur, and focus rings belong in scoped `[data-ui=\"v2\"]` CSS (see {DESIGN_DOC_REF})"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI v2 template utility contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+// === Settings v2 CSS scope: positive scoping and cross-page exclusions ===
+//
+// Settings was reviewed on a cascade without the Dashboard and Services/Marketplace CSS. Two rules
+// keep it that way whatever the capture coverage: Settings' own selectors name `.af-settings`, and
+// every Dashboard or Svc/Mkt selector that could reach the page excludes it at zero specificity.
+
+const SETTINGS_V2_SECTION_MARKERS: &[&str] = &[
+    "UI v2 shared additions (Settings B1)",
+    "Settings v2: frame & forms (B1)",
+    "Settings v2: backups & sso (B5)",
+    "Settings v2: FlowAI providers (B3)",
+    "Settings v2: general, appearance, updates, metadata (B2)",
+    "Settings v2: notifications & security (B4)",
+];
+
+const SETTINGS_V2_EXCLUDED_SHARED_MARKERS: &[&str] = &[
+    "UI v2 shared additions (Dashboard B1)",
+    "UI v2 shared additions (Svc/Mkt B1)",
+];
+
+/// Page sections of other redesigns, with the class prefixes that name their own page. A selector
+/// that names none of them needs the Settings exclusion.
+const SETTINGS_V2_FOREIGN_PAGE_SECTIONS: &[(&str, &[&str])] = &[
+    ("Dashboard v2: frame (B1)", &["af-overview", "af-ov-"]),
+    ("Dashboard v2: telemetry (B2)", &["af-overview", "af-ov-"]),
+    (
+        "Dashboard v2: resources and services (B3)",
+        &["af-overview", "af-ov-"],
+    ),
+    (
+        "Dashboard v2: history and insights (B4)",
+        &["af-overview", "af-ov-"],
+    ),
+    ("Services v2: dialogs (B3)", &["af-services", "af-svc-"]),
+    ("Marketplace v2 (B4)", &["af-marketplace", "af-mkt-"]),
+    (
+        "Services v2: page and cards (B2)",
+        &["af-services", "af-svc-"],
+    ),
+];
+
+/// Page roots a rule appended after the last Settings section may scope itself to instead of
+/// carrying the exclusion. A later page adds its root here when its sections land.
+const SETTINGS_V2_LATER_PAGE_ROOTS: &[&str] = &[
+    "af-flowai",
+    "af-overview",
+    "af-services",
+    "af-marketplace",
+    "af-streaming",
+    "af-network",
+    "af-cluster",
+];
+
+/// The one Dashboard shared form that needs no exclusion: it is positively scoped to the Overview
+/// root, so it cannot match Settings, Notifications or `af-web-ui` markup mounted there.
+const SETTINGS_V2_OVERVIEW_SCOPE: &str = ":where(.af-overview)";
+const SETTINGS_V2_ROOT_GUARD: &str = ":where(:not(.af-settings))";
+const SETTINGS_V2_ROOT: &str = r#"[data-ui="v2"]"#;
+const SETTINGS_V2_DESCENDANT_ARM: &str = ".af-settings *";
+
+/// The simple selectors of a compound, split at top level: `a.b:where(.c)::before` gives
+/// `a`, `.b`, `:where(.c)`, `::before`.
+fn css_simple_selectors(compound: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut last = 0usize;
+    let mut previous = '\0';
+    let mut quote: Option<char> = None;
+    for (idx, ch) in compound.char_indices() {
+        if let Some(open) = quote {
+            if ch == open && previous != '\\' {
+                quote = None;
+            }
+            previous = ch;
+            continue;
+        }
+        let starts = depth == 0
+            && previous != '\\'
+            && (matches!(ch, '.' | '#' | '[') || (ch == ':' && previous != ':'));
+        if starts && idx > last {
+            parts.push(&compound[last..idx]);
+            last = idx;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        previous = ch;
+    }
+    parts.push(&compound[last..]);
+    parts
+}
+
+/// The argument of a functional pseudo-class such as `:where(…)`.
+fn css_pseudo_argument<'a>(simple: &'a str, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| {
+        simple
+            .strip_prefix(name)?
+            .strip_prefix('(')?
+            .strip_suffix(')')
+    })
+}
+
+/// The subject compound and every ancestor compound of a selector. A compound followed by `+` or
+/// `~` is a sibling, not an ancestor.
+fn css_subject_and_ancestor_compounds(sel: &str) -> Vec<&str> {
+    let sel = sel.trim();
+    let compounds = selector_compounds(sel);
+    let mut kept = Vec::new();
+    let mut cursor = 0usize;
+    for (position, compound) in compounds.iter().enumerate() {
+        let start = cursor
+            + sel[cursor..]
+                .find(compound)
+                .expect("compound is in selector");
+        cursor = start + compound.len();
+        let is_subject = position + 1 == compounds.len();
+        let sibling = sel[cursor..].trim_start().starts_with(['+', '~']);
+        if is_subject || !sibling {
+            kept.push(*compound);
+        }
+    }
+    kept
+}
+
+/// True when the compound can only match an element with a wanted class: the class is a plain
+/// simple selector, or sits in every arm of an `:is()`/`:where()`. `:not()` and `:has()` never count.
+fn css_compound_requires_class(compound: &str, wanted: &dyn Fn(&str) -> bool) -> bool {
+    css_simple_selectors(compound).into_iter().any(|simple| {
+        if let Some(class) = simple.strip_prefix('.') {
+            return wanted(class);
+        }
+        css_pseudo_argument(simple, &[":is", ":where"]).is_some_and(|arms| {
+            split_top_level_commas(arms)
+                .into_iter()
+                .all(|arm| css_selector_requires_class(arm, wanted))
+        })
+    })
+}
+
+fn css_selector_requires_class(sel: &str, wanted: &dyn Fn(&str) -> bool) -> bool {
+    css_subject_and_ancestor_compounds(sel)
+        .into_iter()
+        .any(|compound| css_compound_requires_class(compound, wanted))
+}
+
+/// True when a subject or ancestor compound carries both `[data-ui="v2"]` and `qualifier`, in
+/// either order and beside other pages' `:where()` forms (Streaming's exclusion).
+fn css_v2_compound_has(sel: &str, qualifier: &str) -> bool {
+    css_subject_and_ancestor_compounds(sel)
+        .into_iter()
+        .any(|compound| {
+            let simples = css_simple_selectors(compound);
+            simples.contains(&SETTINGS_V2_ROOT) && simples.contains(&qualifier)
+        })
+}
+
+/// True when the selector cannot match anything on the Settings page, by one of the two
+/// zero-specificity forms: `:where(:not(.af-settings))` on the `[data-ui="v2"]` compound, or a
+/// `:where(:not(…, .af-settings *))` list on the subject compound, before any pseudo-element.
+/// The list form does not cover the page root, so it is not accepted when the subject is the
+/// `[data-ui]` compound itself.
+fn css_selector_excludes_settings(sel: &str) -> bool {
+    let compounds = selector_compounds(sel.trim());
+    if css_v2_compound_has(sel, SETTINGS_V2_ROOT_GUARD) {
+        return true;
+    }
+    let Some(subject) = compounds.last() else {
+        return false;
+    };
+    if subject.contains("[data-ui") {
+        return false;
+    }
+    css_simple_selectors(subject)
+        .into_iter()
+        .take_while(|simple| !simple.starts_with("::"))
+        .filter_map(|simple| css_pseudo_argument(simple, &[":where"]))
+        .filter_map(|inner| css_pseudo_argument(inner.trim(), &[":not"]))
+        .any(|list| {
+            split_top_level_commas(list)
+                .into_iter()
+                .any(|arm| arm.trim() == SETTINGS_V2_DESCENDANT_ARM)
+        })
+}
+
+fn check_settings_v2_css_scope(raw_css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = strip_css_comments(raw_css);
+    let rules = parse_css_rules(&stripped);
+
+    let mut region = |name: &str| -> Option<(usize, usize)> {
+        let start = css_marker_line(raw_css, &format!("/* === {name} === */"));
+        let end = css_marker_line(raw_css, &format!("/* === end {name} === */"));
+        match (start, end) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => {
+                violations.push(format!(
+                    "[settings-v2-section-missing] frontend-rs/styles/input.css has no marker pair for `{name}`"
+                ));
+                None
+            }
+        }
+    };
+
+    let own: Vec<_> = SETTINGS_V2_SECTION_MARKERS
+        .iter()
+        .filter_map(|name| region(name))
+        .collect();
+    let shared: Vec<_> = SETTINGS_V2_EXCLUDED_SHARED_MARKERS
+        .iter()
+        .filter_map(|name| region(name).map(|lines| (*name, lines)))
+        .collect();
+    let foreign: Vec<_> = SETTINGS_V2_FOREIGN_PAGE_SECTIONS
+        .iter()
+        .filter_map(|(name, prefixes)| region(name).map(|lines| (*name, *prefixes, lines)))
+        .collect();
+    let last_end = own.iter().map(|(_, end)| *end).max().unwrap_or(usize::MAX);
+
+    let inside = |line: usize, (start, end): (usize, usize)| line > start && line < end;
+    let settings = |class: &str| class == "af-settings";
+
+    for rule in &rules {
+        if rule.at_rules.iter().any(|at| at.contains("keyframes")) {
+            continue;
+        }
+        let line = rule.selector_line;
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let scoped = || css_selector_requires_class(sel, &settings);
+            let excluded = || css_selector_excludes_settings(sel);
+            if own.iter().any(|lines| inside(line, *lines)) {
+                if !scoped() {
+                    violations.push(format!(
+                        "[settings-v2-unscoped] frontend-rs/styles/input.css:{line} `{sel}` is in a Settings section without a positive `.af-settings` scope"
+                    ));
+                }
+            } else if let Some((name, _)) = shared.iter().find(|(_, lines)| inside(line, *lines)) {
+                if !excluded() && !css_v2_compound_has(sel, SETTINGS_V2_OVERVIEW_SCOPE) {
+                    violations.push(format!(
+                        "[settings-v2-shared-reach] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` can reach Settings: exclude it"
+                    ));
+                }
+            } else if let Some((name, prefixes, _)) =
+                foreign.iter().find(|(_, _, lines)| inside(line, *lines))
+            {
+                let own_page = |class: &str| prefixes.iter().any(|p| class.starts_with(p));
+                if !css_selector_requires_class(sel, &own_page) && !excluded() {
+                    violations.push(format!(
+                        "[settings-v2-page-reach] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` names no page of its own and can reach Settings: exclude it"
+                    ));
+                }
+            } else if line > last_end {
+                let later_page = |class: &str| SETTINGS_V2_LATER_PAGE_ROOTS.contains(&class);
+                if !scoped() && !excluded() && !css_selector_requires_class(sel, &later_page) {
+                    violations.push(format!(
+                        "[settings-v2-after-last-section] frontend-rs/styles/input.css:{line} `{sel}` follows the Settings sections without a page scope or the Settings exclusion"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn settings_v2_css_is_scoped_and_other_pages_exclude_it() {
+    let violations = check_settings_v2_css_scope(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "Settings v2 CSS scope violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn settings_v2_scope_guard_rejects_leaks() {
+    // A minimal stylesheet with one acceptable rule per region, then one mutation at a time.
+    let mut good = String::new();
+    for name in SETTINGS_V2_EXCLUDED_SHARED_MARKERS {
+        let rule = if name.contains("Dashboard") {
+            r#"[data-ui="v2"]:where(:not(.af-settings)) .af-v2-callout { gap: 8px; }
+[data-ui="v2"]:where(.af-overview) .af-v2-facts { gap: 8px; }
+[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)) .af-v2-seg { gap: 8px; }
+[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dt { gap: 8px; }
+[data-ui="v2"] .af-btn:where(:not(.af-services *, .af-settings *))::before { gap: 8px; }
+@keyframes af-v2-fade { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }"#
+        } else {
+            r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *, .af-settings *)) { gap: 8px; }"#
+        };
+        good.push_str(&format!(
+            "/* === {name} === */\n{rule}\n/* === end {name} === */\n"
+        ));
+    }
+    for (name, prefixes) in SETTINGS_V2_FOREIGN_PAGE_SECTIONS {
+        let root = prefixes[0];
+        good.push_str(&format!(
+            "/* === {name} === */\n[data-ui=\"v2\"] .{root} .af-btn {{ gap: 8px; }}\n[data-ui=\"v2\"]:where(:not(.af-settings)) .af-topology-root {{ gap: 8px; }}\n/* === end {name} === */\n"
+        ));
+    }
+    for name in SETTINGS_V2_SECTION_MARKERS {
+        good.push_str(&format!(
+            "/* === {name} === */\n[data-ui=\"v2\"]:where(.af-settings) .af-btn {{ gap: 8px; }}\nhtml[data-touch-mode=\"true\"] [data-ui=\"v2\"].af-settings :is(.af-btn, a) {{ gap: 8px; }}\n:is(.af-settings .af-input, .af-settings select) {{ gap: 8px; }}\n/* === end {name} === */\n"
+        ));
+    }
+    assert_eq!(check_settings_v2_css_scope(&good), Vec::<String>::new());
+
+    let insert_after = |marker: &str, rule: &str| {
+        good.replacen(
+            &format!("/* === {marker} === */\n"),
+            &format!("/* === {marker} === */\n{rule} {{ gap: 8px; }}\n"),
+            1,
+        )
+    };
+    let shared_dashboard = SETTINGS_V2_EXCLUDED_SHARED_MARKERS[0];
+    let shared_svcmkt = SETTINGS_V2_EXCLUDED_SHARED_MARKERS[1];
+    let own = SETTINGS_V2_SECTION_MARKERS[1];
+    let page = "Dashboard v2: resources and services (B3)";
+    let after_last = |rule: &str| format!("{good}{rule} {{ gap: 8px; }}\n");
+
+    // So is Network and Cluster's, in each of its positively scoped root forms.
+    let network_cluster = r#"[data-ui="v2"]:where(.af-network, .af-cluster) .af-btn { gap: 8px; }
+[data-ui="v2"].af-network .af-v2-facts, [data-ui="v2"].af-cluster .af-menu { gap: 8px; }
+"#;
+    assert_eq!(
+        check_settings_v2_css_scope(&format!("{network_cluster}{good}{network_cluster}")),
+        Vec::<String>::new()
+    );
+
+    // Streaming's positively scoped CSS before and after the Settings sections is accepted.
+    let streaming = r#"[data-ui="v2"]:where(.af-streaming) .af-btn { gap: 8px; }
+"#;
+    assert_eq!(
+        check_settings_v2_css_scope(&format!("{streaming}{good}{streaming}")),
+        Vec::<String>::new()
+    );
+
+    let cases = [
+        // Streaming's exclusion alone does not keep a shared rule off Settings.
+        (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn"#,
+            ),
+            "[settings-v2-shared-reach]",
+        ),
+        // A removed exclusion in each shared block, in either form.
+        (
+            insert_after(shared_dashboard, r#"[data-ui="v2"] .af-v2-callout"#),
+            "[settings-v2-shared-reach]",
+        ),
+        (
+            insert_after(
+                shared_svcmkt,
+                r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *))"#,
+            ),
+            "[settings-v2-shared-reach]",
+        ),
+        // A bare `:not()` adds specificity; a descendant arm cannot exclude the page root.
+        (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:not(.af-settings) .af-btn"#,
+            ),
+            "[settings-v2-shared-reach]",
+        ),
+        (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:where(:not(.af-settings *))"#,
+            ),
+            "[settings-v2-shared-reach]",
+        ),
+        // A page-section selector that names no page of its own.
+        (
+            insert_after(page, r#"[data-ui="v2"] .af-topology-root"#),
+            "[settings-v2-page-reach]",
+        ),
+        // An `:is()` with one arm outside Settings.
+        (
+            insert_after(own, r#"[data-ui="v2"] :is(.af-settings .af-btn, .af-menu)"#),
+            "[settings-v2-unscoped]",
+        ),
+        (
+            insert_after(
+                own,
+                r#"[data-ui="v2"]:is(.af-settings, .af-flowai) .af-btn"#,
+            ),
+            "[settings-v2-unscoped]",
+        ),
+        // `:not(.af-settings)` on the subject, a sibling compound, and no scope at all.
+        (
+            insert_after(own, r#"[data-ui="v2"] .af-btn:not(.af-settings)"#),
+            "[settings-v2-unscoped]",
+        ),
+        (
+            insert_after(own, r#".af-settings ~ .af-btn"#),
+            "[settings-v2-unscoped]",
+        ),
+        (
+            after_last(r#"[data-ui="v2"] .af-btn"#),
+            "[settings-v2-after-last-section]",
+        ),
+    ];
+    for (css, tag) in cases {
+        let caught = check_settings_v2_css_scope(&css);
+        assert!(
+            caught.len() == 1 && caught[0].contains(tag),
+            "{tag} expected: {caught:?}"
         );
     }
 }

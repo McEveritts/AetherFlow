@@ -1018,6 +1018,8 @@
   "Directory": "Dossier",
   "Directory picker": "Sélecteur d'annuaire",
   "Disable TOTP": "Désactiver TOTP",
+  "TOTP enabled": "TOTP activé",
+  "TOTP not enabled": "TOTP non activé",
   "Disable public access to {name}? Existing copies of the URL will stop working.": "Désactiver l'accès public à {name} ? Les copies existantes de l'URL cesseront de fonctionner.",
   "Disable public access to {}? Existing copies of the URL will stop working.": "Désactiver l'accès public à {} ? Les copies existantes de l'URL cesseront de fonctionner.",
   "Disable two-factor authentication?": "Désactiver l'authentification à deux facteurs ?",
@@ -1333,7 +1335,8 @@
     "sandboxPartial": "Partiel : ce noyau ne prend pas en charge certaines protections",
     "sandboxUnavailable": "Indisponible : ce noyau ne prend pas en charge Landlock",
     "sandboxOff": "Désactivé avec AF_AI_CLI_SANDBOX",
-    "probeSkipped": "La vérification de l'état a été ignorée, car toutes les sessions CLI sont occupées. Réessayez dans un instant."
+    "probeSkipped": "La vérification de l'état a été ignorée, car toutes les sessions CLI sont occupées. Réessayez dans un instant.",
+    "availableToYou": "À votre disposition"
   },
   "FlowAI": "FlowAI",
   "FlowAI conversation": "Conversation FlowAI",
@@ -1549,7 +1552,6 @@
   "Local Anthropic endpoint": "Point de terminaison Anthropic local",
   "Local Storage": "Stockage local",
   "Local model": "Modèle local",
-  "Local runtime": "Exécution locale",
   "Location": "Emplacement",
   "Log controls": "Contrôles de journal",
   "Log line count": "Nombre de lignes de journal",
@@ -2279,7 +2281,8 @@
     "openPolicy": "Ouvrir la politique",
     "changeInSettings": "Modifier dans les paramètres",
     "ingressNoBaseDomain": "Aucun domaine de base défini. Ajoutez-en un dans les paramètres pour construire les adresses publiques.",
-    "saveConflict": "Les paramètres ont changé sur le serveur pendant l’enregistrement. Vos modifications sont toujours là ; vérifiez-les et enregistrez à nouveau."
+    "saveConflict": "Les paramètres ont changé sur le serveur pendant l’enregistrement. Vos modifications sont toujours là ; vérifiez-les et enregistrez à nouveau.",
+    "saveBlocked": "{tab} : {reason}"
   },
   "SettingsAppearance": {
     "tab": "Apparence et appareil",
@@ -2316,7 +2319,13 @@
     "nightly": "Nightly (quotidienne)",
     "nightlyDescription": "Les derniers changements de la branche nightly. Des défauts sont possibles.",
     "saveBeforeInstall": "Enregistrez le canal avant de rechercher ou d’installer une mise à jour.",
-    "saveChannel": "Enregistrer le canal"
+    "saveChannel": "Enregistrer le canal",
+    "heroAvailable": "AetherFlow {version} est disponible",
+    "heroUpToDate": "AetherFlow {version} est à jour",
+    "heroOnVersion": "Version actuellement exécutée : {version}.",
+    "heroInstalling": "Installation de {version}…",
+    "heroInstallingUpdate": "Installation de la mise à jour…",
+    "heroCheckFailed": "Impossible de rechercher des mises à jour"
   },
   "Settings saved": "Paramètres enregistrés",
   "Severity": "Gravité",
@@ -3185,7 +3194,28 @@
   "SettingsUi": {
     "copy": "Copier",
     "copied": "Copié",
-    "copyFailed": "Échec de la copie"
+    "copyFailed": "Échec de la copie",
+    "sectionsNav": "Sections des paramètres",
+    "noChannels": "Aucun canal de diffusion configuré",
+    "noActiveSessions": "Aucune session active",
+    "totpStepKey": "Ou saisissez la clé de configuration manuellement :",
+    "navGroup": {
+      "server": "Serveur",
+      "you": "Vous"
+    },
+    "paneDesc": {
+      "general": "Valeurs par défaut pour toutes les personnes utilisant ce serveur.",
+      "providers": "Choisissez l’assistant utilisé par FlowAI et connectez les fournisseurs accessibles.",
+      "notifications": "Où les alertes sont livrées et quels événements les déclenchent.",
+      "updates": "Versions signées pour ce serveur, vérifiées avant leur installation.",
+      "backups": "Instantanés de la configuration et des données d’application de ce serveur.",
+      "profile": "Votre profil, mot de passe, connexion à deux facteurs et sessions actives.",
+      "metadata": "Enrichissez les fichiers multimédias avec des titres, des jaquettes et des notes."
+    },
+    "enableRuleNamed": "Activer la règle d'alerte {name}",
+    "authenticatorApp": "Application d’authentification",
+    "authenticatorAppDesc": "Ajoute à la connexion un code à six chiffres de votre application d’authentification.",
+    "emailInvalid": "Saisissez une adresse e-mail valide"
   },
   "SettingsBackups": {
     "appVersion": "Version de l’application",
@@ -3228,7 +3258,6 @@
     "onlyBackupNote": "La seule sauvegarde restante ne peut pas être supprimée.",
     "restoreTitle": "Restauration",
     "retention": "AetherFlow conserve les {max} sauvegardes les plus récentes. Les plus anciennes sont supprimées lorsqu’elles ont plus de {days} jours.",
-    "retentionTitle": "Conservation",
     "runNow": "Sauvegarder maintenant",
     "samples": "Mesures de charge : {count}",
     "scheduleIntro": "Les sauvegardes sont des instantanés vérifiés de la base de données AetherFlow. Les données des applications et les fichiers multimédias ne sont pas inclus.",
@@ -3239,7 +3268,6 @@
     "smart": "Intelligent",
     "smartHint": "Une sauvegarde par jour à l’heure la plus calme mesurée sur ce serveur.",
     "stageIntro": "Importez une sauvegarde .sqlite d’un autre serveur. Elle est vérifiée puis ajoutée à la liste. La base de données active n’est pas remplacée.",
-    "stageTitle": "Importer une sauvegarde",
     "status": "État",
     "stepHealth": "Vérifiez que l’hôte fonctionne correctement.",
     "stepPreflight": "Prévisualisez la restauration. Rien n’est écrit et aucun service ne s’arrête.",

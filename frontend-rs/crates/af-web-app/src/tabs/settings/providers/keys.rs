@@ -44,6 +44,17 @@ impl KeyStatus {
         }
     }
 
+    /// UI v2 chip tone (`data-tone`) for a cloud provider row.
+    /// `None` renders the neutral fill chip.
+    pub(super) fn chip_tone(&self) -> Option<&'static str> {
+        match self {
+            Self::Saved(_) => Some("ok"),
+            Self::Environment => Some("accent"),
+            Self::NewUnsaved | Self::ClearOnSave => Some("warn"),
+            Self::NotConfigured => None,
+        }
+    }
+
     pub(super) fn describe(&self, context: crate::state::AppContext) -> String {
         match self {
             Self::Saved(Some(last4)) => tt_with(
@@ -159,7 +170,10 @@ fn endpoint_origin(raw: &str) -> Option<(String, String, u16)> {
 
 /// The server rejects (`ENDPOINT_KEY_REBIND_DENIED`) a save that moves the
 /// Anthropic endpoint to another origin while keeping the stored cloud key.
-pub(super) fn anthropic_rebind_required(baseline: &Value, current: &Value) -> bool {
+pub(in crate::tabs::settings) fn anthropic_rebind_required(
+    baseline: &Value,
+    current: &Value,
+) -> bool {
     let key = text(current, "anthropicApiKey");
     !text(baseline, "anthropicApiKey").is_empty()
         && is_masked_or_encrypted_key(&key)
@@ -312,5 +326,18 @@ mod tests {
             &keyless,
             &with("", "http://127.0.0.1:8080")
         ));
+    }
+
+    #[test]
+    fn key_status_chip_tones_match_v2_semantics() {
+        assert_eq!(
+            KeyStatus::Saved(Some("4f2a".into())).chip_tone(),
+            Some("ok")
+        );
+        assert_eq!(KeyStatus::Saved(None).chip_tone(), Some("ok"));
+        assert_eq!(KeyStatus::Environment.chip_tone(), Some("accent"));
+        assert_eq!(KeyStatus::NewUnsaved.chip_tone(), Some("warn"));
+        assert_eq!(KeyStatus::ClearOnSave.chip_tone(), Some("warn"));
+        assert_eq!(KeyStatus::NotConfigured.chip_tone(), None);
     }
 }

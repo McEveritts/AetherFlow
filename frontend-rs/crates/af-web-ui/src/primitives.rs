@@ -84,7 +84,10 @@ fn connection_label(state: ConnectionState, locale: &str) -> String {
     translate(locale, key)
 }
 
-fn tab_dom_id(prefix: &str, kind: &str, id: &str) -> String {
+/// The DOM id of a tab (`kind` "tab") or its panel ("tabpanel"), shared by
+/// [`TabsBar`], [`TabPanel`] and pages that draw their own tablist around a
+/// `TabPanel`. An empty `prefix` means "af".
+pub fn tab_dom_id(prefix: &str, kind: &str, id: &str) -> String {
     let prefix = if prefix.is_empty() { "af" } else { prefix };
     let safe_id: String = id
         .chars()
@@ -133,14 +136,38 @@ fn confirm_button_appearance(danger: bool) -> (&'static str, Option<&'static str
     }
 }
 
+fn normalize_heading_level(level: u8) -> u8 {
+    match level {
+        2..=6 => level,
+        _ => 2,
+    }
+}
+
 /// A titled run of content on the canvas. It draws no box: the hairline under
-/// the title is its only chrome.
+/// the title is its only chrome. Pass `heading_level` (2..=6, default 2) when
+/// nesting sections inside a sub-pane that already has a higher-level heading.
 #[component]
-pub fn Section(#[prop(optional, into)] title: Signal<String>, children: Children) -> impl IntoView {
+pub fn Section(
+    #[prop(optional, into)] title: Signal<String>,
+    #[prop(default = 2)] heading_level: u8,
+    children: Children,
+) -> impl IntoView {
+    let level = normalize_heading_level(heading_level);
     view! {
         <section class=section_class()>
             <Show when=move || !title.get().is_empty()>
-                <h2 class="af-section-title">{move || ui_t(&title.get())}</h2>
+                {match level {
+                    3 => view! { <h3 class="af-section-title">{move || ui_t(&title.get())}</h3> }
+                        .into_any(),
+                    4 => view! { <h4 class="af-section-title">{move || ui_t(&title.get())}</h4> }
+                        .into_any(),
+                    5 => view! { <h5 class="af-section-title">{move || ui_t(&title.get())}</h5> }
+                        .into_any(),
+                    6 => view! { <h6 class="af-section-title">{move || ui_t(&title.get())}</h6> }
+                        .into_any(),
+                    _ => view! { <h2 class="af-section-title">{move || ui_t(&title.get())}</h2> }
+                        .into_any(),
+                }}
             </Show>
             {children()}
         </section>
@@ -1402,5 +1429,17 @@ mod tests {
             modal_close_button_class(),
             "af-btn af-flush-end min-w-10 shrink-0"
         );
+    }
+
+    #[test]
+    fn section_heading_level_defaults_to_h2_and_clamps_invalid_values() {
+        assert_eq!(normalize_heading_level(2), 2);
+        assert_eq!(normalize_heading_level(3), 3);
+        assert_eq!(normalize_heading_level(4), 4);
+        assert_eq!(normalize_heading_level(5), 5);
+        assert_eq!(normalize_heading_level(6), 6);
+        assert_eq!(normalize_heading_level(0), 2);
+        assert_eq!(normalize_heading_level(1), 2);
+        assert_eq!(normalize_heading_level(7), 2);
     }
 }

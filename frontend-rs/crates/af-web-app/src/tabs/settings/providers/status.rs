@@ -73,6 +73,32 @@ pub(super) fn local_badge(
     }
 }
 
+/// Maps a `(label_key, legacy_tone)` pair from `Panel::badge` to a UI v2 chip
+/// `data-tone`. `Not installed` is only reported for a provider that is switched
+/// on, so it needs a person: amber.
+pub(super) fn v2_chip_tone(label_key: &str, legacy_tone: &str) -> Option<&'static str> {
+    if label_key == "FlowAISettings.statusNotInstalled" {
+        return Some("warn");
+    }
+    match legacy_tone {
+        "success" => Some("ok"),
+        "warning" => Some("warn"),
+        "danger" => Some("bad"),
+        "accent" => Some("accent"),
+        _ => None,
+    }
+}
+
+/// Whether the provider's v2 status chip shows a live green status dot.
+pub(super) fn chip_has_dot(label_key: &str) -> bool {
+    matches!(
+        label_key,
+        "FlowAISettings.statusReady"
+            | "FlowAISettings.statusReachable"
+            | "FlowAISettings.statusAvailable"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +164,37 @@ mod tests {
         assert_eq!(status_entry(&status, "ollama")["reachable"], true);
         assert!(status_entry(&status, "lm-studio").is_null());
         assert!(status_entry(&Value::Null, "ollama").is_null());
+    }
+
+    #[test]
+    fn v2_chip_helpers_map_states_cleanly() {
+        assert_eq!(
+            v2_chip_tone("FlowAISettings.statusReady", "success"),
+            Some("ok")
+        );
+        assert_eq!(
+            v2_chip_tone("FlowAISettings.statusNotInstalled", "danger"),
+            Some("warn")
+        );
+        assert_eq!(v2_chip_tone("FlowAISettings.statusOff", ""), None);
+        assert_eq!(v2_chip_tone("FlowAISettings.statusUnknown", ""), None);
+        assert_eq!(
+            v2_chip_tone("FlowAISettings.statusSignedOut", "warning"),
+            Some("warn")
+        );
+        assert_eq!(
+            v2_chip_tone("FlowAISettings.statusReachable", "success"),
+            Some("ok")
+        );
+        assert_eq!(
+            v2_chip_tone("FlowAISettings.statusUnreachable", "warning"),
+            Some("warn")
+        );
+        assert!(chip_has_dot("FlowAISettings.statusReady"));
+        assert!(chip_has_dot("FlowAISettings.statusReachable"));
+        assert!(chip_has_dot("FlowAISettings.statusAvailable"));
+        assert!(!chip_has_dot("FlowAISettings.statusConfigured"));
+        assert!(!chip_has_dot("FlowAISettings.statusOff"));
+        assert!(!chip_has_dot("FlowAISettings.statusNotInstalled"));
     }
 }
