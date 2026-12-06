@@ -60,7 +60,7 @@ class TestComboPathSelectorFsMediaflow(TestCase):
         super().__init__("T3_COMBO_03", "F01+F20", 3, "DirectoryPicker integration with Rust FS handler and MediaflowTab ApiClient auth")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        picker = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/fileshare/local_storage.rs")
+        picker = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/fileshare/directory_picker.rs")
         mediaflow = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/mediaflow.rs")
         routes = inspector.read_file(ROUTES_RS)
         has_fs = bool(routes and "/fs" in routes)

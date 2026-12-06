@@ -32,6 +32,17 @@ def _extract_css_block(css: str, selector_pattern: str) -> str:
     return match.group(1) if match else ""
 
 
+# The retired page grain layer was a `body::after` rule. Match only the `body` element selector
+# (`body::after`, `html body::after`, `body, x::after` …), not a class that ends in "body" such as
+# `.af-editor-body::after` or `.body::after`. The legacy one-colon `body:after` and any letter case
+# (`BODY::AFTER`) count too. Run it on comment-stripped CSS.
+_BODY_AFTER_SELECTOR = re.compile(r"(?<![\w.#-])body::?after", re.I)
+
+
+def _has_body_after_selector(css: str) -> bool:
+    return bool(_BODY_AFTER_SELECTOR.search(css or ""))
+
+
 def _hex_contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     def rel_lum(hex_str: str) -> float:
         rgb = [int(hex_str[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
@@ -80,7 +91,10 @@ class TestB13BodyPointerEventsNotBlocked(TestCase):
             "B13: input.css must contain canonical flat component rules inside @layer components",
         )
         self.assert_not_in("body::before", css, "B13: retired body::before layer must not exist")
-        self.assert_not_in("body::after", css, "B13: retired body::after layer must not exist")
+        self.assert_true(
+            not _has_body_after_selector(css),
+            "B13: retired body::after layer must not exist",
+        )
 
 
 class TestB13NegativeZIndexStacking(TestCase):

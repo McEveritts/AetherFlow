@@ -1,4 +1,52 @@
 use super::*;
+use af_web_ui::{Icon, IconName};
+
+fn trigger_translation_key(raw: &str) -> String {
+    raw.trim().replace('_', " ")
+}
+
+fn with_trigger_label_value(mut row: Value, label: String) -> Value {
+    if !label.is_empty() {
+        if let Some(object) = row.as_object_mut() {
+            object.insert("trigger_label".to_owned(), json!(label));
+        }
+    }
+    row
+}
+
+/// The McBrowser audit trigger ids the catalogs translate, in Trigger-filter order. The
+/// one list for every audit view: the McBrowser Trigger filter and audit tables, and the
+/// File Share audit log (through [`audit_trigger_key`]).
+pub(crate) const AUDIT_TRIGGER_IDS: [&str; 7] = [
+    "upload_completed",
+    "entry_deleted",
+    "file_saved",
+    "entry_copied",
+    "entry_renamed",
+    "share_created",
+    "share_revoked",
+];
+
+/// The catalog key for a known audit trigger ("file_saved" -> "file saved"), or `None`
+/// for an id the catalogs do not know.
+pub(crate) fn audit_trigger_key(trigger: &str) -> Option<String> {
+    let trigger = trigger.trim();
+    AUDIT_TRIGGER_IDS
+        .contains(&trigger)
+        .then(|| trigger_translation_key(trigger))
+}
+
+fn with_trigger_label(row: Value, context: AppContext) -> Value {
+    let raw = text(&row, "trigger");
+    // Unknown ids are humanized too, so the table never shows snake_case.
+    let key = trigger_translation_key(&raw);
+    let label = if key.is_empty() {
+        String::new()
+    } else {
+        tt(context, &key)
+    };
+    with_trigger_label_value(row, label)
+}
 
 #[component]
 pub(super) fn EventsAdmin() -> impl IntoView {
@@ -149,7 +197,16 @@ pub(super) fn EventsAdmin() -> impl IntoView {
             }
         });
     };
-    let queue_rows = Signal::derive(move || {
+    let audit_rows = Memo::new(move |_| {
+        audit.data.get()["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| with_trigger_label(row, context))
+            .collect::<Vec<_>>()
+    });
+    let queue_rows = Memo::new(move |_| {
         queue.data.get()["tasks"]
             .as_array()
             .cloned()
@@ -163,27 +220,51 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                 for key in ["event_id", "status", "enqueued_at", "acknowledged_at"] {
                     row[key] = task[key].clone();
                 }
-                row
+                with_trigger_label(row, context)
             })
             .collect::<Vec<_>>()
     });
     view! {
-        <div class="space-y-5">
-            <Section title=Signal::derive(move || tt(context, "McBrowser.auditEventsTitle"))>
+        <div class="af-fx-sec af-fx-events-sec">
+            // DataGrid shows its "Filter rows" search only when it has rows; the panel
+            // reserves the bar's filter column on this flag, not on DataGrid's own markup.
+            <section
+                class="af-v2-panel af-fx-panel af-fx-events-panel"
+                data-filter-column=move || (!audit_rows.with(Vec::is_empty)).then_some("true")
+            >
+                <div class="af-fx-head">
+                    <h2>{move || tt(context, "McBrowser.auditEventsTitle")}</h2>
+                    <Show when=move || audit.data.get()["truncated"] == true>
+                        <span class="af-fx-trunc" role="status">
+                            <Icon name=IconName::CircleAlert />
+                            <span>
+                                {move || tt(
+                                    context,
+                                    "More events exist. Narrow the filters or increase the limit.",
+                                )}
+                            </span>
+                        </span>
+                    </Show>
+                </div>
                 <Show when=move || !can_read_files.get()>
-                    <p role="status" class="af-notice af-notice-warn text-xs mb-3">
-                        {move || {
-                            context
-                                .area_block_reason(PeerArea::Files, false)
-                                .unwrap_or_default()
-                        }}
-                    </p>
+                    <div class="af-fx-panel-alert">
+                        <div role="status" class="af-fx-callout" data-tone="warn">
+                            <Icon name=IconName::CircleAlert />
+                            <span class="af-fx-callout-body">
+                                {move || {
+                                    context
+                                        .area_block_reason(PeerArea::Files, false)
+                                        .unwrap_or_default()
+                                }}
+                            </span>
+                        </div>
+                    </div>
                 </Show>
-                <div class="flex flex-wrap gap-3 mb-4">
-                    <label class="text-xs">
-                        {move || tt(context, "Status")}
+                <div class="af-fx-filters af-fx-events-filters">
+                    <label class="af-fx-filter-ctl af-fx-filter-select">
+                        <span class="af-fx-filter-lbl">{move || tt(context, "Status")}</span>
                         <select
-                            class=FORM
+                            class="af-fx-select-native"
                             prop:value=move || status.get()
                             on:change=move |event| status.set(event_target_value(&event))
                         >
@@ -192,49 +273,44 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                             <option value="completed">{move || tt(context, "Completed")}</option>
                             <option value="failed">{move || tt(context, "Failed")}</option>
                         </select>
+                        <Icon name=IconName::ChevronDown class="af-fx-select-chev" />
                     </label>
-                    <label class="text-xs">
-                        {move || tt(context, "Trigger")}
+                    <label class="af-fx-filter-ctl af-fx-filter-select af-fx-filter-trigger">
+                        <span class="af-fx-filter-lbl">{move || tt(context, "Trigger")}</span>
                         <select
-                            class=FORM
+                            class="af-fx-select-native"
                             prop:value=move || trigger.get()
                             on:change=move |event| trigger.set(event_target_value(&event))
                         >
                             <option value="">{move || tt(context, "All mutations")}</option>
-                            {[
-                                "upload_completed",
-                                "entry_deleted",
-                                "file_saved",
-                                "entry_copied",
-                                "entry_renamed",
-                                "share_created",
-                                "share_revoked",
-                            ]
+                            {AUDIT_TRIGGER_IDS
                                 .into_iter()
-                                .map(|key| {
+                                .map(|id| {
                                     view! {
-                                        <option value=key>
-                                            {move || tt(context, &key.replace('_', " "))}
+                                        <option value=id>
+                                            {move || tt(context, &trigger_translation_key(id))}
                                         </option>
                                     }
                                 })
                                 .collect_view()}
                         </select>
+                        <Icon name=IconName::ChevronDown class="af-fx-select-chev" />
                     </label>
-                    <label class="text-xs">
-                        {move || tt(context, "User ID")}
+                    <label class="af-fx-filter-ctl af-fx-filter-input">
+                        <span class="af-fx-filter-lbl">{move || tt(context, "User ID")}</span>
                         <input
-                            class=FORM
+                            class="af-fx-num"
                             type="number"
                             min="1"
+                            placeholder=move || tt(context, "Any")
                             prop:value=move || user.get()
                             on:change=move |event| user.set(event_target_value(&event))
                         />
                     </label>
-                    <label class="text-xs">
-                        {move || tt(context, "Limit")}
+                    <label class="af-fx-filter-ctl af-fx-filter-select">
+                        <span class="af-fx-filter-lbl">{move || tt(context, "Limit")}</span>
                         <select
-                            class=FORM
+                            class="af-fx-select-native"
                             prop:value=move || limit.get()
                             on:change=move |event| limit.set(event_target_value(&event))
                         >
@@ -242,15 +318,16 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                             <option value="250">{move || tt(context, "250")}</option>
                             <option value="500">{move || tt(context, "500")}</option>
                         </select>
+                        <Icon name=IconName::ChevronDown class="af-fx-select-chev" />
                     </label>
                     <button
                         type="button"
-                        class="af-btn af-flush-start af-flush-end self-end"
+                        class="af-v2-icon-btn"
                         disabled=move || !can_read_files.get()
                         title=move || {
                             context
                                 .area_block_reason(PeerArea::Files, false)
-                                .unwrap_or_default()
+                                .unwrap_or_else(|| tt(context, "Common.refresh"))
                         }
                         on:click=move |_| {
                             if can_read_files.get_untracked() {
@@ -261,47 +338,59 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                         }
                         aria-label=move || tt(context, "Refresh")
                     >
-                        {move || tt(context, "Common.refresh")}
+                        <Icon name=IconName::RefreshCw />
                     </button>
                 </div>
                 <Show when=move || audit.loading.get()>
-                    <SkeletonBox class="h-24" />
+                    <div class="af-fx-events-loading">
+                        <SkeletonBox class="h-24" />
+                    </div>
                 </Show>
-                <p role="alert" class="text-sm text-rose-300">
-                    {move || audit.error.get().map(|error| tt(context, &error.to_string()))}
-                </p>
-                <Show when=move || audit.data.get()["truncated"] == true>
-                    <p class="af-notice af-notice-warn text-xs">
-                        {move || tt(
-                            context,
-                            "More events exist. Narrow the filters or increase the limit.",
-                        )}
-                    </p>
-                </Show>
-                <DataGrid
-                    label="McBrowser audit events"
-                    columns=vec![
-                        GridColumn::new("timestamp", "Time").medium(),
-                        GridColumn::new("username", "User"),
-                        GridColumn::new("trigger", "Trigger"),
-                        GridColumn::new("relative_path", "Path").wide(),
-                        GridColumn::new("destination_path", "Destination").wide(),
-                        GridColumn::bytes("byte_delta", "Byte delta"),
-                        GridColumn::label("status", "Status"),
-                        GridColumn::label("error_code", "Error"),
-                    ]
-                    rows=Signal::derive(move || {
-                        audit.data.get()["events"].as_array().cloned().unwrap_or_default()
+                {move || {
+                    audit.error.get().map(|error| {
+                        view! {
+                            <div class="af-fx-panel-alert">
+                                <div role="alert" class="af-fx-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span class="af-fx-callout-body">
+                                        {tt(context, &error.to_string())}
+                                    </span>
+                                </div>
+                            </div>
+                        }
                     })
-                />
-            </Section>
-            <Section title="Event delivery queue">
-                <div class="flex flex-wrap gap-x-5 gap-y-2 items-center mb-4">
-                    <label class="flex gap-2 text-sm">
+                }}
+                <div class="af-fx-grid-wrap af-fx-events-grid">
+                    <DataGrid
+                        label="McBrowser audit events"
+                        columns=vec![
+                            GridColumn::new("timestamp", "Time").medium(),
+                            GridColumn::new("username", "User"),
+                            GridColumn::new("trigger_label", "Trigger"),
+                            GridColumn::new("relative_path", "Path").wide(),
+                            GridColumn::new("destination_path", "Destination").wide(),
+                            GridColumn::bytes("byte_delta", "Byte delta"),
+                            GridColumn::label("status", "Status"),
+                            GridColumn::label("error_code", "Error"),
+                        ]
+                        rows=audit_rows
+                        split_footer_hint=true
+                    />
+                </div>
+            </section>
+            <section
+                class="af-v2-panel af-fx-panel af-fx-queue-panel"
+                data-filter-column=move || (!queue_rows.with(Vec::is_empty)).then_some("true")
+            >
+                <div class="af-fx-q-head">
+                    <h2>{move || tt(context, "Event delivery queue")}</h2>
+                    <label class="af-fx-switch-ck">
                         <input
                             type="checkbox"
+                            class="af-fx-switch"
                             disabled=move || {
-                                busy.get() || settings.loading.get()
+                                busy.get()
+                                    || settings.loading.get()
                                     || settings_draft.with(Option::is_none)
                                     || !context.can_write_area(crate::state::PeerArea::Files)
                             }
@@ -312,17 +401,18 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                                 draft_edit(settings_draft, "queue_enabled", json!(enabled));
                             }
                         />
-                        {move || tt(context, "Enable event queue")}
+                        <span>{move || tt(context, "Enable event queue")}</span>
                     </label>
-                    <div class="af-actions">
+                    <div class="af-fx-q-acts">
                         <button
                             type="button"
-                            class="af-btn"
+                            class="af-v2-btn af-v2-btn--sm"
                             disabled=move || {
                                 busy.get()
                                     || !context.can_write_area(crate::state::PeerArea::Files)
-                                    || !settings_draft
-                                        .with(|draft| draft.as_ref().is_some_and(FormDraft::is_dirty))
+                                    || !settings_draft.with(|draft| {
+                                        draft.as_ref().is_some_and(FormDraft::is_dirty)
+                                    })
                             }
                             title=move || {
                                 context
@@ -335,7 +425,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                         </button>
                         <button
                             type="button"
-                            class="af-btn"
+                            class="af-v2-btn af-v2-btn--sm"
                             disabled=move || {
                                 busy.get()
                                     || selected.get()["status"] != "queued"
@@ -352,31 +442,107 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                         </button>
                     </div>
                 </div>
-                <p role="alert" class="text-sm text-rose-300">
-                    {move || tt(context, &failure.get())}
-                </p>
-                <p role="alert" class="text-sm text-rose-300">
-                    {move || {
-                        settings
-                            .error
-                            .get()
-                            .or_else(|| queue.error.get())
-                            .map(|error| tt(context, &error.to_string()))
-                    }}
-                </p>
-                <DataGrid
-                    label="Queued McBrowser event tasks"
-                    columns=vec![
-                        GridColumn::new("event_id", "Event"),
-                        GridColumn::new("trigger", "Trigger"),
-                        GridColumn::new("relative_path", "Path").wide(),
-                        GridColumn::label("status", "Status"),
-                        GridColumn::new("enqueued_at", "Queued at"),
-                    ]
-                    rows=queue_rows
-                    on_select=Callback::new(move |row| selected.set(row))
-                />
-            </Section>
+                <Show when=move || !failure.with(String::is_empty)>
+                    <div class="af-fx-panel-alert">
+                        <div role="alert" class="af-fx-callout" data-tone="bad">
+                            <Icon name=IconName::CircleAlert />
+                            <span class="af-fx-callout-body">
+                                {move || tt(context, &failure.get())}
+                            </span>
+                        </div>
+                    </div>
+                </Show>
+                {move || {
+                    settings
+                        .error
+                        .get()
+                        .or_else(|| queue.error.get())
+                        .map(|error| {
+                            view! {
+                                <div class="af-fx-panel-alert">
+                                    <div role="alert" class="af-fx-callout" data-tone="bad">
+                                        <Icon name=IconName::CircleAlert />
+                                        <span class="af-fx-callout-body">
+                                            {tt(context, &error.to_string())}
+                                        </span>
+                                    </div>
+                                </div>
+                            }
+                        })
+                }}
+                <div
+                    class="af-fx-grid-wrap af-fx-queue-grid"
+                    data-has-selection=move || {
+                        (!selected.with(Value::is_null)).then_some("true")
+                    }
+                >
+                    <DataGrid
+                        label="Queued McBrowser event tasks"
+                        columns=vec![
+                            GridColumn::new("event_id", "Event"),
+                            GridColumn::new("trigger_label", "Trigger"),
+                            GridColumn::new("relative_path", "Path").wide(),
+                            GridColumn::label("status", "Status"),
+                            GridColumn::new("enqueued_at", "Queued at"),
+                        ]
+                        rows=queue_rows
+                        on_select=Callback::new(move |row| selected.set(row))
+                        split_footer_hint=true
+                    />
+                </div>
+            </section>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_translation_key_humanizes_snake_case_identifiers() {
+        assert_eq!(trigger_translation_key("file_saved"), "file saved");
+        assert_eq!(
+            trigger_translation_key("upload_completed"),
+            "upload completed"
+        );
+        assert_eq!(
+            trigger_translation_key("  share_created  "),
+            "share created"
+        );
+        assert_eq!(trigger_translation_key(""), "");
+    }
+
+    #[test]
+    fn audit_trigger_key_maps_known_triggers_and_leaves_unknown_ids_raw() {
+        assert_eq!(
+            audit_trigger_key("file_saved").as_deref(),
+            Some("file saved")
+        );
+        assert_eq!(
+            audit_trigger_key(" share_revoked ").as_deref(),
+            Some("share revoked")
+        );
+        assert_eq!(audit_trigger_key("custom_hook"), None);
+        assert_eq!(audit_trigger_key(""), None);
+        for id in AUDIT_TRIGGER_IDS {
+            assert_eq!(audit_trigger_key(id), Some(id.replace('_', " ")));
+        }
+    }
+
+    #[test]
+    fn with_trigger_label_preserves_raw_trigger_and_adds_display_field() {
+        let row = json!({
+            "event_id": "evt-1",
+            "trigger": "file_saved",
+            "status": "queued",
+        });
+        let enriched = with_trigger_label_value(row, "file saved".to_owned());
+        assert_eq!(enriched["trigger"], "file_saved");
+        assert_eq!(enriched["trigger_label"], "file saved");
+        assert_eq!(enriched["status"], "queued");
+
+        let empty = with_trigger_label_value(json!({"event_id": "evt-2"}), String::new());
+        assert!(empty.get("trigger_label").is_none());
     }
 }

@@ -300,7 +300,7 @@ async function openFileDraft(page: Page) {
   await page.route('**/api/v1/auth/mcbrowser/usage', route => route.fulfill({ json: { used_bytes: 0, quota_bytes: 0 } }));
   await page.goto('/?tab=mcbrowser');
   await expect(connected(page)).toBeVisible();
-  await page.getByRole('button', { name: 'Folder tools' }).click();
+  await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
   await page.getByRole('button', { name: 'New empty file', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'File operation', exact: true });
   const input = dialog.getByLabel('New file name', { exact: true });

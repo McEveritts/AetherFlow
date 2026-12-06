@@ -266,7 +266,7 @@ class TestF11PathSelectorTargetsBackendEndpoint(TestCase):
         super().__init__("T1_F11_04", "F11", 1, "DirectoryPicker in frontend-rs targets authenticated Rust backend filesystem endpoint")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        picker_code = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/fileshare/local_storage.rs")
+        picker_code = inspector.read_file("frontend-rs/crates/af-web-app/src/tabs/fileshare/directory_picker.rs")
         self.assert_true(
             bool(picker_code and "DirectoryPicker" in picker_code and "/api/v1/auth/fs" in picker_code),
             "F11: DirectoryPicker must target /api/v1/auth/fs",

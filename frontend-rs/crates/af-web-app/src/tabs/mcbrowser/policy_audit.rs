@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::PeerArea;
+use af_web_ui::{Icon, IconName};
 
 const POLICY_READ_REQS: [(PeerArea, bool); 2] =
     [(PeerArea::Files, false), (PeerArea::Users, false)];
@@ -316,392 +317,491 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
             reset.set(false);
         }
     });
+    let rule_count = move || {
+        draft_value(form.draft)["rules"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
     view! {
-        <Section title=Signal::derive(move || tt(context, "McBrowser.storagePolicyTitle"))>
-            <p class="text-sm text-slate-400 mb-4">
-                {move || tt(
-                    context,
-                    "Manage per-user storage scope, permissions and ordered path rules. Extension restrictions can be expressed with regular expressions.",
-                )}
-            </p>
+        <section class="af-fx-sec af-fx-pol-sec">
+            <div class="af-fx-head af-fx-pol-head">
+                <h2 class="af-fx-sec-title">
+                    {move || tt(context, "McBrowser.storagePolicyTitle")}
+                </h2>
+                <span class="af-fx-meta">
+                    {move || tt(context, "Per-user scope, permissions and ordered path rules")}
+                </span>
+            </div>
             {move || {
                 context
-                    .areas_block_reason(&[
-                        (crate::state::PeerArea::Files, false),
-                        (crate::state::PeerArea::Users, false),
-                    ])
-                    .or_else(|| {
-                        context.areas_block_reason(&[
-                            (crate::state::PeerArea::Files, true),
-                            (crate::state::PeerArea::Users, true),
-                        ])
-                    })
+                    .areas_block_reason(&POLICY_READ_REQS)
+                    .or_else(|| context.areas_block_reason(&POLICY_WRITE_REQS))
                     .map(|reason| {
                         view! {
-                            <p
+                            <div
                                 role="status"
                                 data-testid="mcbrowser-policy-access-note"
-                                class="af-notice af-notice-warn text-xs mb-3"
+                                class="af-fx-callout"
+                                data-tone="warn"
                             >
-                                {reason}
-                            </p>
+                                <Icon name=IconName::CircleAlert />
+                                <span class="af-fx-callout-body">{reason}</span>
+                            </div>
                         }
                     })
             }}
-            <div class="flex flex-wrap gap-x-5 gap-y-2 mb-4">
-                <label class="flex-1 min-w-32">
-                    <span class="block text-xs text-slate-400 mb-1.5">{move || tt(context, "Target user ID")}</span>
-                    <input
-                        type="number"
-                        min="1"
-                        class=FORM
-                        prop:value=move || form.target.get()
-                        disabled=move || form.busy.get() || !can_read_policy.get()
-                        on:input=move |event| form.target.set(event_target_value(&event))
-                    />
-                </label>
-                <button
-                    type="button"
-                    class="af-btn af-flush-start af-flush-end self-end"
-                    disabled=move || form.busy.get() || !can_read_policy.get()
-                    title=move || {
-                        context
-                            .areas_block_reason(&[
-                                (crate::state::PeerArea::Files, false),
-                                (crate::state::PeerArea::Users, false),
-                            ])
-                            .unwrap_or_default()
-                    }
-                    on:click=move |_| {
-                        if form.dirty()
-                            && form.target.get_untracked() != form.loaded.get_untracked()
-                        {
-                            switch.set(true);
-                        } else {
-                            form.load();
-                        }
-                    }
-                >
-                    {move || tt(context, "Load / refresh policy")}
-                </button>
-            </div>
-            <p role="alert" class="text-sm text-rose-300 mb-3">
-                {move || tt(context, &form.failure.get())}
-            </p>
-            <Show when=move || form.draft.with(Option::is_some)>
-                <div class="space-y-4">
-                    <p class="text-xs text-slate-400">
-                        {move || tt_with(
-                            context,
-                            "Editing user {id}{dirty}",
-                            &[
-                                ("id", &form.loaded.get()),
-                                (
-                                    "dirty",
-                                    &if form.dirty() {
-                                        tt(context, " · unsaved changes")
-                                    } else {
-                                        String::new()
-                                    },
-                                ),
-                            ],
-                        )}
-                    </p>
-                    <label class="block text-sm space-y-1">
-                        <span class="block">{move || tt(context, "Storage scope (relative path)")}</span>
+            <Show when=move || !form.failure.with(String::is_empty)>
+                <div role="alert" class="af-fx-callout" data-tone="bad">
+                    <Icon name=IconName::CircleAlert />
+                    <span class="af-fx-callout-body">
+                        {move || tt(context, &form.failure.get())}
+                    </span>
+                </div>
+            </Show>
+            <div class="af-v2-panel af-fx-panel af-fx-pol-wrap">
+                <div class="af-fx-pol-bar">
+                    <label class="af-fx-field af-fx-pol-target">
+                        <span class="af-fx-field-label">
+                            {move || tt(context, "Target user ID")}
+                        </span>
                         <input
-                            class=FORM
-                            disabled=move || form.busy.get() || !can_write_policy.get()
-                            prop:value=move || text(&draft_value(form.draft), "scope")
-                            on:input=move |event| {
-                                if can_edit_now() {
-                                    draft_edit(
-                                        form.draft,
-                                        "scope",
-                                        json!(event_target_value(&event)),
-                                    );
-                                }
-                            }
+                            type="number"
+                            min="1"
+                            class="af-v2-input af-fx-num"
+                            prop:value=move || form.target.get()
+                            disabled=move || form.busy.get() || !can_read_policy.get()
+                            on:input=move |event| form.target.set(event_target_value(&event))
                         />
                     </label>
-                    <div class="flex flex-wrap gap-4">
-                        {[
-                            "read",
-                            "create",
-                            "rename",
-                            "modify",
-                            "delete",
-                            "share",
-                            "download",
-                            "execute",
-                        ]
-                            .into_iter()
-                            .map(|key| {
-                                view! {
-                                    <label class="flex gap-2 text-sm capitalize">
-                                        <input
-                                            type="checkbox"
-                                            disabled=move || form.busy.get() || !can_write_policy.get()
-                                            prop:checked=move || {
-                                                draft_value(form.draft)["permissions"][key] == true
-                                            }
-                                            on:change=move |event| {
-                                                if can_edit_now() {
-                                                    draft_edit(
-                                                        form.draft,
-                                                        &format!("/permissions/{key}"),
-                                                        json!(event_target_checked(&event)),
-                                                    );
-                                                }
-                                            }
-                                        />
-                                        <span>{move || tt(context, key)}</span>
-                                    </label>
-                                }
-                            })
-                            .collect_view()}
-                    </div>
-                    <div>
-                        <For
-                            each=move || {
-                                (0..draft_value(form.draft)["rules"].as_array().map_or(0, Vec::len))
-                                    .collect::<Vec<_>>()
+                    <button
+                        type="button"
+                        class="af-v2-btn"
+                        disabled=move || form.busy.get() || !can_read_policy.get()
+                        title=move || {
+                            context
+                                .areas_block_reason(&POLICY_READ_REQS)
+                                .unwrap_or_default()
+                        }
+                        on:click=move |_| {
+                            if form.dirty()
+                                && form.target.get_untracked() != form.loaded.get_untracked()
+                            {
+                                switch.set(true);
+                            } else {
+                                form.load();
                             }
-                            key=|index| *index
-                            children=move |index| {
-                                view! {
-                                    <div class="af-row space-y-2">
-                                        <label class="block text-xs text-slate-400 space-y-1.5">
-                                            <span class="block">
-                                                {move || tt_with(
-                                                    context,
-                                                    "Rule {count}: path prefix",
-                                                    &[("count", &(index + 1).to_string())],
-                                                )}
-                                            </span>
-                                            <input
-                                                class=FORM
-                                                disabled=move || form.busy.get() || !can_write_policy.get()
-                                                prop:value=move || text(
-                                                    &draft_value(form.draft)["rules"][index],
-                                                    "path",
-                                                )
-                                                on:input=move |event| {
-                                                    if can_edit_now() {
-                                                        rule_edit(
-                                                            form.draft,
-                                                            index,
-                                                            "path",
-                                                            json!(event_target_value(&event)),
-                                                        );
-                                                    }
-                                                }
-                                            />
-                                        </label>
-                                        <div class="flex flex-wrap items-center gap-3">
-                                            <label class="flex gap-2 text-xs">
+                        }
+                    >
+                        <Icon name=IconName::RefreshCw />
+                        <span>{move || tt(context, "Load / refresh policy")}</span>
+                    </button>
+                    <Show when=move || form.draft.with(Option::is_some)>
+                        <span class="af-fx-pol-state">
+                            <span>
+                                {move || tt_with(
+                                    context,
+                                    "Editing user {id}{dirty}",
+                                    &[("id", &form.loaded.get()), ("dirty", "")],
+                                )}
+                            </span>
+                            <Show when=move || form.dirty()>
+                                <span
+                                    class="af-v2-chip af-v2-chip--sm af-fx-pol-chip"
+                                    data-tone="warn"
+                                    role="status"
+                                >
+                                    {move || tt(context, "Common.unsavedChanges")}
+                                </span>
+                            </Show>
+                        </span>
+                    </Show>
+                </div>
+                <Show when=move || form.draft.with(Option::is_some)>
+                    <div class="af-fx-pol-grid">
+                        <div class="af-fx-pol-col">
+                            <h3>{move || tt(context, "Access")}</h3>
+                            <label class="af-fx-field">
+                                <span class="af-fx-field-label">
+                                    {move || tt(context, "Storage scope (relative path)")}
+                                </span>
+                                <input
+                                    class="af-v2-input af-v2-input--mono af-fx-mono"
+                                    disabled=move || form.busy.get() || !can_write_policy.get()
+                                    prop:value=move || text(&draft_value(form.draft), "scope")
+                                    on:input=move |event| {
+                                        if can_edit_now() {
+                                            draft_edit(
+                                                form.draft,
+                                                "scope",
+                                                json!(event_target_value(&event)),
+                                            );
+                                        }
+                                    }
+                                />
+                            </label>
+                            <div class="af-fx-perm-grid">
+                                {[
+                                    "read",
+                                    "create",
+                                    "rename",
+                                    "modify",
+                                    "delete",
+                                    "share",
+                                    "download",
+                                    "execute",
+                                ]
+                                    .into_iter()
+                                    .map(|key| {
+                                        view! {
+                                            <label class="af-fx-check af-fx-perm-ck">
                                                 <input
                                                     type="checkbox"
-                                                    disabled=move || form.busy.get() || !can_write_policy.get()
+                                                    class="af-fx-cb"
+                                                    disabled=move || {
+                                                        form.busy.get() || !can_write_policy.get()
+                                                    }
                                                     prop:checked=move || {
-                                                        draft_value(form.draft)["rules"][index]["allow"] == true
+                                                        draft_value(form.draft)["permissions"][key]
+                                                            == true
                                                     }
                                                     on:change=move |event| {
                                                         if can_edit_now() {
-                                                            rule_edit(
+                                                            draft_edit(
                                                                 form.draft,
-                                                                index,
-                                                                "allow",
+                                                                &format!("/permissions/{key}"),
                                                                 json!(event_target_checked(&event)),
                                                             );
                                                         }
                                                     }
                                                 />
-                                                {move || tt(context, "Allow")}
+                                                <span class="af-fx-cap">
+                                                    {move || tt(context, key)}
+                                                </span>
                                             </label>
-                                            <label class="flex gap-2 text-xs">
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                        </div>
+                        <div class="af-fx-pol-col">
+                            <h3>{move || tt(context, "Path rules")}</h3>
+                            <p class="af-fx-pol-sub">
+                                {move || match rule_count() {
+                                    0 => tt(context, "No path rules configured."),
+                                    1 => tt(context, "1 rule, applied in order."),
+                                    count => tt_with(
+                                        context,
+                                        "{count} rules, applied in this order.",
+                                        &[("count", &count.to_string())],
+                                    ),
+                                }}
+                            </p>
+                            <div class="af-fx-rule-list">
+                                <For
+                                    each=move || {
+                                        (0..rule_count()).collect::<Vec<_>>()
+                                    }
+                                    key=|index| *index
+                                    children=move |index| {
+                                        view! {
+                                            <div class="af-fx-rule">
+                                                <span class="af-fx-rule-ix af-fx-num" aria-hidden="true">
+                                                    {index + 1}
+                                                </span>
                                                 <input
-                                                    type="checkbox"
-                                                    disabled=move || form.busy.get() || !can_write_policy.get()
-                                                    prop:checked=move || {
-                                                        draft_value(form.draft)["rules"][index]["regex"] == true
-                                                    }
-                                                    on:change=move |event| {
-                                                        if can_edit_now() {
-                                                            rule_edit(
-                                                                form.draft,
-                                                                index,
-                                                                "regex",
-                                                                json!(event_target_checked(&event)),
-                                                            );
-                                                        }
-                                                    }
-                                                />
-                                                {move || tt(context, "Regular expression")}
-                                            </label>
-                                            <ActionMenu label=Signal::derive(move || {
-                                                let name = format!("{} {}", tt(context, "Rule"), index + 1);
-                                                tt_with(context, "More actions for {name}", &[("name", &name)])
-                                            })>
-                                                <button
-                                                    type="button"
-                                                    class="af-btn"
+                                                    class="af-v2-input af-v2-input--mono af-fx-mono af-fx-rule-path"
+                                                    aria-label=move || tt_with(
+                                                        context,
+                                                        "Rule {count}: path prefix",
+                                                        &[("count", &(index + 1).to_string())],
+                                                    )
+                                                    placeholder=move || tt(context, "Path prefix")
                                                     disabled=move || {
-                                                        index == 0 || form.busy.get() || !can_write_policy.get()
+                                                        form.busy.get() || !can_write_policy.get()
                                                     }
-                                                    on:click=move |_| {
-                                                        if !can_edit_now() {
-                                                            return;
-                                                        }
-                                                        let mut rules = draft_value(form.draft)["rules"]
-                                                            .as_array()
-                                                            .cloned()
-                                                            .unwrap_or_default();
-                                                        if index > 0 && index < rules.len() {
-                                                            rules.swap(index, index - 1);
-                                                            draft_edit(form.draft, "rules", json!(rules));
-                                                        }
-                                                    }
-                                                >
-                                                    {move || tt(context, "Move up")}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="af-btn"
-                                                    disabled=move || {
-                                                        form.busy.get()
-                                                            || !can_write_policy.get()
-                                                            || index + 1
-                                                                >= draft_value(form.draft)["rules"]
-                                                                    .as_array()
-                                                                    .map_or(0, Vec::len)
-                                                    }
-                                                    on:click=move |_| {
-                                                        if !can_edit_now() {
-                                                            return;
-                                                        }
-                                                        let mut rules = draft_value(form.draft)["rules"]
-                                                            .as_array()
-                                                            .cloned()
-                                                            .unwrap_or_default();
-                                                        if index + 1 < rules.len() {
-                                                            rules.swap(index, index + 1);
-                                                            draft_edit(form.draft, "rules", json!(rules));
-                                                        }
-                                                    }
-                                                >
-                                                    {move || tt(context, "Move down")}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="af-btn"
-                                                    data-tone="danger"
-                                                    disabled=move || form.busy.get() || !can_write_policy.get()
-                                                    on:click=move |_| {
-                                                        if !can_edit_now() {
-                                                            return;
-                                                        }
-                                                        let mut rules = draft_value(form.draft)["rules"]
-                                                            .as_array()
-                                                            .cloned()
-                                                            .unwrap_or_default();
-                                                        if index < rules.len() {
-                                                            rules.remove(index);
-                                                            draft_edit(form.draft, "rules", json!(rules));
-                                                        }
-                                                    }
-                                                >
-                                                    {move || tt(context, "Remove")}
-                                                </button>
-                                            </ActionMenu>
-                                        </div>
-                                        <Show when=move || {
-                                            draft_value(form.draft)["rules"][index]["regex"] == true
-                                        }>
-                                            <label class="block text-xs text-slate-400 space-y-1.5">
-                                                <span class="block">{move || tt(context, "Regex expression")}</span>
-                                                <input
-                                                    class=FORM
-                                                    disabled=move || form.busy.get() || !can_write_policy.get()
                                                     prop:value=move || text(
-                                                        &draft_value(form.draft)["rules"][index]["regexp"],
-                                                        "raw",
+                                                        &draft_value(form.draft)["rules"][index],
+                                                        "path",
                                                     )
                                                     on:input=move |event| {
                                                         if can_edit_now() {
                                                             rule_edit(
                                                                 form.draft,
                                                                 index,
-                                                                "regexp",
-                                                                json!({"raw":event_target_value(&event)}),
+                                                                "path",
+                                                                json!(event_target_value(&event)),
                                                             );
                                                         }
                                                     }
                                                 />
-                                            </label>
-                                        </Show>
-                                    </div>
-                                }
-                            }
-                        />
+                                                <div class="af-fx-rule-flags">
+                                                    <label class="af-fx-check af-fx-rule-ck">
+                                                        <input
+                                                            type="checkbox"
+                                                            class="af-fx-cb"
+                                                            disabled=move || {
+                                                                form.busy.get() || !can_write_policy.get()
+                                                            }
+                                                            prop:checked=move || {
+                                                                draft_value(form.draft)["rules"][index]
+                                                                    ["allow"]
+                                                                    == true
+                                                            }
+                                                            on:change=move |event| {
+                                                                if can_edit_now() {
+                                                                    rule_edit(
+                                                                        form.draft,
+                                                                        index,
+                                                                        "allow",
+                                                                        json!(event_target_checked(&event)),
+                                                                    );
+                                                                }
+                                                            }
+                                                        />
+                                                        <span>{move || tt(context, "Allow")}</span>
+                                                    </label>
+                                                    <label class="af-fx-check af-fx-rule-ck">
+                                                        <input
+                                                            type="checkbox"
+                                                            class="af-fx-cb"
+                                                            disabled=move || {
+                                                                form.busy.get() || !can_write_policy.get()
+                                                            }
+                                                            prop:checked=move || {
+                                                                draft_value(form.draft)["rules"][index]
+                                                                    ["regex"]
+                                                                    == true
+                                                            }
+                                                            on:change=move |event| {
+                                                                if can_edit_now() {
+                                                                    rule_edit(
+                                                                        form.draft,
+                                                                        index,
+                                                                        "regex",
+                                                                        json!(event_target_checked(&event)),
+                                                                    );
+                                                                }
+                                                            }
+                                                        />
+                                                        <span>
+                                                            {move || tt(context, "Regular expression")}
+                                                        </span>
+                                                    </label>
+                                                </div>
+                                                <div class="af-fx-rule-act">
+                                                    <ActionMenu icon_trigger=true label=Signal::derive(move || {
+                                                        let name = format!(
+                                                            "{} {}",
+                                                            tt(context, "Rule"),
+                                                            index + 1
+                                                        );
+                                                        tt_with(
+                                                            context,
+                                                            "More actions for {name}",
+                                                            &[("name", &name)],
+                                                        )
+                                                    })>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            disabled=move || {
+                                                                index == 0
+                                                                    || form.busy.get()
+                                                                    || !can_write_policy.get()
+                                                            }
+                                                            on:click=move |_| {
+                                                                if !can_edit_now() {
+                                                                    return;
+                                                                }
+                                                                let mut rules =
+                                                                    draft_value(form.draft)["rules"]
+                                                                        .as_array()
+                                                                        .cloned()
+                                                                        .unwrap_or_default();
+                                                                if index > 0 && index < rules.len() {
+                                                                    rules.swap(index, index - 1);
+                                                                    draft_edit(
+                                                                        form.draft,
+                                                                        "rules",
+                                                                        json!(rules),
+                                                                    );
+                                                                }
+                                                            }
+                                                        >
+                                                            {move || tt(context, "Move up")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            disabled=move || {
+                                                                form.busy.get()
+                                                                    || !can_write_policy.get()
+                                                                    || index + 1 >= rule_count()
+                                                            }
+                                                            on:click=move |_| {
+                                                                if !can_edit_now() {
+                                                                    return;
+                                                                }
+                                                                let mut rules =
+                                                                    draft_value(form.draft)["rules"]
+                                                                        .as_array()
+                                                                        .cloned()
+                                                                        .unwrap_or_default();
+                                                                if index + 1 < rules.len() {
+                                                                    rules.swap(index, index + 1);
+                                                                    draft_edit(
+                                                                        form.draft,
+                                                                        "rules",
+                                                                        json!(rules),
+                                                                    );
+                                                                }
+                                                            }
+                                                        >
+                                                            {move || tt(context, "Move down")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn"
+                                                            data-tone="danger"
+                                                            disabled=move || {
+                                                                form.busy.get()
+                                                                    || !can_write_policy.get()
+                                                            }
+                                                            on:click=move |_| {
+                                                                if !can_edit_now() {
+                                                                    return;
+                                                                }
+                                                                let mut rules =
+                                                                    draft_value(form.draft)["rules"]
+                                                                        .as_array()
+                                                                        .cloned()
+                                                                        .unwrap_or_default();
+                                                                if index < rules.len() {
+                                                                    rules.remove(index);
+                                                                    draft_edit(
+                                                                        form.draft,
+                                                                        "rules",
+                                                                        json!(rules),
+                                                                    );
+                                                                }
+                                                            }
+                                                        >
+                                                            {move || tt(context, "Remove")}
+                                                        </button>
+                                                    </ActionMenu>
+                                                </div>
+                                                <Show when=move || {
+                                                    draft_value(form.draft)["rules"][index]["regex"]
+                                                        == true
+                                                }>
+                                                    <label class="af-fx-field af-fx-rule-rx">
+                                                        <span class="af-fx-field-label">
+                                                            {move || tt(context, "Regex expression")}
+                                                        </span>
+                                                        <input
+                                                            class="af-v2-input af-v2-input--mono af-fx-mono"
+                                                            disabled=move || {
+                                                                form.busy.get()
+                                                                    || !can_write_policy.get()
+                                                            }
+                                                            prop:value=move || text(
+                                                                &draft_value(form.draft)["rules"]
+                                                                    [index]["regexp"],
+                                                                "raw",
+                                                            )
+                                                            on:input=move |event| {
+                                                                if can_edit_now() {
+                                                                    rule_edit(
+                                                                        form.draft,
+                                                                        index,
+                                                                        "regexp",
+                                                                        json!({"raw":event_target_value(&event)}),
+                                                                    );
+                                                                }
+                                                            }
+                                                        />
+                                                    </label>
+                                                </Show>
+                                            </div>
+                                        }
+                                    }
+                                />
+                            </div>
+                            <div class="af-fx-rule-add">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    data-variant="ghost"
+                                    disabled=move || {
+                                        form.busy.get()
+                                            || !can_write_policy.get()
+                                            || rule_count() >= 256
+                                    }
+                                    title=move || {
+                                        context
+                                            .areas_block_reason(&POLICY_WRITE_REQS)
+                                            .unwrap_or_default()
+                                    }
+                                    on:click=move |_| {
+                                        if !can_edit_now() {
+                                            return;
+                                        }
+                                        let mut rules = draft_value(form.draft)["rules"]
+                                            .as_array()
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        rules.push(json!({"path":"","allow":true,"regex":false}));
+                                        draft_edit(form.draft, "rules", json!(rules));
+                                    }
+                                >
+                                    <Icon name=IconName::Plus />
+                                    <span>{move || tt(context, "Add rule")}</span>
+                                </button>
+                            </div>
+                        </div>
                     </div>
-                    <div class="af-actions">
-                        <button
-                            type="button"
-                            class="af-btn"
-                            disabled=move || {
-                                form.busy.get()
-                                    || !can_write_policy.get()
-                                    || draft_value(form.draft)["rules"]
-                                        .as_array()
-                                        .map_or(0, Vec::len)
-                                        >= 256
-                            }
-                            title=move || {
-                                context
-                                    .areas_block_reason(&POLICY_WRITE_REQS)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| {
-                                if !can_edit_now() {
-                                    return;
+                    <div class="af-fx-savebar">
+                        <span class="af-fx-savebar-meta">
+                            <Show when=move || form.dirty()>
+                                <span
+                                    class="af-v2-dot"
+                                    data-tone="warn"
+                                    aria-hidden="true"
+                                ></span>
+                                <span>{move || tt(context, "Common.unsavedChanges")}</span>
+                            </Show>
+                        </span>
+                        <div class="af-fx-savebar-acts">
+                            <button
+                                type="button"
+                                class="af-v2-btn"
+                                data-variant="ghost"
+                                disabled=move || {
+                                    form.busy.get() || !form.dirty() || !can_write_policy.get()
                                 }
-                                let mut rules = draft_value(form.draft)["rules"]
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default();
-                                rules.push(json!({"path":"","allow":true,"regex":false}));
-                                draft_edit(form.draft, "rules", json!(rules));
-                            }
-                        >
-                            {move || tt(context, "Add rule")}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn-primary"
-                            disabled=move || {
-                                form.busy.get() || !form.dirty() || !can_write_policy.get()
-                            }
-                            title=move || {
-                                context
-                                    .areas_block_reason(&POLICY_WRITE_REQS)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| form.save()
-                        >
-                            {move || tt(context, "Save policy")}
-                        </button>
-                        <button
-                            type="button"
-                            class="af-btn"
-                            disabled=move || form.busy.get() || !form.dirty() || !can_write_policy.get()
-                            on:click=move |_| reset.set(true)
-                        >
-                            {move || tt(context, "Discard edits…")}
-                        </button>
+                                on:click=move |_| reset.set(true)
+                            >
+                                {move || tt(context, "Discard edits…")}
+                            </button>
+                            <button
+                                type="button"
+                                class="af-v2-btn-primary"
+                                disabled=move || {
+                                    form.busy.get() || !form.dirty() || !can_write_policy.get()
+                                }
+                                title=move || {
+                                    context
+                                        .areas_block_reason(&POLICY_WRITE_REQS)
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| form.save()
+                            >
+                                {move || tt(context, "Save policy")}
+                            </button>
+                        </div>
                     </div>
-                </div>
-            </Show>
+                </Show>
+            </div>
             <ConfirmDialog
                 open=switch
                 title="Switch target user?"
@@ -725,7 +825,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                     reset.set(false);
                 })
             />
-        </Section>
+        </section>
     }
 }
 

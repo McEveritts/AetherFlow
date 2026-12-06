@@ -204,9 +204,13 @@ fn chose_menu_item(event: &web_sys::MouseEvent) -> bool {
 /// every other action goes in here. It is a native popover, so it is rendered in
 /// the top layer (never clipped by a scroller or grid), closes on Escape or an
 /// outside click, and needs no inline positioning styles.
+///
+/// `icon_trigger` (opt-in, default off) draws the trigger as the Lucide ellipsis
+/// icon (`svg.af-icon.af-menu-trigger-icon`) instead of the "⋯" text glyph.
 #[component]
 pub fn ActionMenu(
     #[prop(optional, into)] label: Signal<String>,
+    #[prop(optional)] icon_trigger: bool,
     children: Children,
 ) -> impl IntoView {
     let id = format!("af-menu-{}", NEXT_MENU_ID.fetch_add(1, Ordering::Relaxed));
@@ -223,7 +227,14 @@ pub fn ActionMenu(
                 aria-label=move || menu_label(&label.get())
                 title=move || menu_label(&label.get())
             >
-                <span aria-hidden="true">"⋯"</span>
+                {if icon_trigger {
+                    view! {
+                        <crate::Icon name=crate::IconName::MoreHorizontal class="af-menu-trigger-icon" />
+                    }
+                        .into_any()
+                } else {
+                    view! { <span aria-hidden="true">"⋯"</span> }.into_any()
+                }}
             </button>
             <div
                 node_ref=menu
@@ -770,6 +781,10 @@ pub fn TabsBar(
     #[prop(optional, into)]
     tab_counts: Option<Signal<Vec<(String, TabCount)>>>,
     #[prop(optional)] tablist_ref: Option<NodeRef<leptos::html::Div>>,
+    /// Tab icons (opt-in): Lucide path data drawn before the label of the tab with that id, as
+    /// `svg.af-icon.af-tab-icon`. Drawn on the keyed render path (when `counts` is not passed).
+    #[prop(optional, into)]
+    icons: Signal<Vec<(String, &'static [&'static str])>>,
 ) -> impl IntoView {
     let prefix = StoredValue::new(id_prefix);
     let (list_class, tab_class) = tabs_bar_classes(v2);
@@ -829,6 +844,7 @@ pub fn TabsBar(
                             let target = id.clone();
                             let label_id = id.clone();
                             let count_id = id.clone();
+                            let icon_id = id.clone();
                             let dom_id = prefix.with_value(|prefix| tab_dom_id(prefix, "tab", &id));
                             let tab_count = tab_counts.map(|counts| {
                                 Memo::new(move |_| {
@@ -859,6 +875,34 @@ pub fn TabsBar(
                                     tabindex=move || if active.get() == id { 0 } else { -1 }
                                     on:click=move |_| active.set(target.clone())
                                 >
+                                    {move || {
+                                        icons
+                                            .with(|list| {
+                                                list.iter()
+                                                    .find(|(tab_id, _)| *tab_id == icon_id)
+                                                    .map(|(_, paths)| *paths)
+                                            })
+                                            .map(|paths| {
+                                                view! {
+                                                    <svg
+                                                        class="af-icon af-tab-icon"
+                                                        viewBox="0 0 24 24"
+                                                        fill="none"
+                                                        stroke="currentColor"
+                                                        stroke-width="1.75"
+                                                        stroke-linecap="round"
+                                                        stroke-linejoin="round"
+                                                        aria-hidden="true"
+                                                        focusable="false"
+                                                    >
+                                                        {paths
+                                                            .iter()
+                                                            .map(|d| view! { <path d=*d /> })
+                                                            .collect_view()}
+                                                    </svg>
+                                                }
+                                            })
+                                    }}
                                     {if v2 {
                                         view! { <span>{label_text}</span> }.into_any()
                                     } else {
@@ -1244,6 +1288,23 @@ mod tests {
     }
 
     #[test]
+    fn action_menu_icon_trigger_is_opt_in() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let default_props = ActionMenuProps::builder()
+                .children(Box::new(|| ().into_any()))
+                .build();
+            assert!(!default_props.icon_trigger);
+
+            let with_icon = ActionMenuProps::builder()
+                .icon_trigger(true)
+                .children(Box::new(|| ().into_any()))
+                .build();
+            assert!(with_icon.icon_trigger);
+        });
+    }
+
+    #[test]
     fn tabs_bar_helpers_preserve_v1_defaults_and_resolve_v2_counts_and_navigation() {
         // Pure helper & props coverage (af-web-ui builds with Leptos `csr` only, so SSR
         // `to_html` cannot execute component `Effect`s or `AnyView`; Playwright e2e 6.1d
@@ -1376,6 +1437,27 @@ mod tests {
                 .v2(true)
                 .build();
             assert!(v2.v2);
+        });
+    }
+
+    #[test]
+    fn tabs_bar_icons_prop_is_optional_and_backward_compatible() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let active = RwSignal::new("ws".to_string());
+            let default_props = TabsBarProps::builder()
+                .tabs(vec![("ws".into(), "Workspace".into())])
+                .active(active)
+                .build();
+            assert!(default_props.icons.get_untracked().is_empty());
+
+            let with_icons = TabsBarProps::builder()
+                .tabs(vec![("ws".into(), "Workspace".into())])
+                .active(active)
+                .icons(vec![("ws".into(), crate::IconName::HardDrive.paths())])
+                .build();
+            assert_eq!(with_icons.icons.get_untracked().len(), 1);
+            assert_eq!(with_icons.icons.get_untracked()[0].0, "ws");
         });
     }
 

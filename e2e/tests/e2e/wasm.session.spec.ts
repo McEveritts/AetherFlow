@@ -104,7 +104,7 @@ for (const kind of ['storage', 'broadcast'] as const) {
     await expect(page.locator('html')).toHaveAttribute('lang', 'da');
     const theme = await page.locator('html').getAttribute('data-theme');
     const savedTheme = await page.evaluate(() => localStorage.getItem('aetherflow-theme'));
-    await page.getByRole('button', { name: 'Mappeværktøjer' }).click();
+    await page.getByRole('button', { name: 'Mappeværktøjer', exact: true }).click();
     await page.getByRole('button', { name: 'Ny tom fil' }).click();
     const dialog = page.getByRole('dialog', { name: 'Filhandling' });
     await dialog.getByLabel('Nyt filnavn').fill('alice-draft.txt');
@@ -239,7 +239,7 @@ for (const value of ['error', 'skip', 'overwrite', 'resume'] as const) {
       await json(route, { message: 'Stop after inspecting creation' }, 409);
     });
     await page.goto('/?tab=mcbrowser');
-    await page.getByRole('button', { name: 'Folder tools' }).click();
+    await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
     const policy = page.getByLabel('Large upload conflicts');
     await expect(policy.locator('option')).toHaveCount(4);
     expect(await policy.locator('option').evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)))

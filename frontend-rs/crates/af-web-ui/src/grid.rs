@@ -1506,6 +1506,18 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn footer_summary_splits_only_when_asked_and_keeps_the_text() {
+        assert_eq!(
+            split_footer_summary(false, "5 rows · Use ↑ ↓ to navigate"),
+            None
+        );
+        let (count, hint) = split_footer_summary(true, "5 rows · Use ↑ ↓ to navigate").unwrap();
+        assert_eq!(count, "5 rows");
+        assert_eq!(hint, " · Use ↑ ↓ to navigate");
+        assert_eq!(format!("{count}{hint}"), "5 rows · Use ↑ ↓ to navigate");
+        assert_eq!(split_footer_summary(true, "5 rows"), None);
+    }
+    #[test]
     fn wide_domain_grids_reserve_header_space_and_small_grids_keep_a_floor() {
         assert_eq!(grid_min_width(0), 544);
         assert_eq!(grid_min_width(3), 544);
@@ -2761,6 +2773,16 @@ mod tests {
         assert_eq!(grid_footer_class(true), "sr-only");
     }
 }
+/// Splits a grid footer summary ("{count} rows · Use ↑ ↓ to navigate") at its first
+/// " · " into the count and the hint (which keeps the separator), when asked to.
+fn split_footer_summary(split: bool, summary: &str) -> Option<(String, String)> {
+    if !split {
+        return None;
+    }
+    let at = summary.find(" · ")?;
+    Some((summary[..at].to_owned(), summary[at..].to_owned()))
+}
+
 #[component]
 pub fn DataGrid(
     #[prop(into)] columns: Signal<Vec<GridColumn>>,
@@ -2784,6 +2806,11 @@ pub fn DataGrid(
     /// heading. Unset keeps [`crate::EmptyState`].
     #[prop(optional)]
     empty_heading_level: u8,
+    /// Opt-in: render the footer's row count and its keyboard hint in separate spans
+    /// (`af-grid-foot-count`, `af-grid-foot-hint`) so a page can hide the hint on touch
+    /// screens. The text is unchanged.
+    #[prop(optional)]
+    split_footer_hint: bool,
     /// v1 only: the externally selected record, matched against the row's `row_key` value
     /// (`aria-current` and `.af-v2-row-sel`). Unset selects nothing.
     #[prop(optional, into)]
@@ -3591,7 +3618,7 @@ pub fn DataGrid(
                 >
                     {move || {
                         let count = sorted.with(Vec::len);
-                        ui_t_with(
+                        let summary = ui_t_with(
                             match (on_select.is_some(), count) {
                                 (true, 1) => "Grid.footerSummaryOne",
                                 (true, _) => "Grid.footerSummary",
@@ -3599,7 +3626,15 @@ pub fn DataGrid(
                                 (false, _) => "Grid.readOnly",
                             },
                             &[("count", &count.to_string())],
-                        )
+                        );
+                        match split_footer_summary(split_footer_hint, &summary) {
+                            Some((count, hint)) => view! {
+                                <span class="af-grid-foot-count">{count}</span>
+                                <span class="af-grid-foot-hint">{hint}</span>
+                            }
+                            .into_any(),
+                            None => summary.into_any(),
+                        }
                     }}
                 </p>
             </Show>

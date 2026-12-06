@@ -1,4 +1,6 @@
 use super::*;
+use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
+use af_web_ui::{Icon, IconName};
 
 pub(super) fn action_requires_files_write(kind: &str) -> bool {
     kind != "info"
@@ -237,147 +239,202 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
         }
     });
     view! {
-        <Modal open=actions.open title="File operation">
-            <form
-                class="space-y-4"
-                on:submit=move |event: web_sys::SubmitEvent| {
-                    event.prevent_default();
-                    let kind = actions.kind.get_untracked();
-                    let requires_write = action_requires_files_write(&kind);
-                    if (requires_write && !context.can_write_area_untracked(PeerArea::Files))
-                        || (!requires_write && !context.can_read_area_untracked(PeerArea::Files))
-                    {
-                        return;
-                    }
-                    if kind == "delete" {
-                        actions.confirm.set(true);
-                    } else {
-                        actions.run();
-                    }
-                }
-            >
-                <p class="font-semibold capitalize">
-                    {move || action_label(context, &actions.kind.get())}
-                </p>
-                <p class="text-xs text-slate-400 break-all">
-                    {move || actions.targets.get().join(", ")}
-                </p>
-                <Show when=move || {
-                    !matches!(actions.kind.get().as_str(), "delete" | "checksums" | "info")
-                }>
-                    <label class="block text-xs text-slate-400 space-y-1.5">
-                        <span class="block">
-                            {move || tt(
-                                context,
-                                match actions.kind.get().as_str() {
-                                    "folder" => "New folder name",
-                                    "file" => "New file name",
-                                    "rename" => "New name",
-                                    "archive" => "Archive destination path (relative to root)",
-                                    "extract" => {
-                                        "New extraction folder (relative to root; must not exist)"
-                                    }
-                                    _ => "Destination folder (relative to root; empty for root)",
-                                },
-                            )}
-                        </span>
-                        <input
-                            class=FORM
-                            prop:value=move || actions.destination.get()
-                            disabled=move || actions.busy.get()
-                            on:input=move |event| {
-                                actions.destination.set(event_target_value(&event))
-                            }
-                        />
-                    </label>
-                </Show>
-                <Show when=move || actions.kind.get() == "archive">
-                    <label class="block text-xs text-slate-400 space-y-1.5">
-                        <span class="block">{move || tt(context, "Archive format")}</span>
-                        <select
-                            class=FORM
-                            prop:value=move || actions.format.get()
-                            disabled=move || actions.busy.get()
-                            on:change=move |event| {
-                                let format = event_target_value(&event);
-                                let extension = ARCHIVES
-                                    .iter()
-                                    .find(|(id, _)| *id == format)
-                                    .map_or(".zip", |(_, extension)| *extension);
-                                let current = actions.destination.get_untracked();
-                                let stem = ARCHIVES
-                                    .iter()
-                                    .filter_map(|(_, extension)| current.strip_suffix(extension))
-                                    .min_by_key(|stem| stem.len())
-                                    .unwrap_or(&current);
-                                actions.format.set(format);
-                                actions.destination.set(format!("{stem}{extension}"));
-                            }
-                        >
-                            {ARCHIVES
-                                .into_iter()
-                                .map(|(id, extension)| {
-                                    view! { <option value=id>{extension}</option> }
-                                })
-                                .collect_view()}
-                        </select>
-                    </label>
-                </Show>
-                <Show when=move || actions.kind.get() == "delete">
-                    <label class="flex items-start gap-2 text-sm">
-                        <input
-                            type="checkbox"
-                            prop:checked=move || actions.recursive.get()
-                            disabled=move || actions.busy.get()
-                            on:change=move |event| {
-                                actions.recursive.set(event_target_checked(&event))
-                            }
-                        />
-                        <span>
-                            {move || tt(
-                                context,
-                                "Recursively delete folders and their contents. Unchecked: only empty folders can be removed.",
-                            )}
-                        </span>
-                    </label>
-                </Show>
-                <p role="alert" class="text-sm text-rose-300">
-                    {move || tt(context, &actions.failure.get())}
-                </p>
-                <Show when=move || !actions.results.with(Vec::is_empty)>
-                    <details class="text-xs max-h-52 overflow-auto">
-                        <summary class="af-disclosure">{move || tt(context, "Per-item results")}</summary>
-                        <pre class="af-code p-2 mt-2 whitespace-pre-wrap break-words">
-                            {move || {
-                                serde_json::to_string_pretty(&actions.results.get())
-                                    .unwrap_or_default()
-                            }}
-                        </pre>
-                    </details>
-                </Show>
-                <button
-                    type="submit"
-                    class="af-btn-primary"
-                    disabled=move || {
-                        let requires_write = action_requires_files_write(&actions.kind.get());
-                        actions.busy.get()
-                            || (requires_write && !context.can_write_area(PeerArea::Files))
-                            || (!requires_write && !context.can_read_area(PeerArea::Files))
+        <div class="af-mcb-op-host">
+            <Modal open=actions.open title="File operation">
+                <form
+                    class="af-fx-dialog af-mcb-op-dialog"
+                    on:submit=move |event: web_sys::SubmitEvent| {
+                        event.prevent_default();
+                        let kind = actions.kind.get_untracked();
+                        let requires_write = action_requires_files_write(&kind);
+                        if (requires_write && !context.can_write_area_untracked(PeerArea::Files))
+                            || (!requires_write && !context.can_read_area_untracked(PeerArea::Files))
+                        {
+                            return;
+                        }
+                        if kind == "delete" {
+                            actions.confirm.set(true);
+                        } else {
+                            actions.run();
+                        }
                     }
                 >
-                    {move || tt(
-                        context,
-                        if actions.busy.get() {
-                            "Working…"
-                        } else if actions.kind.get() == "delete" {
-                            "Review deletion…"
-                        } else {
-                            "Run operation"
-                        },
-                    )}
-                </button>
+                    <div class="af-fx-dialog-head af-mcb-op-head">
+                        <div class="af-mcb-op-meta">
+                            <h2 class="af-mcb-op-kind">
+                                {move || action_label(context, &actions.kind.get())}
+                            </h2>
+                            <Show when=move || !actions.targets.with(Vec::is_empty)>
+                                <p class="af-mcb-op-targets">
+                                    {move || {
+                                        // The target value is emphasised as in the mockup; the
+                                        // translated template keeps its word order around it.
+                                        let targets = actions.targets.get().join(", ");
+                                        let template = tt(context, "Target: {targets}");
+                                        match template.split_once("{targets}") {
+                                            Some((before, after)) => {
+                                                let before = before.to_owned();
+                                                let after = after.to_owned();
+                                                view! {
+                                                    {before}
+                                                    <span class="af-mcb-op-target">{targets}</span>
+                                                    {after}
+                                                }
+                                                .into_any()
+                                            }
+                                            None => {
+                                                tt_with(
+                                                    context,
+                                                    "Target: {targets}",
+                                                    &[("targets", &targets)],
+                                                )
+                                                .into_any()
+                                            }
+                                        }
+                                    }}
+                                </p>
+                            </Show>
+                        </div>
+                        <button
+                            type="button"
+                            class="af-v2-icon-btn"
+                            aria-label=move || tt(context, "Common.closeDialog")
+                            on:click=move |_| actions.open.set(false)
+                        >
+                            <Icon name=IconName::X />
+                        </button>
+                    </div>
+                    <div class="af-fx-dialog-body af-mcb-op-body">
+                    <Show when=move || {
+                        !matches!(actions.kind.get().as_str(), "delete" | "checksums" | "info")
+                    }>
+                        <label class="af-fx-field">
+                            <span class="af-fx-field-label">
+                                {move || tt(
+                                    context,
+                                    match actions.kind.get().as_str() {
+                                        "folder" => "New folder name",
+                                        "file" => "New file name",
+                                        "rename" => "New name",
+                                        "archive" => "Archive destination path (relative to root)",
+                                        "extract" => {
+                                            "New extraction folder (relative to root; must not exist)"
+                                        }
+                                        _ => "Destination folder (relative to root; empty for root)",
+                                    },
+                                )}
+                            </span>
+                            <input
+                                class="af-v2-input af-v2-input--mono"
+                                data-af-autofocus="true"
+                                prop:value=move || actions.destination.get()
+                                disabled=move || actions.busy.get()
+                                on:input=move |event| {
+                                    actions.destination.set(event_target_value(&event))
+                                }
+                            />
+                        </label>
+                    </Show>
+                    <Show when=move || actions.kind.get() == "archive">
+                        <label class="af-fx-field">
+                            <span class="af-fx-field-label">{move || tt(context, "Archive format")}</span>
+                            <select
+                                class="af-fx-select"
+                                prop:value=move || actions.format.get()
+                                disabled=move || actions.busy.get()
+                                on:change=move |event| {
+                                    let format = event_target_value(&event);
+                                    let extension = ARCHIVES
+                                        .iter()
+                                        .find(|(id, _)| *id == format)
+                                        .map_or(".zip", |(_, extension)| *extension);
+                                    let current = actions.destination.get_untracked();
+                                    let stem = ARCHIVES
+                                        .iter()
+                                        .filter_map(|(_, extension)| current.strip_suffix(extension))
+                                        .min_by_key(|stem| stem.len())
+                                        .unwrap_or(&current);
+                                    actions.format.set(format);
+                                    actions.destination.set(format!("{stem}{extension}"));
+                                }
+                            >
+                                {ARCHIVES
+                                    .into_iter()
+                                    .map(|(id, extension)| {
+                                        view! { <option value=id>{extension}</option> }
+                                    })
+                                    .collect_view()}
+                            </select>
+                        </label>
+                    </Show>
+                    <Show when=move || actions.kind.get() == "delete">
+                        <label class="af-fx-check">
+                            <input
+                                type="checkbox"
+                                class="af-fx-cb"
+                                prop:checked=move || actions.recursive.get()
+                                disabled=move || actions.busy.get()
+                                on:change=move |event| {
+                                    actions.recursive.set(event_target_checked(&event))
+                                }
+                            />
+                            <span>
+                                {move || tt(
+                                    context,
+                                    "Recursively delete folders and their contents. Unchecked: only empty folders can be removed.",
+                                )}
+                            </span>
+                        </label>
+                    </Show>
+                    <Show when=move || !actions.failure.with(String::is_empty)>
+                        <div class="af-fx-callout" data-tone="bad" role="alert">
+                            <Icon name=IconName::CircleAlert />
+                            <span class="af-fx-callout-body">
+                                {move || tt(context, &actions.failure.get())}
+                            </span>
+                        </div>
+                    </Show>
+                    <Show when=move || !actions.results.with(Vec::is_empty)>
+                        <details class="af-fx-disc-sm">
+                            <summary>
+                                <FxIcon name=FxIconName::ChevronRight class="af-mcb-disc-chev" />
+                                <span>{move || tt(context, "Per-item results")}</span>
+                            </summary>
+                            <pre class="af-mcb-res-pre af-mcb-op-pre af-v2-scroll">
+                                {move || {
+                                    serde_json::to_string_pretty(&actions.results.get())
+                                        .unwrap_or_default()
+                                }}
+                            </pre>
+                        </details>
+                    </Show>
+                </div>
+                <div class="af-fx-dialog-foot af-mcb-op-foot">
+                    <button
+                        type="submit"
+                        class="af-v2-btn-primary"
+                        disabled=move || {
+                            let requires_write = action_requires_files_write(&actions.kind.get());
+                            actions.busy.get()
+                                || (requires_write && !context.can_write_area(PeerArea::Files))
+                                || (!requires_write && !context.can_read_area(PeerArea::Files))
+                        }
+                    >
+                        {move || tt(
+                            context,
+                            if actions.busy.get() {
+                                "Working…"
+                            } else if actions.kind.get() == "delete" {
+                                "Review deletion…"
+                            } else {
+                                "Run operation"
+                            },
+                        )}
+                    </button>
+                </div>
             </form>
         </Modal>
+        </div>
         {move || {
             actions
                 .confirm

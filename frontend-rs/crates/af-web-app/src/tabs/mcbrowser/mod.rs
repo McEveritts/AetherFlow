@@ -6,22 +6,23 @@ use crate::state::{
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{
-    ActionMenu, Badge, ConfirmDialog, DataGrid, Drawer, EmptyState, Modal, SearchInput, Section,
-    TabPanel, TabsBar,
+    ActionMenu, ConfirmDialog, DataGrid, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar,
 };
 use af_web_core::{
     api::{ApiClient, ApiError},
     draft::FormDraft,
     worker::{WorkerRequest, WorkerResponse},
 };
-use af_web_ui::{use_worker_rows, GridColumn, SkeletonBox, MAX_TEXT_EDITOR_BYTES};
+use af_web_ui::{use_worker_rows, GridColumn, Icon, IconName, SkeletonBox, MAX_TEXT_EDITOR_BYTES};
 use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
+pub(crate) mod fx_icons;
+use fx_icons::{FxIcon, FxIconName};
 mod helpers;
 use helpers::*;
 mod transfers;
@@ -29,13 +30,19 @@ use transfers::*;
 mod editor;
 use editor::*;
 mod actions;
+mod media_preview;
 use actions::*;
-mod events;
+pub(crate) mod events;
 use events::*;
 mod toolbar;
 use toolbar::*;
 mod policy_audit;
 use policy_audit::*;
+mod workspace;
+use workspace::*;
+mod entries;
+use entries::stem_fit::track_grid;
+use entries::*;
 
 fn resolve_mcbrowser_subtab(requested: &str, is_admin: bool) -> &'static str {
     if is_admin {
@@ -84,10 +91,13 @@ pub fn McBrowserTab() -> impl IntoView {
     let search_data = RwSignal::new(None::<Value>);
     let search_busy = RwSignal::new(false);
     let search_error = RwSignal::new(String::new());
+    // The query that produced `search_data`; highlights follow it, not the live input.
+    let search_submitted = RwSignal::new(String::new());
     let search_generation = RwSignal::new(0u64);
     let sort = RwSignal::new("name".to_owned());
     let descending = RwSignal::new(false);
     let grid = RwSignal::new(false);
+    let tools_open = RwSignal::new(false);
     let editor_theme = RwSignal::new("chrome".to_owned());
     let pref_sync = StoredValue::new_local(PreferenceSyncState::default());
     let pref_disposed = StoredValue::new_local(false);
@@ -100,10 +110,11 @@ pub fn McBrowserTab() -> impl IntoView {
     let share_path = RwSignal::new(String::new());
     let share_preview = RwSignal::new(false);
     let share_preview_url = RwSignal::new(String::new());
+    let share_preview_name = RwSignal::new(String::new());
     let switch_editor = RwSignal::new(false);
     let pending_editor = RwSignal::new(String::new());
     let dragging = RwSignal::new(false);
-    let file_input = NodeRef::<leptos::html::Input>::new();
+    let drag_depth = RwSignal::new(0u32);
     let can = move |permission: &str| {
         crate::tabs::contracts::decode::<crate::tabs::contracts::McBrowserPolicy>(
             &policy.data.get(),
@@ -202,7 +213,10 @@ pub fn McBrowserTab() -> impl IntoView {
         share_path.set(String::new());
         share_preview.set(false);
         share_preview_url.set(String::new());
+        share_preview_name.set(String::new());
         switch_editor.set(false);
+        drag_depth.set(0);
+        dragging.set(false);
     });
     Effect::new(move |_| {
         if !context.can_write_area(PeerArea::Files) {
@@ -248,6 +262,8 @@ pub fn McBrowserTab() -> impl IntoView {
         search_data.set(None);
         search_busy.set(false);
         search_error.set(String::new());
+        drag_depth.set(0);
+        dragging.set(false);
     });
     Effect::new(move |_| {
         if !context.is_admin() && subtab.get_untracked() != "workspace" {
@@ -299,6 +315,19 @@ pub fn McBrowserTab() -> impl IntoView {
         });
         rows
     });
+    // Grid captions (WO-r7 B1.1): one effect for the whole grid, not one per tile. After the
+    // tiles render (rows, sort, server, view or search highlighting changed), the caption
+    // fitter refits the tiles near the viewport in the next frame. A re-created grid element
+    // is fitted by its own `use:track_grid` (WO-r8 B1.1), whatever re-created it.
+    Effect::new(move |_| {
+        sorted.track();
+        search_data.track();
+        search_submitted.track();
+        context.active_server_id.track();
+        if grid.get() {
+            entries::stem_fit::refresh();
+        }
+    });
     let search = move |event: web_sys::SubmitEvent| {
         event.prevent_default();
         let query = search_query.get_untracked().trim().to_owned();
@@ -337,6 +366,7 @@ pub fn McBrowserTab() -> impl IntoView {
             match result {
                 Ok(data) => {
                     selected.set(BTreeSet::new());
+                    search_submitted.set(query);
                     search_data.set(Some(data));
                 }
                 Err(error) => search_error.set(error.to_string()),
@@ -468,8 +498,142 @@ pub fn McBrowserTab() -> impl IntoView {
         unload.set_value(None);
         queue.inner.update_value(|inner| inner.disposed = true);
     });
+    let visible_selection = Memo::new(move |_| {
+        sorted.with(|rows| {
+            selected.with(|selection| {
+                let checked = rows
+                    .iter()
+                    .filter(|row| selection.contains(&text(row, "path")))
+                    .count();
+                (checked, rows.len())
+            })
+        })
+    });
+    let toggle_visible = move |checked: bool| {
+        selected.update(|selection| {
+            for row in sorted.get_untracked() {
+                let target = text(&row, "path");
+                if checked {
+                    selection.insert(target);
+                } else {
+                    selection.remove(&target);
+                }
+            }
+        });
+    };
+    let entries_error = Memo::new(move |_| {
+        entries
+            .error
+            .get()
+            .map(|failure| tt(context, &failure.to_string()))
+    });
+    // The skeleton only replaces the listing when the current path has no listing yet (first
+    // load or path change). A same-path refetch (rename, delete, save, upload, Refresh) keeps the
+    // list or grid mounted and marks it `aria-busy` instead (WO-r3 B1.12). While a request is in
+    // flight after a failed one, the resource still holds the old error (possibly another
+    // folder's), so the skeleton replaces that stale error too (WO-r4 B1.1).
+    let listing_for_path = Memo::new(move |_| {
+        let current = path.get();
+        entries
+            .data
+            .with(|data| data["path"].as_str() == Some(current.as_str()))
+    });
+    let browse_refreshing =
+        Memo::new(move |_| search_data.with(Option::is_none) && entries.loading.get());
+    // The path whose folder read failed last (WO-r5 B1.1). A failed read keeps its error until the
+    // next read settles, so this tells a same-path retry (keep the callout and its focused Refresh
+    // button mounted, `aria-busy`) from a stale error that belongs to another folder (skeleton).
+    let failed_path = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        let failed = entries.error.with(Option::is_some);
+        failed_path.set(failed.then(|| path.get_untracked()));
+    });
+    let error_for_path = Memo::new(move |_| {
+        entries.error.with(Option::is_some)
+            && failed_path.with(|failed| failed.as_deref() == Some(path.get().as_str()))
+    });
+    let show_skeleton = Memo::new(move |_| {
+        browse_refreshing.get()
+            && !error_for_path.get()
+            && (!listing_for_path.get() || entries_error.with(Option::is_some))
+    });
+    // A failed folder read only replaces the browse listing; recursive search results come from
+    // their own request and stay visible (WO-r3 B1.14).
+    let show_entries_error = Memo::new(move |_| {
+        !show_skeleton.get()
+            && search_data.with(Option::is_none)
+            && entries_error.with(Option::is_some)
+    });
+    let show_listing = Memo::new(move |_| !show_skeleton.get() && !show_entries_error.get());
+    let listing_busy = move || browse_refreshing.get().then_some("true");
+    // A same-path retry from the error callout keeps the callout mounted (WO-r5 B1.1), so it
+    // shows its own feedback (WO-r6 B1.3): Refresh stays focused and focusable but busy
+    // (`aria-disabled`, spinning icon, "Retrying…"), and every settled failure bumps a counter
+    // that re-mounts the alert's text, so a repeated failure is announced again.
+    let retrying = Memo::new(move |_| error_for_path.get() && browse_refreshing.get());
+    let failed_reads = RwSignal::new(0u32);
+    Effect::new(move |was_loading: Option<bool>| {
+        let loading = entries.loading.get();
+        if was_loading == Some(true) && !loading && entries.error.with_untracked(Option::is_some) {
+            failed_reads.update(|count| *count = count.wrapping_add(1));
+        }
+        loading
+    });
+    // A retry from the error callout that succeeds unmounts the focused Refresh button; focus then
+    // moves to the list region (the table, grid or empty state) instead of falling to `<body>`.
+    // The region is looked up inside the frame rather than held in a tab-lifetime `NodeRef`: such
+    // a ref would keep the detached Workspace body, its grid and every tile alive while another
+    // sub-tab is open (WO-r9 B1.1).
+    let refocus_listing = StoredValue::new(false);
+    Effect::new(move |_| {
+        let settled_with_error = !entries.loading.get() && entries.error.with(Option::is_some);
+        let listing = show_listing.get();
+        if settled_with_error {
+            refocus_listing.set_value(false);
+        } else if listing && refocus_listing.get_value() {
+            refocus_listing.set_value(false);
+            request_animation_frame(move || {
+                let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+                    return;
+                };
+                let focus_lost = match document.active_element() {
+                    Some(active) => {
+                        !active.is_connected()
+                            || document
+                                .body()
+                                .is_some_and(|b| active.is_same_node(Some(b.as_ref())))
+                    }
+                    None => true,
+                };
+                if !focus_lost {
+                    return;
+                }
+                if let Some(target) = document
+                    .query_selector(".af-mcb .af-mcb-body [data-mcb-list-region]")
+                    .ok()
+                    .flatten()
+                    .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+                {
+                    let _ = target.focus();
+                }
+            });
+        }
+    });
+    let aux_errors = Memo::new(move |_| {
+        let mut messages = Vec::new();
+        if let Some(failure) = policy.error.get() {
+            messages.push(tt(context, &failure.to_string()));
+        }
+        if let Some(failure) = usage.error.get() {
+            let text = tt(context, &failure.to_string());
+            if !messages.contains(&text) {
+                messages.push(text);
+            }
+        }
+        messages
+    });
     view! {
-        <div class="af-page">
+        <div class="af-page af-files af-mcb" data-ui="v2">
             <header class="af-page-intro af-page-intro-plain">
                 <div class="min-w-0">
                     <h2 class="af-page-title">
@@ -482,14 +646,21 @@ pub fn McBrowserTab() -> impl IntoView {
                 <div class="af-actions">
                     <button
                         type="button"
-                        class="af-btn"
+                        class="af-v2-btn"
+                        aria-haspopup="dialog"
                         on:click=move |_| queue.open.set(true)
                     >
-                        {move || tt_with(
-                            context,
-                            "McBrowser.transfers",
-                            &[("count", &queue.rows.with(Vec::len).to_string())],
-                        )}
+                        <FxIcon name=FxIconName::ArrowUpDown />
+                        <span>{move || tt(context, "Transfers")}</span>
+                        <span class=move || {
+                            if queue.rows.with(Vec::is_empty) {
+                                "af-fx-count af-fx-count--muted"
+                            } else {
+                                "af-fx-count"
+                            }
+                        }>
+                            {move || queue.rows.with(Vec::len)}
+                        </span>
                     </button>
                 </div>
             </header>
@@ -504,86 +675,80 @@ pub fn McBrowserTab() -> impl IntoView {
                     }
                     tabs
                 })
+                icons=vec![
+                    ("workspace".into(), FxIconName::Folder.paths()),
+                    ("policy".into(), IconName::SlidersHorizontal.paths()),
+                    ("events".into(), IconName::History.paths()),
+                ]
             />
             <TabPanel id_prefix="mcbrowser" id=Signal::derive(move || subtab.get())>
                 <Show when=move || subtab.get() == "workspace">
-                    <Section>
-                        <Show when=move || !can_read_files.get()>
-                            <p role="status" class="af-notice af-notice-warn text-xs mb-3">
+                    <CreatedShareNotice share_preview_url share_preview_name share_preview />
+                    <Show when=move || !can_read_files.get()>
+                        <div role="status" class="af-fx-callout" data-tone="warn">
+                            <Icon name=IconName::Lock />
+                            <span class="af-fx-callout-body">
                                 {move || {
                                     context
                                         .area_block_reason(PeerArea::Files, false)
                                         .unwrap_or_default()
                                 }}
-                            </p>
-                        </Show>
-                        <div class="flex flex-wrap items-center justify-between gap-3 mb-2">
-                            <nav
-                                aria-label=move || tt(context, "File breadcrumbs")
-                                class="af-actions min-w-0 gap-0"
-                            >
-                                <button
-                                    type="button"
-                                    class="af-btn"
-                                    on:click=move |_| path.set(String::new())
-                                >
-                                    {move || tt(context, "/")}
-                                </button>
-                                {move || {
-                                    let current = path.get();
-                                    let mut prefix = String::new();
-                                    current
-                                        .split('/')
-                                        .filter(|part| !part.is_empty())
-                                        .map(|part| {
-                                            prefix = join(&prefix, part);
-                                            let target = prefix.clone();
-                                            view! {
-                                                <span aria-hidden="true" class="text-slate-500">{move || tt(context, "/")}</span>
-                                                <button
-                                                    type="button"
-                                                    class="af-btn max-w-full break-all"
-                                                    on:click=move |_| path.set(target.clone())
-                                                >
-                                                    {part.to_owned()}
-                                                </button>
-                                            }
-                                        })
-                                        .collect_view()
-                                }}
-                            </nav>
-                            <div class="af-actions ms-auto">
-                                <button
-                                    type="button"
-                                    class="af-btn"
-                                    disabled=move || path.get().is_empty()
-                                    on:click=move |_| path.set(parent(&path.get_untracked()).to_owned())
-                                >
-                                    {move || tt(context, "Common.up")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="af-btn"
-                                    disabled=move || !can_read_files.get()
-                                    title=move || {
-                                        context
-                                            .area_block_reason(PeerArea::Files, false)
-                                            .unwrap_or_default()
-                                    }
-                                    on:click=move |_| refresh.run(())
-                                    aria-label=move || tt(context, "Refresh")
-                                >
-                                    {move || tt(context, "Common.refresh")}
-                                </button>
-                            </div>
+                            </span>
                         </div>
+                    </Show>
+                    <Show when=move || pref_error.get().is_some()>
+                        <div
+                            role="alert"
+                            class="af-fx-callout"
+                            data-tone="warn"
+                            data-testid="mcbrowser-prefs-error"
+                        >
+                            <Icon name=IconName::CircleAlert />
+                            <span class="af-fx-callout-body">
+                                {move || {
+                                    tt_with(
+                                        context,
+                                        "Could not save workspace preferences: {error}",
+                                        &[("error", &pref_error.get().unwrap_or_default())],
+                                    )
+                                }}
+                            </span>
+                            <span class="af-fx-callout-acts">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    data-tone="warn"
+                                    data-testid="mcbrowser-prefs-retry"
+                                    on:click=move |_| retry_preferences()
+                                >
+                                    {move || tt(context, "Retry")}
+                                </button>
+                            </span>
+                        </div>
+                    </Show>
+                    <Show when=move || !aux_errors.with(Vec::is_empty)>
+                        <div
+                            role="alert"
+                            class="af-fx-callout"
+                            data-tone="bad"
+                            data-testid="mcbrowser-meta-error"
+                        >
+                            <Icon name=IconName::CircleAlert />
+                            <span class="af-fx-callout-body">
+                                {move || aux_errors.get().join(" · ")}
+                            </span>
+                        </div>
+                    </Show>
+                    <div class="af-v2-panel af-fx-panel">
                         <WorkspaceToolbar state=ToolbarState {
                             path,
                             filter,
                             grid,
                             sort,
                             descending,
+                            tools_open,
                             search_query,
+                            search_submitted,
                             search_type,
                             search_data,
                             search_busy,
@@ -594,307 +759,368 @@ pub fn McBrowserTab() -> impl IntoView {
                             actions,
                             share_open,
                             share_path,
-                            file_input,
                             policy,
-                            usage,
                             sorted,
+                            can_read_files,
+                            refresh,
                             search: Callback::new(search),
                             upload_files: Callback::new(upload_files),
                         } />
-                        <Show when=move || pref_error.get().is_some()>
-                            <p
-                                role="alert"
-                                class="af-notice af-notice-warn text-xs mb-2 flex flex-wrap items-center gap-3"
-                                data-testid="mcbrowser-prefs-error"
-                            >
-                                <span>
-                                    {move || {
-                                        tt_with(
-                                            context,
-                                            "Could not save workspace preferences: {error}",
-                                            &[(
-                                                "error",
-                                                &pref_error.get().unwrap_or_default(),
-                                            )],
-                                        )
-                                    }}
-                                </span>
-                                <button
-                                    type="button"
-                                    class="underline"
-                                    data-testid="mcbrowser-prefs-retry"
-                                    on:click=move |_| retry_preferences()
-                                >
-                                    {move || tt(context, "Retry")}
-                                </button>
-                            </p>
-                        </Show>
-                        <p role="alert" class="text-sm text-rose-300">
-                            {move || {
-                                entries
-                                    .error
-                                    .get()
-                                    .or_else(|| policy.error.get())
-                                    .or_else(|| usage.error.get())
-                                    .map(|failure| tt(context, &failure.to_string()))
-                            }}
-                        </p>
-                        <Show when=move || entries.loading.get() && search_data.get().is_none()>
-                            <SkeletonBox class="h-36" />
-                        </Show>
                         <div
-                            class="min-h-36 rounded-sm"
-                            class=("outline-2", move || dragging.get())
-                            class=("outline-dashed", move || dragging.get())
-                            class=("outline-offset-4", move || dragging.get())
-                            class=("outline-[var(--af-selection)]", move || dragging.get())
+                            class=move || {
+                                if search_data.with(Option::is_some) {
+                                    "af-mcb-body af-mcb-searching"
+                                } else {
+                                    "af-mcb-body"
+                                }
+                            }
+                            data-dragging=move || dragging.get().then_some("true")
+                            on:dragenter=move |event: web_sys::DragEvent| {
+                                event.prevent_default();
+                                drag_depth.update(|d| *d = d.saturating_add(1));
+                                dragging.set(true);
+                            }
                             on:dragover=move |event: web_sys::DragEvent| {
                                 event.prevent_default();
+                                drag_depth.update(|d| *d = (*d).max(1));
                                 dragging.set(true);
                             }
                             on:dragleave=move |event: web_sys::DragEvent| {
                                 event.prevent_default();
-                                dragging.set(false);
+                                let related = event
+                                    .related_target()
+                                    .and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+                                let next_depth =
+                                    drag_depth.with_untracked(|d| d.saturating_sub(1));
+                                let left_container = match related {
+                                    // relatedTarget known: trust containment, reset the counter.
+                                    Some(related) => event
+                                        .current_target()
+                                        .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                                        .is_none_or(|current| !current.contains(Some(&related))),
+                                    // Safari and some boundaries report no relatedTarget: the
+                                    // enter/leave counter decides, hiding only at depth 0.
+                                    None => next_depth == 0,
+                                };
+                                if left_container {
+                                    drag_depth.set(0);
+                                    dragging.set(false);
+                                } else {
+                                    drag_depth.set(next_depth);
+                                }
                             }
                             on:drop=move |event: web_sys::DragEvent| {
                                 event.prevent_default();
+                                drag_depth.set(0);
                                 dragging.set(false);
-                                if let Some(files) = event.data_transfer().and_then(|data| data.files())
+                                if let Some(files) =
+                                    event.data_transfer().and_then(|data| data.files())
                                 {
                                     upload_files(files);
                                 }
                             }
                         >
                             <Show when=move || dragging.get()>
-                                <p class="text-xs text-slate-500 mb-3">
-                                    {move || tt(
-                                        context,
-                                        "Drop files here to upload to the current folder.",
-                                    )}
-                                </p>
-                            </Show>
-                            <div class=move || {
-                                if grid.get() {
-                                    "af-hairline-grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3"
-                                } else {
-                                    "flex flex-col"
-                                }
-                            }>
-                                <For
-                                    each=move || sorted.get()
-                                    key=move |row| (
-                                        context.active_server_id.get(),
-                                        text(row, "path"),
-                                        row["size"].as_u64().unwrap_or(0),
-                                        text(row, "modified"),
-                                    )
-                                    children=move |row| {
-                                        let row = StoredValue::new(row);
-                                        let thumb_failed = RwSignal::new(false);
-                                        let thumb_path = row.with_value(|row| {
-                                            let row_path = text(row, "path");
-                                            let size = row["size"].as_u64().unwrap_or(0);
-                                            if row["kind"] != "directory"
-                                                && media_kind(&row_path) == "image"
-                                                && size <= MAX_THUMBNAIL_SOURCE_BYTES
-                                            {
-                                                Some(encode(&row_path))
+                                <div class="af-fx-state af-mcb-drop-overlay" data-tone="drop">
+                                    <FxIcon name=FxIconName::Upload class="af-fx-state-icon" />
+                                    <h3>
+                                        {move || tt(
+                                            context,
+                                            "Drop files here to upload to the current folder.",
+                                        )}
+                                    </h3>
+                                    <p>
+                                        {move || {
+                                            let current = path.get();
+                                            let folder = if current.is_empty() {
+                                                tt(context, "McBrowser.workspace")
                                             } else {
-                                                None
-                                            }
-                                        });
-                                        let thumb_alt = row.with_value(|row| text(row, "name"));
-                                        view! {
-                                            <div class=move || {
-                                                if grid.get() {
-                                                    "af-tile p-3 flex flex-col gap-2"
-                                                } else {
-                                                    "af-row flex flex-wrap items-center gap-3"
+                                                current.split('/').collect::<Vec<_>>().join(" / ")
+                                            };
+                                            tt_with(
+                                                context,
+                                                "They go to {folder} and appear in Transfers.",
+                                                &[("folder", &folder)],
+                                            )
+                                        }}
+                                    </p>
+                                </div>
+                            </Show>
+                            <Show when=move || show_skeleton.get()>
+                                <WorkspaceSkeleton />
+                            </Show>
+                            <Show when=move || show_entries_error.get()>
+                                <div class="af-mcb-error" aria-busy=listing_busy>
+                                    <div class="af-fx-callout" data-tone="bad" role="alert">
+                                        <Icon name=IconName::CircleAlert />
+                                        <span class="af-fx-callout-title">
+                                            {move || tt(context, "Couldn’t load this folder")}
+                                        </span>
+                                        <span class="af-fx-callout-body">
+                                            // Keyed on the failure count: a retry that fails
+                                            // again gets a new text node (re-announced).
+                                            <For
+                                                each=move || [failed_reads.get()]
+                                                key=|attempt| *attempt
+                                                children=move |_| {
+                                                    move || entries_error.get().unwrap_or_default()
                                                 }
-                                            }>
-                                                {thumb_path.clone().map(|encoded| {
-                                                    let alt = thumb_alt.clone();
-                                                    view! {
-                                                        <Show when=move || grid.get() && can("read") && !thumb_failed.get()>
-                                                            <button
-                                                                type="button"
-                                                                class="af-thumb w-full"
-                                                                on:click=move |_| open_entry.run(row.get_value())
-                                                            >
-                                                                <img
-                                                                    src={
-                                                                        let encoded = encoded.clone();
-                                                                        move || {
-                                                                            context.active_server_id.track();
-                                                                            mcbrowser_preview_thumb_url_encoded(&encoded)
-                                                                        }
-                                                                    }
-                                                                    alt=alt.clone()
-                                                                    loading="lazy"
-                                                                    decoding="async"
-                                                                    class="w-full h-36 object-cover"
-                                                                    data-testid="mcbrowser-grid-thumb"
-                                                                    on:error=move |_| thumb_failed.set(true)
-                                                                />
-                                                            </button>
-                                                        </Show>
+                                            />
+                                        </span>
+                                        <span class="af-fx-callout-acts">
+                                            // Busy, not `disabled`: a disabled button drops
+                                            // focus in some browsers.
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-tone="danger"
+                                                aria-disabled=move || {
+                                                    retrying.get().then_some("true")
+                                                }
+                                                data-busy=move || retrying.get().then_some("true")
+                                                on:click=move |_| {
+                                                    if retrying.get_untracked() {
+                                                        return;
                                                     }
-                                                })}
-                                                <div class="flex flex-wrap items-center gap-3 min-w-0 w-full">
-                                                <label class="af-file-select">
-                                                    <input
-                                                        type="checkbox"
-                                                        aria-label=move || {
-                                                            row.with_value(|row| tt_with(
-                                                                context,
-                                                                "Select {name}",
-                                                                &[("name", &text(row, "name"))],
-                                                            ))
+                                                    refocus_listing.set_value(true);
+                                                    refresh.run(());
+                                                }
+                                            >
+                                                <Icon name=IconName::RefreshCw />
+                                                <span>
+                                                    {move || {
+                                                        if retrying.get() {
+                                                            tt(context, "Retrying…")
+                                                        } else {
+                                                            tt(context, "Common.refresh")
                                                         }
-                                                        prop:checked=move || {
-                                                            selected
-                                                                .with(|selection| {
-                                                                    selection.contains(&row.with_value(|row| text(row, "path")))
+                                                    }}
+                                                </span>
+                                            </button>
+                                        </span>
+                                    </div>
+                                </div>
+                            </Show>
+                            <Show when=move || show_listing.get() && sorted.with(Vec::is_empty)>
+                                <div class="af-fx-state" tabindex="-1" data-mcb-list-region="">
+                                    <FxIcon name=FxIconName::FolderOpen class="af-fx-state-icon" />
+                                    <h3>{move || tt(context, "No matching entries")}</h3>
+                                    <p>
+                                        {move || tt(
+                                            context,
+                                            "Create a folder, upload files, or change the search.",
+                                        )}
+                                    </p>
+                                    <div class="af-fx-state-acts">
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn"
+                                            on:click=move |_| tools_open.set(true)
+                                        >
+                                            <Icon name=IconName::SlidersHorizontal />
+                                            <span>{move || tt(context, "Open folder tools")}</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </Show>
+                            <Show when=move || {
+                                show_listing.get() && !sorted.with(Vec::is_empty) && !grid.get()
+                            }>
+                                <div
+                                    class="af-fx-scroll"
+                                    tabindex="-1"
+                                    data-mcb-list-region=""
+                                    aria-busy=listing_busy
+                                >
+                                    <table class="af-fx-table">
+                                        <caption class="af-fx-sr">
+                                            {move || {
+                                                let current = path.get();
+                                                if current.is_empty() {
+                                                    tt(context, "Files and folders in workspace")
+                                                } else {
+                                                    tt_with(
+                                                        context,
+                                                        "Files and folders in {path}",
+                                                        &[("path", &current)],
+                                                    )
+                                                }
+                                            }}
+                                        </caption>
+                                        <colgroup>
+                                            <col class="c-check" />
+                                            <col />
+                                            <col class="c-size" />
+                                            <col class="c-mod" />
+                                            <col class="c-act" />
+                                        </colgroup>
+                                        <thead>
+                                            <tr>
+                                                <th class="c-check">
+                                                    <label class="af-fx-hit">
+                                                        <input
+                                                            type="checkbox"
+                                                            class="af-fx-cb"
+                                                            aria-label=move || tt(context, "Select visible")
+                                                            disabled=move || visible_selection.get().1 == 0
+                                                            prop:checked=move || {
+                                                                visible_selection.with(|(checked, total)| {
+                                                                    *total > 0 && checked == total
                                                                 })
+                                                            }
+                                                            prop:indeterminate=move || {
+                                                                visible_selection.with(|(checked, total)| {
+                                                                    *checked > 0 && checked < total
+                                                                })
+                                                            }
+                                                            on:change=move |event| {
+                                                                toggle_visible(event_target_checked(&event))
+                                                            }
+                                                        />
+                                                    </label>
+                                                </th>
+                                                <th
+                                                    class="c-name"
+                                                    aria-sort=move || {
+                                                        if sort.get() == "name" {
+                                                            if descending.get() {
+                                                                "descending"
+                                                            } else {
+                                                                "ascending"
+                                                            }
+                                                        } else {
+                                                            "none"
                                                         }
-                                                        on:change=move |event| {
-                                                            let checked = event_target_checked(&event);
-                                                            let target = row.with_value(|row| text(row, "path"));
-                                                            selected
-                                                                .update(|selection| {
-                                                                    if checked {
-                                                                        selection.insert(target);
-                                                                    } else {
-                                                                        selection.remove(&target);
-                                                                    }
-                                                                });
-                                                        }
-                                                    />
-                                                </label>
-                                                <div class="flex-1 min-w-0">
+                                                    }
+                                                >
                                                     <button
                                                         type="button"
-                                                        class="text-left font-medium text-sm break-all hover:underline"
-                                                        disabled=move || !can("read")
-                                                        on:click=move |_| open_entry.run(row.get_value())
+                                                        class="af-mcb-sort-btn"
+                                                        on:click=move |_| {
+                                                            if sort.get_untracked() == "name" {
+                                                                descending.update(|d| *d = !*d);
+                                                            } else {
+                                                                sort.set("name".to_owned());
+                                                                descending.set(false);
+                                                            }
+                                                        }
                                                     >
-                                                        {move || {
-                                                            row.with_value(|row| {
-                                                                format!(
-                                                                    "{} {}",
-                                                                    tt(
-                                                                        context,
-                                                                        if row["kind"] == "directory" {
-                                                                            "Directory"
-                                                                        } else if row["kind"] == "symlink" {
-                                                                            "Link"
-                                                                        } else {
-                                                                            "File"
-                                                                        },
-                                                                    ),
-                                                                    text(row, "name"),
-                                                                )
-                                                            })
-                                                        }}
-                                                    </button>
-                                                    <p class="text-xs text-slate-400 break-all">
-                                                        {move || {
-                                                            row.with_value(|row| {
-                                                                let modified = crate::tabs::l10n::fmt_time(context, &text(row, "modified"));
-                                                                if row["kind"] == "directory" {
-                                                                    modified
+                                                        <span>{move || tt(context, "Name")}</span>
+                                                        <Show when=move || sort.get() == "name">
+                                                            {move || {
+                                                                if descending.get() {
+                                                                    view! { <FxIcon name=FxIconName::ArrowDown /> }.into_any()
                                                                 } else {
-                                                                    format!("{} · {}", bytes(row["size"].as_u64().unwrap_or(0)), modified)
+                                                                    view! { <Icon name=IconName::ArrowUp /> }.into_any()
                                                                 }
-                                                            })
-                                                        }}
-                                                    </p>
-                                                    <Show when=move || search_data.get().is_some()>
-                                                        <p class="text-xs text-slate-500 break-all">
-                                                            {row.with_value(|row| text(row, "path"))}
-                                                        </p>
-                                                    </Show>
-                                                </div>
-                                                {row
-                                                    .with_value(|row| {
-                                                        (row["kind"] != "directory")
-                                                            .then(|| {
-                                                                let encoded = encode(&text(row, "path"));
-                                                                view! {
-                                                                    <Show when=move || can("download")>
-                                                                        <a
-                                                                            class=move || {
-                                                                                if grid.get() {
-                                                                                    "af-btn af-flush-start self-start mt-auto"
-                                                                                } else {
-                                                                                    "af-btn af-flush-end"
-                                                                                }
-                                                                            }
-                                                                            href={
-                                                                                let encoded = encoded.clone();
-                                                                                move || {
-                                                                                    context.active_server_id.track();
-                                                                                    mcbrowser_download_url_encoded(&encoded)
-                                                                                }
-                                                                            }
-                                                                            download
-                                                                        >
-                                                                            {move || tt(context, "Common.download")}
-                                                                        </a>
-                                                                    </Show>
-                                                                }
-                                                            })
-                                                    })}
-                                                </div>
-                                            </div>
+                                                            }}
+                                                        </Show>
+                                                    </button>
+                                                </th>
+                                                <th class="c-size">{move || tt(context, "Size")}</th>
+                                                <th class="c-mod">{move || tt(context, "Modified")}</th>
+                                                <th class="c-act">
+                                                    <span class="af-fx-sr">
+                                                        {move || tt(context, "Common.download")}
+                                                    </span>
+                                                </th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <For
+                                                each=move || sorted.get()
+                                                key=move |row| (
+                                                    context.active_server_id.get(),
+                                                    text(row, "path"),
+                                                    row["size"].as_u64().unwrap_or(0),
+                                                    text(row, "modified"),
+                                                )
+                                                children=move |row| {
+                                                    view! {
+                                                        <EntryRow
+                                                            row
+                                                            selected
+                                                            policy
+                                                            search_data
+                                                            search_query=search_submitted
+                                                            open_entry
+                                                        />
+                                                    }
+                                                }
+                                            />
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </Show>
+                            <Show when=move || {
+                                show_listing.get() && !sorted.with(Vec::is_empty) && grid.get()
+                            }>
+                                <div class="af-mcb-grid-head">
+                                    <label class="af-fx-hit">
+                                        <input
+                                            type="checkbox"
+                                            class="af-fx-cb"
+                                            aria-label=move || tt(context, "Select visible")
+                                            disabled=move || visible_selection.get().1 == 0
+                                            prop:checked=move || {
+                                                visible_selection.with(|(checked, total)| {
+                                                    *total > 0 && checked == total
+                                                })
+                                            }
+                                            prop:indeterminate=move || {
+                                                visible_selection.with(|(checked, total)| {
+                                                    *checked > 0 && checked < total
+                                                })
+                                            }
+                                            on:change=move |event| {
+                                                toggle_visible(event_target_checked(&event))
+                                            }
+                                        />
+                                    </label>
+                                    <span class="af-mcb-grid-head-lbl" aria-hidden="true">
+                                        {move || tt(context, "Select visible")}
+                                    </span>
+                                </div>
+                                <div
+                                    class="af-mcb-grid"
+                                    use:track_grid
+                                    tabindex="-1"
+                                    data-mcb-list-region=""
+                                    aria-busy=listing_busy
+                                >
+                                    <For
+                                        each=move || sorted.get()
+                                        key=move |row| (
+                                            context.active_server_id.get(),
+                                            text(row, "path"),
+                                            row["size"].as_u64().unwrap_or(0),
+                                            text(row, "modified"),
+                                        )
+                                        children=move |row| {
+                                            view! {
+                                                <EntryTile
+                                                    row
+                                                    selected
+                                                    policy
+                                                    search_data
+                                                    search_query=search_submitted
+                                                    open_entry
+                                                />
+                                            }
                                         }
-                                    }
-                                />
-                            </div>
-                            <Show when=move || !entries.loading.get() && sorted.with(Vec::is_empty)>
-                                <EmptyState
-                                    title="No matching entries"
-                                    description="Create a folder, upload files, or change the search."
-                                />
+                                    />
+                                </div>
                             </Show>
                         </div>
-                    </Section>
-                    <Show when=move || !actions.results.with(Vec::is_empty)>
-                        <Section title=Signal::derive(move || tt(
-                            context,
-                            "McBrowser.operationResults",
-                        ))>
-                            <div class="max-h-80 overflow-auto obs-scroller">
-                                {move || {
-                                    actions
-                                        .results
-                                        .get()
-                                        .into_iter()
-                                        .map(|result| {
-                                            let summary = result.clone();
-                                            view! {
-                                                <div class="af-row text-xs space-y-1">
-                                                    <p class="font-medium break-all">
-                                                        {move || format!(
-                                                            "{} · {}",
-                                                            text(&summary, "path"),
-                                                            crate::tabs::l10n::fmt_label(&tt(context, &text(&summary, "status"))),
-                                                        )}
-                                                    </p>
-                                                    <pre class="af-code p-2 whitespace-pre-wrap break-words text-slate-400">
-                                                        {serde_json::to_string_pretty(
-                                                                result.get("details").unwrap_or(&result),
-                                                            )
-                                                            .unwrap_or_default()}
-                                                    </pre>
-                                                </div>
-                                            }
-                                        })
-                                        .collect_view()
-                                }}
-                            </div>
-                        </Section>
-                    </Show>
+                        <WorkspaceFooter
+                            sorted
+                            usage
+                            counts_known=Signal::derive(move || {
+                                can_read_files.get() && show_listing.get()
+                            })
+                        />
+                    </div>
+                    <OperationResults actions />
                 </Show>
                 <Show when=move || context.is_admin() && subtab.get() == "policy">
                     <PolicyAdmin />
@@ -926,20 +1152,18 @@ pub fn McBrowserTab() -> impl IntoView {
                     if let Some(url) =
                         crate::tabs::fileshare::share_url_for_context_untracked(context, &row)
                     {
+                        let created_path = text(&row, "path");
+                        let name = if created_path.is_empty() {
+                            leaf(&share_path.get_untracked()).to_owned()
+                        } else {
+                            leaf(&created_path).to_owned()
+                        };
+                        share_preview_name.set(name);
                         share_preview_url.set(url);
                     }
                     refresh.run(());
                 })
             />
-            <Show when=move || !share_preview_url.get().is_empty()>
-                <button
-                    type="button"
-                    class="af-btn"
-                    on:click=move |_| share_preview.set(true)
-                >
-                    {move || tt(context, "Last created share URL / QR")}
-                </button>
-            </Show>
             <Modal open=share_preview title="Public share">
                 <ShareLinkDetails url=share_preview_url />
             </Modal>

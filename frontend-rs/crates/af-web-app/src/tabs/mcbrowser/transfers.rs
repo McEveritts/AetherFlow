@@ -2,6 +2,17 @@ mod upload;
 
 use super::*;
 
+pub(crate) const MAX_CONCURRENT_UPLOADS: usize = 3;
+
+fn format_upload_limit(limit_bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if limit_bytes > 0 && limit_bytes.is_multiple_of(GIB) {
+        format!("{} GiB", limit_bytes / GIB)
+    } else {
+        bytes(limit_bytes)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TransferStatus {
     Queued,
@@ -382,7 +393,7 @@ impl TransferQueue {
         self.inner.update_value(|inner| {
             let active = inner.jobs.iter().filter(|job| job.borrow().running).count();
             for job in &inner.jobs {
-                if launch.len() + active >= 3 {
+                if launch.len() + active >= MAX_CONCURRENT_UPLOADS {
                     break;
                 }
                 let mut job = job.borrow_mut();
@@ -483,175 +494,273 @@ impl TransferQueue {
     }
 }
 
+fn transfer_status_tone(status: TransferStatus) -> &'static str {
+    match status {
+        TransferStatus::Queued | TransferStatus::Preparing | TransferStatus::Uploading => "active",
+        TransferStatus::Paused | TransferStatus::Uncertain => "warn",
+        TransferStatus::Failed => "bad",
+        TransferStatus::Completed => "ok",
+        TransferStatus::Cancelled | TransferStatus::Cancelling => "muted",
+    }
+}
+
 #[component]
 pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
     let context = app();
     view! {
-        <Drawer open=queue.open title="Transfer queue">
-            <p class="text-xs text-slate-400 mb-3">
-                {move || tt(
-                    context,
-                    "Progress counts acknowledged bytes. Pause and cancel abort the current request immediately. Resume checks server progress; larger files resume in 4 MiB chunks.",
-                )}
-            </p>
-            <div class="max-h-[65vh] overflow-y-auto obs-scroller">
-                <For
-                    each=move || queue.rows.get()
-                    key=|row| (
-                        row.id,
-                        row.sent,
-                        row.status.label(),
-                        row.message.clone(),
-                        row.path.clone(),
-                    )
-                    children=move |row| {
-                        let id = row.id;
-                        let percent = if row.size == 0 {
-                            if row.status == TransferStatus::Completed { 100.0 } else { 0.0 }
-                        } else {
-                            row.sent as f64 / row.size as f64 * 100.0
-                        };
-                        let menu_name = row.path.clone();
-                        let can_pause = matches!(
-                            row.status,
-                            TransferStatus::Queued | TransferStatus::Preparing | TransferStatus::Uploading
-                        );
-                        let can_resume = matches!(
-                            row.status,
-                            TransferStatus::Paused | TransferStatus::Failed | TransferStatus::Uncertain
-                        );
-                        // Cancel is the only destructive action: it sits in the overflow menu
-                        // whenever the row already shows Pause or Resume.
-                        let cancel_button = move |class: &'static str| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class=class
-                                    data-tone="danger"
-                                    disabled=move || !context.can_write_area(PeerArea::Files)
-                                    title=move || {
-                                        context
-                                            .area_block_reason(PeerArea::Files, true)
-                                            .unwrap_or_default()
-                                    }
-                                    on:click=move |_| queue.control(id, "cancel")
-                                >
-                                    {move || tt(context, "Cancel")}
-                                </button>
-                            }
-                        };
-                        view! {
-                            <div class="af-row space-y-2">
-                                <p class="font-medium text-sm break-all">{row.path}</p>
-                                <div class="flex justify-between gap-2 text-xs text-slate-400">
-                                    <span>{move || tt(context, row.status.label())}</span>
-                                    <span>
-                                        {move || tt_with(context, "{pct}% · {sent} / {total} · {rate}/s", &[("pct", &format!("{:.1}", percent)), ("sent", &(bytes(row.sent)).to_string()), ("total", &(bytes(row.size)).to_string()), ("rate", &(bytes(row.rate as u64)).to_string())])}
-                                    </span>
-                                </div>
-                                <progress
-                                    max="100"
-                                    value=percent
-                                    class="w-full"
-                                    aria-label=move || tt(context, "Acknowledged upload progress")
-                                />
-                                <p role="status" class="text-xs text-amber-200 break-words">
-                                    {move || tt(context, &row.message)}
-                                </p>
-                                <div class="af-actions">
-                                    {can_pause
-                                        .then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="af-btn"
-                                                    disabled=move || !context.can_write_area(PeerArea::Files)
-                                                    title=move || {
-                                                        context
-                                                            .area_block_reason(PeerArea::Files, true)
-                                                            .unwrap_or_default()
-                                                    }
-                                                    on:click=move |_| queue.control(id, "pause")
-                                                >
-                                                    {move || tt(context, "Pause")}
-                                                </button>
-                                            }
-                                        })}
-                                    {can_resume
-                                        .then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="af-btn"
-                                                    data-tone="accent"
-                                                    disabled=move || !context.can_write_area(PeerArea::Files)
-                                                    title=move || {
-                                                        context
-                                                            .area_block_reason(PeerArea::Files, true)
-                                                            .unwrap_or_default()
-                                                    }
-                                                    on:click=move |_| queue.control(id, "resume")
-                                                >
-                                                    {move || tt(
-                                                        context,
-                                                        if row.status == TransferStatus::Paused {
-                                                            "Resume"
-                                                        } else {
-                                                            "Retry / reconcile"
-                                                        },
-                                                    )}
-                                                </button>
-                                            }
-                                        })}
-                                    {(!row.status.terminal())
-                                        .then(|| {
-                                            if can_pause || can_resume {
-                                                view! {
-                                                    <ActionMenu label=Signal::derive(move || {
-                                                        tt_with(context, "More actions for {name}", &[("name", &menu_name)])
-                                                    })>
-                                                        {cancel_button("af-btn")}
-                                                    </ActionMenu>
-                                                }
-                                                .into_any()
-                                            } else {
-                                                cancel_button("af-btn").into_any()
-                                            }
-                                        })}
-                                </div>
-                            </div>
-                        }
-                    }
-                />
-                <Show when=move || queue.rows.with(Vec::is_empty)>
-                    <EmptyState
-                        title="No transfers"
-                        description="Choose files or drop them into the workspace."
-                    />
-                </Show>
-            </div>
-            <button
-                type="button"
-                class="af-btn af-flush-start mt-4"
-                on:click=move |_| {
-                    queue
-                        .inner
-                        .update_value(|inner| {
-                            inner.jobs.retain(|job| {
-                                let mut job = job.borrow_mut();
-                                if job.row.status.terminal() {
-                                    job.abort_request();
-                                    false
-                                } else {
-                                    true
+        <div class="af-transfers-host">
+            <Drawer open=queue.open title="Transfer queue">
+                <p class="af-fx-dr-note">
+                    {move || tt(
+                        context,
+                        "Progress counts acknowledged bytes. Pause and cancel abort the current request immediately. Resume checks server progress; larger files resume in 4 MiB chunks.",
+                    )}
+                </p>
+                <div class="af-fx-dr-list af-v2-scroll">
+                    <For
+                        each=move || queue.rows.get()
+                        key=|row| (
+                            row.id,
+                            row.sent,
+                            row.status.label(),
+                            row.message.clone(),
+                            row.path.clone(),
+                        )
+                        children=move |row| {
+                            let id = row.id;
+                            let percent = if row.size == 0 {
+                                if row.status == TransferStatus::Completed { 100.0 } else { 0.0 }
+                            } else {
+                                row.sent as f64 / row.size as f64 * 100.0
+                            };
+                            let menu_name = row.path.clone();
+                            let status_tone = transfer_status_tone(row.status);
+                            let meter_tone = match row.status {
+                                TransferStatus::Paused | TransferStatus::Uncertain => Some("warn"),
+                                _ => None,
+                            };
+                            let show_meter = !row.status.terminal()
+                                && row.status != TransferStatus::Failed;
+                            let can_pause = matches!(
+                                row.status,
+                                TransferStatus::Queued
+                                    | TransferStatus::Preparing
+                                    | TransferStatus::Uploading
+                            );
+                            let can_resume = matches!(
+                                row.status,
+                                TransferStatus::Paused
+                                    | TransferStatus::Failed
+                                    | TransferStatus::Uncertain
+                            );
+                            let has_actions = can_pause || can_resume || !row.status.terminal();
+                            // Cancel is the only destructive action. It goes in the overflow menu
+                            // only while Pause or Resume (not Retry) is shown; next to Retry and on
+                            // Cancelling rows it stays a standalone button.
+                            let cancel_button = move |class: &'static str| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=class
+                                        data-tone="danger"
+                                        disabled=move || !context.can_write_area(PeerArea::Files)
+                                        title=move || {
+                                            context
+                                                .area_block_reason(PeerArea::Files, true)
+                                                .unwrap_or_default()
+                                        }
+                                        on:click=move |_| queue.control(id, "cancel")
+                                    >
+                                        {move || tt(context, "Cancel")}
+                                    </button>
                                 }
-                            })
-                        });
-                    queue.publish();
-                }
-            >
-                {move || tt(context, "Clear finished")}
-            </button>
-        </Drawer>
+                            };
+                            let is_completed = row.status == TransferStatus::Completed;
+                            let row_size = row.size;
+                            let row_sent = row.sent;
+                            let row_rate = row.rate;
+                            let row_status = row.status;
+                            let has_message = !row.message.is_empty();
+                            let row_message = row.message;
+                            view! {
+                                <div class="af-fx-xr">
+                                    <p class="af-fx-xr-path">{row.path}</p>
+                                    <p class="af-fx-xr-meta">
+                                        <span class="af-fx-xr-st" data-tone=status_tone>
+                                            {move || tt(context, row_status.label())}
+                                        </span>
+                                        <span class="af-fx-num">
+                                            {move || {
+                                                if is_completed {
+                                                    bytes(row_size)
+                                                } else {
+                                                    tt_with(
+                                                        context,
+                                                        "{pct}% · {sent} / {total} · {rate}/s",
+                                                        &[
+                                                            ("pct", &format!("{:.1}", percent)),
+                                                            ("sent", &bytes(row_sent)),
+                                                            ("total", &bytes(row_size)),
+                                                            ("rate", &bytes(row_rate as u64)),
+                                                        ],
+                                                    )
+                                                }
+                                            }}
+                                        </span>
+                                    </p>
+                                    {show_meter.then(|| {
+                                        view! {
+                                            <progress
+                                                max="100"
+                                                value=percent
+                                                class="af-fx-meter af-fx-xr-meter"
+                                                data-tone=meter_tone
+                                                aria-label=move || tt(context, "Acknowledged upload progress")
+                                            />
+                                        }
+                                    })}
+                                    {has_message.then(|| {
+                                        view! {
+                                            <p role="status" class="af-fx-xr-msg">
+                                                {move || tt(context, &row_message)}
+                                            </p>
+                                        }
+                                    })}
+                                    {has_actions.then(|| {
+                                        view! {
+                                            <div class="af-fx-xr-acts">
+                                                {can_pause.then(|| {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="af-v2-btn af-v2-btn--sm"
+                                                            disabled=move || !context.can_write_area(PeerArea::Files)
+                                                            title=move || {
+                                                                context
+                                                                    .area_block_reason(PeerArea::Files, true)
+                                                                    .unwrap_or_default()
+                                                            }
+                                                            on:click=move |_| queue.control(id, "pause")
+                                                        >
+                                                            <FxIcon name=FxIconName::Pause />
+                                                            {move || tt(context, "Pause")}
+                                                        </button>
+                                                    }
+                                                })}
+                                                {can_resume.then(|| {
+                                                    let is_paused = row_status == TransferStatus::Paused;
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="af-v2-btn af-v2-btn--sm"
+                                                            data-tone="accent"
+                                                            disabled=move || !context.can_write_area(PeerArea::Files)
+                                                            title=move || {
+                                                                context
+                                                                    .area_block_reason(PeerArea::Files, true)
+                                                                    .unwrap_or_default()
+                                                            }
+                                                            on:click=move |_| queue.control(id, "resume")
+                                                        >
+                                                            {if is_paused {
+                                                                view! { <FxIcon name=FxIconName::Play /> }.into_any()
+                                                            } else {
+                                                                view! { <af_web_ui::Icon name=af_web_ui::IconName::RefreshCw /> }.into_any()
+                                                            }}
+                                                            {move || tt(
+                                                                context,
+                                                                if is_paused {
+                                                                    "Resume"
+                                                                } else {
+                                                                    "Retry / reconcile"
+                                                                },
+                                                            )}
+                                                        </button>
+                                                    }
+                                                })}
+                                                {(!row_status.terminal()).then(|| {
+                                                    let cancel_in_menu =
+                                                        can_pause || row_status == TransferStatus::Paused;
+                                                    if cancel_in_menu {
+                                                        view! {
+                                                            <ActionMenu
+                                                                label=Signal::derive(move || {
+                                                                    tt_with(context, "More actions for {name}", &[("name", &menu_name)])
+                                                                })
+                                                                icon_trigger=true
+                                                            >
+                                                                {cancel_button("af-v2-btn")}
+                                                            </ActionMenu>
+                                                        }
+                                                        .into_any()
+                                                    } else {
+                                                        cancel_button("af-v2-btn af-v2-btn--sm").into_any()
+                                                    }
+                                                })}
+                                            </div>
+                                        }
+                                    })}
+                                </div>
+                            }
+                        }
+                    />
+                    <Show when=move || queue.rows.with(Vec::is_empty)>
+                        <EmptyState
+                            title="No transfers"
+                            description="Choose files or drop them into the workspace."
+                        />
+                    </Show>
+                </div>
+                <div class="af-fx-dr-foot">
+                    <span>
+                        {move || {
+                            tt_with(
+                                context,
+                                "{count} uploads at a time · up to {max} per file",
+                                &[
+                                    ("count", &MAX_CONCURRENT_UPLOADS.to_string()),
+                                    ("max", &format_upload_limit(MAX_UPLOAD_BYTES)),
+                                ],
+                            )
+                        }}
+                    </span>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        data-variant="ghost"
+                        on:click=move |_| {
+                            queue
+                                .inner
+                                .update_value(|inner| {
+                                    inner.jobs.retain(|job| {
+                                        let mut job = job.borrow_mut();
+                                        if job.row.status.terminal() {
+                                            job.abort_request();
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                });
+                            queue.publish();
+                        }
+                    >
+                        {move || tt(context, "Clear finished")}
+                    </button>
+                </div>
+            </Drawer>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod transfer_limit_tests {
+    use super::*;
+
+    #[test]
+    fn transfer_footnote_constants_derive_from_queue_limits() {
+        assert_eq!(MAX_CONCURRENT_UPLOADS, 3);
+        assert_eq!(format_upload_limit(MAX_UPLOAD_BYTES), "64 GiB");
+        assert_eq!(format_upload_limit(50 * 1024 * 1024), "50.0 MiB");
     }
 }

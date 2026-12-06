@@ -1,26 +1,32 @@
 //! Fileshare layout and authentication-scoped, component-owned bearer URLs.
 use crate::state::app;
 use crate::tabs::l10n::{tt, TabPanel, TabsBar};
+use crate::tabs::mcbrowser::fx_icons::FxIconName;
+use af_web_ui::IconName;
 use leptos::prelude::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
+mod directory_picker;
 mod local_storage;
 mod paths;
 mod policy_audit;
+mod share_create;
+mod share_links;
 mod shares;
 mod storage;
 mod types;
 mod upload;
-pub(crate) use local_storage::DirectoryPicker;
+pub(crate) use directory_picker::DirectoryPicker;
 use local_storage::LocalStorage;
 pub(crate) use paths::parent_path;
 pub(super) use paths::{encode, relative_path, text};
 use policy_audit::{ShareAuditView, SharePolicyView};
-use shares::PublicShareLinks;
-pub(super) use shares::{
+pub(super) use share_create::{ShareCreateModal, ShareLinkDetails};
+pub(super) use share_links::{
     share_origin_available, share_origin_available_untracked, share_origin_block_reason,
-    share_url_for_context_untracked, ShareCreateModal, ShareLinkDetails,
+    share_url_for_context_untracked,
 };
+use shares::PublicShareLinks;
 pub(crate) use upload::upload_id;
 const SHARES: &str = "/api/v1/auth/mcbrowser/shares";
 const SHARES_CHANGED: &str = "af:mcbrowser-shares-changed";
@@ -105,7 +111,7 @@ pub fn FileshareTab() -> impl IntoView {
     });
     let active = RwSignal::new("local".to_owned());
     view! {
-        <section class="af-page">
+        <section class="af-page af-files af-fs" data-ui="v2">
             <header class="af-page-intro af-page-intro-plain">
                 <div class="min-w-0">
                     <h2 class="af-page-title">
@@ -128,6 +134,12 @@ pub fn FileshareTab() -> impl IntoView {
                     if context.is_admin() { tabs.push(("audit".into(), tt(context, "Audit log"))); }
                     tabs
                 })
+                icons=vec![
+                    ("local".into(), IconName::HardDrive.paths()),
+                    ("shares".into(), FxIconName::Link.paths()),
+                    ("policy".into(), IconName::ShieldCheck.paths()),
+                    ("audit".into(), IconName::History.paths()),
+                ]
             />
             <TabPanel id_prefix="fileshare" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "local">
@@ -251,5 +263,70 @@ mod tests {
         assert!(absolute_path("relative").is_err());
         assert!(absolute_path("/mnt/\0bad").is_err());
         assert!(relative_path("../private", false).is_err());
+    }
+
+    #[test]
+    fn shared_file_name_splitter_handles_compound_and_non_ascii_names() {
+        use crate::tabs::mcbrowser::fx_icons::{file_icon_for, split_extension, FxIconName};
+
+        assert_eq!(
+            split_extension("Interstellar.Horizon.2025.2160p.HEVC.mkv"),
+            ("Interstellar.Horizon.2025.2160p.HEVC", ".mkv")
+        );
+        assert_eq!(
+            split_extension("atlas-backup-2026-11-25.tar.zst"),
+            ("atlas-backup-2026-11-25", ".tar.zst")
+        );
+        assert_eq!(split_extension("README"), ("README", ""));
+        assert_eq!(split_extension(".bashrc"), (".bashrc", ""));
+        assert_eq!(split_extension("trailing."), ("trailing.", ""));
+        assert_eq!(split_extension("über.md"), ("über", ".md"));
+        assert_eq!(split_extension("Amélie.mkv"), ("Amélie", ".mkv"));
+        assert_eq!(split_extension("日本語.txt"), ("日本語", ".txt"));
+        assert_eq!(split_extension("Amélie.tar.gz"), ("Amélie", ".tar.gz"));
+        assert_eq!(split_extension("über.tar.zst"), ("über", ".tar.zst"));
+        assert_eq!(split_extension("日本語.tar.xz"), ("日本語", ".tar.xz"));
+        assert_eq!(split_extension("ü.md"), ("ü", ".md"));
+
+        assert_eq!(file_icon_for("Movies", true), FxIconName::Folder);
+        assert_eq!(file_icon_for("movie.mkv", false), FxIconName::FileVideo);
+        assert_eq!(
+            file_icon_for("backup.tar.zst", false),
+            FxIconName::FileArchive
+        );
+        assert_eq!(
+            file_icon_for("data.csv", false),
+            FxIconName::FileSpreadsheet
+        );
+        assert_eq!(file_icon_for("über.md", false), FxIconName::FileText);
+        assert_eq!(file_icon_for("日本語.txt", false), FxIconName::FileText);
+        assert_eq!(file_icon_for("config.toml", false), FxIconName::FileCode);
+        assert_eq!(file_icon_for("diagram.png", false), FxIconName::FileImage);
+        assert_eq!(file_icon_for("binary.bin", false), FxIconName::File);
+    }
+
+    #[test]
+    fn share_subtitle_formats_expiry_and_never_expires() {
+        use super::share_create::format_share_subtitle;
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let context = crate::state::AppContext::new();
+            assert_eq!(format_share_subtitle(context, "", None), "");
+            assert_eq!(
+                format_share_subtitle(context, "Media/movie.mkv", None),
+                "Media/movie.mkv · never expires"
+            );
+            assert_eq!(
+                format_share_subtitle(context, "Media/movie.mkv", Some("   ")),
+                "Media/movie.mkv · never expires"
+            );
+            let with_expiry =
+                format_share_subtitle(context, "Media/movie.mkv", Some("2026-12-04T11:02:00Z"));
+            assert!(
+                with_expiry.starts_with("Media/movie.mkv · expires "),
+                "unexpected subtitle: {with_expiry}"
+            );
+        });
     }
 }

@@ -31,25 +31,42 @@ async function signIn(page: Page) {
   await page.goto('/login');
   await page.locator('input[type="text"]').first().fill(process.env.E2E_ADMIN_USER!);
   await page.locator('input[type="password"]').first().fill(process.env.E2E_ADMIN_PASS!);
+  // The shell decides whether to open the first-run "Welcome to AetherFlow" dialog from
+  // the first authenticated `GET /api/v1/auth/settings` after login. Wait for that
+  // response (registered before the login click) and branch on its `setupCompleted`
+  // flag, instead of probing the dialog with a non-waiting `isVisible()` that can run
+  // before the settings request settles on a fresh database.
   const submit = async () => {
     const result = page.waitForResponse((response) =>
       new URL(response.url()).pathname === '/api/v1/public/auth/login'
         && response.request().method() === 'POST');
+    // Own budget: it spans the click, the login hash and the WASM shell boot, which can
+    // exceed the 15s page default on a loaded host before the settings GET even starts.
+    const settings = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/api/v1/auth/settings'
+        && response.request().method() === 'GET'
+        && response.status() === 200, { timeout: 60_000 });
+    // A rejected (429) attempt never produces the settings response; keep the
+    // unobserved promise from surfacing as an unhandled rejection at page close.
+    settings.catch(() => undefined);
     await page.locator('button[type="submit"]').click();
-    return result;
+    return { response: await result, settings };
   };
-  let response = await submit();
+  let { response, settings } = await submit();
   if (response.status() === 429) {
     const delay = Number(response.headers()['retry-after']);
     expect(delay).toBeGreaterThan(0);
     expect(delay).toBeLessThanOrEqual(60);
     await page.waitForTimeout(delay * 1000);
-    response = await submit();
+    ({ response, settings } = await submit());
   }
   expect(response.status()).toBe(200);
+  const settingsBody = await (await settings).json();
+  expect(typeof settingsBody.setupCompleted).toBe('boolean');
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
-  if (await onboarding.isVisible()) {
+  if (settingsBody.setupCompleted === false) {
+    await expect(onboarding).toBeVisible();
     await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);

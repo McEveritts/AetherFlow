@@ -4260,13 +4260,66 @@ fn filter_danger_hits<'a>(hits: &[DangerHit<'a>], theme: &str, state: &str) -> V
         .collect()
 }
 
-/// A v2 selector that the shared-skin cascade checks judge. Settings' own page rules are left out:
-/// the shared skins they guard never reach that page (see `settings_v2_css_is_scoped_and_other_pages_exclude_it`),
-/// so the page keeps its reviewed switch, menu and callout buttons.
+/// A v2 selector that the shared-skin cascade checks judge. Settings' and Files' own page rules are
+/// left out: the shared skins they guard never reach those pages (see
+/// `settings_v2_css_is_scoped_and_other_pages_exclude_it` and
+/// `files_v2_css_is_scoped_and_other_pages_exclude_it`), so the pages keep their reviewed switch,
+/// disabled and callout buttons. Files' menus are judged on their own by the menu-danger, the
+/// trigger open-state and the disabled-menu-item checks (`MenuSkinScope::Files`).
 fn is_shared_skin_selector(sel: &str) -> bool {
     !sel.is_empty()
         && is_v2_scoped_selector(sel)
         && !css_selector_requires_class(sel, &|class| class == "af-settings")
+        && !css_selector_requires_class(sel, &is_files_v2_class)
+}
+
+/// The menu skin a menu cascade check judges. The shared v2 menu skin never reaches Files (it
+/// excludes `.af-files *`), and Files' menu rules never leave Files, so each skin is checked against
+/// its own resting and generic rules rather than against the other's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuSkinScope {
+    /// Every v2 menu rule outside Settings and Files.
+    Shared,
+    /// Files' (McBrowser and File Share) own rules: selectors that require a Files-only class.
+    Files,
+}
+
+impl MenuSkinScope {
+    const ALL: [MenuSkinScope; 2] = [MenuSkinScope::Shared, MenuSkinScope::Files];
+
+    fn admits(self, sel: &str) -> bool {
+        match self {
+            MenuSkinScope::Shared => is_shared_skin_selector(sel),
+            MenuSkinScope::Files => {
+                !sel.is_empty()
+                    && is_v2_scoped_selector(sel)
+                    && css_selector_requires_class(sel, &is_files_v2_class)
+            }
+        }
+    }
+
+    /// Inserted after a violation's tag, so the tags stay the same for both scopes.
+    fn label(self) -> &'static str {
+        match self {
+            MenuSkinScope::Shared => "",
+            MenuSkinScope::Files => "(Files) ",
+        }
+    }
+}
+
+/// True when the selector's subject is a direct child of `.af-menu`, judged on the positive part so
+/// an exclusion such as `:where(:not(.af-menu > *))` does not read as a menu item.
+fn css_selector_targets_menu_item(sel: &str) -> bool {
+    let positive = css_split_not_groups(sel).1;
+    positive.contains(".af-menu >") || positive.contains(".af-menu>")
+}
+
+/// True when the selector excludes menu items, `:not(.af-menu > *)` (inside a `:where()` or not).
+fn css_selector_excludes_menu_items(sel: &str) -> bool {
+    css_split_not_groups(sel)
+        .0
+        .iter()
+        .any(|group| group.contains(".af-menu"))
 }
 
 /// Inside `[data-ui="v2"] .af-menu`, a danger item is a rose label on a transparent row;
@@ -4274,11 +4327,19 @@ fn is_shared_skin_selector(sel: &str) -> bool {
 /// disabled item. An earlier revision broke this twice through specificity: the generic tonal
 /// `.af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"])` fill (0,5,0) beat the
 /// (0,4,0) menu reset, and an unguarded light-theme danger colour (0,5,1) beat the (0,4,0)
-/// `:disabled` rule. This check fails on either shape.
+/// `:disabled` rule. This check fails on either shape, for the shared skin and for Files' own.
 fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
+    MenuSkinScope::ALL
+        .into_iter()
+        .flat_map(|scope| check_v2_menu_danger_cascade_in(css, scope))
+        .collect()
+}
+
+fn check_v2_menu_danger_cascade_in(css: &str, scope: MenuSkinScope) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let rules = parse_css_rules(&stripped);
     let mut violations = Vec::new();
+    let label = scope.label();
 
     let mut generic: Vec<DangerHit> = Vec::new();
     let mut menu: Vec<DangerHit> = Vec::new();
@@ -4287,18 +4348,18 @@ fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| is_shared_skin_selector(s))
+            .filter(|s| scope.admits(s))
         {
             if !sel.contains(r#"[data-tone="danger"]"#) {
                 continue;
             }
-            let is_menu = sel.contains(".af-menu >") || sel.contains(".af-menu>");
+            let is_menu = css_selector_targets_menu_item(sel);
             if is_menu
                 && !css_selector_is_disabled_state(sel)
                 && !css_selector_has_enabled_guard(sel)
             {
                 violations.push(format!(
-                    "[v2-menu-danger-unguarded] frontend-rs/styles/input.css:{} `{sel}` styles a menu danger item without `:not(:disabled)` and `:not([aria-disabled=\"true\"])`, so it can outrank the disabled menu-item rule",
+                    "[v2-menu-danger-unguarded] {label}frontend-rs/styles/input.css:{} `{sel}` styles a menu danger item without `:not(:disabled)` and `:not([aria-disabled=\"true\"])`, so it can outrank the disabled menu-item rule",
                     rule.selector_line
                 ));
             }
@@ -4318,12 +4379,16 @@ fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
             if is_menu {
                 if css_selector_interaction_state(sel) == "rest" && background != "transparent" {
                     violations.push(format!(
-                        "[v2-menu-danger-filled-at-rest] frontend-rs/styles/input.css:{} `{sel}` paints `{background}` on a menu danger item at rest; it must be `transparent`",
+                        "[v2-menu-danger-filled-at-rest] {label}frontend-rs/styles/input.css:{} `{sel}` paints `{background}` on a menu danger item at rest; it must be `transparent`",
                         rule.selector_line
                     ));
                 }
                 menu.push(hit);
-            } else if subject.contains(".af-btn") && !sel.contains("[data-confirm") {
+            } else if subject.contains(".af-btn")
+                && !sel.contains("[data-confirm")
+                && !css_selector_excludes_menu_items(sel)
+            {
+                // A generic fill that excludes menu items (`:where(:not(.af-menu > *))`) cannot reach them.
                 generic.push(hit);
             }
         }
@@ -4342,7 +4407,7 @@ fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
                 });
                 if winner.is_none() {
                     violations.push(format!(
-                        "[v2-menu-danger-loses] ({theme}, {state}) frontend-rs/styles/input.css:{} generic `{g_sel}` {g_spec:?} outranks every `.af-menu` danger background rule for that state ({:?}); a menu danger item would take the generic tonal fill",
+                        "[v2-menu-danger-loses] {label}({theme}, {state}) frontend-rs/styles/input.css:{} generic `{g_sel}` {g_spec:?} outranks every `.af-menu` danger background rule for that state ({:?}); a menu danger item would take the generic tonal fill",
                         rules[*g_idx].selector_line,
                         menu_hits
                             .iter()
@@ -4536,7 +4601,7 @@ const SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST: &[(&str, &str, &str, &str)] = 
         "hover fill (background-color, not a border) one step above --af-svc-outline-ctrl-bg on the dark v1 Network host; v2 dialog and light hosts reset it to surface-3",
     ),
     (
-        r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit))"#,
+        r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit))"#,
         "--af-chart-hover-stroke",
         "var(--af-v2-border-strong)",
         "Dashboard chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
@@ -4623,7 +4688,7 @@ fn svcmkt_v2_heavy_custom_properties_are_allow_listed() {
   --af-svc-outline-divider: var(--af-v2-border-default);
 }
 [data-ui="v2"] .af-mkt-card { --af-mkt-edge: var(--af-v2-border-strong); }
-[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 [data-ui="v2"]:where(.af-streaming) .af-chart { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 :root { --af-v2-border-default: #1f2937; }
 "#;
@@ -4680,9 +4745,21 @@ fn css_is_unfilled_background(value: &str) -> bool {
 /// (`.af-menu-anchor:has(> .af-menu:popover-open) > .af-menu-trigger`): that is an open rule too and
 /// must paint a real fill, but it covers only its own scope, so it neither satisfies the required
 /// sibling hook nor raises the specificity the resting rules are compared with.
+///
+/// The shared skin and Files' own skin are checked separately, each against its own resting rules.
+/// Files' pass is stricter: every Files resting trigger needs its own open rule (the same selector
+/// plus the open hook) that outranks it, and it runs only when Files styles the trigger at all.
 fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
+    MenuSkinScope::ALL
+        .into_iter()
+        .flat_map(|scope| check_v2_menu_trigger_open_state_in(css, scope))
+        .collect()
+}
+
+fn check_v2_menu_trigger_open_state_in(css: &str, scope: MenuSkinScope) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let mut violations = Vec::new();
+    let label = scope.label();
     let mut rest: Vec<((u32, u32, u32), String)> = Vec::new();
     let mut open: Vec<((u32, u32, u32), String, usize)> = Vec::new();
     for rule in parse_css_rules(&stripped) {
@@ -4695,7 +4772,14 @@ fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && is_v2_scoped_selector(s))
+            // Each skin against its own rules: the shared open state never reaches Files, and Files'
+            // trigger rules never leave it.
+            .filter(|s| {
+                !s.is_empty()
+                    && is_v2_scoped_selector(s)
+                    && (scope == MenuSkinScope::Files)
+                        == css_selector_requires_class(s, &is_files_v2_class)
+            })
         {
             let subject = selector_subject(sel);
             // Only a positive `.af-menu-trigger` makes the trigger the subject; `:not(.af-menu-trigger)` does not.
@@ -4708,12 +4792,12 @@ fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
             if is_open {
                 if !subject.contains(":has(+ .af-menu") {
                     violations.push(format!(
-                        "[v2-menu-trigger-open-hook] frontend-rs/styles/input.css:{} `{sel}` must reach the menu as the trigger's next sibling (`:has(+ .af-menu:popover-open)`), as ActionMenu renders it",
+                        "[v2-menu-trigger-open-hook] {label}frontend-rs/styles/input.css:{} `{sel}` must reach the menu as the trigger's next sibling (`:has(+ .af-menu:popover-open)`), as ActionMenu renders it",
                         rule.selector_line
                     ));
                 } else if css_is_unfilled_background(background) {
                     violations.push(format!(
-                        "[v2-menu-trigger-open-unfilled] frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; the open trigger keeps the hover fill",
+                        "[v2-menu-trigger-open-unfilled] {label}frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; the open trigger keeps the hover fill",
                         rule.selector_line
                     ));
                 } else {
@@ -4726,7 +4810,7 @@ fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
             } else if hooked_above {
                 if css_is_unfilled_background(background) && !css_selector_is_disabled_state(sel) {
                     violations.push(format!(
-                        "[v2-menu-trigger-open-unfilled] frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; the open trigger keeps the hover fill",
+                        "[v2-menu-trigger-open-unfilled] {label}frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; the open trigger keeps the hover fill",
                         rule.selector_line
                     ));
                 }
@@ -4737,6 +4821,26 @@ fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
                 rest.push((css_selector_specificity(sel), sel.to_string()));
             }
         }
+    }
+    if scope == MenuSkinScope::Files {
+        // Files' pass applies only while Files styles the trigger; then each resting rule needs an
+        // open rule of its own (its selector plus the hook) that outranks it.
+        for (spec, sel) in &rest {
+            let own_open = open
+                .iter()
+                .filter(|(_, open_sel, _)| open_sel.starts_with(sel.as_str()))
+                .max_by_key(|(open_spec, _, _)| *open_spec);
+            match own_open {
+                None => violations.push(format!(
+                    "[v2-menu-trigger-open-missing] {label}no unconditional `{sel}:has(+ .af-menu:popover-open)` rule paints a fill: this \"⋯\" trigger stays bare while its menu is open"
+                )),
+                Some((best, best_sel, line)) if spec >= best => violations.push(format!(
+                    "[v2-menu-trigger-open-loses] {label}frontend-rs/styles/input.css:{line} `{best_sel}` {best:?} does not outrank the resting trigger `{sel}` {spec:?}"
+                )),
+                Some(_) => {}
+            }
+        }
+        return violations;
     }
     if open.is_empty() && violations.is_empty() {
         violations.push(
@@ -5136,11 +5240,12 @@ fn confirm_dialog_cancel_uses_the_shared_ghost_skin() {
 
 /// The zero-specificity guard every rule in the Svc/Mkt shared section carries on its subject
 /// compound. `:where` keeps cascade outcomes against the page sections unchanged, and a complex
-/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)` on the subject cannot be
+/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)` on the subject cannot be
 /// satisfied by some other `[data-ui="v2"]` ancestor. It keeps the generic skins off the signed-off
-/// v2 pages: FlowAI, the Dashboard (Overview), Network, Cluster, Settings, Users, Quotas and Audit.
+/// v2 pages: FlowAI, the Dashboard (Overview), Network, Cluster, Settings, Files (McBrowser and File Share),
+/// Users, Quotas and Audit.
 const SVCMKT_V2_FLOWAI_GUARD: &str =
-    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))";
+    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))";
 const FLOWAI_PAGE_CSS_END_MARKER: &str = "/* === end FlowAI v2 (B3) === */";
 
 fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
@@ -5152,7 +5257,7 @@ fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
 
 /// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must carry `SVCMKT_V2_FLOWAI_GUARD` on its
 /// subject compound (before any pseudo-element), may not mention `.af-flowai`, `.af-overview`,
-/// `.af-network`, `.af-cluster`, `.af-settings`, `.af-users`, `.af-quotas` or `.af-audit` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
+/// `.af-network`, `.af-cluster`, `.af-settings`, `.af-files`, `.af-users`, `.af-quotas` or `.af-audit` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
 /// specificity, and Services' fact grid relies on ours coming later.
 fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -5196,6 +5301,7 @@ fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
                 "af-network",
                 "af-cluster",
                 "af-settings",
+                "af-files",
                 "af-users",
                 "af-quotas",
                 "af-audit",
@@ -5204,14 +5310,14 @@ fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
             .any(|page| unguarded.contains(page))
             {
                 violations.push(format!(
-                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-users`, `.af-quotas` or `.af-audit` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
+                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-files`, `.af-users`, `.af-quotas` or `.af-audit` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
                 ));
                 continue;
             }
             let subject = selector_subject(sel);
             match subject.find(SVCMKT_V2_FLOWAI_GUARD) {
                 None => violations.push(format!(
-                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-users`, `.af-quotas` or `.af-audit`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
+                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-files`, `.af-users`, `.af-quotas` or `.af-audit`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
                 )),
                 Some(at) => {
                     if subject.find("::").is_some_and(|pe| pe < at) {
@@ -5250,14 +5356,14 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         )
     };
     let good = wrap(
-        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { gap: 7px; }
-  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))::-webkit-scrollbar { display: none; }
+        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { gap: 7px; }
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))::-webkit-scrollbar { display: none; }
   html[data-touch-mode="true"] [data-ui="v2"] :is(
     .af-btn,
     .af-menu > button
-  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { min-height: 44px; }
+  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { min-height: 44px; }
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { color: red; }
+    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { color: red; }
   }"#,
     );
     let ok = check_svcmkt_shared_section_flowai_guard(&good);
@@ -5269,11 +5375,11 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) .af-v2-facts { display: grid; }"#,
+            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) .af-v2-facts { display: grid; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
@@ -5285,7 +5391,7 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { display: none; }"#,
+            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { display: none; }"#,
             "[v2-flowai-guard-after-pseudo-element]",
         ),
         // The FlowAI-only guard no longer suffices: the skin would still reach the Overview.
@@ -5298,7 +5404,7 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { display: grid; }"#,
+            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { display: grid; }"#,
             "[v2-flowai-guard-form]",
         ),
         // The two-page guard no longer suffices either: the skin would still reach Network and Cluster.
@@ -5313,14 +5419,18 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         (
             r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
-        ),
-        // Settings' five-page guard no longer suffices: the skin would still reach Users, Quotas and Audit.
+        ), // The five-page guard no longer suffices: the skin would still reach Files.
         (
             r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
+        // Files' six-page guard no longer suffices: the skin would still reach Users, Quotas and Audit.
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *)) { gap: 7px; }"#,
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *)) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
     ];
@@ -5573,7 +5683,7 @@ fn nc_page_section_ranges_cover_the_network_and_cluster_sections() {
         .iter()
         .position(|line| {
             line.trim()
-                == r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
+                == r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
         })
         .map(|idx| idx + 1)
         .expect("the Dashboard selected-row left rule is present");
@@ -6761,12 +6871,14 @@ fn check_other_pages_shared_skins_exclude_nc(
                 // A rule on `:root` itself declares tokens; `:root … .x` is checked like any other.
                 .filter(|s| !s.is_empty() && !selector_subject(s).starts_with(":root"))
             {
-                // Settings' and the admin pages' root exclusions are their own guards' to check
-                // (`settings_v2_css_is_scoped_and_other_pages_exclude_it`,
+                // Settings', Files' and the admin pages' root exclusions are their own guards' to
+                // check (`settings_v2_css_is_scoped_and_other_pages_exclude_it`,
+                // `files_v2_css_is_scoped_and_other_pages_exclude_it`,
                 // `admin_v2_exclusions_keep_shared_skins_off_users_quotas_and_audit`); they do not
                 // change which selector this is.
                 let identity = sel
                     .replace(SETTINGS_V2_ROOT_GUARD, "")
+                    .replace(FILES_V2_ROOT_GUARD, "")
                     .replace(ADMIN_V2_ROOT_GUARD, "");
                 if is_dashboard && identity == NC_INERT_DASHBOARD_SELECTOR {
                     if rule
@@ -7107,8 +7219,10 @@ fn v2_templates_forbid_tailwind_radius_and_shadow_utilities() {
             continue;
         }
 
-        // The shared Settings widgets keep their v1 classes for v1 pages in one marked block.
-        let shared_widgets = rel.ends_with("tabs/settings/forms.rs");
+        // The shared Settings widgets and the File Share directory picker keep their v1 classes for
+        // v1 pages in one marked block.
+        let shared_widgets = rel.ends_with("tabs/settings/forms.rs")
+            || rel.ends_with("tabs/fileshare/directory_picker.rs");
         let mut v1_defaults = false;
 
         for (idx, line) in src.lines().enumerate() {
@@ -7195,7 +7309,9 @@ const SETTINGS_V2_FOREIGN_PAGE_SECTIONS: &[(&str, &[&str])] = &[
 ];
 
 /// Page roots a rule appended after the last Settings section may scope itself to instead of
-/// carrying the exclusion. A later page adds its root here when its sections land.
+/// carrying the exclusion. A later page adds its root here when its sections land; Files (McBrowser
+/// and File Share) is accepted through `is_files_v2_class`, since most of its selectors are scoped
+/// by its `af-fx-`, `af-mcb-` and `af-fs-` classes rather than a root.
 const SETTINGS_V2_LATER_PAGE_ROOTS: &[&str] = &[
     "af-flowai",
     "af-overview",
@@ -7413,7 +7529,9 @@ fn check_settings_v2_css_scope(raw_css: &str) -> Vec<String> {
                     ));
                 }
             } else if line > last_end {
-                let later_page = |class: &str| SETTINGS_V2_LATER_PAGE_ROOTS.contains(&class);
+                let later_page = |class: &str| {
+                    SETTINGS_V2_LATER_PAGE_ROOTS.contains(&class) || is_files_v2_class(class)
+                };
                 if !scoped() && !excluded() && !css_selector_requires_class(sel, &later_page) {
                     violations.push(format!(
                         "[settings-v2-after-last-section] frontend-rs/styles/input.css:{line} `{sel}` follows the Settings sections without a page scope or the Settings exclusion"
@@ -7487,6 +7605,17 @@ fn settings_v2_scope_guard_rejects_leaks() {
 "#;
     assert_eq!(
         check_settings_v2_css_scope(&format!("{network_cluster}{good}{network_cluster}")),
+        Vec::<String>::new()
+    );
+
+    // Files' positively scoped CSS after the Settings sections is accepted, by its root or by a
+    // Files-only class.
+    let files = r#"[data-ui="v2"].af-files .af-btn { gap: 8px; }
+[data-ui="v2"] .af-fx-selbar .af-v2-btn, [data-ui="v2"].af-mcb [data-mcb-list-region]:focus { gap: 8px; }
+html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-name, .af-fs-links-bar .af-v2-icon-btn) { gap: 8px; }
+"#;
+    assert_eq!(
+        check_settings_v2_css_scope(&format!("{good}{files}")),
         Vec::<String>::new()
     );
 
@@ -7574,6 +7703,392 @@ fn settings_v2_scope_guard_rejects_leaks() {
     }
 }
 
+// === Files v2 CSS scope: positive scoping and cross-page exclusions ===
+//
+// McBrowser and File Share ("Files") were reviewed on a cascade of the v1 stylesheet, the UI v2
+// foundation and their own sections only. Two rules keep it that way whatever the capture coverage:
+// every Files selector requires a class only Files renders, and every selector of another redesigned
+// page that could reach Files either requires that page's own class or excludes Files at zero
+// specificity. FlowAI's sections are not listed: their selectors name FlowAI-only classes and no
+// page section of theirs is shared.
+
+const FILES_V2_SECTION_MARKERS: &[&str] = &[
+    "Files v2 — shared kit (B1)",
+    "Files v2 — McBrowser workspace (B1)",
+    "Files v2 — Admin screens (B3)",
+    "Files v2 — File Share (B4)",
+    "Files v2 — McBrowser overlays (B2)",
+];
+
+/// Positively scoped sections of other pages, with the class prefixes that scope them. A selector
+/// there needs one of them (as a plain class of a subject or ancestor compound, or in every arm of
+/// an `:is()`/`:where()`), or the Files exclusion.
+const FILES_V2_SCOPED_PAGE_SECTIONS: &[(&str, &[&str])] = &[
+    (
+        "UI v2 shared additions (Streaming B1)",
+        &["af-streaming", "af-st-"],
+    ),
+    ("Streaming v2: frame (B1)", &["af-streaming", "af-st-"]),
+    (
+        "Streaming v2: history & administration (B4)",
+        &["af-streaming", "af-st-"],
+    ),
+    (
+        "Streaming v2: sessions & drawer (B2)",
+        &["af-streaming", "af-st-"],
+    ),
+    (
+        "Streaming v2: library, tasks, connections, trends (B3)",
+        &["af-streaming", "af-st-"],
+    ),
+    (
+        "UI v2 data primitives (NC-B1)",
+        &["af-network", "af-cluster"],
+    ),
+    (
+        "UI v2 skin for shared primitives (NC-B1)",
+        &["af-network", "af-cluster"],
+    ),
+    (
+        "Network v2: frame, summary, WireGuard, diagnostics (NC-B2)",
+        &["af-network", "af-cluster"],
+    ),
+    (
+        "Cluster v2: transcoding, grants, storage (NC-B5)",
+        &["af-network", "af-cluster"],
+    ),
+    (
+        "Cluster v2: frame, summary, peers, pairing (NC-B4)",
+        &["af-network", "af-cluster"],
+    ),
+    (
+        "Network v2: Tailscale, external access, Outline (NC-B3)",
+        &["af-network", "af-cluster"],
+    ),
+    ("UI v2 shared additions (Settings B1)", &["af-settings"]),
+    ("Settings v2: frame & forms (B1)", &["af-settings"]),
+    ("Settings v2: backups & sso (B5)", &["af-settings"]),
+    ("Settings v2: FlowAI providers (B3)", &["af-settings"]),
+    (
+        "Settings v2: general, appearance, updates, metadata (B2)",
+        &["af-settings"],
+    ),
+    (
+        "Settings v2: notifications & security (B4)",
+        &["af-settings"],
+    ),
+];
+
+/// Network and Cluster's three selectors whose `:is()` also lists `[data-layout="data"]`. They need
+/// no Files exclusion while no template renders `data-layout` (checked by the guard).
+const FILES_V2_INERT_DATA_LAYOUT_SELECTORS: &[&str] = &[
+    r#"[data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster, [data-layout="data"])"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster, [data-layout="data"]) > :is( .af-v2-page-head, .af-v2-strip, .af-v2-tabs, .af-tabs-scroll, .af-v2-callout, .af-v2-section, [role="tabpanel"] )"#,
+    r#"[data-ui="v2"]:where(:not(.af-streaming)):is(.af-network, .af-cluster, [data-layout="data"]) .af-menu"#,
+];
+
+const FILES_V2_ROOT_GUARD: &str = ":where(:not(.af-files))";
+const FILES_V2_DESCENDANT_ARM: &str = ".af-files *";
+
+/// Classes only the Files pages render: the page roots (`af-files`, McBrowser's `af-mcb`, File Share's
+/// `af-fs`) and the `af-fx-` (files explorer), `af-mcb-` and `af-fs-` prefixes.
+fn is_files_v2_class(class: &str) -> bool {
+    matches!(class, "af-files" | "af-mcb" | "af-fs")
+        || ["af-fx-", "af-mcb-", "af-fs-"]
+            .iter()
+            .any(|prefix| class.starts_with(prefix))
+}
+
+/// True when the selector cannot match anything on the Files pages, by one of Settings' two
+/// zero-specificity forms: `:where(:not(.af-files))` on the `[data-ui="v2"]` compound, or a
+/// `:where(:not(…, .af-files *))` list on the subject compound, before any pseudo-element. The list
+/// form does not cover the page root, so it is not accepted when the subject is the `[data-ui]`
+/// compound itself.
+fn css_selector_excludes_files(sel: &str) -> bool {
+    if css_v2_compound_has(sel, FILES_V2_ROOT_GUARD) {
+        return true;
+    }
+    let compounds = selector_compounds(sel.trim());
+    let Some(subject) = compounds.last() else {
+        return false;
+    };
+    if subject.contains("[data-ui") {
+        return false;
+    }
+    css_simple_selectors(subject)
+        .into_iter()
+        .take_while(|simple| !simple.starts_with("::"))
+        .filter_map(|simple| css_pseudo_argument(simple, &[":where"]))
+        .filter_map(|inner| css_pseudo_argument(inner.trim(), &[":not"]))
+        .any(|list| {
+            split_top_level_commas(list)
+                .into_iter()
+                .any(|arm| arm.trim() == FILES_V2_DESCENDANT_ARM)
+        })
+}
+
+fn check_files_v2_css_scope(raw_css: &str, templates_render_data_layout: bool) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = strip_css_comments(raw_css);
+    let rules = parse_css_rules(&stripped);
+
+    let mut region = |name: &str| -> Option<(usize, usize)> {
+        let start = css_marker_line(raw_css, &format!("/* === {name} === */"));
+        let end = css_marker_line(raw_css, &format!("/* === end {name} === */"));
+        match (start, end) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => {
+                violations.push(format!(
+                    "[files-v2-section-missing] frontend-rs/styles/input.css has no marker pair for `{name}`"
+                ));
+                None
+            }
+        }
+    };
+
+    let own: Vec<_> = FILES_V2_SECTION_MARKERS
+        .iter()
+        .filter_map(|name| region(name))
+        .collect();
+    let shared: Vec<_> = SETTINGS_V2_EXCLUDED_SHARED_MARKERS
+        .iter()
+        .filter_map(|name| region(name).map(|lines| (*name, lines)))
+        .collect();
+    let foreign: Vec<_> = SETTINGS_V2_FOREIGN_PAGE_SECTIONS
+        .iter()
+        .filter_map(|(name, prefixes)| region(name).map(|lines| (*name, *prefixes, lines)))
+        .collect();
+    let scoped: Vec<_> = FILES_V2_SCOPED_PAGE_SECTIONS
+        .iter()
+        .filter_map(|(name, prefixes)| region(name).map(|lines| (*name, *prefixes, lines)))
+        .collect();
+    let last_end = own.iter().map(|(_, end)| *end).max().unwrap_or(usize::MAX);
+
+    let inside = |line: usize, (start, end): (usize, usize)| line > start && line < end;
+    let inert = |sel: &str| {
+        !templates_render_data_layout
+            && FILES_V2_INERT_DATA_LAYOUT_SELECTORS
+                .contains(&normalize_selector_whitespace(sel).as_str())
+    };
+
+    for rule in &rules {
+        if rule.at_rules.iter().any(|at| at.contains("keyframes")) {
+            continue;
+        }
+        let line = rule.selector_line;
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let files_scoped = || css_selector_requires_class(sel, &is_files_v2_class);
+            let excluded = || css_selector_excludes_files(sel);
+            if own.iter().any(|lines| inside(line, *lines)) {
+                if !files_scoped() {
+                    violations.push(format!(
+                        "[files-v2-unscoped] frontend-rs/styles/input.css:{line} `{sel}` is in a Files section without a class only Files renders (`.af-files`, `.af-mcb`, `.af-fs`, `af-fx-*`, `af-mcb-*`, `af-fs-*`)"
+                    ));
+                }
+            } else if let Some((name, _)) = shared.iter().find(|(_, lines)| inside(line, *lines)) {
+                if !excluded() && !css_v2_compound_has(sel, SETTINGS_V2_OVERVIEW_SCOPE) {
+                    violations.push(format!(
+                        "[files-v2-shared-reach] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` can reach Files: exclude it"
+                    ));
+                }
+            } else if let Some((name, prefixes, _)) = foreign
+                .iter()
+                .chain(scoped.iter())
+                .find(|(_, _, lines)| inside(line, *lines))
+            {
+                let own_page = |class: &str| prefixes.iter().any(|p| class.starts_with(p));
+                if !css_selector_requires_class(sel, &own_page) && !excluded() && !inert(sel) {
+                    violations.push(format!(
+                        "[files-v2-page-reach] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` names no page of its own and can reach Files: exclude it"
+                    ));
+                }
+            } else if line > last_end {
+                let later_page = |class: &str| {
+                    SETTINGS_V2_LATER_PAGE_ROOTS.contains(&class) || class == "af-settings"
+                };
+                if !files_scoped() && !excluded() && !css_selector_requires_class(sel, &later_page)
+                {
+                    violations.push(format!(
+                        "[files-v2-after-last-section] frontend-rs/styles/input.css:{line} `{sel}` follows the Files sections without a page scope or the Files exclusion"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Whether any template sets a `data-layout` attribute, which would wake the three inert Network
+/// and Cluster selectors.
+fn templates_render_data_layout() -> bool {
+    all_template_rs_files().into_iter().any(|(_, path)| {
+        fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+            .contains("data-layout")
+    })
+}
+
+#[test]
+fn files_v2_css_is_scoped_and_other_pages_exclude_it() {
+    let violations = check_files_v2_css_scope(&read_input_css(), templates_render_data_layout());
+    assert!(
+        violations.is_empty(),
+        "Files v2 CSS scope violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn files_v2_scope_guard_rejects_leaks() {
+    // A minimal stylesheet with acceptable rules in every region, then one mutation at a time.
+    let mut good = String::new();
+    for name in SETTINGS_V2_EXCLUDED_SHARED_MARKERS {
+        let rule = if name.contains("Dashboard") {
+            r#"[data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)) .af-v2-callout { gap: 8px; }
+[data-ui="v2"]:where(.af-overview) .af-v2-facts { gap: 8px; }
+[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)) .af-v2-seg { gap: 8px; }
+[data-ui="v2"] .af-btn:where(:not(.af-services *, .af-settings *, .af-files *))::before { gap: 8px; }
+@keyframes af-v2-fade { from { opacity: 0; } to { opacity: 1; } }"#
+        } else {
+            r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-files *)) { gap: 8px; }"#
+        };
+        good.push_str(&format!(
+            "/* === {name} === */\n{rule}\n/* === end {name} === */\n"
+        ));
+    }
+    for (name, prefixes) in SETTINGS_V2_FOREIGN_PAGE_SECTIONS
+        .iter()
+        .chain(FILES_V2_SCOPED_PAGE_SECTIONS)
+    {
+        let root = prefixes[0];
+        good.push_str(&format!(
+            "/* === {name} === */\n[data-ui=\"v2\"] .{root} .af-btn {{ gap: 8px; }}\n[data-ui=\"v2\"]:where(.{root}) .af-menu {{ gap: 8px; }}\n[data-ui=\"v2\"]:where(:not(.af-files)) .af-topology-root {{ gap: 8px; }}\n/* === end {name} === */\n"
+        ));
+    }
+    for name in FILES_V2_SECTION_MARKERS {
+        good.push_str(&format!(
+            "/* === {name} === */\n[data-ui=\"v2\"].af-files .af-btn {{ gap: 8px; }}\n[data-ui=\"v2\"] .af-fx-selbar .af-v2-btn {{ gap: 8px; }}\n[data-ui=\"v2\"].af-mcb [data-mcb-list-region]:focus {{ gap: 8px; }}\nhtml[data-touch-mode=\"true\"] [data-ui=\"v2\"] :is(.af-fs-name, .af-fs-links-bar .af-v2-icon-btn) {{ gap: 8px; }}\n/* === end {name} === */\n"
+        ));
+    }
+    assert_eq!(check_files_v2_css_scope(&good, false), Vec::<String>::new());
+
+    // Network and Cluster's `[data-layout="data"]` selectors pass only while nothing renders it.
+    let nc = "UI v2 data primitives (NC-B1)";
+    let with_inert = good.replacen(
+        &format!("/* === {nc} === */\n"),
+        &format!(
+            "/* === {nc} === */\n{} {{ gap: 8px; }}\n",
+            FILES_V2_INERT_DATA_LAYOUT_SELECTORS[2]
+        ),
+        1,
+    );
+    assert_eq!(
+        check_files_v2_css_scope(&with_inert, false),
+        Vec::<String>::new()
+    );
+    let woken = check_files_v2_css_scope(&with_inert, true);
+    assert!(
+        woken.len() == 1 && woken[0].contains("[files-v2-page-reach]"),
+        "{woken:?}"
+    );
+
+    let insert_after = |marker: &str, rule: &str| {
+        good.replacen(
+            &format!("/* === {marker} === */\n"),
+            &format!("/* === {marker} === */\n{rule} {{ gap: 8px; }}\n"),
+            1,
+        )
+    };
+    let shared_dashboard = SETTINGS_V2_EXCLUDED_SHARED_MARKERS[0];
+    let shared_svcmkt = SETTINGS_V2_EXCLUDED_SHARED_MARKERS[1];
+    let own = FILES_V2_SECTION_MARKERS[1];
+    let page = "Dashboard v2: resources and services (B3)";
+    let streaming = "Streaming v2: frame (B1)";
+    let settings = "UI v2 shared additions (Settings B1)";
+    let after_last = |rule: &str| format!("{good}{rule} {{ gap: 8px; }}\n");
+
+    let cases = [
+        // Settings' and Streaming's exclusions alone do not keep a shared rule off Files.
+        (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)) .af-btn"#,
+            ),
+            "[files-v2-shared-reach]",
+        ),
+        (
+            insert_after(
+                shared_svcmkt,
+                r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *))"#,
+            ),
+            "[files-v2-shared-reach]",
+        ),
+        // A bare `:not()` adds specificity; a descendant arm cannot exclude the page root.
+        (
+            insert_after(shared_dashboard, r#"[data-ui="v2"]:not(.af-files) .af-btn"#),
+            "[files-v2-shared-reach]",
+        ),
+        (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:where(:not(.af-files *))"#,
+            ),
+            "[files-v2-shared-reach]",
+        ),
+        // A page-section selector that names no page of its own, in a Dashboard section and in a
+        // positively scoped Streaming or Settings section.
+        (
+            insert_after(page, r#"[data-ui="v2"] .af-topology-root"#),
+            "[files-v2-page-reach]",
+        ),
+        (
+            insert_after(streaming, r#"[data-ui="v2"] .af-v2-panel"#),
+            "[files-v2-page-reach]",
+        ),
+        (
+            insert_after(
+                settings,
+                r#"[data-ui="v2"] :is(.af-settings .af-btn, .af-menu)"#,
+            ),
+            "[files-v2-page-reach]",
+        ),
+        // A Files selector without a Files-only class: no scope, an `:is()` arm outside Files, a
+        // `:not()` subject, and a sibling compound.
+        (
+            insert_after(own, r#"[data-ui="v2"] .af-v2-btn"#),
+            "[files-v2-unscoped]",
+        ),
+        (
+            insert_after(own, r#"[data-ui="v2"] :is(.af-fx-cb, .af-menu)"#),
+            "[files-v2-unscoped]",
+        ),
+        (
+            insert_after(own, r#"[data-ui="v2"] .af-btn:not(.af-files)"#),
+            "[files-v2-unscoped]",
+        ),
+        (
+            insert_after(own, r#".af-fx-selbar ~ .af-btn"#),
+            "[files-v2-unscoped]",
+        ),
+        (
+            after_last(r#"[data-ui="v2"] .af-btn"#),
+            "[files-v2-after-last-section]",
+        ),
+    ];
+    for (css, tag) in cases {
+        let caught = check_files_v2_css_scope(&css, false);
+        assert!(
+            caught.len() == 1 && caught[0].contains(tag),
+            "{tag} expected: {caught:?}"
+        );
+    }
+}
+
 #[test]
 fn v2_shared_addition_primitives_are_present_and_scoped() {
     let css = strip_css_comments(&read_input_css());
@@ -7636,27 +8151,30 @@ fn v2_shared_addition_primitives_are_present_and_scoped() {
     );
 }
 
-// --- Users, Quotas and Audit (D53): nightly's shared skins exclude the admin pages ---
+// --- Users, Quotas and Audit (D53, D59): nightly's shared skins exclude the admin pages ---
 //
 // The admin pages were designed and reviewed without the Dashboard's and Services/Marketplace's
-// shared CSS, like Network, Cluster and Settings. They follow Settings' convention: every selector
-// Settings excludes also excludes `.af-users`, `.af-quotas` and `.af-audit`, in the same form and
-// at zero added specificity, so Settings' Overview-scoped exceptions stay exceptions here too.
-// FlowAI's page CSS has five selectors written to reach other pages (they carry Streaming's
-// exclusion); they exclude the admin pages too, beside Streaming's exclusion.
+// shared CSS, like Network, Cluster, Settings and Files. They follow Settings' and Files' convention:
+// every selector Settings and Files exclude also excludes `.af-users`, `.af-quotas` and `.af-audit`,
+// in the same form, right after Files' exclusion (D59) and at zero added specificity, so Settings'
+// Overview-scoped exceptions stay exceptions here too. FlowAI's page CSS has five selectors written
+// to reach other pages (they carry Streaming's exclusion); they exclude the admin pages too, beside
+// Streaming's exclusion.
 
 /// The admin pages' root exclusion, written right after the partner's on the same
-/// `[data-ui="v2"]` compound.
+/// `[data-ui="v2"]` compound (after Files', which follows Settings', in Settings' blocks).
 const ADMIN_V2_ROOT_GUARD: &str = ":where(:not(.af-users, .af-quotas, .af-audit))";
-/// The admin pages' arms, right after Settings' in a `:where(:not(…))` list the subject carries.
+/// The admin pages' arms, right after Settings' and Files' in a `:where(:not(…))` list the subject
+/// carries.
 const ADMIN_V2_DESCENDANT_ARMS: [&str; 3] = [".af-users *", ".af-quotas *", ".af-audit *"];
 const ADMIN_V2_STREAMING_GUARD: &str = ":where(:not(.af-streaming))";
 
 /// Whose exclusion the admin exclusion sits beside in a block.
 #[derive(Clone, Copy, PartialEq)]
 enum AdminV2Partner {
-    /// Settings' two forms: the root form, or `.af-settings *` in a subject list.
-    Settings,
+    /// Settings' and Files' two forms: `:where(:not(.af-settings)):where(:not(.af-files))` on the
+    /// root compound, or `.af-settings *, .af-files *` in a subject list.
+    SettingsFiles,
     /// Streaming's root form only (FlowAI's page CSS, which Settings does not exclude).
     Streaming,
 }
@@ -7674,35 +8192,35 @@ const ADMIN_V2_EXCLUDED_BLOCKS: [(&str, &str, AdminV2Partner, usize, usize); 6] 
     (
         "/* === UI v2 shared additions (Dashboard B1) === */",
         "/* === end UI v2 shared additions (Dashboard B1) === */",
-        AdminV2Partner::Settings,
+        AdminV2Partner::SettingsFiles,
         142,
         74,
     ),
     (
         "/* === Dashboard v2: resources and services (B3) === */",
         "/* === end Dashboard v2: resources and services (B3) === */",
-        AdminV2Partner::Settings,
+        AdminV2Partner::SettingsFiles,
         117,
         0,
     ),
     (
         "/* === UI v2 shared additions (Svc/Mkt B1) === */",
         "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
-        AdminV2Partner::Settings,
+        AdminV2Partner::SettingsFiles,
         0,
         313,
     ),
     (
         "/* === Services v2: dialogs (B3) === */",
         "/* === end Services v2: dialogs (B3) === */",
-        AdminV2Partner::Settings,
+        AdminV2Partner::SettingsFiles,
         3,
         0,
     ),
     (
         "/* === Marketplace v2 (B4) === */",
         "/* === end Marketplace v2 (B4) === */",
-        AdminV2Partner::Settings,
+        AdminV2Partner::SettingsFiles,
         3,
         0,
     ),
@@ -7729,12 +8247,14 @@ fn css_subject_list_has_arm(sel: &str, arm: &str) -> bool {
 /// The admin exclusion a selector carries: `Some(true)` for `ADMIN_V2_ROOT_GUARD` on a
 /// `[data-ui="v2"]` compound, `Some(false)` for all three arms in a subject `:where(:not(…))` list
 /// (before any pseudo-element), `None` for neither. The second value says whether it sits right
-/// beside the partner's exclusion in the same form, as nightly's convention writes it.
+/// after the partner's exclusion in the same form (D59: after Files', which follows Settings').
 fn admin_v2_exclusion_form(sel: &str, partner: AdminV2Partner) -> (Option<bool>, bool) {
     if css_v2_compound_has(sel, ADMIN_V2_ROOT_GUARD) {
         let guard = match partner {
-            AdminV2Partner::Settings => SETTINGS_V2_ROOT_GUARD,
-            AdminV2Partner::Streaming => ADMIN_V2_STREAMING_GUARD,
+            AdminV2Partner::SettingsFiles => {
+                format!("{SETTINGS_V2_ROOT_GUARD}{FILES_V2_ROOT_GUARD}")
+            }
+            AdminV2Partner::Streaming => ADMIN_V2_STREAMING_GUARD.to_string(),
         };
         return (
             Some(true),
@@ -7746,10 +8266,11 @@ fn admin_v2_exclusion_form(sel: &str, partner: AdminV2Partner) -> (Option<bool>,
         .all(|arm| css_subject_list_has_arm(sel, arm))
     {
         let arms = format!(
-            "{SETTINGS_V2_DESCENDANT_ARM}, {}",
+            "{SETTINGS_V2_DESCENDANT_ARM}, {FILES_V2_DESCENDANT_ARM}, {}",
             ADMIN_V2_DESCENDANT_ARMS.join(", ")
         );
-        let paired = partner == AdminV2Partner::Settings && selector_subject(sel).contains(&arms);
+        let paired =
+            partner == AdminV2Partner::SettingsFiles && selector_subject(sel).contains(&arms);
         return (Some(false), paired);
     }
     (None, false)
@@ -7795,7 +8316,7 @@ fn check_admin_v2_exclusions(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let partner = block.map_or(AdminV2Partner::Settings, |at| blocks[at].3);
+            let partner = block.map_or(AdminV2Partner::SettingsFiles, |at| blocks[at].3);
             let (form, paired) = admin_v2_exclusion_form(sel, partner);
             // Any mention of an admin root besides the recognised form: a bare `:not()` (adds
             // specificity), an exclusion on an ancestor or after a pseudo-element (excludes
@@ -7823,11 +8344,11 @@ fn check_admin_v2_exclusions(
                 ));
             }
             let (partner_excludes, partner_name, list_hint) = match partner {
-                AdminV2Partner::Settings => (
-                    css_selector_excludes_settings(sel),
-                    "Settings",
+                AdminV2Partner::SettingsFiles => (
+                    css_selector_excludes_settings(sel) || css_selector_excludes_files(sel),
+                    "Settings and Files",
                     format!(
-                        ", or `{}` right after `{SETTINGS_V2_DESCENDANT_ARM}`",
+                        ", or `{}` right after `{SETTINGS_V2_DESCENDANT_ARM}, {FILES_V2_DESCENDANT_ARM}`",
                         ADMIN_V2_DESCENDANT_ARMS.join(", ")
                     ),
                 ),
@@ -7846,7 +8367,7 @@ fn check_admin_v2_exclusions(
                     }
                 }
                 (true, None) => violations.push(format!(
-                    "[admin-v2-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` excludes {partner_name} but can reach Users, Quotas or Audit: add `{ADMIN_V2_ROOT_GUARD}` right after its root exclusion{list_hint}"
+                    "[admin-v2-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` excludes {partner_name} but can reach Users, Quotas or Audit: add `{ADMIN_V2_ROOT_GUARD}` right after its root exclusions{list_hint}"
                 )),
                 (_, Some(_)) => violations.push(format!(
                     "[admin-v2-exclusion-unpaired] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` excludes the admin pages, but not right beside the {partner_name} exclusion in the same form"
@@ -7890,14 +8411,14 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
         (
             "/* === UI v2 shared additions (Dashboard B1) === */",
             "/* === end UI v2 shared additions (Dashboard B1) === */",
-            AdminV2Partner::Settings,
+            AdminV2Partner::SettingsFiles,
             2,
             1,
         ),
         (
             "/* === UI v2 shared additions (Svc/Mkt B1) === */",
             "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
-            AdminV2Partner::Settings,
+            AdminV2Partner::SettingsFiles,
             0,
             1,
         ),
@@ -7909,11 +8430,11 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
     };
     let flowai = r#"  [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts { gap: 0; }
   [data-ui="v2"] .af-v2-fact { flex: 1 1 auto; }"#;
-    let dashboard = r#"  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout { gap: 8px; }
-  [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-seg { gap: 8px; }
+    let dashboard = r#"  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout { gap: 8px; }
+  [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-seg { gap: 8px; }
   [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dt { gap: 8px; }
-  [data-ui="v2"] .af-btn:where(:not(.af-services *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))::before { gap: 8px; }"#;
-    let svcmkt = r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { gap: 8px; }"#;
+  [data-ui="v2"] .af-btn:where(:not(.af-services *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))::before { gap: 8px; }"#;
+    let svcmkt = r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { gap: 8px; }"#;
     let after =
         r#"  [data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip { gap: 8px; }"#;
     let ok = check_admin_v2_exclusions(&wrap(flowai, dashboard, svcmkt, after), &pinned);
@@ -7924,23 +8445,23 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
     let form = "[admin-v2-exclusion-form]";
     let stray = "[admin-v2-exclusion-stray]";
     let inventory = "[admin-v2-exclusion-inventory]";
-    let cases: [(&str, &str, &str, &[&str]); 11] = [
-        // One exclusion dropped: root form beside Settings', list form, one arm, beside Streaming's.
+    let cases: [(&str, &str, &str, &[&str]); 13] = [
+        // One exclusion dropped: root form after Files', list form, one arm, beside Streaming's.
         (
-            r#":where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
-            r#":where(:not(.af-settings)) .af-v2-callout"#,
+            r#":where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
+            r#":where(:not(.af-settings)):where(:not(.af-files)) .af-v2-callout"#,
             "dashboard",
             &[missing, inventory],
         ),
         (
-            ".af-settings *, .af-users *, .af-quotas *, .af-audit *))::before",
-            ".af-settings *))::before",
+            ".af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))::before",
+            ".af-settings *, .af-files *))::before",
             "dashboard",
             &[missing, inventory],
         ),
         (
-            ".af-settings *, .af-users *, .af-quotas *, .af-audit *)) { gap",
-            ".af-settings *, .af-users *, .af-quotas *)) { gap",
+            ".af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { gap",
+            ".af-settings *, .af-files *, .af-users *, .af-quotas *)) { gap",
             "svcmkt",
             &[missing, form, inventory],
         ),
@@ -7952,22 +8473,22 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
         ),
         // The exclusion on an ancestor that is not the `[data-ui="v2"]` compound.
         (
-            r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))"#,
-            r#"[data-ui="v2"] .af-menu:where(:not(.af-users *, .af-quotas *, .af-audit *)) .af-btn:where(:not(.af-flowai *, .af-settings *))"#,
+            r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))"#,
+            r#"[data-ui="v2"] .af-menu:where(:not(.af-users *, .af-quotas *, .af-audit *)) .af-btn:where(:not(.af-flowai *, .af-settings *, .af-files *))"#,
             "svcmkt",
             &[missing, form, inventory],
         ),
         // After a pseudo-element: the list no longer sits on the subject.
         (
-            r#".af-btn:where(:not(.af-services *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))::before"#,
-            r#".af-btn::before:where(:not(.af-services *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))"#,
+            r#".af-btn:where(:not(.af-services *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))::before"#,
+            r#".af-btn::before:where(:not(.af-services *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))"#,
             "dashboard",
             &[form, inventory],
         ),
         // A bare `:not()` adds specificity.
         (
-            r#":where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
-            r#":where(:not(.af-settings)):not(.af-users, .af-quotas, .af-audit) .af-v2-callout"#,
+            r#":where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
+            r#":where(:not(.af-settings)):where(:not(.af-files)):not(.af-users, .af-quotas, .af-audit) .af-v2-callout"#,
             "dashboard",
             &[missing, form, inventory],
         ),
@@ -7978,11 +8499,24 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
             "dashboard",
             &[unpaired],
         ),
-        // Settings' arm and ours split over two lists.
+        // Settings' and Files' arms and ours split over two lists.
         (
-            ".af-flowai *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))",
-            ".af-flowai *, .af-settings *)):where(:not(.af-users *, .af-quotas *, .af-audit *))",
+            ".af-flowai *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))",
+            ".af-flowai *, .af-settings *, .af-files *)):where(:not(.af-users *, .af-quotas *, .af-audit *))",
             "svcmkt",
+            &[unpaired, inventory],
+        ),
+        // D59: ours before Files' instead of after it, in either form.
+        (
+            r#":where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
+            r#":where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)):where(:not(.af-files)) .af-v2-callout"#,
+            "dashboard",
+            &[unpaired, inventory],
+        ),
+        (
+            ".af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))::before",
+            ".af-settings *, .af-users *, .af-quotas *, .af-audit *, .af-files *))::before",
+            "dashboard",
             &[unpaired, inventory],
         ),
         // A FlowAI selector that never reached other pages needs no exclusion.
@@ -7995,7 +8529,7 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
         // An exclusion outside the pinned blocks.
         (
             r#"[data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip"#,
-            r#"[data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip:where(:not(.af-settings *, .af-users *, .af-quotas *, .af-audit *))"#,
+            r#"[data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip:where(:not(.af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))"#,
             "after",
             &[stray],
         ),
@@ -8029,4 +8563,294 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
             "only {tags:?} expected for `{to}`: {caught:?}"
         );
     }
+}
+
+// === Files v2 menus: disabled items, danger items, open trigger (WO-LF LF-A) ===
+//
+// Files restyles `ActionMenu` with its own skin (the shared v2 menu skin excludes `.af-files *`), so
+// the menu-danger and trigger open-state checks judge Files' rules in a pass of their own
+// (`MenuSkinScope::Files`), and this check holds Files' disabled menu items to the disabled v2 button.
+
+/// The last value a rule declares for `prop`.
+fn css_rule_declared<'a>(rule: &'a CssRule, prop: &str) -> Option<&'a str> {
+    rule.declarations
+        .iter()
+        .rev()
+        .find(|(_, name, _)| name == prop)
+        .map(|(_, _, value)| value.trim())
+}
+
+/// In Files' menus a disabled item, neutral or danger, takes the muted foreground and the opacity of
+/// the disabled v2 button (`[data-ui="v2"] .af-v2-btn:disabled`, which Files' ghost buttons inherit)
+/// on a transparent row, in both themes: an unconditional disabled rule covers `:disabled` and
+/// `[aria-disabled="true"]` and outranks every unguarded Files colour rule on menu items, and every
+/// Files hover, focus or active rule on menu items is guarded to enabled items.
+fn check_files_v2_menu_disabled_items(css: &str) -> Vec<String> {
+    let stripped = strip_css_comments(css);
+    let rules = parse_css_rules(&stripped);
+    let mut violations = Vec::new();
+
+    // The disabled v2 button the items must look like; fixtures without it fall back to the token.
+    let reference = rules.iter().find(|rule| {
+        split_top_level_commas(&rule.selector)
+            .into_iter()
+            .any(|sel| sel.trim() == r#"[data-ui="v2"] .af-v2-btn:disabled"#)
+    });
+    let want_colour = reference
+        .and_then(|rule| css_rule_declared(rule, "color"))
+        .unwrap_or("var(--af-control-disabled-fg)");
+    let want_opacity = reference.and_then(|rule| css_rule_declared(rule, "opacity"));
+
+    type MenuHit<'a> = ((u32, u32, u32), &'a str, usize);
+    let mut disabled: Vec<MenuHit> = Vec::new();
+    let mut colours: Vec<MenuHit> = Vec::new();
+    let (mut covers_disabled, mut covers_aria) = (false, false);
+
+    for (idx, rule) in rules.iter().enumerate() {
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| MenuSkinScope::Files.admits(s) && css_selector_targets_menu_item(s))
+        {
+            let positive = css_split_not_groups(sel).1;
+            let interactive =
+                css_selector_interaction_state(sel) != "rest" || positive.contains(":active");
+            let paints =
+                css_rule_background(rule).is_some() || css_rule_declared(rule, "color").is_some();
+            if css_selector_is_disabled_state(sel) {
+                if interactive || !css_rule_is_unconditional_component(rule) {
+                    continue;
+                }
+                let colour = css_rule_declared(rule, "color");
+                let opacity = css_rule_declared(rule, "opacity");
+                let background = css_rule_background(rule);
+                if colour != Some(want_colour)
+                    || opacity.is_none()
+                    || (want_opacity.is_some() && opacity != want_opacity)
+                    || background.is_some_and(|bg| !css_is_unfilled_background(bg))
+                {
+                    violations.push(format!(
+                        "[files-v2-menu-disabled-look] frontend-rs/styles/input.css:{} `{sel}` gives a disabled menu item color {colour:?}, opacity {opacity:?}, background {background:?}; it must be color `{want_colour}`, opacity {}, on a transparent row (the disabled v2 button)",
+                        rule.selector_line,
+                        want_opacity.map_or("set".to_string(), |o| format!("`{o}`")),
+                    ));
+                }
+                covers_disabled |= positive.contains(":disabled");
+                covers_aria |= positive.contains(r#"[aria-disabled="true"]"#);
+                disabled.push((css_selector_specificity(sel), sel, idx));
+            } else if interactive {
+                if paints && !css_selector_has_enabled_guard(sel) {
+                    violations.push(format!(
+                        "[files-v2-menu-disabled-hover] frontend-rs/styles/input.css:{} `{sel}` paints a menu item's {} state without `:not(:disabled):not([aria-disabled=\"true\"])`, so a disabled item reacts to the pointer",
+                        rule.selector_line,
+                        css_selector_interaction_state(sel),
+                    ));
+                }
+            } else if css_rule_declared(rule, "color").is_some()
+                && !css_selector_has_enabled_guard(sel)
+            {
+                colours.push((css_selector_specificity(sel), sel, idx));
+            }
+        }
+    }
+
+    if !(covers_disabled && covers_aria) {
+        violations.push(format!(
+            "[files-v2-menu-disabled-missing] no unconditional Files `.af-menu > …` rule gives disabled items the disabled look for both `:disabled` and `[aria-disabled=\"true\"]` (:disabled {covers_disabled}, aria-disabled {covers_aria})"
+        ));
+        return violations;
+    }
+    for theme in ["dark", "light"] {
+        for (c_spec, c_sel, c_idx) in colours
+            .iter()
+            .filter(|(_, sel, _)| css_selector_applies_in_theme(sel, theme))
+        {
+            let c_layer = css_rule_layer(&rules[*c_idx]);
+            let wins = disabled.iter().any(|(d_spec, d_sel, d_idx)| {
+                let d_layer = css_rule_layer(&rules[*d_idx]);
+                css_selector_applies_in_theme(d_sel, theme)
+                    && (d_layer.is_none() || d_layer == c_layer)
+                    && (d_spec > c_spec || (d_spec == c_spec && d_idx > c_idx))
+            });
+            if !wins {
+                violations.push(format!(
+                    "[files-v2-menu-disabled-loses] ({theme}) frontend-rs/styles/input.css:{} `{c_sel}` {c_spec:?} colours menu items without an enabled guard and outranks every disabled menu-item rule ({:?})",
+                    rules[*c_idx].selector_line,
+                    disabled
+                        .iter()
+                        .map(|(spec, sel, _)| format!("{sel} {spec:?}"))
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn files_v2_menus_show_disabled_danger_and_open_states() {
+    let violations = check_files_v2_menu_disabled_items(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "Files v2 disabled menu-item violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+    // The two shared menu checks run a Files pass on the real stylesheet too (see their own tests);
+    // make sure that pass found Files' rules rather than passing on nothing.
+    let css = strip_css_comments(&read_input_css());
+    let files_menu_rules = parse_css_rules(&css)
+        .into_iter()
+        .flat_map(|rule| {
+            split_top_level_commas(&rule.selector)
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| MenuSkinScope::Files.admits(s))
+        .filter(|s| s.contains(".af-menu-trigger") || css_selector_targets_menu_item(s))
+        .count();
+    assert!(
+        files_menu_rules >= 6,
+        "the Files menu pass should see Files' trigger and item rules, saw {files_menu_rules}"
+    );
+
+    // The landed shape (63d90bec): unguarded danger colours, no disabled rule, an unguarded item
+    // hover, a dialog danger hover that reaches menu items, and no open trigger rule.
+    let landed = r#"
+@layer components {
+  [data-ui="v2"] .af-v2-btn:disabled,
+  [data-ui="v2"] .af-v2-btn[aria-disabled="true"] { background-color: var(--af-v2-surface-2); color: var(--af-control-disabled-fg); opacity: 0.6; }
+  [data-ui="v2"].af-files .af-menu-trigger { background-color: transparent; color: var(--af-fg-muted); }
+  [data-ui="v2"].af-files .af-transfers-host dialog.af-modal .af-menu-trigger { background-color: transparent; }
+  [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-btn-primary, .af-v2-btn, a) { background-color: transparent; color: var(--af-fg-primary); }
+  [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"] { color: var(--af-v2-bad-rule); }
+  html[data-theme="light"] [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"] { color: var(--af-v2-bad-fg); }
+  @media (hover: hover) and (pointer: fine) {
+    [data-ui="v2"].af-files dialog.af-modal .af-btn[data-tone="danger"]:not(:disabled):hover { background-color: var(--af-v2-bad-tint-hover); }
+    [data-ui="v2"].af-files .af-menu-trigger:hover { background-color: var(--af-v2-surface-2); }
+    [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-btn-primary, .af-v2-btn, a):not(:disabled):hover { background-color: var(--af-v2-surface-2); }
+  }
+}
+"#;
+    let caught = check_files_v2_menu_disabled_items(landed);
+    assert!(
+        caught.len() == 2
+            && caught[0].contains("[files-v2-menu-disabled-hover]")
+            && caught[1].contains("[files-v2-menu-disabled-missing]"),
+        "{caught:?}"
+    );
+    let caught = check_v2_menu_danger_cascade(landed);
+    assert!(
+        caught
+            .iter()
+            .filter(|v| v.contains("[v2-menu-danger-unguarded] (Files) "))
+            .count()
+            == 2
+            && caught
+                .iter()
+                .any(|v| v.contains("[v2-menu-danger-loses] (Files) ")),
+        "{caught:?}"
+    );
+    let caught = check_v2_menu_trigger_open_state(landed);
+    assert!(
+        caught
+            .iter()
+            .filter(|v| v.contains("[v2-menu-trigger-open-missing] (Files) "))
+            .count()
+            == 2,
+        "{caught:?}"
+    );
+
+    // The fixed shape passes all three Files passes.
+    let fixed = r#"
+@layer components {
+  [data-ui="v2"] .af-v2-btn:disabled,
+  [data-ui="v2"] .af-v2-btn[aria-disabled="true"] { background-color: var(--af-v2-surface-2); color: var(--af-control-disabled-fg); opacity: 0.6; }
+  [data-ui="v2"] .af-menu-trigger:has(+ .af-menu:popover-open) { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"].af-files .af-menu-trigger { background-color: transparent; color: var(--af-fg-muted); }
+  [data-ui="v2"].af-files .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"].af-files .af-transfers-host dialog.af-modal .af-menu-trigger { background-color: transparent; }
+  [data-ui="v2"].af-files .af-transfers-host dialog.af-modal .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) { background-color: var(--af-v2-surface-2); }
+  [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-btn-primary, .af-v2-btn, a) { background-color: transparent; color: var(--af-fg-primary); }
+  [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) { color: var(--af-v2-bad-rule); }
+  html[data-theme="light"] [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) { color: var(--af-v2-bad-fg); }
+  [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-btn-primary, .af-v2-btn, a):is(:disabled, [aria-disabled="true"]) { background-color: transparent; color: var(--af-control-disabled-fg); opacity: 0.6; }
+  @media (hover: hover) and (pointer: fine) {
+    [data-ui="v2"].af-files dialog.af-modal .af-btn[data-tone="danger"]:not(:disabled):where(:not(.af-menu > *)):hover { background-color: var(--af-v2-bad-tint-hover); }
+    [data-ui="v2"].af-files .af-menu-trigger:hover { background-color: var(--af-v2-surface-2); }
+    [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-btn-primary, .af-v2-btn, a):not(:disabled):not([aria-disabled="true"]):hover { background-color: var(--af-v2-surface-2); }
+  }
+}
+"#;
+    assert_eq!(
+        check_files_v2_menu_disabled_items(fixed),
+        Vec::<String>::new()
+    );
+    assert_eq!(check_v2_menu_danger_cascade(fixed), Vec::<String>::new());
+    assert_eq!(
+        check_v2_menu_trigger_open_state(fixed),
+        Vec::<String>::new()
+    );
+
+    // Each fix is needed on its own.
+    for (from, to, tag) in [
+        // A disabled rule that loses to a heavier unguarded light-theme colour.
+        (
+            r#"html[data-theme="light"] [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"])"#,
+            r#"html[data-theme="light"] [data-ui="v2"].af-files .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:not(:disabled)"#,
+            "[files-v2-menu-disabled-loses] (light)",
+        ),
+        // The wrong look: full opacity, or the rose colour.
+        (
+            "color: var(--af-control-disabled-fg); opacity: 0.6; }\n  @media",
+            "color: var(--af-control-disabled-fg); opacity: 1; }\n  @media",
+            "[files-v2-menu-disabled-look]",
+        ),
+        (
+            "background-color: transparent; color: var(--af-control-disabled-fg); opacity: 0.6; }\n  @media",
+            "background-color: transparent; color: var(--af-v2-bad-rule); opacity: 0.6; }\n  @media",
+            "[files-v2-menu-disabled-look]",
+        ),
+        // Only `:disabled` covered.
+        (
+            r#":is(.af-btn, .af-btn-primary, .af-v2-btn, a):is(:disabled, [aria-disabled="true"])"#,
+            ":is(.af-btn, .af-btn-primary, .af-v2-btn, a):disabled",
+            "[files-v2-menu-disabled-missing]",
+        ),
+    ] {
+        assert_eq!(fixed.matches(from).count(), 1, "{from}");
+        let caught = check_files_v2_menu_disabled_items(&fixed.replace(from, to));
+        assert!(
+            caught.len() == 1 && caught[0].contains(tag),
+            "{tag} expected: {caught:?}"
+        );
+    }
+    // The dialog danger hover that reaches menu items again loses to nothing in Files' menus.
+    let caught = check_v2_menu_danger_cascade(&fixed.replace(":where(:not(.af-menu > *))", ""));
+    assert!(
+        caught.len() == 2
+            && caught[0].contains("[v2-menu-danger-loses] (Files) (dark, hover)")
+            && caught[1].contains("[v2-menu-danger-loses] (Files) (light, hover)"),
+        "{caught:?}"
+    );
+    // The drawer trigger without its own open rule: the page-wide open rule does not outrank it.
+    let caught = check_v2_menu_trigger_open_state(&fixed.replace(
+        r#"  [data-ui="v2"].af-files .af-transfers-host dialog.af-modal .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) { background-color: var(--af-v2-surface-2); }
+"#,
+        "",
+    ));
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-missing] (Files) "),
+        "{caught:?}"
+    );
+    // An open rule that ties its resting rule loses.
+    let caught = check_v2_menu_trigger_open_state(&fixed.replace(
+        r#"[data-ui="v2"].af-files .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open))"#,
+        r#"[data-ui="v2"].af-files .af-menu-trigger:where([aria-expanded="true"], :has(+ .af-menu:popover-open))"#,
+    ));
+    assert!(
+        caught.len() == 1 && caught[0].contains("[v2-menu-trigger-open-loses] (Files) "),
+        "{caught:?}"
+    );
 }

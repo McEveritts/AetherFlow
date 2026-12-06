@@ -67,51 +67,39 @@ pub fn format_timestamp(raw: &str, locale: &str) -> Option<String> {
 
 /// [`format_timestamp`] for a Unix time in milliseconds.
 pub fn format_timestamp_ms(timestamp_ms: f64, locale: &str) -> String {
-    if !timestamp_ms.is_finite() {
-        return EMPTY_VALUE.into();
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
-        if let Some(text) = localized_stamp(&date, locale, StampPart::Whole) {
-            return text;
-        }
-    }
-    let _ = locale;
-    match utc_components_from_ms(timestamp_ms) {
-        Some((year, month, day, hour, minute, _)) => {
-            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-        }
-        None => EMPTY_VALUE.into(),
-    }
+    format_ms(timestamp_ms, locale, true)
 }
 
-/// A calendar date with its year and no time, in the viewer's language and time
-/// zone: `Dec 28, 2025` in English, `28. Dez. 2025` in German. Used where a
-/// prior-year timestamp must fit a narrow column; [`format_timestamp_ms`] keeps
-/// the full value. Off the browser it falls back to `2025-12-28` (UTC).
+/// [`format_timestamp_ms`] without the time of day: `Nov 28` in the current year,
+/// `Jul 31, 2025` otherwise, for places with room for a date only.
 pub fn format_date_ms(timestamp_ms: f64, locale: &str) -> String {
+    format_ms(timestamp_ms, locale, false)
+}
+
+/// The one formatter behind [`format_timestamp_ms`] and [`format_date_ms`]: a short month and
+/// the day, the year only outside the current year, and the hour and minute when `with_time`.
+/// Outside the browser (host tests) it falls back to ISO-like UTC text.
+fn format_ms(timestamp_ms: f64, locale: &str, with_time: bool) -> String {
     if !timestamp_ms.is_finite() {
         return EMPTY_VALUE.into();
     }
     #[cfg(target_arch = "wasm32")]
     {
         let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
-        let options = js_sys::Object::new();
-        let set = |key: &str, value: &str| {
-            let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
+        let part = if with_time {
+            StampPart::Whole
+        } else {
+            StampPart::Date
         };
-        set("month", "short");
-        set("day", "numeric");
-        set("year", "numeric");
-        let text =
-            String::from(date.to_locale_date_string(crate::i18n::bcp47_tag(locale), &options));
-        if !text.trim().is_empty() {
+        if let Some(text) = localized_stamp(&date, locale, part) {
             return text;
         }
     }
     let _ = locale;
     match utc_components_from_ms(timestamp_ms) {
+        Some((year, month, day, hour, minute, _)) if with_time => {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+        }
         Some((year, month, day, ..)) => format!("{year:04}-{month:02}-{day:02}"),
         None => EMPTY_VALUE.into(),
     }
@@ -493,6 +481,18 @@ mod tests {
             split_formatted_timestamp("2026-11-28T18:26:21Z", "Nov 28 18:26 UTC", "en"),
             None
         );
+    }
+
+    #[test]
+    fn dates_drop_the_time_of_day() {
+        assert_eq!(format_date_ms(1_753_987_101_316.0, "en"), "2025-07-31");
+        assert_eq!(format_date_ms(0.0, "de"), "1970-01-01");
+        assert_eq!(format_date_ms(f64::NAN, "en"), EMPTY_VALUE);
+        assert_eq!(format_date_ms(f64::INFINITY, "en"), EMPTY_VALUE);
+        // One helper behind both: the timestamp is the date plus the time of day.
+        let ms = 1_753_987_101_316.0;
+        assert_eq!(format_timestamp_ms(ms, "en"), "2025-07-31 18:38 UTC");
+        assert!(format_timestamp_ms(ms, "en").starts_with(&format_date_ms(ms, "en")));
     }
 
     #[test]

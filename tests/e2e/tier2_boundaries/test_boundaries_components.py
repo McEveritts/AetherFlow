@@ -21,6 +21,7 @@ OVERVIEW_TELEMETRY = "frontend-rs/crates/af-web-app/src/tabs/overview/telemetry.
 OVERVIEW_MOD = "frontend-rs/crates/af-web-app/src/tabs/overview/mod.rs"
 METADATA_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/metadata.rs"
 LOCAL_STORAGE_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/local_storage.rs"
+DIRECTORY_PICKER_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/directory_picker.rs"
 PATHS_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/paths.rs"
 MEDIAFLOW_RS = "frontend-rs/crates/af-web-app/src/tabs/mediaflow.rs"
 TAILSCALE_INGRESS_RS = "frontend-rs/crates/af-web-app/src/tabs/network/tailscale_ingress.rs"
@@ -113,9 +114,9 @@ class TestB20PathSelectorUnreadableDirectory(TestCase):
         super().__init__("T2_B20_02", "F20", 2, "DirectoryPicker displays ResourceFeedback error on unreadable directory")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        local_storage = inspector.read_file(LOCAL_STORAGE_RS)
+        picker = inspector.read_file(DIRECTORY_PICKER_RS)
         self.assert_true(
-            bool(local_storage and "ResourceFeedback" in local_storage and "resource.error" in local_storage),
+            bool(picker and "ResourceFeedback" in picker and "resource.error" in picker),
             "B20: DirectoryPicker must handle permission errors",
         )
 
@@ -152,9 +153,9 @@ class TestB20PathSelectorLargeDirectoryTruncation(TestCase):
         super().__init__("T2_B20_05", "F20", 2, "DirectoryPicker bounds directory listing height with max-h-64 overflow-auto")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        local_storage = inspector.read_file(LOCAL_STORAGE_RS)
+        picker = inspector.read_file(DIRECTORY_PICKER_RS)
         self.assert_true(
-            bool(local_storage and "max-h-64" in local_storage and "overflow-auto" in local_storage),
+            bool(picker and "max-h-64" in picker and "overflow-auto" in picker),
             "B20: DirectoryPicker must bound directory dropdown height",
         )
 

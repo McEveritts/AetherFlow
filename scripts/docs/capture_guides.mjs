@@ -1884,20 +1884,46 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const uploadBtn = page.getByRole('button', { name: 'Upload files', exact: true }).first();
-        const firstRow = page.getByText('atlas-cluster-policy.toml').first();
-        await firstRow.dispatchEvent('dragover');
-        const dropText = page.getByText(/Drop files here to upload/i);
+        const explorerPanel = page.locator('#main-content .af-fx-panel, #main-content [role="tabpanel"]').first();
+        const crumbs = page.locator('#main-content nav[aria-label="File breadcrumbs"]').first();
+        const footer = page.locator('#main-content .af-fx-foot').first();
+        const dropZone = page.locator('#main-content .af-mcb-body').first();
+        const dragTarget = (await dropZone.isVisible().catch(() => false))
+          ? dropZone
+          : page.getByText('atlas-cluster-policy.toml').first();
+        await dragTarget.dispatchEvent('dragenter');
+        await dragTarget.dispatchEvent('dragover');
+        const dropText = page.getByText(/Drop files here to upload/i).first();
+        await dropText.waitFor({ state: 'visible', timeout: 10_000 });
+        await waitForSettle(page);
+
+        // Crop from ~12px above the page title (.af-page-title) and from the content column's left edge
+        // (no sidebar sliver), down to the explorer footer.
+        const mainBox = await page.locator('#main-content').first().boundingBox();
+        const h1Box = await page.locator('#main-content .af-page.af-files .af-page-title').first().boundingBox();
+        const footerBox = await footer.boundingBox().catch(() => null);
+        const panelBox = await explorerPanel.boundingBox().catch(() => null);
+        if (!mainBox || !h1Box) {
+          throw new Error(`mcbrowser/01-upload: could not measure #main-content or its page title for ${outPath}`);
+        }
+        const bottomBox = footerBox || panelBox;
+        const top = Math.max(0, h1Box.y - 12);
+        const bottom = bottomBox ? bottomBox.y + bottomBox.height + 24 : top + 640;
+        const clipOverride = {
+          x: mainBox.x,
+          y: top,
+          width: mainBox.width,
+          height: Math.max(640, bottom - top),
+        };
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: uploadBtn, placement: 'top' },
             { num: 2, locator: dropText, placement: 'right' },
           ],
-          contextLocators: [uploadBtn, dropText, firstRow, page.getByText('backup-manifest.json').first()],
-          minWidth: 1680,
-          minHeight: 640,
-          padX: 72,
-          padY: 72,
+          contextLocator: explorerPanel,
+          contextLocators: [crumbs, uploadBtn, dropText, footer],
+          clipOverride,
         }, optimize);
       } finally {
         await context.close();
@@ -1990,15 +2016,21 @@ const GUIDE_STEPS = [
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });
         const editorArea = dialog.locator('.af-editor, textarea, [contenteditable="true"]').first();
         await editorArea.waitFor({ state: 'visible', timeout: 15_000 });
+        const textarea = dialog.getByLabel('Editor text', { exact: true }).first();
+        if (await textarea.isVisible().catch(() => false)) {
+          const current = await textarea.inputValue();
+          await textarea.fill(current.replace('rtt_warn_ms = 120', 'rtt_warn_ms = 90'));
+          await textarea.blur();
+        }
         await page.evaluate(() => window.getSelection()?.removeAllRanges());
         await waitForSettle(page);
 
-        const saveBtn = dialog.getByRole('button', { name: /Save/i }).first();
+        const saveBtn = dialog.getByRole('button', { name: 'Save', exact: true }).first();
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: editorArea, placement: 'left' },
-            { num: 2, locator: saveBtn, placement: 'left' },
+            { num: 2, locator: saveBtn, placement: 'top' },
           ],
           contextLocator: dialog,
           smallDialog: true,

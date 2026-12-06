@@ -27,6 +27,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2119,7 +2120,7 @@ function buildFixtures(options = {}) {
     },
   };
 
-  // McBrowser workspace entries
+  // McBrowser workspace entries (root + sub-path fixtures + recursive search + audit/queue)
   const mcbrowserEntries = [
     { name: 'Media', path: 'Media', kind: 'directory', size: 0, modified: isoAgo(2 * 3600_000) },
     { name: 'Backups', path: 'Backups', kind: 'directory', size: 0, modified: isoAgo(6 * 3600_000) },
@@ -2135,6 +2136,136 @@ function buildFixtures(options = {}) {
     { name: 'jellyfin-transcode-trace.log', path: 'jellyfin-transcode-trace.log', kind: 'file', size: 2_845_120, modified: isoAgo(8 * 60_000) },
     { name: 'atlas-snapshot-20261125.tar.zst', path: 'atlas-snapshot-20261125.tar.zst', kind: 'file', size: 1_942_310_912, modified: isoAgo(7 * 3600_000) },
     { name: 'network-topology-diagram.png', path: 'network-topology-diagram.png', kind: 'file', size: 648_192, modified: isoAgo(4 * 86_400_000) },
+  ];
+
+  const mcbrowserSubpathEntries = {
+    Configs: [
+      { name: 'cluster', path: 'Configs/cluster', kind: 'directory', size: 0, modified: isoAgo(2 * 3600_000) },
+      { name: 'peers', path: 'Configs/peers', kind: 'directory', size: 0, modified: isoAgo(24 * 3600_000) },
+      { name: 'atlas-cluster-policy.toml', path: 'Configs/atlas-cluster-policy.toml', kind: 'file', size: 4820, modified: isoAgo(45 * 60_000) },
+      { name: 'nginx-ingress.conf', path: 'Configs/nginx-ingress.conf', kind: 'file', size: 3290, modified: isoAgo(4 * 3600_000) },
+      { name: 'wireguard-mesh.conf', path: 'Configs/wireguard-mesh.conf', kind: 'file', size: 2140, modified: isoAgo(19 * 3600_000) },
+    ],
+    'Configs/cluster': [
+      { name: 'backups', path: 'Configs/cluster/backups', kind: 'directory', size: 0, modified: isoAgo(6 * 3600_000) },
+      { name: 'overlays', path: 'Configs/cluster/overlays', kind: 'directory', size: 0, modified: isoAgo(14 * 3600_000) },
+      { name: 'atlas-cluster-policy.toml', path: 'Configs/cluster/atlas-cluster-policy.toml', kind: 'file', size: 4820, modified: isoAgo(45 * 60_000) },
+      { name: 'backup-manifest.json', path: 'Configs/cluster/backup-manifest.json', kind: 'file', size: 18432, modified: isoAgo(9 * 3600_000) },
+      { name: 'network-topology-diagram.png', path: 'Configs/cluster/network-topology-diagram.png', kind: 'file', size: 648_192, modified: isoAgo(4 * 86_400_000) },
+    ],
+    Media: [
+      { name: 'Stills', path: 'Media/Stills', kind: 'directory', size: 0, modified: isoAgo(5 * 3600_000) },
+      { name: 'Interstellar.Horizon.2025.2160p.HEVC.mkv', path: 'Media/Interstellar.Horizon.2025.2160p.HEVC.mkv', kind: 'file', size: 32_480_192_512, modified: isoAgo(90 * 60_000) },
+      { name: 'cluster-rack-preview.png', path: 'Media/cluster-rack-preview.png', kind: 'file', size: 512_040, modified: isoAgo(30 * 3600_000) },
+    ],
+  };
+
+  const mcbrowserSearchResults = [
+    { name: 'atlas-cluster-policy.toml', path: 'Configs/cluster/atlas-cluster-policy.toml', kind: 'file', size: 4820, modified: isoAgo(45 * 60_000) },
+    { name: 'nginx-ingress.conf', path: 'Configs/nginx-ingress.conf', kind: 'file', size: 3290, modified: isoAgo(4 * 3600_000) },
+    { name: 'backup-manifest.json', path: 'Backups/backup-manifest.json', kind: 'file', size: 18432, modified: isoAgo(9 * 3600_000) },
+    { name: 'jellyfin-transcode-trace.log', path: 'Transcodes/jellyfin-transcode-trace.log', kind: 'file', size: 2_845_120, modified: isoAgo(8 * 60_000) },
+  ];
+
+  const mcbrowserAuditEvents = [
+    {
+      event_id: 'evt-9041',
+      timestamp: isoAgo(12 * 60_000),
+      user_id: 1,
+      username: 'alex',
+      trigger: 'file_saved',
+      relative_path: 'Configs/cluster/atlas-cluster-policy.toml',
+      destination_path: null,
+      byte_delta: 412,
+      status: 'completed',
+      error_code: null,
+      updated_at: isoAgo(12 * 60_000),
+    },
+    {
+      event_id: 'evt-9040',
+      timestamp: isoAgo(38 * 60_000),
+      user_id: 2,
+      username: 'maya',
+      trigger: 'share_created',
+      relative_path: 'Documents/runbook-peer-failover.md',
+      destination_path: null,
+      byte_delta: 0,
+      status: 'completed',
+      error_code: null,
+      updated_at: isoAgo(38 * 60_000),
+    },
+    {
+      event_id: 'evt-9039',
+      timestamp: isoAgo(2 * 3600_000),
+      user_id: 1,
+      username: 'alex',
+      trigger: 'upload_completed',
+      relative_path: 'Backups/atlas-snapshot-20261125.tar.zst',
+      destination_path: null,
+      byte_delta: 1_942_310_912,
+      status: 'completed',
+      error_code: null,
+      updated_at: isoAgo(2 * 3600_000),
+    },
+    {
+      event_id: 'evt-9038',
+      timestamp: isoAgo(4 * 3600_000),
+      user_id: 3,
+      username: 'elena',
+      trigger: 'entry_renamed',
+      relative_path: 'Configs/ingress-old.conf',
+      destination_path: 'Configs/nginx-ingress.conf',
+      byte_delta: 0,
+      status: 'completed',
+      error_code: null,
+      updated_at: isoAgo(4 * 3600_000),
+    },
+    {
+      event_id: 'evt-9037',
+      timestamp: isoAgo(6 * 3600_000),
+      user_id: 4,
+      username: 'sam',
+      trigger: 'entry_deleted',
+      relative_path: 'Secrets/cluster-ca.key',
+      destination_path: null,
+      byte_delta: 0,
+      status: 'failed',
+      error_code: 'POLICY_DENIED',
+      updated_at: isoAgo(6 * 3600_000),
+    },
+  ];
+
+  const mcbrowserEventQueue = [
+    {
+      event_id: 'evt-9041',
+      status: 'queued',
+      enqueued_at: isoAgo(11 * 60_000),
+      acknowledged_at: null,
+      event: {
+        trigger: 'file_saved',
+        relative_path: 'Configs/cluster/atlas-cluster-policy.toml',
+      },
+    },
+    {
+      event_id: 'evt-9040',
+      status: 'queued',
+      enqueued_at: isoAgo(37 * 60_000),
+      acknowledged_at: null,
+      event: {
+        trigger: 'share_created',
+        relative_path: 'Documents/runbook-peer-failover.md',
+      },
+    },
+    {
+      event_id: 'evt-9039',
+      status: 'acknowledged',
+      enqueued_at: isoAgo(2 * 3600_000),
+      acknowledged_at: isoAgo(115 * 60_000),
+      event: {
+        trigger: 'upload_completed',
+        relative_path: 'Backups/atlas-snapshot-20261125.tar.zst',
+      },
+    },
   ];
 
   // FlowAI pre-seeded sessionStorage conversations across Today / Yesterday / Previous 7 days / Older.
@@ -2734,7 +2865,12 @@ function buildFixtures(options = {}) {
     transcodeConfig,
     streamingDashboard,
     mcbrowserEntries,
+    mcbrowserSubpathEntries,
+    mcbrowserSearchResults,
+    mcbrowserAuditEvents,
+    mcbrowserEventQueue,
     samplePolicyToml,
+    isoAgo,
     flowAiThreads,
     networkStatus,
     ingressConfigs,
@@ -3010,26 +3146,28 @@ function buildFixtures(options = {}) {
     ],
     fileshareShares: [
       {
-        id: 'shr-atlas-01',
+        // Real share IDs are 36-character UUIDs (WO-r4 B5.2): one fixture uses the real shape.
+        id: '3f6c2a9e-8b1d-4e7a-9c25-71d0e4b8a6f3',
         path: 'Documents/runbook-peer-failover.md',
         name: 'runbook-peer-failover.md',
         is_directory: false,
         password_required: true,
-        expires_at: new Date(nowMs + 7 * 86_400_000).toISOString(),
+        expires_at: new Date(nowMs + 12 * 3600_000).toISOString(),
         allow_download: true,
         created_at: isoAgo(2 * 86_400_000),
-        url: 'https://atlas.example.com/s/af-runbook-74c2',
+        url: '/share?token=AfRunbook74c2ExampleToken0123456789ABCDEFGH',
       },
       {
+        // The share listing never returns a URL (the server only builds one from the raw token at
+        // create time); only the first row stands in for a share created in this session (WO-r5 B4.2).
         id: 'shr-atlas-02',
         path: 'Media/Stills',
         name: 'Stills',
         is_directory: true,
         password_required: false,
-        expires_at: new Date(nowMs + 14 * 86_400_000).toISOString(),
+        expires_at: null,
         allow_download: true,
         created_at: isoAgo(5 * 86_400_000),
-        url: 'https://atlas.example.com/s/af-stills-91e8',
       },
       {
         id: 'shr-atlas-03',
@@ -3037,10 +3175,9 @@ function buildFixtures(options = {}) {
         name: 'atlas-snapshot-20261125.tar.zst',
         is_directory: false,
         password_required: true,
-        expires_at: new Date(nowMs + 3 * 86_400_000).toISOString(),
-        allow_download: true,
+        expires_at: new Date(nowMs + 7 * 86_400_000).toISOString(),
+        allow_download: false,
         created_at: isoAgo(6 * 3600_000),
-        url: 'https://atlas.example.com/s/af-snap-38b5',
       },
     ],
     blueprints: [
@@ -3336,6 +3473,96 @@ function buildNetworkClusterFixtureVariants(nowMs = CAPTURE_NOW_MS) {
   };
 }
 
+function buildSyntheticPng(width = 320, height = 200) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+
+  // Draw a crisp flat synthetic topology diagram (slate canvas, subtle grid, 3 node blocks + links).
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * stride;
+    raw[rowOff] = 0;
+    for (let x = 0; x < width; x += 1) {
+      let r = 15;
+      let g = 23;
+      let b = 42;
+      if (x % 32 === 0 || y % 32 === 0) {
+        r = 24;
+        g = 34;
+        b = 56;
+      }
+      // Horizontal connector bus
+      if (y >= Math.floor(height * 0.49) && y <= Math.floor(height * 0.51) && x >= Math.floor(width * 0.18) && x <= Math.floor(width * 0.82)) {
+        r = 99;
+        g = 102;
+        b = 241;
+      }
+      // Three flat node tiles
+      const inLeft = x >= Math.floor(width * 0.10) && x <= Math.floor(width * 0.30) && y >= Math.floor(height * 0.34) && y <= Math.floor(height * 0.66);
+      const inMid = x >= Math.floor(width * 0.40) && x <= Math.floor(width * 0.60) && y >= Math.floor(height * 0.30) && y <= Math.floor(height * 0.70);
+      const inRight = x >= Math.floor(width * 0.70) && x <= Math.floor(width * 0.90) && y >= Math.floor(height * 0.34) && y <= Math.floor(height * 0.66);
+      if (inLeft) {
+        r = 30;
+        g = 41;
+        b = 59;
+        if (y <= Math.floor(height * 0.39)) { r = 52; g = 211; b = 153; }
+      } else if (inMid) {
+        r = 30;
+        g = 41;
+        b = 59;
+        if (y <= Math.floor(height * 0.36)) { r = 129; g = 140; b = 248; }
+      } else if (inRight) {
+        r = 30;
+        g = 41;
+        b = 59;
+        if (y <= Math.floor(height * 0.39)) { r = 56; g = 189; b = 248; }
+      }
+      const off = rowOff + 1 + x * 3;
+      raw[off] = r;
+      raw[off + 1] = g;
+      raw[off + 2] = b;
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // truecolor RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
 async function installMocks(page, fixtures, unmockedLog, options = {}) {
   const theme = options.theme === 'light' ? 'light' : 'dark';
   const json = (route, payload, status = 200) =>
@@ -3567,9 +3794,49 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
       ],
     });
   });
-  await page.route(/\/api(\/v1)?\/auth\/mcbrowser\/shares(?:\?.*)?$/, (route) =>
-    json(route, { shares: fixtures.fileshareShares }),
-  );
+  const sharesState = (fixtures.fileshareShares || []).map((s) => ({ ...s }));
+  let shareSeq = sharesState.length + 1;
+  await page.route(/\/api(\/v1)?\/auth\/mcbrowser\/shares(?:\/([^/?]+))?(?:\?.*)?$/, (route) => {
+    const method = route.request().method();
+    if (method === 'POST') {
+      let body = {};
+      try {
+        body = route.request().postDataJSON() || {};
+      } catch {
+        body = {};
+      }
+      const targetPath = String(body.path || 'Configs/atlas-cluster-policy.toml');
+      const leafName = targetPath.split('/').filter(Boolean).pop() || targetPath;
+      const ttl = Number(body.expires_in_seconds ?? body.ttl_seconds ?? 86400);
+      const expiresAt = ttl > 0 ? new Date(CAPTURE_NOW_MS + ttl * 1000).toISOString() : null;
+      const tokenSuffix = String(shareSeq).padStart(2, '0');
+      shareSeq += 1;
+      const token = `AfCreated${tokenSuffix}ExampleToken0123456789ABCDEFGHIJ`.slice(0, 43);
+      const created = {
+        id: `shr-atlas-${tokenSuffix}`,
+        path: targetPath,
+        name: leafName,
+        is_directory: false,
+        password_required: Boolean(body.password),
+        expires_at: expiresAt,
+        allow_download: body.allow_download !== false,
+        created_at: new Date(CAPTURE_NOW_MS).toISOString(),
+        url: `/share?token=${token}`,
+      };
+      sharesState.unshift(created);
+      return json(route, { share: created }, 201);
+    }
+    if (method === 'DELETE') {
+      const m = new URL(route.request().url()).pathname.match(/\/shares\/([^/]+)$/);
+      const id = m?.[1];
+      if (id) {
+        const idx = sharesState.findIndex((s) => s.id === id);
+        if (idx >= 0) sharesState.splice(idx, 1);
+      }
+      return json(route, { ok: true });
+    }
+    return json(route, { shares: sharesState });
+  });
   await page.route(/\/api(\/v1)?\/auth\/blueprints(?:\?.*)?$/, (route) =>
     json(route, { blueprints: fixtures.blueprints }),
   );
@@ -3673,8 +3940,59 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   );
 
   // McBrowser
-  await page.route(/\/api\/v1\/auth\/mcbrowser\/content(?:\?.*)?$/, (route) =>
-    route.fulfill({
+  const thumbPng = buildSyntheticPng(320, 200);
+  const bigPreviewPng = buildSyntheticPng(640, 400);
+  let mcbPrefs = {
+    view: 'list',
+    sort: 'name',
+    direction: 'asc',
+    show_hidden: false,
+    single_click: false,
+    natural_sort: true,
+    redirect_after_copy_move: false,
+    date_format: false,
+    editor_theme: 'dracula',
+    locale: 'en',
+  };
+  let mcbEventSettings = { enabled: true, queue_enabled: true };
+  let mcbPolicy = {
+    user_id: 1,
+    scope: 'private',
+    permissions: {
+      read: true,
+      create: true,
+      rename: true,
+      modify: true,
+      delete: true,
+      share: true,
+      download: true,
+      execute: true,
+    },
+    rules: [
+      { path: 'Backups', allow: true, regex: false },
+      { path: 'Secrets', allow: false, regex: true, regexp: { raw: '^Secrets/.*' } },
+    ],
+  };
+
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/content(?:\?.*)?$/, (route) => {
+    if (route.request().method() === 'PUT') {
+      let body = {};
+      try {
+        body = route.request().postDataJSON() || {};
+      } catch {
+        body = {};
+      }
+      return route.fulfill({
+        status: 200,
+        headers: { etag: '"sha256-atlas-policy-v402"' },
+        contentType: 'application/json',
+        body: JSON.stringify({
+          content: typeof body.content === 'string' ? body.content : fixtures.samplePolicyToml,
+          etag: '"sha256-atlas-policy-v402"',
+        }),
+      });
+    }
+    return route.fulfill({
       status: 200,
       headers: { etag: '"sha256-atlas-policy-v401"' },
       contentType: 'application/json',
@@ -3682,48 +4000,137 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
         content: fixtures.samplePolicyToml,
         etag: '"sha256-atlas-policy-v401"',
       }),
-    }),
-  );
-  await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, (route) =>
-    json(route, { path: '', entries: fixtures.mcbrowserEntries }),
-  );
+    });
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, (route) => {
+    const url = new URL(route.request().url());
+    const reqPath = (url.searchParams.get('path') || '').replace(/^\/+|\/+$/g, '');
+    const subpathMap = fixtures.mcbrowserSubpathEntries || {};
+    if (reqPath && subpathMap[reqPath]) {
+      return json(route, { path: reqPath, entries: subpathMap[reqPath] });
+    }
+    if (reqPath) {
+      return json(route, { path: reqPath, entries: [] });
+    }
+    return json(route, { path: '', entries: fixtures.mcbrowserEntries });
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/search(?:\?.*)?$/, (route) => {
+    const url = new URL(route.request().url());
+    const query = url.searchParams.get('q') || '';
+    const reqPath = url.searchParams.get('path') || '';
+    return json(route, {
+      path: reqPath,
+      query,
+      entries: fixtures.mcbrowserSearchResults || [],
+      ai_interpretation: 'FlowAI matched configuration policies, manifests, and recent transcode logs across workspace folders.',
+      truncated: true,
+    });
+  });
   await page.route(/\/api\/v1\/auth\/mcbrowser\/usage(?:\?.*)?$/, (route) =>
     json(route, {
       used_bytes: Math.round(1.84 * 1024 ** 4),
       quota_bytes: 4 * 1024 ** 4,
-      status: 'ok',
+      status: 'active',
     }),
   );
-  await page.route(/\/api\/v1\/auth\/mcbrowser\/policy(?:\/1)?(?:\?.*)?$/, (route) =>
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/policy(?:\/(\d+))?(?:\?.*)?$/, (route) => {
+    const m = new URL(route.request().url()).pathname.match(/\/policy\/(\d+)$/);
+    const userId = m ? Number(m[1]) : mcbPolicy.user_id;
+    if (route.request().method() === 'PUT') {
+      try {
+        const body = route.request().postDataJSON();
+        if (body && typeof body === 'object') {
+          mcbPolicy = { ...mcbPolicy, ...body, user_id: userId };
+        }
+      } catch {
+        // Keep current policy on invalid JSON.
+      }
+      return json(route, mcbPolicy);
+    }
+    return json(route, { ...mcbPolicy, user_id: userId });
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/preferences(?:\?.*)?$/, (route) => {
+    if (route.request().method() === 'PUT') {
+      try {
+        const body = route.request().postDataJSON();
+        if (body && typeof body === 'object') {
+          mcbPrefs = { ...mcbPrefs, ...body };
+        }
+      } catch {
+        // Ignore invalid JSON.
+      }
+    }
+    return json(route, mcbPrefs);
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/settings(?:\?.*)?$/, (route) => {
+    if (route.request().method() === 'PUT') {
+      try {
+        const body = route.request().postDataJSON();
+        if (body && typeof body === 'object') {
+          mcbEventSettings = { ...mcbEventSettings, ...body };
+        }
+      } catch {
+        // Ignore invalid JSON.
+      }
+    }
+    return json(route, mcbEventSettings);
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue\/[^/]+\/ack(?:\?.*)?$/, (route) =>
+    json(route, { ok: true }),
+  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue(?:\?.*)?$/, (route) =>
+    json(route, { tasks: fixtures.mcbrowserEventQueue || [] }),
+  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/events(?:\?.*)?$/, (route) =>
     json(route, {
-      user_id: 1,
-      scope: 'private',
-      permissions: {
-        read: true,
-        create: true,
-        modify: true,
-        delete: true,
-        download: true,
-        share: true,
-        archive: true,
-        extract: true,
-      },
-      rules: [],
+      events: fixtures.mcbrowserAuditEvents || [],
+      truncated: true,
     }),
   );
-  await page.route(/\/api\/v1\/auth\/mcbrowser\/preferences(?:\?.*)?$/, (route) =>
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/audit-events(?:\?.*)?$/, (route) =>
     json(route, {
-      view: 'list',
-      sort: 'name',
-      direction: 'asc',
-      show_hidden: false,
-      single_click: false,
-      natural_sort: true,
-      redirect_after_copy_move: false,
-      date_format: false,
-      editor_theme: 'dracula',
-      locale: 'en',
+      events: fixtures.mcbrowserAuditEvents || [],
+      truncated: true,
     }),
+  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/preview\/thumb(?:\?.*)?$/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      body: thumbPng,
+    }),
+  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/(?:preview\/big|media)(?:\?.*)?$/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      body: bigPreviewPng,
+    }),
+  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/media-info(?:\?.*)?$/, (route) => {
+    const url = new URL(route.request().url());
+    const targetPath = url.searchParams.get('path') || 'network-topology-diagram.png';
+    return json(route, {
+      path: targetPath,
+      resolution: { width: 1280, height: 800 },
+      content_type: 'image/png',
+      size: 648_192,
+    });
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/info(?:\?.*)?$/, (route) => {
+    const url = new URL(route.request().url());
+    const targetPath = url.searchParams.get('path') || 'atlas-cluster-policy.toml';
+    return json(route, {
+      path: targetPath,
+      kind: 'file',
+      size: 4820,
+      modified: new Date(CAPTURE_NOW_MS - 45 * 60_000).toISOString(),
+      mode: '0644',
+      sha256: '9f2c1e07b4d9a3e8f1c05b22a4e8c91d7a6b3e12f0c84d5e91a2b3c4d5e6a83d',
+    });
+  });
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/(?:actions|directory|file|rename|copy|delete-recursive|entry)(?:\?.*)?$/, (route) =>
+    json(route, { ok: true }),
   );
 
   // Network & Ingress & Diagnostics
@@ -4817,6 +5224,7 @@ export {
   startStaticServer,
   buildFixtures,
   buildNetworkClusterFixtureVariants,
+  buildSyntheticPng,
   installMocks,
   waitForSettle,
   waitForMarkdownRendered,

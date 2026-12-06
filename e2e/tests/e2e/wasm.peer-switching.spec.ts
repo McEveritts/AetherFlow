@@ -251,7 +251,7 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/auth/mcbrowser/usage`) {
-      await json(route, { used_bytes: 1024, quota_bytes: 1048576, status: 'ok' });
+      await json(route, { used_bytes: 1024, quota_bytes: 1048576, status: 'active' });
       return;
     }
     if (pathname === `${prefix}/auth/mcbrowser/policy` || pathname.startsWith(`${prefix}/auth/mcbrowser/policy/`)) {
@@ -1466,13 +1466,13 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
   await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toHaveCount(0);
   await page.getByRole('button', { name: /^Create share$/i }).click();
-  const createDialog = page.getByRole('dialog', { name: /Create public share/i });
+  const createDialog = page.getByRole('dialog', { name: /Create public share|Share link ready/i });
   await createDialog.getByLabel(/File or folder path/i).fill('remote-note.txt');
   await createDialog.getByRole('button', { name: /^Create share$/i }).click();
   const expectedRemoteUrl = `https://beta-public.example.com/share?token=${SHARE_TOKEN}`;
   await expect(createDialog.getByLabel(/Share URL/i)).toHaveValue(expectedRemoteUrl);
   await expect(createDialog.getByRole('link', { name: /Open share preview/i })).toHaveAttribute('href', expectedRemoteUrl);
-  await expect(createDialog.locator('svg')).toBeVisible();
+  await expect(createDialog.getByRole('img', { name: 'Public share QR code' }).locator('svg')).toBeVisible();
   await expect(createDialog.getByRole('button', { name: 'Close dialog', exact: true }).locator('svg')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
@@ -1480,7 +1480,7 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
   await expect(page.getByText('remote-note.txt')).toBeVisible();
   await page.getByRole('checkbox', { name: /Select visible/i }).check();
   await page.getByRole('button', { name: /^Share…$/i }).click();
-  const mcShareDialog = page.getByRole('dialog', { name: /Create public share/i });
+  const mcShareDialog = page.getByRole('dialog', { name: /Create public share|Share link ready/i });
   await mcShareDialog.getByRole('button', { name: /^Create share$/i }).click();
   await expect(mcShareDialog.getByLabel(/Share URL/i)).toHaveValue(expectedRemoteUrl);
   await expect(mcShareDialog.getByRole('link', { name: /Open share preview/i })).toHaveAttribute('href', expectedRemoteUrl);
@@ -1507,7 +1507,7 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
   await page.getByTestId('server-switcher').selectOption('');
   await page.getByRole('tab', { name: /Public share links/i }).click();
   await page.getByRole('button', { name: /^Create share$/i }).click();
-  const localDialog = page.getByRole('dialog', { name: /Create public share/i });
+  const localDialog = page.getByRole('dialog', { name: /Create public share|Share link ready/i });
   await localDialog.getByLabel(/File or folder path/i).fill('local-file.txt');
   await localDialog.getByRole('button', { name: /^Create share$/i }).click();
   const localOrigin = new URL(page.url()).origin;
@@ -1741,7 +1741,7 @@ test('gates disconnect fallback services polling by grant, resets McBrowser prev
     json(route, { content_type: 'image/png', size: 256 }),
   );
   await page.route('**/api/v1/auth/mcbrowser/usage', (route) =>
-    json(route, { used_bytes: 512, quota_bytes: 1048576, status: 'ok' }),
+    json(route, { used_bytes: 512, quota_bytes: 1048576, status: 'active' }),
   );
   await page.route(/\/api\/v1\/auth\/mcbrowser\/policy(?:\/.*)?$/, (route) =>
     json(route, {
@@ -1900,7 +1900,7 @@ test('clears stale peer Settings on revisit and live grant revocation, re-fetche
   await page.getByRole('tab', { name: /Public share links/i }).click();
   await expect(page.getByTestId('fileshare-remote-origin-notice')).toHaveCount(0);
   await page.getByRole('button', { name: /^Create share$/i }).click();
-  const dialog = page.getByRole('dialog', { name: /Create public share/i });
+  const dialog = page.getByRole('dialog', { name: /Create public share|Share link ready/i });
   await dialog.getByLabel(/File or folder path/i).fill('report.txt');
   await dialog.getByRole('button', { name: /^Create share$/i }).click();
   await expect(dialog.getByLabel(/Share URL/i)).toHaveValue(`https://origin-v1.example.com/share?token=${SHARE_TOKEN}`);
@@ -1986,7 +1986,7 @@ test('keeps remote McBrowser PolicyAdmin empty without local-ID auto-load, clear
 
   const remotePolicyGets: string[] = [];
   await page.route(/\/api\/v1\/auth\/mcbrowser\/usage(?:\?.*)?$/, (route) =>
-    json(route, { used_bytes: 512, quota_bytes: 1048576, status: 'ok' }),
+    json(route, { used_bytes: 512, quota_bytes: 1048576, status: 'active' }),
   );
   await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, (route) =>
     json(route, { path: '', entries: [] }),

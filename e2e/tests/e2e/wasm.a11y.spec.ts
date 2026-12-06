@@ -49,7 +49,7 @@ test('empty and populated Network and Fileshare expose valid table semantics', a
         const row = table.getByRole('row').filter({ hasText: tab === 'network'
           ? 'observation-service' : 'observation-folder' });
         await expect(row).toHaveCount(1);
-        await expect(row.getByRole('cell')).toHaveCount(4);
+        await expect(row.getByRole('cell')).toHaveCount(tab === 'network' ? 4 : 5);
       } else {
         await expect(page.getByRole('heading', { name: tab === 'network'
           ? 'No ingress configurations' : 'This directory is empty', exact: true })).toBeVisible();
@@ -268,7 +268,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
                 expect(colors.background, 'editor surfaces must remain opaque for the contrast measurement').toMatch(/^rgb\(/);
                 expect(contrastRatio(colors.foreground, colors.background), selector).toBeGreaterThanOrEqual(4.5);
               }
-              const statusBounds = await editor.locator('.af-editor > [role="status"]').evaluate(status => {
+              const statusBounds = await editor.locator('.af-editor > .af-fx-ed-foot').evaluate(status => {
                 const row = status.getBoundingClientRect();
                 const cursor = status.querySelector('span')!.getBoundingClientRect();
                 return { rowTop: row.top, rowBottom: row.bottom, textTop: cursor.top, textBottom: cursor.bottom };

@@ -33,6 +33,17 @@ def _extract_css_block(css: str, selector_pattern: str) -> str:
     return match.group(1) if match else ""
 
 
+# The retired page grain layer was a `body::after` rule. Match only the `body` element selector
+# (`body::after`, `html body::after`, `body, x::after` …), not a class that ends in "body" such as
+# `.af-editor-body::after` or `.body::after`. The legacy one-colon `body:after` and any letter case
+# (`BODY::AFTER`) count too. Run it on comment-stripped CSS.
+_BODY_AFTER_SELECTOR = re.compile(r"(?<![\w.#-])body::?after", re.I)
+
+
+def _has_body_after_selector(css: str) -> bool:
+    return bool(_BODY_AFTER_SELECTOR.search(css or ""))
+
+
 class TestF13PureBlackFoundation(TestCase):
     def __init__(self):
         super().__init__("T1_F13_01", "F13", 1, "input.css defines dark and light flat canvas foundation tokens with --obs-bg-base alias")
@@ -78,7 +89,10 @@ class TestF13BodyAfterMicroGrain(TestCase):
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
         self.assert_true(bool(css), "F13: input.css must be readable")
-        self.assert_not_in("body::after", css, "F13: retired body::after grain layer must be absent")
+        self.assert_true(
+            not _has_body_after_selector(css),
+            "F13: retired body::after grain layer must be absent",
+        )
         self.assert_not_in("fractalNoise", css, "F13: retired SVG fractalNoise texture must be absent")
         self.assert_not_in("data-grain", css, "F13: retired data-grain selectors must be absent")
 

@@ -23,6 +23,7 @@ OVERVIEW_CAPACITY = "frontend-rs/crates/af-web-app/src/tabs/overview/widgets/cap
 OVERVIEW_TELEMETRY = "frontend-rs/crates/af-web-app/src/tabs/overview/telemetry.rs"
 METADATA_RS = "frontend-rs/crates/af-web-app/src/tabs/settings/metadata.rs"
 LOCAL_STORAGE_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/local_storage.rs"
+DIRECTORY_PICKER_RS = "frontend-rs/crates/af-web-app/src/tabs/fileshare/directory_picker.rs"
 MEDIAFLOW_RS = "frontend-rs/crates/af-web-app/src/tabs/mediaflow.rs"
 SERVICES_CARD = "frontend-rs/crates/af-web-app/src/tabs/services/card.rs"
 MARKETPLACE_MOD = "frontend-rs/crates/af-web-app/src/tabs/marketplace/mod.rs"
@@ -130,9 +131,9 @@ class TestF20PathSelectorCallsGoFsEndpoint(TestCase):
         super().__init__("T1_F20_03", "F20", 1, "DirectoryPicker queries authenticated Rust /api/v1/auth/fs endpoint")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
-        local_storage = inspector.read_file(LOCAL_STORAGE_RS)
+        picker = inspector.read_file(DIRECTORY_PICKER_RS)
         self.assert_true(
-            bool(local_storage and "/api/v1/auth/fs" in local_storage),
+            bool(picker and "/api/v1/auth/fs" in picker),
             "F20: DirectoryPicker must target /api/v1/auth/fs",
         )
 

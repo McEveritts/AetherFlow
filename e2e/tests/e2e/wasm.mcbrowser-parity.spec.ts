@@ -35,7 +35,7 @@ async function mountMcBrowserBaseRoutes(page: Page, entries: Array<Record<string
     });
   });
   await page.route('**/api/v1/auth/mcbrowser/usage', (route) =>
-    json(route, { used_bytes: 1024 * 1024, quota_bytes: 10 * 1024 * 1024, status: 'ok' }),
+    json(route, { used_bytes: 1024 * 1024, quota_bytes: 10 * 1024 * 1024, status: 'active' }),
   );
   await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, (route) =>
     json(route, { path: '', entries }),
@@ -173,7 +173,7 @@ test('deep-links Settings to McBrowser policy, renders lazy grid thumbnails, and
   const restSurface = await previewDialog.evaluate(readSurface);
   await previewDialog.locator('img').hover();
   expect(await previewDialog.evaluate(readSurface)).toEqual({
-    backgroundColor: 'rgb(17, 22, 36)',
+    backgroundColor: 'rgb(12, 16, 24)',
     backgroundImage: 'none',
     borderTopColor: restSurface.borderTopColor,
     boxShadow: restSurface.boxShadow,
@@ -229,7 +229,7 @@ async function expectEditorSurfaceContrast(
   for (const selector of [
     '.af-editor-gutter',
     '.af-token-comment',
-    '> [role="status"]',
+    '> .af-fx-ed-foot',
     '.af-editor-toolbar button.af-btn:not([disabled])',
     '.af-editor-toolbar select.af-input',
   ]) {
@@ -243,6 +243,8 @@ async function expectEditorSurfaceContrast(
           .map((animation) => ('transitionProperty' in animation ? String(animation.transitionProperty) : ''))
           .filter((prop) => prop === 'color' || prop === 'background-color');
 
+      const appTone: 'dark' | 'light' =
+        document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
       let surface: Element | null = element;
       while (surface) {
         const background = getComputedStyle(surface).backgroundColor;
@@ -255,6 +257,7 @@ async function expectEditorSurfaceContrast(
             foreground: getComputedStyle(element).color,
             background,
             colorTransitions,
+            appTone,
           };
         }
         surface = surface.parentElement;
@@ -267,10 +270,12 @@ async function expectEditorSurfaceContrast(
     ).toEqual([]);
     expect(colors.background, `${selector} background must be opaque`).toMatch(/^rgb\(/);
     const bgLuminance = relativeLuminance(colors.background);
-    if (expectedTone === 'light') {
-      expect(bgLuminance, `${selector} background must match light editor tone`).toBeGreaterThan(0.5);
+    const followsEditorTheme = selector === '.af-editor-gutter' || selector === '.af-token-comment';
+    const expectedSurfaceTone = followsEditorTheme ? expectedTone : colors.appTone;
+    if (expectedSurfaceTone === 'light') {
+      expect(bgLuminance, `${selector} background must match light ${followsEditorTheme ? 'editor' : 'app'} tone`).toBeGreaterThan(0.5);
     } else {
-      expect(bgLuminance, `${selector} background must match dark editor tone`).toBeLessThan(0.2);
+      expect(bgLuminance, `${selector} background must match dark ${followsEditorTheme ? 'editor' : 'app'} tone`).toBeLessThan(0.2);
     }
     expect(contrastRatio(colors.foreground, colors.background), `${selector} contrast`).toBeGreaterThanOrEqual(4.5);
   }
@@ -592,7 +597,7 @@ test('phone workspace shows a real file above the dock and keeps selection separ
   await expect(german).toBeVisible();
   const main = page.locator('#main-content');
   await expect.poll(() => main.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
-  const germanCheck = page.locator('.af-file-select').filter({ has: page.locator('input[aria-label*="report.txt"]') });
+  const germanCheck = page.locator('.af-fx-hit').filter({ has: page.locator('input[aria-label*="report.txt"]') });
   const translatedTarget = await germanCheck.boundingBox();
   expect(translatedTarget!.width).toBeGreaterThanOrEqual(44);
   expect(translatedTarget!.height).toBeGreaterThanOrEqual(44);
