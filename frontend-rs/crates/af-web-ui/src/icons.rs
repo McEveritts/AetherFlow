@@ -106,11 +106,20 @@ pub enum IconName {
     Palette,
     Tag,
     Webhook,
+    // Users / Quotas / Audit v2 additions
+    ArrowDown,
+    ClipboardList,
+    LogIn,
+    Pen,
+    PieChart,
+    ScrollText,
+    Trash2,
+    User,
 }
 
 impl IconName {
     /// Every icon, for tests and catalogs.
-    pub const ALL: [IconName; 94] = [
+    pub const ALL: [IconName; 102] = [
         IconName::Activity,
         IconName::Archive,
         IconName::ArrowDownUp,
@@ -208,6 +217,15 @@ impl IconName {
         IconName::Palette,
         IconName::Tag,
         IconName::Webhook,
+        // Users / Quotas / Audit v2 additions
+        IconName::ArrowDown,
+        IconName::ClipboardList,
+        IconName::LogIn,
+        IconName::Pen,
+        IconName::PieChart,
+        IconName::ScrollText,
+        IconName::Trash2,
+        IconName::User,
     ];
 
     /// The icon's outline as SVG path data on a 24×24 grid. Circles and
@@ -629,6 +647,43 @@ impl IconName {
                 "M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2",
                 "m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06",
                 "m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8",
+            ],
+            // Users / Quotas / Audit v2 additions
+            IconName::ArrowDown => &["M12 5v14", "m19 12-7 7-7-7"],
+            IconName::ClipboardList => &[
+                "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z",
+                "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2",
+                "M12 11h4",
+                "M12 16h4",
+                "M8 11h.01",
+                "M8 16h.01",
+            ],
+            IconName::LogIn => &[
+                "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4",
+                "m10 17 5-5-5-5",
+                "M15 12H3",
+            ],
+            IconName::Pen => &["M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"],
+            IconName::PieChart => &[
+                "M21.21 15.89A10 10 0 1 1 8 2.83",
+                "M22 12A10 10 0 0 0 12 2v10z",
+            ],
+            IconName::ScrollText => &[
+                "M15 12h-5",
+                "M15 8h-5",
+                "M19 17V5a2 2 0 0 0-2-2H4",
+                "M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3",
+            ],
+            IconName::Trash2 => &[
+                "M3 6h18",
+                "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6",
+                "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2",
+                "M10 11v6",
+                "M14 11v6",
+            ],
+            IconName::User => &[
+                "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2",
+                "M8 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0",
             ],
         }
     }

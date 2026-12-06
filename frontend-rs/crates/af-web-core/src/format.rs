@@ -86,6 +86,67 @@ pub fn format_timestamp_ms(timestamp_ms: f64, locale: &str) -> String {
     }
 }
 
+/// A calendar date with its year and no time, in the viewer's language and time
+/// zone: `Dec 28, 2025` in English, `28. Dez. 2025` in German. Used where a
+/// prior-year timestamp must fit a narrow column; [`format_timestamp_ms`] keeps
+/// the full value. Off the browser it falls back to `2025-12-28` (UTC).
+pub fn format_date_ms(timestamp_ms: f64, locale: &str) -> String {
+    if !timestamp_ms.is_finite() {
+        return EMPTY_VALUE.into();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
+        let options = js_sys::Object::new();
+        let set = |key: &str, value: &str| {
+            let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
+        };
+        set("month", "short");
+        set("day", "numeric");
+        set("year", "numeric");
+        let text =
+            String::from(date.to_locale_date_string(crate::i18n::bcp47_tag(locale), &options));
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+    let _ = locale;
+    match utc_components_from_ms(timestamp_ms) {
+        Some((year, month, day, ..)) => format!("{year:04}-{month:02}-{day:02}"),
+        None => EMPTY_VALUE.into(),
+    }
+}
+
+/// The calendar year of a Unix time in milliseconds, in the viewer's time zone
+/// (UTC off the browser): the same year [`format_timestamp_ms`] compares when it
+/// decides whether to print one.
+pub fn local_year_ms(timestamp_ms: f64) -> Option<i64> {
+    if !timestamp_ms.is_finite() {
+        return None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
+        let year = date.get_full_year();
+        if year > 0 {
+            return Some(i64::from(year));
+        }
+    }
+    utc_components_from_ms(timestamp_ms).map(|(year, ..)| year)
+}
+
+/// The viewer's current calendar year ([`local_year_ms`] of now).
+pub fn current_local_year() -> Option<i64> {
+    #[cfg(target_arch = "wasm32")]
+    let now_ms = js_sys::Date::now();
+    #[cfg(not(target_arch = "wasm32"))]
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as f64)
+        .unwrap_or(f64::NAN);
+    local_year_ms(now_ms)
+}
+
 /// Which fields a localised stamp shows: the date and the time, or one of them.
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -475,5 +536,17 @@ mod tests {
         ] {
             assert_eq!(humanize_identifier(raw), expected, "{raw}");
         }
+    }
+
+    #[test]
+    fn dates_with_year_drop_the_time_and_years_follow_the_timestamp() {
+        let ms = parse_utc_timestamp_str_ms("2025-12-28T22:47:00Z").expect("parses");
+        assert_eq!(format_date_ms(ms, "en"), "2025-12-28");
+        assert_eq!(format_date_ms(f64::NAN, "en"), EMPTY_VALUE);
+        assert_eq!(local_year_ms(ms), Some(2025));
+        assert_eq!(local_year_ms(f64::INFINITY), None);
+        assert!(current_local_year().is_some_and(|year| year >= 2026));
+        // The shared full form is unchanged by the new helpers.
+        assert_eq!(format_timestamp_ms(ms, "en"), "2025-12-28 22:47 UTC");
     }
 }

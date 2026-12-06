@@ -3944,6 +3944,7 @@ const PARK_INTERACTIVE_SELECTOR = [
   '[role="radio"]', '[role="switch"]', '[role="option"]', '[role="checkbox"]',
   '[tabindex]:not([tabindex="-1"])', '.af-v2-convo-item', '.af-v2-sugg-card',
   '.af-v2-card', '.af-v2-picker-row', '.af-row', '.af-tile',
+  '[data-quota-row]',
 ].join(', ');
 
 async function parkPointer(page) {
@@ -4091,6 +4092,7 @@ const SHOTS = [
     name: 'users',
     url: '/?tab=users',
     ready: async (page) => {
+      await page.getByRole('grid', { name: 'User directory', exact: true }).waitFor({ timeout: 20_000 });
       await page.getByText('maya@example.com').first().waitFor({ timeout: 20_000 });
       await page.getByText('elena@example.com').first().waitFor({ timeout: 15_000 });
     },
@@ -4099,7 +4101,8 @@ const SHOTS = [
     name: 'audit',
     url: '/?tab=audit',
     ready: async (page) => {
-      await page.getByText('1284').first().waitFor({ timeout: 20_000 });
+      await page.getByRole('region', { name: 'Audit summary' }).waitFor({ timeout: 20_000 });
+      await page.getByText(/1,?284/).first().waitFor({ timeout: 20_000 });
       await page.getByText('Action approved').first().waitFor({ timeout: 15_000 });
     },
   },
@@ -4134,8 +4137,9 @@ const SHOTS = [
     url: '/?tab=quotas',
     ready: async (page) => {
       const main = page.locator('#main-content .af-tab-content');
-      await main.getByText('maya').first().waitFor({ timeout: 20_000 });
-      await main.getByText('sam').first().waitFor({ timeout: 15_000 });
+      await main.locator('[data-quota-row="true"]').first().waitFor({ timeout: 20_000 });
+      await main.getByRole('heading', { name: 'maya · #2', exact: true }).waitFor({ timeout: 20_000 });
+      await main.getByRole('heading', { name: 'sam · #3', exact: true }).waitFor({ timeout: 15_000 });
     },
   },
   {

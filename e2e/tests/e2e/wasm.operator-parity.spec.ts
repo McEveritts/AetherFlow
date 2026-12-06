@@ -1089,7 +1089,7 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.goto('/?tab=audit');
     const summary = page.getByRole('region', { name: 'Audit summary' });
-    await expect(summary).toContainText('Total events');
+    await expect(summary).toContainText('Server events');
     await expect(summary).toContainText('3');
     await expect(summary).toContainText('Operator approvals');
     await expect(summary).toContainText('AI proposed');

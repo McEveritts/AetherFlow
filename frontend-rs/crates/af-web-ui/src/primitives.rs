@@ -972,9 +972,11 @@ pub fn OverviewSkeleton() -> impl IntoView {
 pub fn EmptyState(
     #[prop(into)] title: Signal<String>,
     #[prop(optional, into)] description: Signal<String>,
+    #[prop(optional)] icon: Option<crate::IconName>,
 ) -> impl IntoView {
     view! {
         <div class="af-empty py-6 min-w-0 max-w-full">
+            {icon.map(|name| view! { <crate::Icon name=name class="af-empty-icon" /> })}
             <h3 class="text-sm font-medium text-slate-300">{move || ui_t(&title.get())}</h3>
             <Show when=move || !description.with(String::is_empty)>
                 <p class="text-sm text-slate-400 mt-1">{move || ui_t(&description.get())}</p>

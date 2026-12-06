@@ -1383,7 +1383,9 @@ test('disposes server-owned tabs, aborts/fences active loaders and drawers on sw
     });
   });
   await page.getByRole('button', { name: 'Audit Trail', exact: true }).first().click();
-  await page.getByText('Local audit event').click();
+  // exact: since WO-r6 D32 the Audit row also carries a "Target · Detail" line containing this text.
+  // WO-r7 D37: the line under Action carries the detail in its own span; click the Detail cell, as in r6.
+  await page.getByRole('gridcell', { name: 'Local audit event', exact: true }).click();
   await auditHeld.promise;
   await expect(page.getByRole('dialog', { name: /Audit event details/i })).toBeVisible();
   await page.getByTestId('server-switcher').selectOption('peer-beta', { force: true });
@@ -1471,6 +1473,7 @@ test('uses validated remote public origin for Fileshare and McBrowser shares and
   await expect(createDialog.getByLabel(/Share URL/i)).toHaveValue(expectedRemoteUrl);
   await expect(createDialog.getByRole('link', { name: /Open share preview/i })).toHaveAttribute('href', expectedRemoteUrl);
   await expect(createDialog.locator('svg')).toBeVisible();
+  await expect(createDialog.getByRole('button', { name: 'Close dialog', exact: true }).locator('svg')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
   await page.getByRole('button', { name: 'McBrowser', exact: true }).first().click();
@@ -1629,7 +1632,7 @@ test('enforces least-privilege settings and network fetches, McBrowser checksums
 
   // Users self-edit protection compares local operator only on local server (not remote user id=1/username='admin').
   await page.getByRole('button', { name: 'Users', exact: true }).first().click();
-  await page.getByText('remote-admin@peer.test').click();
+  await page.getByRole('row', { name: /remote-admin@peer\.test/ }).getByRole('button', { name: 'Details · admin', exact: true }).click();
   const userDrawer = page.getByRole('dialog', { name: /Manage user/i });
   await expect(userDrawer).toBeVisible();
   await expect(userDrawer.getByText(/Your own account cannot be demoted or deleted here/i)).toHaveCount(0);
@@ -1638,7 +1641,7 @@ test('enforces least-privilege settings and network fetches, McBrowser checksums
   await page.keyboard.press('Escape');
 
   await page.getByTestId('server-switcher').selectOption('');
-  await page.getByText('local-admin@example.com').click();
+  await page.getByRole('row', { name: /local-admin@example\.com/ }).getByRole('button', { name: 'Details · admin', exact: true }).click();
   await expect(userDrawer).toBeVisible();
   await expect(userDrawer.getByText(/Your own account cannot be demoted or deleted here/i)).toBeVisible();
   await page.keyboard.press('Escape');
@@ -2389,7 +2392,9 @@ test('gates secondary reads across MediaFlow, Marketplace plugins, Streaming Adm
 
   // 5. Audit Trail: Settings:Read loads audit log, clicking pending_action row does NOT fetch /admin/actions/505 when Services:None.
   await page.getByRole('button', { name: 'Audit Trail', exact: true }).first().click();
-  await page.getByText('Partial peer audit entry').click();
+  // exact: since WO-r6 D32 the Audit row also carries a "Target · Detail" line containing this text.
+  // WO-r7 D37: the line under Action carries the detail in its own span; click the Detail cell, as in r6.
+  await page.getByRole('gridcell', { name: 'Partial peer audit entry', exact: true }).click();
   const auditDrawer = page.getByRole('dialog', { name: /Audit event details/i });
   await expect(auditDrawer).toBeVisible();
   await expect(auditDrawer.getByText(/Partial Grant Peer/)).toBeVisible();

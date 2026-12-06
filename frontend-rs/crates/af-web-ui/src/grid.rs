@@ -177,6 +177,24 @@ pub struct GridColumn {
     pub icon: Option<crate::IconName>,
     /// Optional extra CSS class(es) applied to `<th>` and `<td>` (and `<col>` in v1) for responsive styling.
     pub cell_class: Option<String>,
+    pub sub_key: Option<String>,
+    /// D37 opt-in ([`GridColumn::with_sub_parts`]): the secondary line's two row keys.
+    pub sub_parts: Option<(String, String)>,
+    /// D43 opt-in ([`GridColumn::sub_out_of_description`]): column 0's detail button doesn't reference the
+    /// secondary line in `aria-describedby`.
+    pub sub_undescribed: bool,
+    pub tone_key: Option<String>,
+    pub tone_label_key: Option<String>,
+    pub as_chip: bool,
+    pub chip_tone_key: Option<String>,
+    pub chip_plain_when: Vec<String>,
+    pub mono: bool,
+    pub faint: bool,
+    pub faint_when: Vec<String>,
+    pub lead: bool,
+    pub align_end: bool,
+    pub sort_key: Option<String>,
+    pub title_key: Option<String>,
 }
 impl GridColumn {
     pub fn new(key: &str, label: &str) -> Self {
@@ -192,6 +210,21 @@ impl GridColumn {
             icon_key: None,
             icon: None,
             cell_class: None,
+            sub_key: None,
+            sub_parts: None,
+            sub_undescribed: false,
+            tone_key: None,
+            tone_label_key: None,
+            as_chip: false,
+            chip_tone_key: None,
+            chip_plain_when: Vec::new(),
+            mono: false,
+            faint: false,
+            faint_when: Vec::new(),
+            lead: false,
+            align_end: false,
+            sort_key: None,
+            title_key: None,
         }
     }
     pub fn numeric(key: &str, label: &str) -> Self {
@@ -266,6 +299,687 @@ impl GridColumn {
         self.cell_class = (!trimmed.is_empty()).then(|| trimmed.into());
         self
     }
+    /// Shows a secondary faint line under the primary value in the same 44px cell.
+    /// Grid filtering indexes the secondary value too.
+    pub fn with_sub(mut self, key: &str) -> Self {
+        self.sub_key = Some(key.into());
+        self
+    }
+    /// Opt-in (D37): a secondary line built from two row values, `first · second`, with each part and the
+    /// separator in its own span inside `.af-grid-sub`, so a page can hide one part in CSS:
+    /// `.af-grid-sub-part[data-part="first"]`, `.af-grid-sub-sep`, `.af-grid-sub-part[data-part="second"]`.
+    /// A blank part is left out together with the separator; with both blank there is no line. The joined
+    /// text is the line's `title`, and grid search indexes both parts. In column 0 the line shows the joined
+    /// text. Columns without it render exactly as before.
+    pub fn with_sub_parts(mut self, first: &str, second: &str) -> Self {
+        self.sub_parts = Some((first.into(), second.into()));
+        self
+    }
+    /// Opt-in (D43): in column 0 the detail button leaves the secondary line out of its `aria-describedby`, for
+    /// a page that hides the line at some widths and announces it another way (the `.sr-only` twin after the
+    /// button, which the page shows only where the line shows). The line, its id and the twin render as before.
+    /// Columns without it render exactly as before.
+    pub fn sub_out_of_description(mut self) -> Self {
+        self.sub_undescribed = true;
+        self
+    }
+    /// Shows a decorative `.af-v2-dot[data-tone=...]` before the text when the
+    /// row's value at `key` is one of `ok`, `warn`, `bad`, or `accent`.
+    pub fn with_tone(mut self, key: &str) -> Self {
+        self.tone_key = Some(key.into());
+        self
+    }
+    /// Announces a localized tone label (for example `"Warning"` or `"Critical"`)
+    /// as screen-reader text and a `title` tooltip next to a [`Self::with_tone`] dot.
+    pub fn with_tone_label(mut self, key: &str) -> Self {
+        self.tone_label_key = Some(key.into());
+        self
+    }
+    /// Renders non-empty cell values inside an `.af-v2-chip` unless excluded by
+    /// [`Self::plain_when`].
+    pub fn chip(mut self) -> Self {
+        self.as_chip = true;
+        self
+    }
+    /// Enables chip rendering and reads an optional tone (`ok`/`warn`/`bad`/`accent`)
+    /// from `key`. Empty or unrecognized values render a neutral chip.
+    pub fn with_chip_tone(mut self, key: &str) -> Self {
+        self.as_chip = true;
+        self.chip_tone_key = Some(key.into());
+        self
+    }
+    /// Renders plain text instead of a chip when the cell's displayed, raw, or
+    /// unlocalized base value matches any entry in `values`.
+    pub fn plain_when<I, S>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.chip_plain_when = values.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Marks the cell for monospace typography (`af-grid-mono`).
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+    /// Marks the cell for faint metadata typography (`af-grid-faint`).
+    pub fn faint(mut self) -> Self {
+        self.faint = true;
+        self
+    }
+    /// Marks the cell faint (`af-grid-faint`) when its displayed, raw, or
+    /// unlocalized base value matches any entry in `values`.
+    pub fn faint_when<I, S>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.faint_when = values.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Marks the cell as primary-weight lead text (`af-grid-lead`).
+    pub fn lead(mut self) -> Self {
+        self.lead = true;
+        self
+    }
+    /// Right-aligns both the column header and its cells (`af-grid-end`).
+    pub fn align_end(mut self) -> Self {
+        self.align_end = true;
+        self
+    }
+    /// Sorts this column by another row field instead of `self.key` (for example,
+    /// sorting a localized date display column on its raw ISO timestamp).
+    /// Defaults to `None` (sorting by `self.key`).
+    pub fn sort_by(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.sort_key = (!key.is_empty()).then_some(key);
+        self
+    }
+    /// Reads the cell's `title` tooltip from another row field instead of
+    /// `self.key` (for example, a shortened date display column whose tooltip
+    /// carries the full timestamp). Defaults to `None` (the title is the raw
+    /// value at `self.key`).
+    pub fn title_by(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.title_key = (!key.is_empty()).then_some(key);
+        self
+    }
+}
+
+fn normalize_v2_tone(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ok" => Some("ok"),
+        "warn" => Some("warn"),
+        "bad" => Some("bad"),
+        "accent" => Some("accent"),
+        _ => None,
+    }
+}
+
+fn cell_matches_any(
+    row: &Value,
+    column: &GridColumn,
+    displayed: &str,
+    candidates: &[String],
+) -> bool {
+    if candidates.is_empty() {
+        return false;
+    }
+    let raw = cell_text(row, &column.key);
+    let base = column
+        .key
+        .strip_suffix("_label")
+        .filter(|base| row.get(*base).is_some())
+        .map(|base| cell_text(row, base));
+    candidates.iter().any(|candidate| {
+        candidate == displayed
+            || candidate.as_str() == raw
+            || base.as_deref() == Some(candidate.as_str())
+    })
+}
+
+/// The cell's `title` tooltip: the value at [`GridColumn::title_by`]'s key when
+/// that is set and non-blank, otherwise the raw value at `column.key`.
+pub fn cell_title(row: &Value, column: &GridColumn) -> String {
+    column
+        .title_key
+        .as_deref()
+        .map(|key| cell_text(row, key))
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| cell_text(row, &column.key))
+}
+
+/// The two parts of a [`GridColumn::with_sub_parts`] line, each humanized and trimmed (either may be blank).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridSubParts {
+    pub first: String,
+    pub second: String,
+}
+
+impl GridSubParts {
+    /// `first · second`, or the non-blank part alone.
+    pub fn text(&self) -> String {
+        match (self.first.is_empty(), self.second.is_empty()) {
+            (false, false) => format!("{} · {}", self.first, self.second),
+            (false, true) => self.first.clone(),
+            _ => self.second.clone(),
+        }
+    }
+}
+
+/// The parts of a [`GridColumn::with_sub_parts`] line; `None` without the opt-in or when both parts are blank.
+pub fn cell_sub_parts(row: &Value, column: &GridColumn, locale: &str) -> Option<GridSubParts> {
+    let (first, second) = column.sub_parts.as_ref()?;
+    let part = |key: &str| {
+        let raw = cell_text(row, key);
+        let raw = raw.trim();
+        if raw.is_empty() {
+            String::new()
+        } else {
+            af_web_core::format::humanize_value(raw, locale)
+        }
+    };
+    let parts = GridSubParts {
+        first: part(first),
+        second: part(second),
+    };
+    (!parts.first.is_empty() || !parts.second.is_empty()).then_some(parts)
+}
+
+/// One span of a [`GridColumn::with_sub_parts`] line: a part (`data-part` = `first` / `second`) or the separator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GridSubSegment {
+    class: &'static str,
+    part: Option<&'static str>,
+    text: String,
+}
+
+/// The spans of a [`GridColumn::with_sub_parts`] line: one per non-blank part, and the separator only between two.
+fn grid_sub_segments(parts: GridSubParts) -> Vec<GridSubSegment> {
+    let GridSubParts { first, second } = parts;
+    let both = !first.is_empty() && !second.is_empty();
+    let part = |name: &'static str, text: String| GridSubSegment {
+        class: "af-grid-sub-part",
+        part: Some(name),
+        text,
+    };
+    let mut segments = Vec::with_capacity(3);
+    if !first.is_empty() {
+        segments.push(part("first", first));
+    }
+    if both {
+        segments.push(GridSubSegment {
+            class: "af-grid-sub-sep",
+            part: None,
+            text: " · ".into(),
+        });
+    }
+    if !second.is_empty() {
+        segments.push(part("second", second));
+    }
+    segments
+}
+
+/// The content of the `.af-grid-sub` span: the plain text as before, or with [`GridColumn::with_sub_parts`] the
+/// spans from [`grid_sub_segments`].
+fn grid_sub_body(sub_text: String, parts: Option<GridSubParts>) -> impl IntoView {
+    match parts {
+        None => leptos::either::Either::Left(sub_text),
+        Some(parts) => leptos::either::Either::Right(
+            grid_sub_segments(parts)
+                .into_iter()
+                .map(|segment| {
+                    view! { <span class=segment.class data-part=segment.part>{segment.text}</span> }
+                })
+                .collect_view(),
+        ),
+    }
+}
+
+/// Optional secondary line displayed beneath a cell's primary value.
+pub fn cell_sub(row: &Value, column: &GridColumn, locale: &str) -> Option<String> {
+    cell_sub_with_parts(row, column, locale).0
+}
+
+/// A cell's secondary line and, for a [`GridColumn::with_sub_parts`] column, its parts, building the parts once
+/// (O5): the line is the parts' joined text there, and [`cell_sub`]'s plain value otherwise (no parts).
+pub fn cell_sub_with_parts(
+    row: &Value,
+    column: &GridColumn,
+    locale: &str,
+) -> (Option<String>, Option<GridSubParts>) {
+    if column.sub_parts.is_some() {
+        let parts = cell_sub_parts(row, column, locale);
+        return (parts.as_ref().map(GridSubParts::text), parts);
+    }
+    (cell_sub_plain(row, column, locale), None)
+}
+
+/// The plain [`GridColumn::with_sub`] line (no parts).
+fn cell_sub_plain(row: &Value, column: &GridColumn, locale: &str) -> Option<String> {
+    let key = column.sub_key.as_deref()?;
+    let raw = cell_text(row, key);
+    if raw.is_empty() {
+        None
+    } else {
+        Some(af_web_core::format::humanize_value(&raw, locale))
+    }
+}
+
+/// Optional status dot tone for a cell (`ok`, `warn`, `bad`, or `accent`).
+pub fn cell_tone(row: &Value, column: &GridColumn) -> Option<&'static str> {
+    let key = column.tone_key.as_deref()?;
+    normalize_v2_tone(&cell_text(row, key))
+}
+
+/// Optional accessible label describing a cell's status tone dot (for example
+/// `"Warning"` or `"Critical"`). Returns `None` when empty or unset.
+pub fn cell_tone_label(row: &Value, column: &GridColumn) -> Option<String> {
+    let key = column.tone_label_key.as_deref()?;
+    let raw = cell_text(row, key);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Class list for the DataGrid scroll viewport (`fill` omits the fixed 440px utility cap).
+pub fn grid_viewport_class(fill: bool) -> &'static str {
+    if fill {
+        "af-grid af-grid-fill obs-scroller overflow-auto"
+    } else {
+        "af-grid obs-scroller max-h-[440px] overflow-auto"
+    }
+}
+
+/// Class list for the DataGrid row-count / keyboard-hint footer.
+pub fn grid_footer_class(hide_footer: bool) -> &'static str {
+    if hide_footer {
+        "sr-only"
+    } else {
+        "text-xs text-slate-400"
+    }
+}
+
+/// Initial `(column_key, descending)` sort state for `DataGrid`.
+/// Defaults to unsorted when `None` or when the key is empty.
+pub fn initial_sort_state(initial_sort: Option<(String, bool)>) -> (String, bool) {
+    match initial_sort {
+        Some((key, descending)) if !key.is_empty() => (key, descending),
+        _ => (String::new(), false),
+    }
+}
+
+/// Opt-in "no matching rows" state for `DataGrid` (D28). When a search hides
+/// every row, the grid shows `icon` + `title` + `hint` (catalog keys) centred in
+/// place of the table, and hides its row-count / keyboard-hint footer. Without
+/// it the grid keeps the generic `Grid.noMatchingRows` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridNoMatch {
+    pub title: String,
+    pub hint: String,
+    pub icon: Option<crate::IconName>,
+}
+
+impl GridNoMatch {
+    pub fn new(title: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            hint: hint.into(),
+            icon: None,
+        }
+    }
+
+    pub fn icon(mut self, icon: crate::IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+}
+
+/// Virtual-scroll window `(start, end)` for `len` rows of 44px. A viewport that
+/// is as tall as its content (a `fill` grid that isn't height-capped, e.g. on
+/// phones where the page scrolls) yields `end == len`, so every row renders.
+pub fn grid_window(scroll_top: f64, viewport_height: f64, len: usize) -> (usize, usize) {
+    let start = ((scroll_top / 44.0).floor() as usize)
+        .saturating_sub(5)
+        .min(len);
+    let end = (start + (viewport_height / 44.0).ceil() as usize + 12).min(len);
+    (start, end)
+}
+
+/// Keyboard-cursor index after the row count changes to `len`. With
+/// `keep_when_empty` (D27) a zero-row result leaves the cursor where it was, so
+/// it comes back unchanged when the rows return; it is still clamped to the
+/// last row whenever rows exist.
+pub fn grid_cursor_for_len(current: usize, len: usize, keep_when_empty: bool) -> usize {
+    if len == 0 {
+        if keep_when_empty {
+            current
+        } else {
+            0
+        }
+    } else {
+        current.min(len - 1)
+    }
+}
+
+/// New `scrollTop` that keeps cursor row `index` (44px rows, one row of
+/// look-ahead) inside a grid scroller, or `None` when it is already visible.
+pub fn grid_cursor_scroll_top(index: usize, scroll_top: i32, client_height: i32) -> Option<i32> {
+    let y = index as i32 * 44;
+    if y < scroll_top {
+        Some(y)
+    } else if y + 88 > scroll_top + client_height {
+        Some(y + 88 - client_height)
+    } else {
+        None
+    }
+}
+
+/// Opt-in (D41, [`DataGrid`]'s `cursor_below_head`): new `scrollTop` that keeps cursor row `index` fully
+/// visible in a scroller whose sticky header is `head` px tall, or `None` when it already is. Rows are 44px and
+/// start under the header. A row above the port (or under the header) lands with its top right under the
+/// header; a row below the port lands with its bottom on the port's bottom edge, with no look-ahead. With a
+/// port of `head` plus whole rows, both land on row boundaries. Moving up is the same as
+/// [`grid_cursor_scroll_top`].
+pub fn grid_cursor_scroll_top_below_head(
+    index: usize,
+    scroll_top: i32,
+    client_height: i32,
+    head: i32,
+) -> Option<i32> {
+    let y = index as i32 * 44;
+    let bottom = head + y + 44;
+    if y < scroll_top {
+        Some(y)
+    } else if bottom > scroll_top + client_height {
+        Some(bottom - client_height)
+    } else {
+        None
+    }
+}
+
+/// Full height of a fill grid's rows: the 36px header plus 44px per row, or 0
+/// with no rows (the empty block sizes itself).
+pub fn grid_fill_content_height(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        36 + len * 44
+    }
+}
+
+/// Whether a grid viewport is its own vertical scroller (content taller than
+/// its box). A `fill` grid that isn't height-capped is not: the page scrolls.
+pub fn grid_scrolls_itself(scroll_height: i32, client_height: i32) -> bool {
+    scroll_height > client_height + 1
+}
+
+/// Whether the row-count / keyboard-hint footer renders. With the D28
+/// no-match opt-in it is hidden when no row matches the search.
+pub fn grid_footer_visible(has_rows: bool, matching: usize, no_match_opt_in: bool) -> bool {
+    has_rows && !(no_match_opt_in && matching == 0)
+}
+
+fn sort_number(row: &Value, key: &str, column_numeric: bool) -> Option<f64> {
+    match row.get(key) {
+        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
+        Some(Value::String(s)) if column_numeric => {
+            s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+        _ => None,
+    }
+}
+
+/// Compares two rows for a sorted column.
+///
+/// When `column.sort_key` is set via [`GridColumn::sort_by`], missing or blank
+/// values at `sort_key` always sort last (in both ascending and descending
+/// order), and present values compare numerically when both are numeric or
+/// case-insensitively by `cell_text(row, sort_key)` otherwise.
+///
+/// When `column.sort_key` is `None`, legacy comparison on `key` is unchanged.
+pub fn compare_grid_rows(
+    a: &Value,
+    b: &Value,
+    key: &str,
+    column: Option<&GridColumn>,
+    descending: bool,
+) -> std::cmp::Ordering {
+    let numeric = column.is_some_and(|col| col.numeric);
+    if let Some(sort_key) = column.and_then(|col| col.sort_key.as_deref()) {
+        let a_text = cell_text(a, sort_key);
+        let b_text = cell_text(b, sort_key);
+        let a_missing = a_text.trim().is_empty();
+        let b_missing = b_text.trim().is_empty();
+        match (a_missing, b_missing) {
+            (true, true) => return std::cmp::Ordering::Equal,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (false, true) => return std::cmp::Ordering::Less,
+            (false, false) => {}
+        }
+        let order = match (
+            sort_number(a, sort_key, numeric),
+            sort_number(b, sort_key, numeric),
+        ) {
+            (Some(av), Some(bv)) => av.total_cmp(&bv),
+            _ => a_text.to_lowercase().cmp(&b_text.to_lowercase()),
+        };
+        return if descending { order.reverse() } else { order };
+    }
+
+    let order = if numeric {
+        a[key]
+            .as_f64()
+            .unwrap_or_default()
+            .total_cmp(&b[key].as_f64().unwrap_or_default())
+    } else {
+        cell_text(a, key)
+            .to_lowercase()
+            .cmp(&cell_text(b, key).to_lowercase())
+    };
+    if descending {
+        order.reverse()
+    } else {
+        order
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Col0DetailSpec {
+    button_class: &'static str,
+    aria_label: String,
+    aria_describedby: Option<String>,
+    sub_id: Option<String>,
+    tone_label_id: Option<String>,
+    value: String,
+    sub: Option<String>,
+    tone: Option<&'static str>,
+    tone_label: Option<String>,
+    tone_title: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn col0_detail_spec(
+    grid_id: usize,
+    row_index: usize,
+    name: String,
+    value: String,
+    sub: Option<String>,
+    tone: Option<&'static str>,
+    tone_label: Option<String>,
+    describe_sub: bool,
+) -> Col0DetailSpec {
+    let tone_title = tone_label.as_ref().map(|lbl| format!("{lbl}: {value}"));
+    let sub_id = sub
+        .is_some()
+        .then(|| format!("af-grid-{grid_id}-r{row_index}-sub"));
+    let tone_label_id = tone_label
+        .is_some()
+        .then(|| format!("af-grid-{grid_id}-r{row_index}-tone"));
+    // D43: a `sub_out_of_description` column keeps the line out of the description (the id stays on the line).
+    let described_sub = sub_id.as_ref().filter(|_| describe_sub);
+    let aria_describedby = match (&tone_label_id, described_sub) {
+        (Some(t), Some(s)) => Some(format!("{t} {s}")),
+        (Some(t), None) => Some(t.clone()),
+        (None, Some(s)) => Some(s.clone()),
+        (None, None) => None,
+    };
+    let button_class = if sub.is_some() {
+        "af-grid-detail af-grid-stack"
+    } else {
+        "af-grid-detail"
+    };
+    Col0DetailSpec {
+        button_class,
+        aria_label: name,
+        aria_describedby,
+        sub_id,
+        tone_label_id,
+        value,
+        sub,
+        tone,
+        tone_label,
+        tone_title,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TonedCellSpec {
+    tone: &'static str,
+    sr_text: Option<String>,
+    title: Option<String>,
+    value: String,
+}
+
+fn toned_cell_spec(value: String, tone: &'static str, tone_label: Option<String>) -> TonedCellSpec {
+    let sr_text = tone_label.as_ref().map(|lbl| format!("{lbl}: "));
+    let title = tone_label.as_ref().map(|lbl| format!("{lbl}: {value}"));
+    TonedCellSpec {
+        tone,
+        sr_text,
+        title,
+        value,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_col0_detail(
+    grid_id: usize,
+    row_index: usize,
+    name: String,
+    value: String,
+    sub: Option<String>,
+    tone: Option<&'static str>,
+    tone_label: Option<String>,
+    describe_sub: bool,
+    stamp: Option<af_web_core::format::TimestampParts>,
+) -> impl IntoView {
+    let spec = col0_detail_spec(
+        grid_id,
+        row_index,
+        name,
+        value,
+        sub,
+        tone,
+        tone_label,
+        describe_sub,
+    );
+    // A column-0 timestamp shows as date, separator and time spans, as in a plain cell.
+    let label = match stamp {
+        Some(parts) => timestamp_spans(parts).into_any(),
+        None => spec.value.into_any(),
+    };
+    if let Some(sub_text) = spec.sub {
+        let sub_title = sub_text.clone();
+        let sr_sub = sub_text.clone();
+        let sub_id = spec.sub_id;
+        let tone_label_id = spec.tone_label_id;
+        let describedby = spec.aria_describedby;
+        leptos::either::EitherOf3::A(view! {
+            <button
+                type="button"
+                class=spec.button_class
+                aria-label=spec.aria_label
+                aria-describedby=describedby
+            >
+                <span class="af-grid-value" title=spec.tone_title>
+                    {spec.tone.map(|t| view! { <span class="af-v2-dot" data-tone=t aria-hidden="true"></span> })}
+                    {spec.tone_label.map(|lbl| view! { <span id=tone_label_id class="sr-only">{format!("{lbl}: ")}</span> })}
+                    <span class="truncate">{label}</span>
+                    <span aria-hidden="true">"›"</span>
+                </span>
+                <span id=sub_id class="af-grid-sub truncate" title=sub_title>{sub_text}</span>
+            </button>
+            <span class="sr-only">{sr_sub}</span>
+        })
+    } else if let Some(t) = spec.tone {
+        let tone_label_id = spec.tone_label_id;
+        let describedby = spec.aria_describedby;
+        leptos::either::EitherOf3::B(view! {
+            <button
+                type="button"
+                class=spec.button_class
+                aria-label=spec.aria_label
+                aria-describedby=describedby
+                title=spec.tone_title
+            >
+                <span class="af-v2-dot" data-tone=t aria-hidden="true"></span>
+                {spec.tone_label.map(|lbl| view! { <span id=tone_label_id class="sr-only">{format!("{lbl}: ")}</span> })}
+                <span class="truncate">{label}</span>
+                <span aria-hidden="true">"›"</span>
+            </button>
+        })
+    } else {
+        leptos::either::EitherOf3::C(view! {
+            <button type="button" class=spec.button_class aria-label=spec.aria_label>
+                <span class="truncate">{label}</span>
+                <span aria-hidden="true">"›"</span>
+            </button>
+        })
+    }
+}
+
+fn render_toned_cell(
+    value: String,
+    tone: &'static str,
+    tone_label: Option<String>,
+) -> impl IntoView {
+    let spec = toned_cell_spec(value, tone, tone_label);
+    view! {
+        <span class="af-grid-tone" title=spec.title>
+            <span class="af-v2-dot" data-tone=spec.tone aria-hidden="true"></span>
+            {spec.sr_text.map(|text| view! { <span class="sr-only">{text}</span> })}
+            <span class="truncate">{spec.value}</span>
+        </span>
+    }
+}
+
+/// Optional chip tone for a chip-formatted cell (`ok`, `warn`, `bad`, or `accent`).
+pub fn cell_chip_tone(row: &Value, column: &GridColumn) -> Option<&'static str> {
+    let key = column.chip_tone_key.as_deref()?;
+    normalize_v2_tone(&cell_text(row, key))
+}
+
+/// Whether the cell renders its value as an `.af-v2-chip`.
+pub fn cell_is_chip(row: &Value, column: &GridColumn, displayed: &str) -> bool {
+    column.as_chip
+        && !displayed.is_empty()
+        && !cell_matches_any(row, column, displayed, &column.chip_plain_when)
+}
+
+/// Whether the cell should carry the `af-grid-faint` class.
+pub fn cell_is_faint(row: &Value, column: &GridColumn, displayed: &str) -> bool {
+    let tone_is_faint = column.tone_key.as_deref().is_some_and(|key| {
+        matches!(
+            cell_text(row, key).trim().to_ascii_lowercase().as_str(),
+            "faint" | "muted"
+        )
+    });
+    column.faint || tone_is_faint || cell_matches_any(row, column, displayed, &column.faint_when)
 }
 
 fn normalize_v2_status_tone(raw: &str) -> Option<&'static str> {
@@ -504,8 +1218,44 @@ fn grid_search_text(row: &Value, columns: &[GridColumn], locale: &str) -> String
                 terms.push(cell_text(row, key));
             }
         }
+        if let Some(sub_key) = column.sub_key.as_deref() {
+            let sub_raw = cell_text(row, sub_key);
+            if !sub_raw.is_empty() {
+                let sub_display = af_web_core::format::humanize_value(&sub_raw, locale);
+                if sub_display != sub_raw {
+                    terms.push(sub_display);
+                }
+                terms.push(sub_raw);
+            }
+        }
+        if let Some(parts) = cell_sub_parts(row, column, locale) {
+            terms.push(parts.text());
+        }
     }
     terms.join(" ")
+}
+
+/// Precomputes the non-empty row key value for selection matching (`None` when
+/// `row_key` is empty or the row has no value at `row_key`).
+pub fn precompute_row_key(row: &Value, row_key: &str) -> Option<String> {
+    if row_key.is_empty() {
+        return None;
+    }
+    let actual = cell_text(row, row_key);
+    (!actual.is_empty()).then_some(actual)
+}
+
+/// Matches a precomputed row key against the externally selected key.
+pub fn precomputed_row_is_selected(actual: Option<&str>, selected: Option<&str>) -> bool {
+    match (actual, selected.filter(|value| !value.is_empty())) {
+        (Some(actual), Some(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+/// Whether `row` matches the externally selected `row_key` value.
+pub fn row_is_selected(row: &Value, row_key: &str, selected: Option<&str>) -> bool {
+    precomputed_row_is_selected(precompute_row_key(row, row_key).as_deref(), selected)
 }
 
 /// The row's identity under `field`: its trimmed text, or `None` when the row
@@ -744,6 +1494,16 @@ pub type GridCellView = Callback<(String, Value), Option<AnyView>>;
 
 #[cfg(test)]
 mod tests {
+    /// grid.rs without its test module (S4): a source check can't be satisfied by its own literal.
+    fn production_source() -> String {
+        let src = include_str!("grid.rs");
+        let start = src.find("#[cfg(test)]\nmod tests").expect("test module");
+        let end = src
+            .find("#[component]\npub fn DataGrid(")
+            .expect("DataGrid");
+        assert!(end > start);
+        format!("{}{}", &src[..start], &src[end..])
+    }
     use super::*;
     #[test]
     fn wide_domain_grids_reserve_header_space_and_small_grids_keep_a_floor() {
@@ -1211,6 +1971,795 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn sub_parts_opt_in_leaves_the_default_sub_line_byte_identical() {
+        // D37: without `with_sub_parts`, the line's content renders exactly as the plain text did.
+        let plain = GridColumn::new("username", "Username").with_sub("email");
+        assert_eq!(plain.sub_parts, None);
+        let row = serde_json::json!({"username": "maya", "email": "maya@example.com"});
+        assert_eq!(cell_sub_parts(&row, &plain, "en"), None);
+        assert_eq!(
+            cell_sub(&row, &plain, "en").as_deref(),
+            Some("maya@example.com")
+        );
+        for text in ["maya@example.com", "409 · Aligned <ffmpeg> & \"co\""] {
+            assert_eq!(
+                grid_sub_body(text.to_string(), None).to_html(),
+                text.to_string().to_html()
+            );
+        }
+        // The stacked branch's only change is the span's child: `{sub_text}` became the body helper. S4: search
+        // the production source only (the test module cut out), so this literal can't satisfy itself.
+        let production = production_source();
+        assert_eq!(
+            production
+                .matches(r#"<span class="af-grid-sub truncate" title=sub_title>{grid_sub_body(sub_text, sub_parts)}</span>"#)
+                .count(),
+            1
+        );
+        assert!(!production
+            .contains(r#"<span class="af-grid-sub truncate" title=sub_title>{sub_text}</span>"#));
+        // O5: the parts are built once per cell; the line is their joined text, and a plain column has no parts.
+        assert_eq!(
+            cell_sub_with_parts(&row, &plain, "en"),
+            (Some("maya@example.com".to_string()), None)
+        );
+        let parts_col =
+            GridColumn::label("action_label", "Action").with_sub_parts("target_id", "detail");
+        let event =
+            serde_json::json!({"action_label": "x", "target_id": "409", "detail": "Aligned"});
+        let (line, parts) = cell_sub_with_parts(&event, &parts_col, "en");
+        assert_eq!(line.as_deref(), Some("409 · Aligned"));
+        assert_eq!(parts, cell_sub_parts(&event, &parts_col, "en"));
+        assert_eq!(line, cell_sub(&event, &parts_col, "en"));
+        // The search text of a plain sub column is unchanged too.
+        assert_eq!(
+            grid_search_text(&row, std::slice::from_ref(&plain), "en"),
+            "maya maya@example.com"
+        );
+    }
+    #[test]
+    fn sub_parts_render_each_part_and_never_a_dangling_separator() {
+        let col = GridColumn::label("action_label", "Action").with_sub_parts("target_id", "detail");
+        let both = serde_json::json!({"target_id": "409", "detail": " Aligned ffmpeg "});
+        let parts = cell_sub_parts(&both, &col, "en").expect("both parts");
+        assert_eq!(parts.first, "409");
+        assert_eq!(parts.second, "Aligned ffmpeg");
+        assert_eq!(
+            cell_sub(&both, &col, "en").as_deref(),
+            Some("409 · Aligned ffmpeg")
+        );
+        let seg = |class: &'static str, part: Option<&'static str>, text: &str| GridSubSegment {
+            class,
+            part,
+            text: text.into(),
+        };
+        assert_eq!(
+            grid_sub_segments(parts),
+            vec![
+                seg("af-grid-sub-part", Some("first"), "409"),
+                seg("af-grid-sub-sep", None, " · "),
+                seg("af-grid-sub-part", Some("second"), "Aligned ffmpeg"),
+            ]
+        );
+        let target_only = serde_json::json!({"target_id": "svc", "detail": "  "});
+        assert_eq!(cell_sub(&target_only, &col, "en").as_deref(), Some("svc"));
+        assert_eq!(
+            grid_sub_segments(cell_sub_parts(&target_only, &col, "en").expect("target")),
+            vec![seg("af-grid-sub-part", Some("first"), "svc")]
+        );
+        let detail_only = serde_json::json!({"target_id": "", "detail": "Restarted"});
+        assert_eq!(
+            cell_sub(&detail_only, &col, "en").as_deref(),
+            Some("Restarted")
+        );
+        assert_eq!(
+            grid_sub_segments(cell_sub_parts(&detail_only, &col, "en").expect("detail")),
+            vec![seg("af-grid-sub-part", Some("second"), "Restarted")]
+        );
+        let neither = serde_json::json!({"target_id": null});
+        assert_eq!(cell_sub_parts(&neither, &col, "en"), None);
+        assert_eq!(cell_sub(&neither, &col, "en"), None);
+        assert!(grid_search_text(&both, std::slice::from_ref(&col), "en")
+            .contains("409 · Aligned ffmpeg"));
+    }
+    #[test]
+    fn default_columns_keep_legacy_defaults_and_search_text_unchanged() {
+        let col = GridColumn::new("username", "Username").medium();
+        assert_eq!(col.sub_key, None);
+        assert_eq!(col.sub_parts, None);
+        assert_eq!(col.tone_key, None);
+        assert!(!col.as_chip);
+        assert_eq!(col.chip_tone_key, None);
+        assert!(col.chip_plain_when.is_empty());
+        assert!(!col.mono);
+        assert!(!col.faint);
+        assert!(col.faint_when.is_empty());
+        assert!(!col.lead);
+        assert!(!col.align_end);
+        assert_eq!(col.sort_key, None);
+
+        let row = serde_json::json!({
+            "id": 1,
+            "username": "alex",
+            "email": "alex@example.com",
+            "role": "admin",
+            "role_label": "Administrator"
+        });
+        let legacy_cols = [
+            GridColumn::numeric("id", "ID").narrow(),
+            GridColumn::new("username", "Username").medium(),
+            GridColumn::label("role_label", "Role"),
+        ];
+        assert_eq!(
+            grid_search_text(&row, &legacy_cols, "en"),
+            "1 alex Administrator admin"
+        );
+        assert_eq!(cell_sub(&row, &col, "en"), None);
+        assert_eq!(cell_tone(&row, &col), None);
+        assert_eq!(cell_chip_tone(&row, &col), None);
+        assert!(!cell_is_chip(&row, &col, "alex"));
+        assert!(!cell_is_faint(&row, &col, "alex"));
+        assert!(!row_is_selected(&row, "", Some("1")));
+    }
+    #[test]
+    fn v2_column_builders_expose_sub_tone_chip_faint_and_selection_helpers() {
+        let admin_row = serde_json::json!({
+            "id": 1,
+            "username": "alex",
+            "email": "alex@example.com",
+            "role": "admin",
+            "role_label": "Administrator",
+            "two_factor": "Enabled",
+            "two_factor_label": "Aktiviert",
+            "two_factor_tone": "ok",
+            "severity_tone": "warn",
+            "ip_address": "198.51.100.14"
+        });
+        let user_row = serde_json::json!({
+            "id": 2,
+            "username": "sam",
+            "email": "sam@example.com",
+            "role": "user",
+            "role_label": "Benutzer",
+            "two_factor": "Off",
+            "two_factor_label": "Aus",
+            "two_factor_tone": "none",
+            "severity_tone": "info",
+            "ip_address": "127.0.0.1"
+        });
+
+        let user_col = GridColumn::new("username", "Username")
+            .medium()
+            .with_sub("email");
+        assert_eq!(
+            cell_sub(&admin_row, &user_col, "en"),
+            Some("alex@example.com".to_string())
+        );
+        assert_eq!(
+            grid_search_text(&admin_row, &[user_col], "en"),
+            "alex alex@example.com"
+        );
+
+        let role_col = GridColumn::label("role_label", "Role")
+            .chip()
+            .plain_when(["user", "User"]);
+        assert!(cell_is_chip(&admin_row, &role_col, "Administrator"));
+        assert!(!cell_is_chip(&user_row, &role_col, "Benutzer"));
+        assert_eq!(cell_chip_tone(&admin_row, &role_col), None);
+
+        let toned_chip_col = GridColumn::new("role_label", "Role").with_chip_tone("severity_tone");
+        assert_eq!(cell_chip_tone(&admin_row, &toned_chip_col), Some("warn"));
+        assert_eq!(cell_chip_tone(&user_row, &toned_chip_col), None);
+
+        let tfa_col = GridColumn::new("two_factor_label", "Two-factor")
+            .with_tone("two_factor_tone")
+            .faint_when(["Off"]);
+        assert_eq!(cell_tone(&admin_row, &tfa_col), Some("ok"));
+        assert_eq!(cell_tone(&user_row, &tfa_col), None);
+        assert!(!cell_is_faint(&admin_row, &tfa_col, "Aktiviert"));
+        assert!(cell_is_faint(&user_row, &tfa_col, "Aus"));
+
+        let faint_tone_row = serde_json::json!({
+            "two_factor_label": "Off",
+            "two_factor_tone": "faint",
+        });
+        let muted_tone_row = serde_json::json!({
+            "two_factor_label": "Off",
+            "two_factor_tone": "muted",
+        });
+        let tfa_tone_only =
+            GridColumn::new("two_factor_label", "Two-factor").with_tone("two_factor_tone");
+        assert_eq!(cell_tone(&faint_tone_row, &tfa_tone_only), None);
+        assert!(cell_is_faint(&faint_tone_row, &tfa_tone_only, "Off"));
+        assert_eq!(cell_tone(&muted_tone_row, &tfa_tone_only), None);
+        assert!(cell_is_faint(&muted_tone_row, &tfa_tone_only, "Off"));
+
+        let ip_col = GridColumn::new("ip_address", "IP address")
+            .mono()
+            .faint()
+            .align_end();
+        assert!(ip_col.mono);
+        assert!(ip_col.faint);
+        assert!(ip_col.align_end);
+        assert!(cell_is_faint(&admin_row, &ip_col, "198.51.100.14"));
+
+        let actor_col = GridColumn::new("username", "Actor").lead();
+        assert!(actor_col.lead);
+
+        assert!(row_is_selected(&admin_row, "id", Some("1")));
+        assert!(!row_is_selected(&admin_row, "id", Some("2")));
+        assert!(!row_is_selected(&admin_row, "id", None));
+    }
+
+    #[test]
+    fn col0_stacked_detail_exposes_sub_and_tone_to_at_while_keeping_default_byte_identical() {
+        let default_spec = col0_detail_spec(
+            3,
+            2,
+            "Details · alex".into(),
+            "alex".into(),
+            None,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(default_spec.button_class, "af-grid-detail");
+        assert_eq!(default_spec.aria_label, "Details · alex");
+        assert_eq!(default_spec.aria_describedby, None);
+        assert_eq!(default_spec.sub_id, None);
+        assert_eq!(default_spec.tone_label_id, None);
+        assert_eq!(default_spec.sub, None);
+        assert_eq!(default_spec.tone, None);
+        assert_eq!(default_spec.tone_title, None);
+
+        let stacked_spec = col0_detail_spec(
+            3,
+            2,
+            "Details · alex".into(),
+            "alex".into(),
+            Some("alex@example.com".into()),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(stacked_spec.button_class, "af-grid-detail af-grid-stack");
+        assert_eq!(stacked_spec.aria_label, "Details · alex");
+        assert_eq!(stacked_spec.sub_id.as_deref(), Some("af-grid-3-r2-sub"));
+        assert_eq!(stacked_spec.tone_label_id, None);
+        assert_eq!(
+            stacked_spec.aria_describedby.as_deref(),
+            Some("af-grid-3-r2-sub")
+        );
+        assert_eq!(stacked_spec.value, "alex");
+        assert_eq!(stacked_spec.sub.as_deref(), Some("alex@example.com"));
+
+        let stacked_toned_spec = col0_detail_spec(
+            4,
+            7,
+            "Details · sam".into(),
+            "sam".into(),
+            Some("sam@example.com".into()),
+            Some("warn"),
+            Some("Warning".into()),
+            true,
+        );
+        assert_eq!(
+            stacked_toned_spec.tone_label_id.as_deref(),
+            Some("af-grid-4-r7-tone")
+        );
+        assert_eq!(
+            stacked_toned_spec.sub_id.as_deref(),
+            Some("af-grid-4-r7-sub")
+        );
+        assert_eq!(
+            stacked_toned_spec.aria_describedby.as_deref(),
+            Some("af-grid-4-r7-tone af-grid-4-r7-sub")
+        );
+
+        let toned_only_spec = col0_detail_spec(
+            5,
+            1,
+            "Details · alert".into(),
+            "alert".into(),
+            None,
+            Some("bad"),
+            Some("Critical".into()),
+            true,
+        );
+        assert_eq!(toned_only_spec.sub_id, None);
+        assert_eq!(
+            toned_only_spec.tone_label_id.as_deref(),
+            Some("af-grid-5-r1-tone")
+        );
+        assert_eq!(
+            toned_only_spec.aria_describedby.as_deref(),
+            Some("af-grid-5-r1-tone")
+        );
+
+        // Verify the stacked branch renders aria-describedby, id on sub/tone spans,
+        // and the zero-layout sr-only sibling after </button>, while branch C stays unchanged.
+        let src = include_str!("grid.rs");
+        let fn_start = src
+            .find("fn render_col0_detail(")
+            .expect("render_col0_detail exists");
+        let fn_end = src[fn_start..]
+            .find("fn render_toned_cell(")
+            .expect("render_toned_cell follows");
+        let fn_body = &src[fn_start..fn_start + fn_end];
+        let branch_a_end = fn_body
+            .find("EitherOf3::B")
+            .expect("branch B follows branch A");
+        let branch_a = &fn_body[..branch_a_end];
+        let btn_close = branch_a.find("</button>").expect("stacked closing button");
+        let inside_button = &branch_a[..btn_close];
+        let after_button = &branch_a[btn_close..];
+        assert!(
+            inside_button.contains("aria-describedby=describedby")
+                && inside_button.contains(r#"<span class="af-grid-value""#)
+                && inside_button.contains(r#"<span id=sub_id class="af-grid-sub truncate""#)
+                && inside_button.contains(r#"<span id=tone_label_id class="sr-only">"#),
+            "stacked detail button must expose sub and tone label via aria-describedby"
+        );
+        assert!(
+            after_button.contains(r#"<span class="sr-only">{sr_sub}</span>"#),
+            "stacked branch must emit a zero-layout sr-only sibling after </button>"
+        );
+        let branch_c_start = fn_body.find("EitherOf3::C").expect("branch C exists");
+        let branch_c = &fn_body[branch_c_start..];
+        assert!(
+            !branch_c.contains("aria-describedby") && !branch_c.contains("sr-only"),
+            "default non-stacked branch C must remain byte-identical"
+        );
+    }
+
+    #[test]
+    fn initial_sort_and_row_key_precomputation_keep_defaults_fast_and_unchanged() {
+        assert_eq!(initial_sort_state(None), (String::new(), false));
+        assert_eq!(
+            initial_sort_state(Some((String::new(), true))),
+            (String::new(), false)
+        );
+        assert_eq!(
+            initial_sort_state(Some(("timestamp".into(), true))),
+            ("timestamp".into(), true)
+        );
+        assert_eq!(
+            initial_sort_state(Some(("username".into(), false))),
+            ("username".into(), false)
+        );
+
+        let row = serde_json::json!({ "id": 42, "username": "alex" });
+        assert_eq!(precompute_row_key(&row, ""), None);
+        assert_eq!(precompute_row_key(&row, "missing"), None);
+        assert_eq!(precompute_row_key(&row, "id").as_deref(), Some("42"));
+        assert!(precomputed_row_is_selected(Some("42"), Some("42")));
+        assert!(!precomputed_row_is_selected(Some("42"), Some("7")));
+        assert!(!precomputed_row_is_selected(Some("42"), Some("")));
+        assert!(!precomputed_row_is_selected(Some("42"), None));
+        assert!(!precomputed_row_is_selected(None, Some("42")));
+    }
+
+    #[test]
+    fn opt_in_fill_hide_footer_and_tone_label_keep_defaults_unchanged() {
+        assert_eq!(
+            grid_viewport_class(false),
+            "af-grid obs-scroller max-h-[440px] overflow-auto"
+        );
+        assert_eq!(
+            grid_viewport_class(true),
+            "af-grid af-grid-fill obs-scroller overflow-auto"
+        );
+        assert!(!grid_viewport_class(true).contains("max-h-[440px]"));
+
+        assert_eq!(grid_footer_class(false), "text-xs text-slate-400");
+        assert_eq!(grid_footer_class(true), "sr-only");
+
+        let plain_col = GridColumn::new("action", "Action").with_tone("severity_tone");
+        assert_eq!(plain_col.tone_label_key, None);
+        let warn_row = serde_json::json!({
+            "action": "Peer grant updated",
+            "severity_tone": "warn",
+            "severity_label": "Warning"
+        });
+        let empty_label_row = serde_json::json!({
+            "action": "Settings updated",
+            "severity_tone": "warn",
+            "severity_label": "   "
+        });
+        assert_eq!(cell_tone_label(&warn_row, &plain_col), None);
+
+        let labelled_col = plain_col.with_tone_label("severity_label");
+        assert_eq!(
+            cell_tone_label(&warn_row, &labelled_col).as_deref(),
+            Some("Warning")
+        );
+        assert_eq!(cell_tone_label(&empty_label_row, &labelled_col), None);
+
+        let unlabelled = toned_cell_spec("Peer grant updated".into(), "warn", None);
+        assert_eq!(unlabelled.tone, "warn");
+        assert_eq!(unlabelled.sr_text, None);
+        assert_eq!(unlabelled.title, None);
+
+        let labelled = toned_cell_spec("Peer grant updated".into(), "warn", Some("Warning".into()));
+        assert_eq!(labelled.tone, "warn");
+        assert_eq!(labelled.sr_text.as_deref(), Some("Warning: "));
+        assert_eq!(
+            labelled.title.as_deref(),
+            Some("Warning: Peer grant updated")
+        );
+    }
+
+    #[test]
+    fn title_by_reads_the_tooltip_from_another_key_and_defaults_to_the_raw_value() {
+        let row = serde_json::json!({
+            "when": "Dec 28, 2025",
+            "when_full": "Dec 28, 2025, 10:47 PM",
+            "blank": "  ",
+            "count": 7,
+        });
+        // Default columns keep today's title: the raw value at `key`.
+        let plain = GridColumn::new("when", "When");
+        assert_eq!(plain.title_key, None);
+        assert_eq!(cell_title(&row, &plain), cell_text(&row, "when"));
+        assert_eq!(
+            cell_title(&row, &GridColumn::numeric("count", "Count")),
+            "7"
+        );
+        assert_eq!(cell_title(&row, &GridColumn::new("missing", "Missing")), "");
+        // An empty key is the same as no opt-in.
+        assert_eq!(GridColumn::new("when", "When").title_by("").title_key, None);
+
+        let titled = GridColumn::new("when", "When").title_by("when_full");
+        assert_eq!(titled.title_key.as_deref(), Some("when_full"));
+        assert_eq!(cell_title(&row, &titled), "Dec 28, 2025, 10:47 PM");
+        // A blank or missing title value falls back to the raw value at `key`.
+        let blank = GridColumn::new("when", "When").title_by("blank");
+        assert_eq!(cell_title(&row, &blank), "Dec 28, 2025");
+        let missing = GridColumn::new("when", "When").title_by("nope");
+        assert_eq!(cell_title(&row, &missing), "Dec 28, 2025");
+        // The opt-in changes only the tooltip, never display or sorting.
+        let locale = "en";
+        assert_eq!(
+            cell_display(&row, &titled, locale),
+            cell_display(&row, &plain, locale)
+        );
+        assert_eq!(titled.sort_key, None);
+    }
+
+    #[test]
+    fn sort_by_compares_raw_iso_dates_numbers_and_places_missing_last() {
+        // Default column (sort_key == None) preserves legacy comparison on column.key.
+        let default_col = GridColumn::new("created_label", "Created");
+        assert_eq!(default_col.sort_key, None);
+        assert_eq!(
+            GridColumn::new("created_label", "Created")
+                .sort_by("")
+                .sort_key,
+            None
+        );
+
+        let col = GridColumn::new("created_label", "Created").sort_by("created_sort");
+        assert_eq!(col.sort_key.as_deref(), Some("created_sort"));
+
+        let base_rows = vec![
+            serde_json::json!({
+                "id": "nov19",
+                "created_label": "Nov 19, 2026",
+                "created_sort": "2026-11-19T08:30:00Z"
+            }),
+            serde_json::json!({
+                "id": "missing_null",
+                "created_label": "Not reported",
+                "created_sort": null
+            }),
+            serde_json::json!({
+                "id": "dec1",
+                "created_label": "Dec 1, 2025",
+                "created_sort": "2025-12-01T00:00:00Z"
+            }),
+            serde_json::json!({
+                "id": "aug5",
+                "created_label": "Aug 5, 2026",
+                "created_sort": "2026-08-05T10:00:00Z"
+            }),
+            serde_json::json!({
+                "id": "missing_empty",
+                "created_label": "Not reported",
+                "created_sort": "   "
+            }),
+            serde_json::json!({
+                "id": "nov2",
+                "created_label": "Nov 2, 2026",
+                "created_sort": "2026-11-02"
+            }),
+            serde_json::json!({
+                "id": "missing_absent",
+                "created_label": "Not reported"
+            }),
+            serde_json::json!({
+                "id": "apr3",
+                "created_label": "Apr 3, 2026",
+                "created_sort": "2026-04-03T12:00:00Z"
+            }),
+        ];
+
+        // Ascending: chronological across years/months/days, missing values last.
+        let mut asc = base_rows.clone();
+        asc.sort_by(|a, b| compare_grid_rows(a, b, &col.key, Some(&col), false));
+        let asc_ids: Vec<&str> = asc.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(&asc_ids[..5], &["dec1", "apr3", "aug5", "nov2", "nov19"]);
+        assert!(
+            asc_ids[5..].iter().all(|id| id.starts_with("missing_")),
+            "missing values must sort last in ascending order: {asc_ids:?}"
+        );
+
+        // Descending: reverse chronological, missing values STILL last.
+        let mut desc = base_rows;
+        desc.sort_by(|a, b| compare_grid_rows(a, b, &col.key, Some(&col), true));
+        let desc_ids: Vec<&str> = desc.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(&desc_ids[..5], &["nov19", "nov2", "aug5", "apr3", "dec1"]);
+        assert!(
+            desc_ids[5..].iter().all(|id| id.starts_with("missing_")),
+            "missing values must sort last in descending order: {desc_ids:?}"
+        );
+
+        // Numeric sort_by values compare as numbers (not lexicographically), missing last.
+        let size_col = GridColumn::new("size_label", "Size").sort_by("size_bytes");
+        let mut sizes = [
+            serde_json::json!({ "id": "100", "size_label": "100 B", "size_bytes": 100 }),
+            serde_json::json!({ "id": "none", "size_label": "—", "size_bytes": null }),
+            serde_json::json!({ "id": "20", "size_label": "20 B", "size_bytes": 20 }),
+            serde_json::json!({ "id": "0", "size_label": "0 B", "size_bytes": 0 }),
+        ];
+        sizes.sort_by(|a, b| compare_grid_rows(a, b, &size_col.key, Some(&size_col), false));
+        let size_asc: Vec<&str> = sizes.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(size_asc, vec!["0", "20", "100", "none"]);
+
+        sizes.sort_by(|a, b| compare_grid_rows(a, b, &size_col.key, Some(&size_col), true));
+        let size_desc: Vec<&str> = sizes.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(size_desc, vec!["100", "20", "0", "none"]);
+
+        // Legacy fallback when sort_by is None sorts by display key as before.
+        let mut legacy = [
+            serde_json::json!({ "created_label": "Nov 2, 2026", "created_sort": "2026-11-02" }),
+            serde_json::json!({ "created_label": "Aug 5, 2026", "created_sort": "2026-08-05" }),
+        ];
+        legacy.sort_by(|a, b| compare_grid_rows(a, b, &default_col.key, Some(&default_col), false));
+        assert_eq!(legacy[0]["created_label"], "Aug 5, 2026");
+    }
+
+    #[test]
+    fn grid_window_matches_the_virtual_scroll_math_and_renders_all_rows_when_uncapped() {
+        // Capped scroller (440px, unscrolled): the visible rows plus 12 rows of look-ahead.
+        assert_eq!(grid_window(0.0, 440.0, 200), (0, 22));
+        // Scrolled 100 rows down: 5 rows of look-behind.
+        assert_eq!(grid_window(4400.0, 440.0, 200), (95, 117));
+        // Never past the end, and nothing to render without rows.
+        assert_eq!(grid_window(9_999_999.0, 440.0, 200), (200, 200));
+        assert_eq!(grid_window(0.0, 440.0, 0), (0, 0));
+        // D25 phones: an uncapped fill viewport is as tall as its rows, so every row renders.
+        for len in [1usize, 6, 200] {
+            let full = grid_fill_content_height(len) as f64;
+            assert_eq!(grid_window(0.0, full, len), (0, len));
+        }
+    }
+
+    #[test]
+    fn fill_content_height_is_the_header_plus_whole_rows() {
+        assert_eq!(grid_fill_content_height(0), 0);
+        assert_eq!(grid_fill_content_height(1), 80);
+        // The D25 five-row minimum.
+        assert_eq!(grid_fill_content_height(5), 256);
+        assert_eq!(grid_fill_content_height(200), 36 + 200 * 44);
+    }
+
+    #[test]
+    fn cursor_keeps_its_row_through_an_empty_result_only_with_keep_state() {
+        // Default (byte-identical to the old effect): an empty result resets to row 0.
+        assert_eq!(grid_cursor_for_len(7, 0, false), 0);
+        // D27: kept through the empty result...
+        assert_eq!(grid_cursor_for_len(7, 0, true), 7);
+        // ...and back unchanged when the rows return.
+        assert_eq!(grid_cursor_for_len(7, 20, true), 7);
+        // Always clamped to the last row when rows exist.
+        assert_eq!(grid_cursor_for_len(7, 3, true), 2);
+        assert_eq!(grid_cursor_for_len(7, 3, false), 2);
+        assert_eq!(grid_cursor_for_len(0, 3, false), 0);
+    }
+
+    #[test]
+    fn cursor_scroll_only_moves_a_scroller_when_the_row_leaves_it() {
+        // Row 0 visible at the top: no change.
+        assert_eq!(grid_cursor_scroll_top(0, 0, 440), None);
+        // Row above the scrolled area: scroll up to it.
+        assert_eq!(grid_cursor_scroll_top(3, 440, 440), Some(132));
+        // Row near the bottom edge: keep one row of look-ahead below it.
+        assert_eq!(grid_cursor_scroll_top(9, 0, 440), Some(9 * 44 + 88 - 440));
+        assert_eq!(grid_cursor_scroll_top(5, 0, 440), None);
+        // An uncapped (page-scrolled) viewport is not its own scroller.
+        assert!(!grid_scrolls_itself(9_000, 9_000));
+        assert!(!grid_scrolls_itself(9_001, 9_000));
+        assert!(grid_scrolls_itself(9_000, 440));
+    }
+
+    #[test]
+    fn cursor_below_head_lands_on_row_boundaries_in_both_directions() {
+        // D41: a 36px header and a port of the header plus 9 whole rows (432px).
+        let (head, client) = (36, 36 + 9 * 44);
+        // Moving down: the cursor row's bottom lands on the port's bottom edge (no look-ahead), on a boundary.
+        assert_eq!(grid_cursor_scroll_top_below_head(8, 0, client, head), None);
+        assert_eq!(
+            grid_cursor_scroll_top_below_head(9, 0, client, head),
+            Some(44)
+        );
+        assert_eq!(
+            grid_cursor_scroll_top_below_head(20, 44, client, head),
+            Some(12 * 44)
+        );
+        for index in 9..200 {
+            let top =
+                grid_cursor_scroll_top_below_head(index, 0, client, head).expect("below the port");
+            assert_eq!(top % 44, 0, "row {index}");
+            // The row ends exactly on the port's bottom edge.
+            assert_eq!(head + index as i32 * 44 + 44 - top, client);
+        }
+        // Moving up (ArrowUp, Home): the row's top lands right under the header.
+        assert_eq!(
+            grid_cursor_scroll_top_below_head(10, 12 * 44, client, head),
+            Some(10 * 44)
+        );
+        assert_eq!(
+            grid_cursor_scroll_top_below_head(0, 12 * 44, client, head),
+            Some(0)
+        );
+        // A row partly under the header (after a free wheel scroll) comes out whole, top under the header.
+        assert_eq!(
+            grid_cursor_scroll_top_below_head(3, 3 * 44 + 10, client, head),
+            Some(3 * 44)
+        );
+        // A row partly past the bottom edge comes up until its bottom is on the edge.
+        assert_eq!(
+            grid_cursor_scroll_top_below_head(11, 100, client, head),
+            Some(12 * 44 - 9 * 44)
+        );
+        // Every row in the port, fully visible: no scroll.
+        for index in 3..12 {
+            assert_eq!(
+                grid_cursor_scroll_top_below_head(index, 3 * 44, client, head),
+                None
+            );
+        }
+        // Moving up is the default rule; only the downward look-ahead differs.
+        for scroll in [0, 44, 100, 528] {
+            for index in 0..30 {
+                let y = index as i32 * 44;
+                if y < scroll {
+                    assert_eq!(
+                        grid_cursor_scroll_top_below_head(index, scroll, client, head),
+                        grid_cursor_scroll_top(index, scroll, client)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_default_scroll_keeps_its_look_ahead() {
+        // D41: without the opt-in the cursor scroll is unchanged: one row of look-ahead (`44i + 88 - height`).
+        for client in [300, 432, 440, 608] {
+            for scroll in [0, 44, 100, 528] {
+                for index in 0..40usize {
+                    let y = index as i32 * 44;
+                    let expected = if y < scroll {
+                        Some(y)
+                    } else if y + 88 > scroll + client {
+                        Some(y + 88 - client)
+                    } else {
+                        None
+                    };
+                    assert_eq!(grid_cursor_scroll_top(index, scroll, client), expected);
+                }
+            }
+        }
+        // The call site keeps the default unless the opt-in is set.
+        let production = production_source();
+        assert!(production.contains("} else if let Some(top) = if cursor_below_head {"));
+        assert!(production
+            .contains("grid_cursor_scroll_top(next, node.scroll_top(), node.client_height())"));
+    }
+
+    #[test]
+    fn sub_out_of_description_drops_only_the_line_from_the_description() {
+        // D43: the default keeps the line in the detail button's description, byte-identical.
+        let plain = GridColumn::new("time", "Timestamp").with_sub("username");
+        assert!(!plain.sub_undescribed);
+        assert!(
+            GridColumn::new("time", "Timestamp")
+                .sub_out_of_description()
+                .sub_undescribed
+        );
+        let spec = |describe: bool, tone: Option<&'static str>, tone_label: Option<String>| {
+            col0_detail_spec(
+                3,
+                2,
+                "Details · Dec 4".into(),
+                "Dec 4".into(),
+                Some("alex".into()),
+                tone,
+                tone_label,
+                describe,
+            )
+        };
+        let described = spec(true, None, None);
+        assert_eq!(
+            described.aria_describedby.as_deref(),
+            Some("af-grid-3-r2-sub")
+        );
+        let quiet = spec(false, None, None);
+        assert_eq!(quiet.aria_describedby, None);
+        // Everything else is the same: the line keeps its id and text (the sr-only twin renders from `sub`).
+        assert_eq!(
+            Col0DetailSpec {
+                aria_describedby: described.aria_describedby.clone(),
+                ..quiet.clone()
+            },
+            described
+        );
+        assert_eq!(quiet.sub_id.as_deref(), Some("af-grid-3-r2-sub"));
+        assert_eq!(quiet.sub.as_deref(), Some("alex"));
+        // The renderer passes the spec's description through, and the grid sets the flag from the column only.
+        let production = production_source();
+        assert!(production.contains("aria-describedby=describedby"));
+        assert!(production.contains("!column.sub_undescribed,"));
+        let spec = col0_detail_spec(
+            3,
+            2,
+            "n".into(),
+            "v".into(),
+            Some("alex".into()),
+            Some("warn"),
+            Some("Warning".into()),
+            false,
+        );
+        assert_eq!(spec.aria_describedby.as_deref(), Some("af-grid-3-r2-tone"));
+        assert_eq!(spec.sub_id.as_deref(), Some("af-grid-3-r2-sub"));
+    }
+
+    #[test]
+    fn footer_and_no_match_opt_in_default_to_the_old_behaviour() {
+        // Without the opt-in the footer shows whenever the grid has rows, even at 0 matches.
+        assert!(grid_footer_visible(true, 0, false));
+        assert!(grid_footer_visible(true, 12, false));
+        assert!(!grid_footer_visible(false, 0, false));
+        // D28: with the opt-in, no footer (row count + keyboard hint) at 0 matches.
+        assert!(!grid_footer_visible(true, 0, true));
+        assert!(grid_footer_visible(true, 1, true));
+        assert!(!grid_footer_visible(false, 0, true));
+
+        let plain = GridNoMatch::new("Users.noMatchTitle", "Users.noMatchHint");
+        assert_eq!(plain.icon, None);
+        assert_eq!(plain.title, "Users.noMatchTitle");
+        assert_eq!(plain.hint, "Users.noMatchHint");
+        let with_icon = plain.clone().icon(crate::IconName::Search);
+        assert_eq!(with_icon.icon, Some(crate::IconName::Search));
+        assert_eq!(with_icon.title, plain.title);
+    }
+
+    #[test]
+    fn viewport_and_footer_classes_are_unchanged_by_the_round5_opt_ins() {
+        assert_eq!(
+            grid_viewport_class(false),
+            "af-grid obs-scroller max-h-[440px] overflow-auto"
+        );
+        assert_eq!(
+            grid_viewport_class(true),
+            "af-grid af-grid-fill obs-scroller overflow-auto"
+        );
+        assert_eq!(grid_footer_class(false), "text-xs text-slate-400");
+        assert_eq!(grid_footer_class(true), "sr-only");
+    }
 }
 #[component]
 pub fn DataGrid(
@@ -1235,9 +2784,34 @@ pub fn DataGrid(
     /// heading. Unset keeps [`crate::EmptyState`].
     #[prop(optional)]
     empty_heading_level: u8,
+    /// v1 only: the externally selected record, matched against the row's `row_key` value
+    /// (`aria-current` and `.af-v2-row-sel`). Unset selects nothing.
+    #[prop(optional, into)]
+    selected: Signal<Option<String>>,
+    #[prop(optional)] fill: bool,
+    #[prop(optional)] hide_footer: bool,
+    #[prop(optional)] initial_sort: Option<(String, bool)>,
+    /// D28: designed no-match state (icon, title, hint) and no footer at 0 matches.
+    /// Implies `keep_state`.
+    #[prop(optional)]
+    no_match: Option<GridNoMatch>,
+    /// D27: a zero-row result keeps the keyboard cursor and scroll position, so
+    /// both come back unchanged when rows return (sort is always kept).
+    #[prop(optional)]
+    keep_state: bool,
+    /// D41: the keyboard cursor's scroll counts the sticky header and keeps no look-ahead
+    /// ([`grid_cursor_scroll_top_below_head`]): moving down, the cursor row's bottom lands on the port's
+    /// bottom edge; moving up, its top lands right under the header. Off by default (unchanged scroll).
+    #[prop(optional)]
+    cursor_below_head: bool,
 ) -> impl IntoView {
+    let keep_state = keep_state || no_match.is_some();
+    let has_no_match = no_match.is_some();
+    let no_match = StoredValue::new(no_match);
+    // v1 selection (`selected`) reads the row's value under `row_key`; empty selects nothing.
+    let select_key = StoredValue::new(row_key.clone().unwrap_or_default());
     let scroll = RwSignal::new(0.0f64);
-    let sort = RwSignal::new((String::new(), false));
+    let sort = RwSignal::new(initial_sort_state(initial_sort));
     let focused = RwSignal::new(0usize);
     let query = RwSignal::new(String::new());
     let grid_id = NEXT_GRID.fetch_add(1, Ordering::Relaxed);
@@ -1260,30 +2834,10 @@ pub fn DataGrid(
     let sorted = Memo::new(move |_| {
         let (key, descending) = sort.get();
         let mut data = filtered.get();
-        let numeric = columns.with(|columns| {
-            columns
-                .iter()
-                .find(|column| column.key == key)
-                .is_some_and(|column| column.numeric)
-        });
+        let sort_column =
+            columns.with(|columns| columns.iter().find(|column| column.key == key).cloned());
         if !key.is_empty() {
-            data.sort_by(|a, b| {
-                let order = if numeric {
-                    a[&key]
-                        .as_f64()
-                        .unwrap_or_default()
-                        .total_cmp(&b[&key].as_f64().unwrap_or_default())
-                } else {
-                    cell_text(a, &key)
-                        .to_lowercase()
-                        .cmp(&cell_text(b, &key).to_lowercase())
-                };
-                if descending {
-                    order.reverse()
-                } else {
-                    order
-                }
-            });
+            data.sort_by(|a, b| compare_grid_rows(a, b, &key, sort_column.as_ref(), descending));
         }
         data
     });
@@ -1324,10 +2878,38 @@ pub fn DataGrid(
         }
         let len = sorted.with(Vec::len);
         if len == 0 {
-            focused.set(0);
+            if !keep_state {
+                focused.set(0);
+            }
         } else if focused.get_untracked() >= len {
-            focused.set(len - 1);
+            focused.set(grid_cursor_for_len(
+                focused.get_untracked(),
+                len,
+                keep_state,
+            ));
         }
+    });
+    // D27: when rows return after a zero-row result, put the scroller back where
+    // it was. `scroll` is frozen while empty (see `on:scroll`), so it still holds it.
+    Effect::new(move |previous: Option<usize>| {
+        let len = sorted.with(Vec::len);
+        if keep_state && previous == Some(0) && len > 0 {
+            let top = scroll.get_untracked();
+            if top > 0.0 {
+                let restore = move || {
+                    if let Some(node) = viewport.get_untracked() {
+                        if (node.scroll_top() as f64 - top).abs() >= 1.0 {
+                            node.set_scroll_top(top as i32);
+                        }
+                    }
+                };
+                restore();
+                // The wrapper may only become visible in this same update; retry
+                // once layout has run.
+                request_animation_frame(restore);
+            }
+        }
+        len
     });
     let window = Memo::new(move |_| {
         let len = sorted.with(Vec::len);
@@ -1335,12 +2917,20 @@ pub fn DataGrid(
         if stacked.get() {
             return (0, len);
         }
-        let start = ((scroll.get() / 44.0).floor() as usize)
-            .saturating_sub(5)
-            .min(len);
-        let end = (start + (size.get().1 / 44.0).ceil() as usize + 12).min(len);
-        (start, end)
+        grid_window(scroll.get(), size.get().1, len)
     });
+    if fill {
+        // D25: expose the rows' full height so page CSS can shrink a fill grid to
+        // its rows (`min-height: min(5 rows, content)`). CSSOM, not a style attribute.
+        Effect::new(move |_| {
+            let height = grid_fill_content_height(sorted.with(Vec::len));
+            if let Some(node) = viewport.get() {
+                let element: &web_sys::HtmlElement = &node;
+                let _ = web_sys::HtmlElement::style(element)
+                    .set_property("--af-grid-content-h", &format!("{height}px"));
+            }
+        });
+    }
     Effect::new(move |_| {
         if !adapts.get() {
             return;
@@ -1416,11 +3006,34 @@ pub fn DataGrid(
                 row.scroll_into_view_with_scroll_into_view_options(&options);
             }
         } else if let Some(node) = viewport.get() {
-            let y = next as i32 * 44;
-            if y < node.scroll_top() {
-                node.set_scroll_top(y);
-            } else if y + 88 > node.scroll_top() + node.client_height() {
-                node.set_scroll_top(y + 88 - node.client_height());
+            if fill && !grid_scrolls_itself(node.scroll_height(), node.client_height()) {
+                // D25: an uncapped fill grid (phones) renders every row and the
+                // page scrolls, so move the nearest scrolling ancestor instead.
+                let row = format!("af-grid-{grid_id}-row-{next}");
+                if let Ok(Some(element)) = node.query_selector(&format!("#{row}")) {
+                    let options = web_sys::ScrollIntoViewOptions::new();
+                    options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                    options.set_inline(web_sys::ScrollLogicalPosition::Nearest);
+                    element.scroll_into_view_with_scroll_into_view_options(&options);
+                }
+            } else if let Some(top) = if cursor_below_head {
+                // The sticky header's height, measured (not a row: no row content counts).
+                let head = node
+                    .query_selector("thead")
+                    .ok()
+                    .flatten()
+                    .and_then(|thead| thead.dyn_into::<web_sys::HtmlElement>().ok())
+                    .map_or(36, |thead| thead.offset_height());
+                grid_cursor_scroll_top_below_head(
+                    next,
+                    node.scroll_top(),
+                    node.client_height(),
+                    head,
+                )
+            } else {
+                grid_cursor_scroll_top(next, node.scroll_top(), node.client_height())
+            } {
+                node.set_scroll_top(top);
             }
         }
     };
@@ -1681,9 +3294,14 @@ pub fn DataGrid(
             </Show>
             <div
                 node_ref=viewport
-                class="af-grid obs-scroller max-h-[440px] overflow-auto"
+                class=grid_viewport_class(fill)
                 class:af-grid-stacked=move || stacked.get()
+                class:af-grid-nomatch=move || {
+                    has_no_match && has_rows.get() && sorted.with(Vec::is_empty)
+                }
                 on:scroll=move |_| {
+                    // D27: a zero-row result clamps scrollTop to 0; don't record that.
+                    if keep_state && sorted.with_untracked(Vec::is_empty) { return; }
                     if let Some(node) = viewport.get() { scroll.set(node.scroll_top() as f64); }
                 }
             >
@@ -1695,6 +3313,11 @@ pub fn DataGrid(
                     })
                     role="grid"
                     aria-label=move || ui_t(&label.get())
+                    aria-describedby=move || {
+                        (hide_footer
+                            && grid_footer_visible(has_rows.get(), sorted.with(Vec::len), has_no_match))
+                            .then(|| format!("af-grid-{grid_id}-footer"))
+                    }
                     aria-rowcount=move || sorted.with(Vec::len) + 1
                     aria-activedescendant=move || {
                         let total = sorted.with(Vec::len);
@@ -1734,6 +3357,7 @@ pub fn DataGrid(
                                     scope="col"
                                     data-grid-col=col_attr
                                     class="text-left px-3 py-2.5 whitespace-nowrap overflow-hidden text-ellipsis"
+                                    class:af-grid-end=column.align_end
                                     aria-sort=move || {
                                         let (current, descending) = sort.get();
                                         if current != key { "none" } else if descending { "descending" } else { "ascending" }
@@ -1766,18 +3390,38 @@ pub fn DataGrid(
                             let (start, end) = window.get();
                             sorted.with(|data| data[start..end].iter().cloned().enumerate().map(|(offset, row)| {
                                 let index = start + offset;
-                                let selected = row.clone();
+                                let clicked_row = on_select.is_some().then(|| row.clone());
+                                let row_key_stored = select_key
+                                    .with_value(|key| precompute_row_key(&row, key))
+                                    .map(StoredValue::new);
+                                let is_external_selected = move || match row_key_stored {
+                                    Some(stored) => stored.with_value(|actual| {
+                                        selected.with(|sel| {
+                                            precomputed_row_is_selected(
+                                                Some(actual.as_str()),
+                                                sel.as_deref(),
+                                            )
+                                        })
+                                    }),
+                                    None => false,
+                                };
                                 view! {
                                     <tr
                                         role="row"
                                         id=format!("af-grid-{grid_id}-row-{index}")
                                         aria-rowindex=index + 2
                                         aria-selected=move || (focused.get() == index).to_string()
+                                        aria-current=move || is_external_selected().then_some("true")
                                         class="h-11"
                                         class:cursor-pointer=on_select.is_some()
+                                        class:af-v2-row-sel=is_external_selected
                                         on:click=move |_| {
                                             focused.set(index);
-                                            if let Some(callback) = on_select { callback.run(selected.clone()); }
+                                            if let (Some(callback), Some(row)) =
+                                                (on_select, clicked_row.as_ref())
+                                            {
+                                                callback.run(row.clone());
+                                            }
                                         }
                                     >
                                         {columns.get().into_iter().enumerate().map(|(col_index, column)| {
@@ -1804,24 +3448,64 @@ pub fn DataGrid(
                                             }
                                             let raw = cell_text(&row, &column.key);
                                             let raw_attr = cell_raw_attr(&raw, &column);
-                                            let locale_now = locale.get();
-                                            let shown = cell_display(&row, &column, &locale_now);
+                                            let current_locale = locale.get();
+                                            let shown = cell_display(&row, &column, &current_locale);
                                             let empty = shown.is_empty();
                                             let value = if empty { af_web_core::format::EMPTY_VALUE.to_owned() } else { shown };
+                                            let (sub, sub_parts) = cell_sub_with_parts(&row, &column, &current_locale);
+                                            let has_sub = sub.is_some();
+                                            let tone = cell_tone(&row, &column);
+                                            let tone_label = tone.and_then(|_| cell_tone_label(&row, &column));
+                                            let render_chip = !empty && cell_is_chip(&row, &column, &value);
+                                            let chip_tone = if render_chip { cell_chip_tone(&row, &column) } else { None };
+                                            let is_faint = cell_is_faint(&row, &column, &value);
                                             let body = if col_index == 0 && on_select.is_some() {
-                                                let name = format!("{} · {}", ui_t("Details"), value);
-                                                let label = match cell_timestamp_parts(&row, &column, &value, &locale_now) { Some(parts) => timestamp_spans(parts).into_any(), None => value.into_any() };
-                                                view! { <button type="button" class="af-grid-detail" aria-label=name>
-                                                    <span class="truncate">{label}</span><span aria-hidden="true">"›"</span>
-                                                </button> }.into_any()
-                                            } else if on_select.is_none() && !empty && column.width == GridWidth::Wide {
+                                                // A `title_by` column names its row with the full value it shows on hover.
+                                                let named = match column.title_key {
+                                                    Some(_) if !empty => cell_title(&row, &column),
+                                                    _ => value.clone(),
+                                                };
+                                                let name = format!("{} · {}", ui_t("Details"), named);
+                                                let stamp = cell_timestamp_parts(&row, &column, &value, &current_locale);
+                                                render_col0_detail(
+                                                    grid_id,
+                                                    index,
+                                                    name,
+                                                    value,
+                                                    sub,
+                                                    tone,
+                                                    tone_label,
+                                                    !column.sub_undescribed,
+                                                    stamp,
+                                                )
+                                                .into_any()
+                                            } else if on_select.is_none() && !empty && column.width == GridWidth::Wide && !has_sub && tone.is_none() && !render_chip {
                                                 let detail = (column.label.clone(), value.clone());
                                                 view! { <button type="button" class="af-grid-value truncate" aria-haspopup="dialog"
                                                     on:click=move |_| { cell_detail.set(detail.clone()); cell_open.set(true); }
                                                 >{value}</button> }.into_any()
+                                            } else if render_chip {
+                                                view! {
+                                                    <span class="af-v2-chip af-v2-chip--sm af-grid-chip" data-tone=chip_tone>{value}</span>
+                                                }.into_any()
+                                            } else if let Some(sub_text) = sub {
+                                                let sub_title = sub_text.clone();
+                                                let primary_title = tone_label.as_ref().map(|lbl| format!("{lbl}: {value}"));
+                                                view! {
+                                                    <span class="af-grid-stack">
+                                                        <span class="af-grid-primary" title=primary_title>
+                                                            {tone.map(|t| view! { <span class="af-v2-dot" data-tone=t aria-hidden="true"></span> })}
+                                                            {tone_label.map(|lbl| view! { <span class="sr-only">{format!("{lbl}: ")}</span> })}
+                                                            <span class="truncate">{value}</span>
+                                                        </span>
+                                                        <span class="af-grid-sub truncate" title=sub_title>{grid_sub_body(sub_text, sub_parts)}</span>
+                                                    </span>
+                                                }.into_any()
+                                            } else if let Some(t) = tone {
+                                                render_toned_cell(value, t, tone_label).into_any()
                                             } else if cell_uses_label_span(&column, empty) {
                                                 view! { <span class="af-grid-label">{value}</span> }.into_any()
-                                            } else if let Some(parts) = cell_timestamp_parts(&row, &column, &value, &locale_now) {
+                                            } else if let Some(parts) = cell_timestamp_parts(&row, &column, &value, &current_locale) {
                                                 timestamp_spans(parts).into_any()
                                             } else {
                                                 value.into_any()
@@ -1834,7 +3518,12 @@ pub fn DataGrid(
                                                     class="px-3 py-2 truncate"
                                                     class:af-grid-empty-cell=empty
                                                     class:tabular-nums=column.numeric
-                                                    title=raw
+                                                    class:af-grid-mono=column.mono
+                                                    class:af-grid-faint=is_faint
+                                                    class:af-grid-lead=column.lead
+                                                    class:af-grid-end=column.align_end
+                                                    class:af-grid-has-sub=has_sub
+                                                    title=cell_title(&row, &column)
                                                     data-grid-label=card_label
                                                     data-grid-span=card_span
                                                 >
@@ -1854,21 +3543,52 @@ pub fn DataGrid(
                     </tbody>
                 </table>
                 <Show when=move || sorted.with(Vec::is_empty)>
-                    <div class="af-grid-empty">
-                        {
-                            let title = Signal::derive(move || {
-                                if has_rows.get() { "Grid.noMatchingRows" } else { "Grid.noRows" }.to_string()
-                            });
-                            match empty_heading_level {
-                                4..=6 => grid_empty_heading(empty_heading_level, title),
-                                _ => view! { <crate::EmptyState title /> }.into_any(),
-                            }
-                        }
-                    </div>
+                    {match no_match.get_value() {
+                        None => view! {
+                            <div class="af-grid-empty">
+                                {
+                                    let title = Signal::derive(move || {
+                                        if has_rows.get() { "Grid.noMatchingRows" } else { "Grid.noRows" }.to_string()
+                                    });
+                                    match empty_heading_level {
+                                        4..=6 => grid_empty_heading(empty_heading_level, title),
+                                        _ => view! { <crate::EmptyState title /> }.into_any(),
+                                    }
+                                }
+                            </div>
+                        }.into_any(),
+                        Some(custom) => view! {
+                            <div class="af-grid-empty">
+                                <Show
+                                    when=move || has_rows.get()
+                                    fallback=|| view! { <crate::EmptyState title="Grid.noRows" /> }
+                                >
+                                    {match custom.icon {
+                                        Some(icon) => view! {
+                                            <crate::EmptyState
+                                                icon=icon
+                                                title=custom.title.clone()
+                                                description=custom.hint.clone()
+                                            />
+                                        }.into_any(),
+                                        None => view! {
+                                            <crate::EmptyState
+                                                title=custom.title.clone()
+                                                description=custom.hint.clone()
+                                            />
+                                        }.into_any(),
+                                    }}
+                                </Show>
+                            </div>
+                        }.into_any(),
+                    }}
                 </Show>
             </div>
-            <Show when=move || has_rows.get()>
-                <p class="text-xs text-slate-400">
+            <Show when=move || grid_footer_visible(has_rows.get(), sorted.with(Vec::len), has_no_match)>
+                <p
+                    id=hide_footer.then(|| format!("af-grid-{grid_id}-footer"))
+                    class=grid_footer_class(hide_footer)
+                >
                     {move || {
                         let count = sorted.with(Vec::len);
                         ui_t_with(

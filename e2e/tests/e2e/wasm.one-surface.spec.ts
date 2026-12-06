@@ -1702,6 +1702,68 @@ async function setupSeededStreamingAudit(
   }, { theme: options.theme, touchMode: Boolean(options.touchMode), locale: options.locale ?? null });
 }
 
+async function setupSeededAdminAudit(
+  page: Page,
+  options: { theme: 'dark' | 'light'; touchMode?: boolean },
+) {
+  await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await installOutlineMocks(page, { variant: 'running' });
+
+  await page.route('**/api/v1/admin/users', route => route.fulfill({
+    json: {
+      users: [
+        { id: 1, username: 'admin', email: 'admin@example.com', role: 'admin', totp_enabled: true, is_oauth: false, created_at: '2026-08-05T10:00:00Z' },
+        { id: 2, username: 'maya', email: 'maya@example.com', role: 'admin', totp_enabled: true, is_oauth: true, created_at: '2026-08-27T10:00:00Z' },
+        { id: 3, username: 'sam', email: 'sam@example.com', role: 'user', totp_enabled: true, is_oauth: false, created_at: '2026-09-20T10:00:00Z' },
+        { id: 4, username: 'jordan', email: 'jordan@example.com', role: 'user', totp_enabled: false, is_oauth: true, created_at: '2026-10-12T10:00:00Z' },
+        { id: 5, username: 'elena', email: 'elena@example.com', role: 'user', totp_enabled: true, is_oauth: false, created_at: '2026-11-02T10:00:00Z' },
+        { id: 6, username: 'devon', email: 'devon@example.com', role: 'user', totp_enabled: false, is_oauth: false, created_at: '2026-11-19T10:00:00Z' },
+      ],
+    },
+  }));
+
+  await page.route('**/api/v1/admin/quotas', route => route.fulfill({
+    json: {
+      quotas: [
+        { user_id: 1, username: 'admin', quota_bytes: 4 * 1024 ** 4, used_bytes: Math.round(1.84 * 1024 ** 4), soft_limit_bytes: Math.round(3.6 * 1024 ** 4), configured: true, status: 'active', source: 'runner', grace_status: null, updated_at: '2026-12-03T02:34:00Z' },
+        { user_id: 2, username: 'maya', quota_bytes: 4 * 1024 ** 4, used_bytes: Math.round(2.42 * 1024 ** 4), soft_limit_bytes: Math.round(3.6 * 1024 ** 4), configured: true, status: 'active', source: 'runner', grace_status: null, updated_at: '2026-12-03T02:34:00Z' },
+        { user_id: 3, username: 'sam', quota_bytes: 2 * 1024 ** 4, used_bytes: Math.round(1.72 * 1024 ** 4), soft_limit_bytes: Math.round(1.6 * 1024 ** 4), configured: true, status: 'warning', source: 'runner', grace_status: '6d remaining', updated_at: '2026-12-03T02:34:00Z' },
+        { user_id: 4, username: 'jordan', quota_bytes: 2 * 1024 ** 4, used_bytes: Math.round(0.88 * 1024 ** 4), soft_limit_bytes: Math.round(1.8 * 1024 ** 4), configured: true, status: 'active', source: 'manual', grace_status: null, updated_at: '2026-12-03T02:34:00Z' },
+        { user_id: 6, username: 'devon', quota_bytes: 1024 ** 4, used_bytes: 1024 ** 4, soft_limit_bytes: Math.round(0.85 * 1024 ** 4), configured: true, status: 'exceeded', source: 'runner', grace_status: 'Expired', updated_at: '2026-12-03T02:34:00Z' },
+        { user_id: 7, username: 'priya', quota_bytes: 0, used_bytes: 128 * 1024 ** 3, soft_limit_bytes: null, configured: false, status: 'unconfigured', source: 'runner', grace_status: null, updated_at: '2026-12-03T02:34:00Z' },
+      ],
+    },
+  }));
+
+  await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, route => route.fulfill({
+    json: {
+      total: 1284,
+      entries: [
+        { id: 1284, username: 'admin', action: 'action_approved', target_type: 'pending_action', target_id: '409', detail: 'Aligned jellyfin-ffmpeg8 on nova.example.com and verified path parity', ip_address: '198.51.100.14', severity: 'info', created_at: '2026-12-03T02:27:00Z' },
+        { id: 1283, username: 'flowai', action: 'ai_action_proposed', target_type: 'storage', target_id: 'nvme-cache', detail: 'Proposed prune of expired HLS segments (>48h)', ip_address: '127.0.0.1', severity: 'info', created_at: '2026-12-03T02:21:00Z' },
+        { id: 1282, username: 'admin', action: 'peer_grant_updated', target_type: 'cluster', target_id: 'peer-nova', detail: 'Updated bidirectional grant scope for nova.example.com', ip_address: '198.51.100.14', severity: 'warning', created_at: '2026-12-03T01:51:00Z' },
+        { id: 1281, username: 'system', action: 'quota_hard_limit_reached', target_type: 'quota', target_id: 'user:6', detail: 'Tenant devon reached hard storage limit', ip_address: '127.0.0.1', severity: 'critical', created_at: '2026-12-03T01:10:00Z' },
+        { id: 1280, username: 'admin', action: 'service_restarted', target_type: 'service', target_id: 'af-transcode-worker', detail: 'Graceful systemd reload completed with verified dispatcher socket', ip_address: '198.51.100.14', severity: 'info', created_at: '2026-12-02T22:39:00Z' },
+        { id: 1278, username: 'maya', action: 'user_login', target_type: 'auth', target_id: 'user:2', detail: 'Authenticated via OIDC PKCE + TOTP', ip_address: '203.0.113.88', severity: null, created_at: '2026-12-02T15:39:00Z' },
+      ],
+    },
+  }));
+
+  await page.route('**/api/v1/admin/actions/409', route => route.fulfill({
+    json: { action: { id: 409, action: 'align_transcode_worker', status: 'executed', risk_level: 'medium', target: 'nova.example.com' } },
+  }));
+
+  await page.addInitScript(({ theme, touchMode }) => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.localStorage.setItem('aetherflow-theme', theme);
+    if (touchMode) {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    }
+  }, { theme: options.theme, touchMode: Boolean(options.touchMode) });
+}
+
 test.describe('one-surface layout', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'The computed-style audit runs once, in Chromium.');
 
@@ -2532,6 +2594,155 @@ test.describe('one-surface layout', () => {
       await expect(page.getByText('Tracking policy and exclusions', { exact: true }).first()).toBeVisible();
       await checkOverflow('administration');
       await audit('administration');
+    });
+
+    test(`Admin v2 (Users, Quotas, Audit) populated states pass flat surface audit in ${theme} mode`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setupSeededAdminAudit(page, { theme });
+
+      const audit = async (label: string) => {
+        // Audit the settled paint: let running CSS transitions (e.g. the 140ms focus border-color
+        // fade on a just-filled .af-v2-input) finish so a mid-transition colour isn't reported.
+        await page.evaluate(() => Promise.all(document.getAnimations()
+          .filter(a => a instanceof CSSTransition)
+          .map(a => a.finished.catch(() => undefined))));
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const stateFindings = Object.entries(result).flatMap(([kind, list]) =>
+          list.map(finding => ({ state: `${theme}-${label}`, kind, ...finding })),
+        );
+        expect(stateFindings, `${theme} Admin v2 ${label}`).toEqual([]);
+      };
+
+      // Users + drawer
+      await page.goto('/?tab=users');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('[data-ui="v2"].af-users')).toBeVisible();
+      await expect(page.getByRole('grid', { name: 'User directory', exact: true })).toBeVisible();
+      await audit('users-populated');
+      await page.getByRole('button', { name: 'Details · sam', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: 'Manage user', exact: true })).toBeVisible();
+      await audit('users-drawer-open');
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('dialog', { name: 'Manage user', exact: true })).toBeHidden();
+
+      // Quotas + editor + More actions menu
+      await page.goto('/?tab=quotas');
+      await expect(page.locator('[data-ui="v2"].af-quotas')).toBeVisible();
+      const rows = page.locator('[data-quota-row="true"]');
+      await expect(rows).toHaveCount(6);
+      await audit('quotas-populated');
+      const jordanRow = rows.filter({ has: page.getByRole('heading', { name: 'jordan · #4', exact: true }) });
+      await jordanRow.getByRole('button', { name: 'Edit limit', exact: true }).click();
+      await jordanRow.getByLabel('Allocated disk space', { exact: true }).fill('2.5 TiB');
+      await audit('quotas-editor-open');
+      const samRow = rows.filter({ has: page.getByRole('heading', { name: 'sam · #3', exact: true }) });
+      await samRow.getByRole('button', { name: 'More actions for sam', exact: true }).click();
+      await expect(page.getByRole('menu', { name: 'More actions for sam', exact: true })).toBeVisible();
+      await audit('quotas-menu-open');
+      await page.keyboard.press('Escape');
+
+      // Audit + More filters + drawer
+      await page.goto('/?tab=audit');
+      await expect(page.locator('[data-ui="v2"].af-audit')).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Audit summary' })).toBeVisible();
+      await audit('audit-populated');
+      await page.getByRole('button', { name: /More filters/i }).click();
+      await expect(page.locator('#af-audit-more-filters')).toBeVisible();
+      await page.locator('#af-audit-actor').fill('admin');
+      await audit('audit-filters-open');
+      await page.getByRole('grid').first().getByRole('row').filter({ hasText: '409' }).first().click();
+      await expect(page.getByRole('dialog', { name: 'Audit event details' })).toBeVisible();
+      await audit('audit-drawer-open');
+      await page.keyboard.press('Escape');
+    });
+
+    test(`Admin v2 (Users, Quotas, Audit) populated states stay flat and overflow-free in ${theme} narrow Touch Mode`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await setupSeededAdminAudit(page, { theme, touchMode: true });
+
+      const checkNoOverflow = async (label: string) => {
+        const overflow = await page.evaluate(() => {
+          const main = document.querySelector('main[data-dashboard-main]');
+          return {
+            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            mainOverflow: main ? main.scrollWidth - main.clientWidth : 0,
+          };
+        });
+        expect(overflow.docOverflow, `${theme} 390px ${label} doc overflow`).toBeLessThanOrEqual(1);
+        expect(overflow.mainOverflow, `${theme} 390px ${label} main overflow`).toBeLessThanOrEqual(1);
+      };
+
+      const audit = async (label: string) => {
+        // Audit the settled paint: let running CSS transitions (e.g. the 140ms focus border-color
+        // fade on a just-filled .af-v2-input) finish so a mid-transition colour isn't reported.
+        await page.evaluate(() => Promise.all(document.getAnimations()
+          .filter(a => a instanceof CSSTransition)
+          .map(a => a.finished.catch(() => undefined))));
+        const result = await page.evaluate(auditPaintedSurfaces, {
+          scope: '#main-content .af-tab-content',
+          allowed: ALLOWED_BOXES,
+        });
+        const stateFindings = Object.entries(result).flatMap(([kind, list]) =>
+          list.map(finding => ({ state: `${theme}-touch-${label}`, kind, ...finding })),
+        );
+        expect(stateFindings, `${theme} touch Admin v2 ${label}`).toEqual([]);
+      };
+
+      await page.goto('/?tab=users');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+      await expect(page.locator('[data-ui="v2"].af-users')).toBeVisible();
+      await checkNoOverflow('users');
+      // B1.2 / B5.2: Touch Mode Users rows with email sub-lines stay 44px tall and keep email inside the detail button.
+      const touchUsersGrid = page.getByRole('grid', { name: 'User directory', exact: true });
+      const touchUserRows = touchUsersGrid.locator('tbody tr:not([data-grid-spacer="true"])');
+      await expect(touchUserRows).toHaveCount(6);
+      for (let i = 0; i < 6; i += 1) {
+        const box = await touchUserRows.nth(i).boundingBox();
+        expect(box, `${theme} touch users row ${i} box`).not.toBeNull();
+        expect(Math.abs(box!.height - 44), `${theme} touch users row ${i} height`).toBeLessThanOrEqual(0.5);
+      }
+      const samTouchBtn = touchUsersGrid.getByRole('button', { name: 'Details · sam', exact: true });
+      await expect(samTouchBtn.locator('.af-grid-sub')).toHaveText('sam@example.com');
+      await audit('users-populated');
+      await samTouchBtn.click();
+      await expect(page.getByRole('dialog', { name: 'Manage user', exact: true })).toBeVisible();
+      await audit('users-drawer');
+      await page.keyboard.press('Escape');
+
+      await page.goto('/?tab=quotas');
+      await expect(page.locator('[data-ui="v2"].af-quotas')).toBeVisible();
+      const rows = page.locator('[data-quota-row="true"]');
+      await expect(rows).toHaveCount(6);
+      await checkNoOverflow('quotas');
+      await audit('quotas-populated');
+      const jordanRow = rows.filter({ has: page.getByRole('heading', { name: 'jordan · #4', exact: true }) });
+      await jordanRow.getByRole('button', { name: 'Edit limit', exact: true }).click();
+      await checkNoOverflow('quotas-editor');
+      await audit('quotas-editor');
+      const samRow = rows.filter({ has: page.getByRole('heading', { name: 'sam · #3', exact: true }) });
+      await samRow.getByRole('button', { name: 'More actions for sam', exact: true }).click();
+      await expect(page.getByRole('menu', { name: 'More actions for sam', exact: true })).toBeVisible();
+      await audit('quotas-menu');
+      await page.keyboard.press('Escape');
+
+      await page.goto('/?tab=audit');
+      await expect(page.locator('[data-ui="v2"].af-audit')).toBeVisible();
+      await checkNoOverflow('audit');
+      await audit('audit-populated');
+      await page.getByRole('button', { name: /More filters/i }).click();
+      await expect(page.locator('#af-audit-more-filters')).toBeVisible();
+      await checkNoOverflow('audit-filters');
+      await audit('audit-filters');
+      await page.getByRole('grid').first().getByRole('row').filter({ hasText: '409' }).first().click();
+      await expect(page.getByRole('dialog', { name: 'Audit event details' })).toBeVisible();
+      await audit('audit-drawer');
+      await page.keyboard.press('Escape');
     });
   }
 
@@ -3503,6 +3714,24 @@ test.describe('one-surface layout', () => {
     await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
     await installOutlineMocks(page, { variant: 'running' });
+    await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, route => route.fulfill({
+      json: {
+        total: 1,
+        entries: [
+          {
+            id: 1284,
+            username: 'admin',
+            action: 'action_approved',
+            target_type: 'pending_action',
+            target_id: '409',
+            detail: 'Aligned jellyfin-ffmpeg8 on nova.example.com and verified path parity',
+            ip_address: '198.51.100.14',
+            severity: 'info',
+            created_at: '2026-12-03T02:27:00Z',
+          },
+        ],
+      },
+    }));
     const response = await page.goto('/');
     expect(response?.headers()['content-security-policy'] ?? '').toContain("style-src 'self'");
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
@@ -3635,20 +3864,720 @@ test('audit attributes approvals, filters and exports to the correct page', asyn
   await page.goto('/?tab=audit');
   const summary = page.getByRole('region', { name: 'Audit summary' });
   await expect(summary).toContainText('201');
-  const disclosure = summary.locator('summary');
-  await expect(disclosure).toHaveText('On this page');
-  await expect(summary.locator('dl')).toBeHidden();
-  await disclosure.click();
-  const approvals = summary.locator('dt').filter({ hasText: 'Operator approvals' }).locator('..').locator('dd');
+  await expect(summary).toContainText('On this page');
+  const approvals = summary.locator('dt').filter({ hasText: 'Operator approvals' }).locator('..').locator('dd.af-v2-stat-value');
   await expect(approvals).toHaveText('1');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await expect(approvals).toHaveText('0');
+  const exportCsv = page.getByRole('button', { name: 'Export CSV', exact: true });
+  const exportJson = page.getByRole('button', { name: 'Export JSON', exact: true });
+  for (const button of [exportCsv, exportJson]) {
+    const describedBy = await button.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    await expect(page.locator(`#${describedBy!}`)).toHaveText('Exports the current page only.');
+  }
   const downloaded = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Export current page as JSON' }).click();
+  await exportJson.click();
   const stream = await (await downloaded).createReadStream();
   const chunks: Buffer[] = [];
   for await (const chunk of stream!) chunks.push(Buffer.from(chunk));
   expect(JSON.parse(Buffer.concat(chunks).toString('utf8')).map((row: { id: number }) => row.id)).toEqual([201]);
+});
+
+test('audit More filters tracks active count, exposes severity labels, and event drawer returns focus on Escape', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  const queries: string[] = [];
+  await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, route => {
+    queries.push(new URL(route.request().url()).search);
+    return route.fulfill({
+      json: {
+        total: 3,
+        entries: [
+          { id: 501, username: 'alex', action: 'service_restarted', target_type: 'service', target_id: 'jellyfin', detail: 'Reloaded jellyfin', ip_address: '198.51.100.14', severity: 'info', created_at: '2026-12-03T02:27:00Z' },
+          { id: 502, username: 'maya', action: 'user_login', target_type: 'auth', target_id: 'user:2', detail: 'Signed in with OIDC', ip_address: '203.0.113.88', severity: 'warning', created_at: '2026-12-03T02:10:00Z' },
+          { id: 503, username: 'system', action: 'quota_hard_limit_reached', target_type: 'quota', target_id: 'user:6', detail: 'Tenant devon reached hard limit', ip_address: '127.0.0.1', severity: 'critical', created_at: '2026-12-03T01:45:00Z' },
+        ],
+      },
+    });
+  });
+
+  await page.goto('/?tab=audit');
+  const moreBtn = page.getByRole('button', { name: /More filters/i });
+  await expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+  await expect(moreBtn).not.toHaveAttribute('aria-controls', /.+/);
+  await expect(page.locator('#af-audit-more-filters')).toHaveCount(0);
+  await expect(moreBtn.locator('.af-v2-toolbar-count')).toHaveCount(0);
+
+  // D8 / B4.6: Warning and Critical rows expose sr-only severity text and title next to the tone dot.
+  const grid = page.getByRole('grid').first();
+  const warnRow = grid.getByRole('row').filter({ hasText: 'Signed in with OIDC' }).first();
+  const critRow = grid.getByRole('row').filter({ hasText: 'Tenant devon reached hard limit' }).first();
+  // WO-r6 D32: Action now has a sub line, so the dot, sr-only label and title sit in `.af-grid-primary` (the stacked
+  // cell) instead of `.af-grid-tone`. Same text and title asserted.
+  const toned = ':is(.af-grid-tone, .af-grid-primary)';
+  await expect(warnRow.locator(`${toned} .sr-only`)).toHaveText(/^Warning:\s*$/);
+  await expect(warnRow.locator(toned)).toHaveAttribute('title', /^Warning:/);
+  await expect(critRow.locator(`${toned} .sr-only`)).toHaveText(/^Critical:\s*$/);
+  await expect(critRow.locator(toned)).toHaveAttribute('title', /^Critical:/);
+
+  await moreBtn.click();
+  await expect(moreBtn).toHaveAttribute('aria-expanded', 'true');
+  await expect(moreBtn).toHaveAttribute('aria-controls', 'af-audit-more-filters');
+  const filtersPanel = page.locator('#af-audit-more-filters');
+  await expect(filtersPanel).toBeVisible();
+
+  await filtersPanel.getByPlaceholder('Filter by actor', { exact: true }).fill('alex');
+  await expect(moreBtn.locator('.af-v2-toolbar-count')).toHaveText('1');
+  await filtersPanel.getByPlaceholder('Filter by action', { exact: true }).fill('service_restarted');
+  await expect(moreBtn.locator('.af-v2-toolbar-count')).toHaveText('2');
+  await expect.poll(() => queries.some(q => q.includes('username=alex') && q.includes('action=service_restarted'))).toBe(true);
+
+  // Collapsing the panel retains the active count badge on the toggle button and removes aria-controls.
+  await moreBtn.click();
+  await expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+  await expect(moreBtn).not.toHaveAttribute('aria-controls', /.+/);
+  await expect(moreBtn.locator('.af-v2-toolbar-count')).toHaveText('2');
+
+  // Opening a row's drawer highlights the selected row via aria-current and Escape returns focus to its trigger.
+  const row = grid.getByRole('row').filter({ hasText: 'Reloaded jellyfin' }).first();
+  const trigger = row.getByRole('button').first();
+  await trigger.focus();
+  await trigger.press('Enter');
+  const drawer = page.getByRole('dialog', { name: 'Audit event details' });
+  await expect(drawer).toBeVisible();
+  await expect(row).toHaveAttribute('aria-current', 'true');
+  await expect(row).toHaveClass(/af-v2-row-sel/);
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await expect(row).not.toHaveAttribute('aria-current', 'true');
+  await expect(row).not.toHaveClass(/af-v2-row-sel/);
+});
+
+test('audit Refresh keeps focus while loading, failed initial load shows dash tiles, and forbidden remote peer hides tiles and toolbar', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  const wgKey = Buffer.alloc(32, 7).toString('base64');
+  await page.route(/\/api\/v1\/admin\/peers(?:\?.*)?$/, route => route.fulfill({
+    json: {
+      identity: {
+        wg_pubkey: wgKey,
+        tunnel_ip: '10.231.0.10',
+        wg_port: 51821,
+        listen_port: 51821,
+        created_at: '2026-12-03T00:00:00Z',
+      },
+      local_protocol_version: 1,
+      peer_protocol: 1,
+      local_capabilities: ['links', 'grants', 'proxy.http.v1'],
+      capabilities: ['links', 'grants', 'proxy.http.v1'],
+      rtt_warn_ms: 120,
+      peers: [
+        {
+          id: 'peer-locked',
+          name: 'locked.example.com',
+          wg_pubkey: wgKey,
+          tunnel_ip: '10.231.0.21',
+          endpoint: '192.0.2.21',
+          wg_port: 51821,
+          state: 'active',
+          peer_version: '4.0.1',
+          peer_protocol: 1,
+          capabilities: ['links', 'grants', 'proxy.http.v1'],
+          compatibility: 'compatible',
+          missing_capabilities: [],
+          rtt_ms: 9,
+          high_latency: false,
+          last_ok_at: '2026-12-03T02:00:00Z',
+          last_error: null,
+          consecutive_failures: 0,
+          pending_attempt_id: null,
+          pending_expires_at: null,
+          created_at: '2026-12-03T00:00:00Z',
+          updated_at: '2026-12-03T00:00:00Z',
+          grants: {
+            inbound: null,
+            outbound: {
+              id: 'grant-locked',
+              run_as_user_id: 1,
+              access: {
+                services: 'read',
+                marketplace: 'none',
+                settings: 'none',
+                files: 'none',
+                users: 'none',
+                network: 'none',
+                updates: 'none',
+                transcoding: 'none',
+              },
+              created_by: 'admin',
+              created_at: '2026-12-03T00:00:00Z',
+            },
+          },
+          exports: [],
+          mounts: [],
+          transcode_worker: null,
+        },
+      ],
+      pairing_windows: [],
+      pairing_attempts: [],
+      detected_endpoints: [],
+    },
+  }));
+
+  let failInitial = true;
+  let holdRefresh = false;
+  let heldCount = 0;
+  let resolveStarted!: () => void;
+  let releaseRefresh!: () => void;
+  const refreshStarted = new Promise<void>(resolve => { resolveStarted = resolve; });
+  const waitRelease = new Promise<void>(resolve => { releaseRefresh = resolve; });
+
+  await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, async route => {
+    if (failInitial) {
+      return route.fulfill({ status: 503, json: { message: 'Audit database busy' } });
+    }
+    if (holdRefresh) {
+      heldCount += 1;
+      resolveStarted();
+      await waitRelease;
+    }
+    return route.fulfill({
+      json: {
+        total: 1,
+        entries: [
+          { id: 901, username: 'alex', action: 'service_restarted', target_type: 'service', target_id: 'jellyfin', detail: 'Reloaded jellyfin', ip_address: '198.51.100.14', severity: 'info', created_at: '2026-12-03T02:27:00Z' },
+        ],
+      },
+    });
+  });
+
+  try {
+    await page.goto('/?tab=audit');
+    const errorCallout = page.locator('.af-v2-callout[data-tone="bad"][role="alert"]');
+    await expect(errorCallout).toBeVisible();
+    await expect(errorCallout).toContainText('Audit database busy');
+    // D27 (r5): the DataGrid stays mounted in a hidden wrapper and has its own (invisible) empty block; take the visible one.
+    const emptyPanel = page.locator('.af-audit .af-empty').filter({ visible: true });
+    await expect(emptyPanel).toBeVisible();
+    await expect(emptyPanel).toContainText("Couldn't load events");
+    await expect(emptyPanel.locator('svg')).toBeVisible();
+    // D21 / B4.5: on initial load failure, hide the whole toolbar (exports included), head meta, and pager.
+    await expect(page.locator('.af-audit .af-v2-toolbar')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Export CSV', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Export JSON', exact: true })).toHaveCount(0);
+    await expect(page.locator('.af-audit .af-v2-pager')).toHaveCount(0);
+    await expect(page.locator('.af-audit .af-v2-panel-head .af-v2-meta')).toHaveCount(0);
+    const statTiles = page.locator('.af-v2-stat');
+    await expect(statTiles).toHaveCount(4);
+    for (let i = 0; i < 4; i += 1) {
+      await expect(statTiles.nth(i).locator('.af-v2-stat-value')).toHaveText('—');
+      // WO-r11 D55 (replaces WO-r9 B123.3's "no visible sub line"): the error tile shows exactly one visible sub line,
+      // "Unavailable", outside any aria-hidden subtree; it may also hold an invisible, aria-hidden copy of its loaded
+      // sub line (`.af-v2-stat-reserve`) so it keeps the loaded height.
+      const liveSubs = statTiles.nth(i).locator('.af-v2-stat-sub:not(.af-v2-stat-reserve)');
+      await expect(liveSubs).toHaveCount(1);
+      await expect(liveSubs).toHaveText('Unavailable');
+      await expect(liveSubs).toBeVisible();
+      expect(await liveSubs.evaluate(el => el.closest('[aria-hidden="true"]') === null), `tile ${i + 1}: the Unavailable sub line is exposed to assistive tech`).toBe(true);
+      expect(await statTiles.nth(i).locator('.af-v2-stat-reserve').evaluateAll(els => els.filter(el => getComputedStyle(el).visibility !== 'hidden' || !el.closest('[aria-hidden="true"]')).length), `tile ${i + 1}: every reserve is invisible and aria-hidden`).toBe(0);
+    }
+
+    failInitial = false;
+    await errorCallout.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(page.getByRole('grid').first()).toBeVisible();
+
+    const refresh = page.getByRole('button', { name: 'Refresh log', exact: true });
+    await expect(refresh).not.toHaveAttribute('data-variant', /.*/);
+    holdRefresh = true;
+    await refresh.focus();
+    await refresh.press('Enter');
+    await refreshStarted;
+
+    await expect(refresh).toBeEnabled();
+    await expect(refresh).toHaveAttribute('aria-busy', 'true');
+    await expect(refresh).toBeFocused();
+    await refresh.press('Enter');
+    await expect(refresh).toBeFocused();
+    expect(heldCount).toBe(1);
+
+    holdRefresh = false;
+    releaseRefresh();
+    await expect(refresh).toHaveAttribute('aria-busy', 'false');
+    await expect(refresh).toBeEnabled();
+    await expect(refresh).toBeFocused();
+
+    // Switching to a peer without Settings permission hides stat tiles, toolbar, and events panel.
+    const switcher = page.getByTestId('server-switcher');
+    await expect(switcher).toBeVisible();
+    await switcher.selectOption('peer-locked');
+    await expect(page.locator('.af-v2-callout[data-tone="warn"]')).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Audit summary' })).toHaveCount(0);
+    await expect(page.locator('.af-v2-stats')).toHaveCount(0);
+    await expect(page.locator('.af-v2-toolbar')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Export JSON', exact: true })).toHaveCount(0);
+  } finally {
+    releaseRefresh();
+  }
+});
+
+test('audit responsive columns, export group, D33 fill height, single footer, focus ring, drawer order, and D21 empty gating', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await page.addInitScript(() => {
+    window.localStorage.setItem('aetherflow-sidebar-pinned', 'true');
+  });
+
+  let emptyMode = false;
+  const entries = Array.from({ length: 20 }, (_, index) => ({
+    id: 1284 - index,
+    username: index === 0 ? 'alex' : index === 1 ? 'remote-admin-ops' : index % 2 === 0 ? 'maya' : 'system',
+    action: index === 0 ? 'action_approved' : index === 1 ? 'quota_hard_limit_reached' : 'service_restarted',
+    target_type: index === 0 ? 'pending_action' : index === 1 ? 'quota' : 'service',
+    target_id: index === 0 ? '409' : index === 1 ? 'atlas-snapshot-20261125' : `worker-${index + 1}`,
+    detail: index === 0
+      ? 'Aligned jellyfin-ffmpeg8 8.1.3-1-trixie on nova.example.com and verified path parity across /mnt/media, /mnt/nvme-cache, and /mnt/backups without interrupting active NVENC transcode sessions.'
+      : `Completed scheduled verification pass ${index + 1} across cluster workers with full parity checks.`,
+    // The long D19 row gets the only 203.0.113.x address so a search for it has exactly one hit.
+    ip_address: index === 1 ? '203.0.113.77' : `198.51.100.${14 + index}`,
+    severity: index === 1 ? 'critical' : index === 2 ? 'warning' : 'info',
+    created_at: new Date(Date.UTC(2026, 11, 3, 2, 30 - index, 0)).toISOString(),
+    metadata: {
+      action_id: index === 0 ? 409 : 1000 + index,
+      checksum: 'sha256:9f4a21c8e704b3d1a55e88c9012f3a187c0a42de99f18c74b0d62a3ef5591b82',
+    },
+  }));
+
+  await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, route => route.fulfill({
+    json: emptyMode ? { total: 0, entries: [] } : { total: entries.length, entries },
+  }));
+  await page.route(/\/api\/v1\/admin\/actions\/409(?:\?.*)?$/, route => route.fulfill({
+    json: {
+      id: 409,
+      action: 'align-ffmpeg-paths',
+      classification: 'MEDIUM',
+      source: 'flowai',
+      status: 'executed',
+      reason: 'Align transcode worker paths',
+    },
+  }));
+
+  await page.goto('/?tab=audit');
+  const grid = page.getByRole('grid').first();
+  await expect(grid).toBeVisible();
+  await expect(grid.getByRole('row').filter({ hasText: '409' }).first()).toBeVisible();
+  const gridWrap = page.locator('.af-audit .af-grid').first();
+  const panel = page.locator('.af-audit .af-v2-panel').first();
+  await expect(panel).toBeVisible();
+
+  const AUDIT_COLUMNS = ['Timestamp', 'Actor', 'Action', 'Category', 'Target', 'Detail', 'IP address'];
+  const measureAuditGrid = () => page.evaluate((columns: string[]) => {
+    const panelEl = document.querySelector('.af-audit .af-v2-panel');
+    const gridEl = document.querySelector('.af-audit .af-grid');
+    const headers = Array.from(document.querySelectorAll('.af-audit .af-grid thead th'));
+    const shown = (el: Element) => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0;
+    // Header text minus the sort glyph (↕ / ↑ / ↓).
+    const label = (th: Element) => (th.textContent || '').replace(/[↕↑↓▲▼]/g, '').trim();
+    const visibleHeaders = headers.filter(shown);
+    const panelRect = panelEl?.getBoundingClientRect();
+    const rows = Array.from(document.querySelectorAll('.af-audit .af-grid tbody tr:not([data-grid-spacer="true"])'));
+    const longRow = rows.find(r => (r.textContent || '').includes('remote-admin-ops')) || rows[0];
+    const cell = (name: string) => longRow?.querySelector(`td:nth-child(${columns.indexOf(name) + 1})`) as HTMLElement | null;
+    const detailCell = cell('Detail');
+    // D19: worst horizontal overflow over the cell and every visible descendant box, so an
+    // ellipsis on an inner span (tone label, .truncate) counts, not just the td itself.
+    const worstOverflow = (target: HTMLElement | null) => {
+      if (!target) return Number.POSITIVE_INFINITY;
+      // WO-r6 D32: below a 944px grid, Action carries a faint, ellipsised "Target · Detail" line (`.af-grid-sub`) by
+      // design; the label itself (`.af-grid-primary`) must still fit.
+      return [target, ...Array.from(target.querySelectorAll<HTMLElement>('*'))]
+        .filter(el => !el.closest('.sr-only') && !el.closest('.af-grid-sub') && el.clientWidth > 0)
+        .reduce((worst, el) => Math.max(worst, el.scrollWidth - el.clientWidth), 0);
+    };
+    const exportTops = ['Export CSV', 'Export JSON'].map(name => {
+      const button = Array.from(document.querySelectorAll<HTMLElement>('.af-audit button'))
+        // Accessible name first: B4 r5 (D29) shows a short visible label ("CSV") at mid widths; the name stays "Export CSV".
+        .find(b => (b.getAttribute('aria-label') || b.textContent || '').trim() === name);
+      return button ? button.getBoundingClientRect().top : Number.NaN;
+    });
+    return {
+      totalHeaders: headers.length,
+      hidden: headers.filter(th => !shown(th)).map(label),
+      hiddenBodyCells: longRow
+        ? Array.from(longRow.querySelectorAll('td')).map((td, i) => (shown(td) ? '' : columns[i])).filter(Boolean)
+        : [],
+      visibleHeadersInsidePanel: panelRect
+        ? visibleHeaders.every(th => {
+          const r = th.getBoundingClientRect();
+          return r.left >= panelRect.left - 1 && r.right <= panelRect.right + 1;
+        })
+        : false,
+      scrollWidth: gridEl?.scrollWidth ?? -1,
+      clientWidth: gridEl?.clientWidth ?? -1,
+      timestampOverflow: worstOverflow(cell('Timestamp')),
+      actorText: (cell('Actor')?.textContent || '').trim(),
+      actorOverflow: worstOverflow(cell('Actor')),
+      actionText: (cell('Action')?.textContent || '').trim(),
+      actionOverflow: worstOverflow(cell('Action')),
+      targetText: (cell('Target')?.textContent || '').trim(),
+      targetOverflow: worstOverflow(cell('Target')),
+      detailShown: detailCell ? shown(detailCell) : false,
+      detailWidth: detailCell?.getBoundingClientRect().width ?? -1,
+      detailTextOverflow: detailCell ? getComputedStyle(detailCell).textOverflow : '',
+      exportTops,
+      sidebarExpanded: Boolean(document.querySelector('aside.af-sidebar.af-sidebar-expanded')),
+      // Width of a classic page scrollbar (0 with overlay or hidden scrollbars).
+      pageScrollbar: window.innerWidth - document.documentElement.clientWidth,
+    };
+  }, AUDIT_COLUMNS);
+
+  // D19 sweep over every width WO-r4 names. Columns size to the grid container and hide by
+  // priority (IP address first, then Category, then B4's further tiers). The hidden sets are B4's
+  // container tiers (notes/requests-B5.md "D19 column tiers"): WO-r4 predicted 6 columns at 1280 and
+  // 7 at 1440, but D19's own minimums (Actor fits a 16-char name, Action fits the longest German
+  // label, Target >= 140px, Detail >= 280px) need ~1200px of grid for all 7 and ~1030px for 6.
+  const HIDE_PRIORITY = ['IP address', 'Category', 'Target', 'Detail'];
+  // 1024 and 1180 use the collapsed rail (as `capture_admin.mjs` does below 1200px); 1280 and wider use
+  // the expanded sidebar, the narrowest grid at each of those widths.
+  // 1366: the coordinator accepted 5 or 6 columns depending on the page scrollbar (B4: the grid container is 1038px
+  // without one, 6 columns; a 10px classic page scrollbar makes it 1028px, 5 columns). `hiddenWithPageScrollbar` is
+  // the exact set expected when the measured page scrollbar is wider than 0.
+  const sweep: Array<{ width: number; height: number; hidden: string[]; hiddenWithPageScrollbar?: string[]; expandedSidebar: boolean; targetInFull?: boolean }> = [
+    { width: 1024, height: 768, hidden: ['IP address', 'Category', 'Target'], expandedSidebar: false },
+    { width: 1180, height: 800, hidden: ['IP address', 'Category'], expandedSidebar: false },
+    { width: 1280, height: 800, hidden: ['IP address', 'Category'], expandedSidebar: true },
+    { width: 1366, height: 800, hidden: ['IP address'], hiddenWithPageScrollbar: ['IP address', 'Category'], expandedSidebar: true },
+    { width: 1440, height: 900, hidden: ['IP address'], expandedSidebar: true },
+    { width: 1920, height: 1080, hidden: [], expandedSidebar: true, targetInFull: true },
+    { width: 2560, height: 1440, hidden: [], expandedSidebar: true, targetInFull: true },
+  ];
+  for (const step of sweep) {
+    const at = `${step.width}x${step.height}`;
+    await page.setViewportSize({ width: step.width, height: step.height });
+    const sidebarEl = page.locator('aside.af-sidebar');
+    const sidebarToggle = sidebarEl.locator('button.af-logo-button');
+    if ((await sidebarToggle.getAttribute('aria-expanded')) !== String(step.expandedSidebar)) await sidebarToggle.click();
+    await expect(sidebarToggle, `sidebar ${step.expandedSidebar ? 'expanded' : 'rail'} at ${at}`).toHaveAttribute('aria-expanded', String(step.expandedSidebar));
+    if (step.expandedSidebar) await expect(sidebarEl, `expanded sidebar at ${at}`).toHaveClass(/\baf-sidebar-expanded\b/);
+    else await expect(sidebarEl, `rail sidebar at ${at}`).not.toHaveClass(/\baf-sidebar-expanded\b/);
+    await expect(grid.locator('thead th', { hasText: 'Timestamp' })).toBeVisible();
+    const byPriority = (names: string[]) => [...names].sort((a, b) => HIDE_PRIORITY.indexOf(a) - HIDE_PRIORITY.indexOf(b));
+    const expectedHidden = step.hiddenWithPageScrollbar && (await measureAuditGrid()).pageScrollbar > 0
+      ? step.hiddenWithPageScrollbar
+      : step.hidden;
+    await expect.poll(async () => byPriority((await measureAuditGrid()).hidden), { message: `hidden columns at ${at}` }).toEqual(expectedHidden);
+    const m = await measureAuditGrid();
+    expect(m.totalHeaders, `all 7 columns stay in the DOM at ${at}`).toBe(7);
+    // Hiding follows the priority order: the hidden set is always a prefix of HIDE_PRIORITY
+    // (an unknown name sorts first with index -1 and fails this check).
+    expect(byPriority(m.hidden), `hide priority at ${at}`).toEqual(HIDE_PRIORITY.slice(0, m.hidden.length));
+    expect(m.hiddenBodyCells, `body cells hide with their headers at ${at}`).toEqual(m.hidden);
+    expect(m.visibleHeadersInsidePanel, `visible headers lie inside the panel at ${at}`).toBe(true);
+    expect(m.scrollWidth, `no horizontal grid scroll at ${at}`).toBeLessThanOrEqual(m.clientWidth);
+    if (m.detailShown) {
+      expect(m.detailWidth, `Detail >= 280px at ${at}`).toBeGreaterThanOrEqual(280);
+      expect(m.detailTextOverflow, `Detail ellipsises at ${at}`).toBe('ellipsis');
+    }
+    expect(m.timestampOverflow, `Timestamp never truncates at ${at}`).toBeLessThanOrEqual(0);
+    expect(m.actorText).toContain('remote-admin-ops');
+    expect(m.actorOverflow, `16-char actor fits at ${at}`).toBeLessThanOrEqual(0);
+    expect(m.actionText).toContain('Quota hard limit reached');
+    expect(m.actionOverflow, `long action fits at ${at}`).toBeLessThanOrEqual(0);
+    if (step.targetInFull) {
+      expect(m.targetText).toBe('atlas-snapshot-20261125');
+      expect(m.targetOverflow, `typical Target ID shows in full at ${at}`).toBeLessThanOrEqual(0);
+    }
+    // B4.1: the Export CSV / Export JSON pair always sits on one row (WO names 1180 and 1366; checked at every width).
+    expect(m.exportTops.every(Number.isFinite), `both export buttons render at ${at}`).toBe(true);
+    expect(Math.abs(m.exportTops[0] - m.exportTops[1]), `Export CSV/JSON share top at ${at}`).toBeLessThanOrEqual(0.5);
+
+    if (step.width === 1280) {
+      // D19: values of hidden columns stay searchable (IP address is hidden at this width).
+      const search = page.locator('.af-audit input[type="search"]').first();
+      await search.fill('203.0.113.77');
+      const bodyRows = grid.locator('tbody tr:not([data-grid-spacer="true"])');
+      await expect(bodyRows).toHaveCount(1);
+      await expect(bodyRows.first()).toContainText('remote-admin-ops');
+      await search.fill('');
+      await expect(grid.getByRole('row').filter({ hasText: '409' }).first()).toBeVisible();
+    }
+  }
+
+  // B4.1: 1180 with the expanded sidebar too (the narrowest toolbar the WO names): the pair stays on one row.
+  await page.setViewportSize({ width: 1180, height: 800 });
+  const toggle1180 = page.locator('aside.af-sidebar button.af-logo-button');
+  if ((await toggle1180.getAttribute('aria-expanded')) !== 'true') await toggle1180.click();
+  await expect(page.locator('aside.af-sidebar')).toHaveClass(/\baf-sidebar-expanded\b/);
+  const csv1180 = await page.getByRole('button', { name: 'Export CSV', exact: true }).boundingBox();
+  const json1180 = await page.getByRole('button', { name: 'Export JSON', exact: true }).boundingBox();
+  expect(csv1180, 'Export CSV box at 1180 expanded').not.toBeNull();
+  expect(json1180, 'Export JSON box at 1180 expanded').not.toBeNull();
+  expect(Math.abs(csv1180!.y - json1180!.y), 'Export CSV/JSON share top at 1180 expanded').toBeLessThanOrEqual(0.5);
+
+  // D17 strengthened + D20 at 1920x1080.
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await expect(grid.locator('thead th', { hasText: 'IP address' })).toBeVisible();
+  await expect(grid.locator('thead th', { hasText: 'Category' })).toBeVisible();
+  const fillGrid = page.locator('.af-audit .af-grid.af-grid-fill').first();
+  await expect(fillGrid).toBeVisible();
+  const fillMetrics = await fillGrid.evaluate(el => {
+    const scrollerRect = el.getBoundingClientRect();
+    const thead = el.querySelector('thead');
+    const bodyRows = Array.from(el.querySelectorAll('tbody tr:not([data-grid-spacer="true"])'));
+    const theadHeight = thead ? thead.getBoundingClientRect().height : -1;
+    const firstRowHeight = bodyRows[0] ? bodyRows[0].getBoundingClientRect().height : -1;
+    const visibleRows = bodyRows.filter(row => {
+      const r = row.getBoundingClientRect();
+      return r.top >= scrollerRect.top - 0.5 && r.bottom <= scrollerRect.top + el.clientHeight + 0.5;
+    });
+    const lastVisible = visibleRows[visibleRows.length - 1];
+    const lastVisibleBottom = lastVisible ? lastVisible.getBoundingClientRect().bottom - scrollerRect.top : -1;
+    return {
+      gridHeight: Math.round(scrollerRect.height),
+      clientHeight: el.clientHeight,
+      theadHeight,
+      firstRowHeight,
+      visibleCount: visibleRows.length,
+      lastVisibleBottom,
+    };
+  });
+  expect(fillMetrics.gridHeight).toBeGreaterThan(36);
+  // WO-r6 D33 replaced the r5 row snap (36 + k*44); WO-r7 D36 lets the cap shrink by less than one row for a clean
+  // bottom edge (the band check below).
+  expect(Math.abs(fillMetrics.theadHeight - 36), `thead height ${fillMetrics.theadHeight}px is 36px`).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(fillMetrics.firstRowHeight - 44), `first body row ${fillMetrics.firstRowHeight}px is 44px`).toBeLessThanOrEqual(0.5);
+  expect(fillMetrics.visibleCount).toBeGreaterThan(0);
+  expect(fillMetrics.lastVisibleBottom, `last fully visible row ends inside the scroller`).toBeLessThanOrEqual(fillMetrics.clientHeight + 1);
+  expect(
+    fillMetrics.clientHeight - fillMetrics.lastVisibleBottom,
+    `under the last fully visible row (${fillMetrics.lastVisibleBottom}px of ${fillMetrics.clientHeight}px) there is less than one row`,
+  ).toBeLessThan(44);
+  const fillBand = await fillGrid.evaluate(el => {
+    const main = document.querySelector('main[data-scroller="main"]') as HTMLElement;
+    const panel = el.closest('.af-v2-panel') as HTMLElement;
+    let gutter = parseFloat(getComputedStyle(panel).marginBottom) || 0;
+    for (let a = panel.parentElement; a && a !== main.parentElement; a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      gutter += (parseFloat(cs.paddingBottom) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+      if (a !== main) gutter += parseFloat(cs.marginBottom) || 0;
+    }
+    return {
+      band: Math.min(main.getBoundingClientRect().bottom, window.innerHeight) - panel.getBoundingClientRect().bottom,
+      gutter,
+      overflow: main.scrollHeight - main.clientHeight,
+    };
+  });
+  if (fillBand.overflow <= 1) {
+    // WO-r7 D36 (changed outcome; was r6 D33's band <= gutter + 1): the cap only shrinks from the room, by less than
+    // one row, so the band is the gutter plus less than one row, and never less than the gutter.
+    expect(fillBand.band - fillBand.gutter, `D36: band under the panel (${fillBand.band}px) < the normal gutter (${fillBand.gutter}px) + one row (${fillMetrics.firstRowHeight}px)`).toBeLessThan(fillMetrics.firstRowHeight);
+    expect(fillBand.band, `D36: band under the panel (${fillBand.band}px) >= the normal gutter (${fillBand.gutter}px)`).toBeGreaterThanOrEqual(fillBand.gutter - 1);
+  }
+
+  // D20: head count has no "Page" (total only), single-line footer has visible aria-hidden hint + Previous/Next,
+  // and grid's own footer stays sr-only.
+  const headMeta = page.locator('.af-audit .af-v2-panel-head .af-v2-meta').first();
+  await expect(headMeta).toBeVisible();
+  await expect(headMeta).not.toContainText(/Page/i);
+  // WO-r10 D52 (changed outcome; was /^\d[\d,]* events?$/): the head count no longer repeats the heading's noun.
+  await expect(headMeta).toHaveText(/^\d[\d,]* total$/);
+  await expect(page.locator('.af-audit .af-grid + p')).toHaveClass(/\bsr-only\b/);
+  const pager = page.locator('.af-audit .af-v2-pager').first();
+  await expect(pager).toBeVisible();
+  const keyboardHint = pager.getByText(/Use ↑ ↓ and Enter to navigate/);
+  await expect(keyboardHint).toBeVisible();
+  await expect(keyboardHint).toHaveAttribute('aria-hidden', 'true');
+  await expect(keyboardHint).not.toHaveClass(/\bsr-only\b/);
+  const hintBox = await keyboardHint.boundingBox();
+  const prevBox = await pager.getByRole('button', { name: 'Previous', exact: true }).boundingBox();
+  const nextBox = await pager.getByRole('button', { name: 'Next', exact: true }).boundingBox();
+  expect(hintBox, 'keyboard hint bounding box').not.toBeNull();
+  expect(prevBox, 'Previous button bounding box').not.toBeNull();
+  expect(nextBox, 'Next button bounding box').not.toBeNull();
+  expect(Math.abs(prevBox!.y - nextBox!.y), 'Previous and Next align on one row').toBeLessThanOrEqual(1);
+  const hintCenterY = hintBox!.y + hintBox!.height / 2;
+  const prevCenterY = prevBox!.y + prevBox!.height / 2;
+  expect(Math.abs(hintCenterY - prevCenterY), 'keyboard hint shares single footer row with Previous/Next').toBeLessThanOrEqual(6);
+
+  // D22: keyboard cursor on Audit grid paints a solid ring on the active row and none on the grid.
+  const searchInput = page.locator('.af-audit input[type="search"]').first();
+  await searchInput.focus();
+  let focusedAuditGrid = false;
+  for (let i = 0; i < 16; i += 1) {
+    await page.keyboard.press('Tab');
+    focusedAuditGrid = await grid.evaluate(el => document.activeElement === el && el.matches(':focus-visible'));
+    if (focusedAuditGrid) break;
+  }
+  expect(focusedAuditGrid, 'Audit grid acquired :focus-visible via Tab').toBe(true);
+  await page.keyboard.press('ArrowDown');
+  const activeAuditRow = grid.locator('tbody tr[aria-selected="true"]');
+  await expect(activeAuditRow).toHaveCount(1);
+  await expect(activeAuditRow).toHaveCSS('outline-style', 'solid');
+  await expect(gridWrap).toHaveCSS('outline-style', 'none');
+  await expect(grid).toHaveCSS('outline-style', 'none');
+
+  // B4.6 / B1.3 / B5.2: drawer facts come before the first <pre> and modal close button contains no svg.
+  await grid.getByRole('row').filter({ hasText: '409' }).first().click();
+  const drawer = page.getByRole('dialog', { name: 'Audit event details' });
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByRole('button', { name: 'Close dialog', exact: true }).locator('svg')).toHaveCount(0);
+  await expect(drawer.locator('pre').first()).toBeVisible();
+  const drawerOrder = await drawer.evaluate(el => {
+    const facts = el.querySelector('dl.af-v2-facts');
+    const firstPre = el.querySelector('pre');
+    if (!facts || !firstPre) return { found: false, domBefore: false, visualBefore: false };
+    const domBefore = Boolean(facts.compareDocumentPosition(firstPre) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const factsRect = facts.getBoundingClientRect();
+    const preRect = firstPre.getBoundingClientRect();
+    return { found: true, domBefore, visualBefore: factsRect.bottom <= preRect.top + 1 };
+  });
+  expect(drawerOrder).toEqual({ found: true, domBefore: true, visualBefore: true });
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeHidden();
+
+  // D21 / B4.5: active filter with zero matches keeps search, toolbar, and pager alongside "No matching events".
+  await searchInput.fill('zzzz-no-match');
+  await expect(searchInput).toBeVisible();
+  await expect(pager).toBeVisible();
+  await expect(page.locator('.af-audit .af-empty')).toContainText(/No match/i);
+  await searchInput.fill('');
+  await expect(grid.getByRole('row').filter({ hasText: '409' }).first()).toBeVisible();
+
+  // D21 / B4.5: zero events with no active filter hides search, toolbar (exports included), and pager.
+  emptyMode = true;
+  await page.getByRole('button', { name: 'Refresh log', exact: true }).click();
+  await expect(page.locator('.af-audit .af-empty')).toBeVisible();
+  await expect(page.locator('.af-audit .af-empty svg')).toBeVisible();
+  await expect(page.locator('.af-audit input[type="search"]')).toHaveCount(0);
+  await expect(page.locator('.af-audit .af-v2-toolbar')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Export CSV', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Export JSON', exact: true })).toHaveCount(0);
+  await expect(page.locator('.af-audit .af-v2-pager')).toHaveCount(0);
+});
+
+test('audit D19 fits 16-character actor and long German action label without truncation at 1280, 1440 and 1920', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+  await page.addInitScript(() => {
+    window.localStorage.setItem('aetherflow-language', 'de');
+    window.localStorage.setItem('aetherflow-sidebar-pinned', 'true');
+  });
+
+  await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, route => route.fulfill({
+    json: {
+      total: 3,
+      entries: [
+        {
+          id: 2001,
+          username: 'remote-admin-ops',
+          // Catalog key translating to German "Festplattennutzung abgeglichen" (30 chars).
+          action: 'Disk usage reconciled',
+          target_type: 'storage',
+          target_id: 'atlas-snapshot-20261125',
+          detail: 'Abgleich der Festplattennutzung ueber alle Mandantenverzeichnisse auf atlas.example.com abgeschlossen.',
+          ip_address: '198.51.100.14',
+          severity: 'warning',
+          created_at: '2026-12-03T02:27:00Z',
+        },
+        {
+          id: 2002,
+          username: 'system',
+          action: 'quota_hard_limit_reached',
+          target_type: 'quota',
+          target_id: 'user:6',
+          detail: 'Hard-Limit erreicht',
+          ip_address: '127.0.0.1',
+          severity: 'critical',
+          created_at: '2026-12-03T01:10:00Z',
+        },
+        {
+          // Prior-year event (coordinator r4b): the cell shows the date with its year and no time, never truncates,
+          // keeps the full timestamp in its title, and still sorts on the raw value (D24).
+          id: 1999,
+          username: 'legacy-ops',
+          action: 'service_restarted',
+          target_type: 'service',
+          target_id: 'af-transcode-worker',
+          detail: 'Vorjahresereignis',
+          ip_address: '198.51.100.99',
+          severity: 'info',
+          created_at: '2025-12-28T22:47:00Z',
+        },
+      ],
+    },
+  }));
+
+  await page.goto('/?tab=audit');
+  const grid = page.getByRole('grid').first();
+  await expect(grid).toBeVisible();
+  const row = grid.locator('tbody tr:not([data-grid-spacer="true"])').filter({ hasText: 'remote-admin-ops' }).first();
+  await expect(row).toBeVisible();
+  await expect(row).toContainText('Festplattennutzung abgeglichen');
+  await expect(page.locator('aside.af-sidebar')).toHaveClass(/\baf-sidebar-expanded\b/);
+  // D24: newest first on the raw created_at, so the prior-year row ("28. Dez. 2025") sorts last, not by its text.
+  await expect.poll(() => grid.locator('tbody tr:not([data-grid-spacer="true"])').evaluateAll(rows =>
+    rows.map(tr => ((tr.textContent || '').match(/remote-admin-ops|system|legacy-ops/) || [''])[0]))).toEqual(['remote-admin-ops', 'system', 'legacy-ops']);
+
+  // Column indexes (German headers): 0 Timestamp, 1 Actor, 2 Action, 3 Category, 4 Target, 5 Detail, 6 IP.
+  // Hidden sets follow B4's container tiers (see the English D19 sweep for why they differ from WO-r4's prediction).
+  const checkGermanRow = async (label: string, expectedHidden: number[]) => {
+    const metrics = await page.evaluate(() => {
+      const headers = Array.from(document.querySelectorAll('.af-audit .af-grid thead th'));
+      const targetRow = Array.from(document.querySelectorAll('.af-audit .af-grid tbody tr:not([data-grid-spacer="true"])'))
+        .find(tr => (tr.textContent || '').includes('remote-admin-ops'));
+      const timestamp = targetRow?.querySelector('td:nth-child(1)') as HTMLElement | null;
+      const priorRow = Array.from(document.querySelectorAll('.af-audit .af-grid tbody tr:not([data-grid-spacer="true"])'))
+        .find(tr => (tr.textContent || '').includes('legacy-ops'));
+      const priorTimestamp = priorRow?.querySelector('td:nth-child(1)') as HTMLElement | null;
+      const priorTitles = priorTimestamp
+        ? [priorTimestamp, ...Array.from(priorTimestamp.querySelectorAll('[title]'))].map(el => el.getAttribute('title') || '').filter(Boolean)
+        : [];
+      const actor = targetRow?.querySelector('td:nth-child(2)') as HTMLElement | null;
+      const action = targetRow?.querySelector('td:nth-child(3)') as HTMLElement | null;
+      const detail = targetRow?.querySelector('td:nth-child(6)') as HTMLElement | null;
+      // D19: worst horizontal overflow over the cell and every visible descendant box, so an
+      // ellipsis on an inner span (tone label, .truncate) counts, not just the td itself.
+      const worstOverflow = (cell: HTMLElement | null) => {
+        if (!cell) return Number.POSITIVE_INFINITY;
+        return [cell, ...Array.from(cell.querySelectorAll<HTMLElement>('*'))]
+          .filter(el => !el.closest('.sr-only') && !el.closest('.af-grid-sub') && el.clientWidth > 0) // D32 sub line
+          .reduce((worst, el) => Math.max(worst, el.scrollWidth - el.clientWidth), 0);
+      };
+      return {
+        totalHeaders: headers.length,
+        hiddenIndexes: headers.flatMap((th, i) => (getComputedStyle(th).display === 'none' ? [i] : [])),
+        timestampOverflow: worstOverflow(timestamp),
+        priorTimestampText: (priorTimestamp?.innerText || '').trim(),
+        priorTimestampOverflow: worstOverflow(priorTimestamp),
+        priorTitles,
+        actorOverflow: worstOverflow(actor),
+        actionText: (action?.textContent || '').trim(),
+        actionOverflow: worstOverflow(action),
+        detailWidth: detail?.getBoundingClientRect().width ?? -1,
+      };
+    });
+    expect(metrics.totalHeaders, `${label} headers in DOM`).toBe(7);
+    expect(metrics.hiddenIndexes, `${label} hidden columns`).toEqual([...expectedHidden].sort((a, b) => a - b));
+    expect(metrics.detailWidth, `${label} Detail >= 280px`).toBeGreaterThanOrEqual(280);
+    expect(metrics.timestampOverflow, `${label} Timestamp never truncates`).toBeLessThanOrEqual(0);
+    expect(metrics.priorTimestampText, `${label} prior-year cell shows its year`).toContain('2025');
+    expect(metrics.priorTimestampText, `${label} prior-year cell shows no time`).not.toMatch(/\d{1,2}:\d{2}/);
+    expect(metrics.priorTimestampOverflow, `${label} prior-year Timestamp never truncates`).toBeLessThanOrEqual(0);
+    expect(metrics.priorTitles.some(t => t.includes('2025') && /\d{1,2}:\d{2}/.test(t)), `${label} prior-year title keeps the full timestamp (${metrics.priorTitles.join(' | ')})`).toBe(true);
+    expect(metrics.actorOverflow, `${label} 16-char actor fits`).toBeLessThanOrEqual(0);
+    expect(metrics.actionText, `${label} German action label`).toContain('Festplattennutzung abgeglichen');
+    expect(metrics.actionOverflow, `${label} German action fits`).toBeLessThanOrEqual(0);
+  };
+
+  await expect.poll(() => page.locator('.af-audit .af-grid thead th').evaluateAll(ths =>
+    ths.flatMap((th, i) => (getComputedStyle(th).display === 'none' ? [i] : [])))).toEqual([3, 6]);
+  await checkGermanRow('de 1280x800', [6, 3]);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator('aside.af-sidebar')).toHaveClass(/\baf-sidebar-expanded\b/);
+  await expect(grid.locator('thead th').nth(3)).toBeVisible();
+  await checkGermanRow('de 1440x900', [6]);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await expect(grid.locator('thead th').nth(6)).toBeVisible();
+  await checkGermanRow('de 1920x1080', []);
 });
 
 test('aligns the four Overview plots with and without optional readings', async ({ page }) => {

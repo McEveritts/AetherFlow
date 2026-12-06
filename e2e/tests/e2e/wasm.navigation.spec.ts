@@ -95,7 +95,7 @@ test('Enter sorts a user column without opening a row and grid navigation still 
   const grid = page.getByRole('grid', { name: 'User directory', exact: true });
   const column = grid.getByRole('columnheader').filter({ has: page.getByRole('button', { name: 'Username', exact: true }) });
   const inspector = page.getByRole('dialog', { name: 'Manage user', exact: true });
-  await expect(grid.getByRole('gridcell', { name: 'alpha', exact: true })).toBeVisible();
+  await expect(grid.getByRole('button', { name: 'Details · alpha', exact: true })).toBeVisible();
   await column.getByRole('button', { name: 'Username', exact: true }).press('Enter');
   await expect(column).toHaveAttribute('aria-sort', 'ascending');
   await expect(inspector).toBeHidden();

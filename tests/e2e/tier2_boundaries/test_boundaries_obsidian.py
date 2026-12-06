@@ -17,6 +17,7 @@ SHELL_RS = "frontend-rs/crates/af-web-app/src/shell.rs"
 STATE_RS = "frontend-rs/crates/af-web-app/src/state.rs"
 PREFS_RS = "frontend-rs/crates/af-web-app/src/state/preferences.rs"
 AUDIT_RS = "frontend-rs/crates/af-web-app/src/tabs/audit.rs"
+USERS_RS = "frontend-rs/crates/af-web-app/src/tabs/users.rs"
 PRIMITIVES_RS = "frontend-rs/crates/af-web-ui/src/primitives.rs"
 GRID_RS = "frontend-rs/crates/af-web-ui/src/grid.rs"
 CONSENT_RS = "frontend-rs/crates/af-web-app/src/routes/consent.rs"
@@ -258,11 +259,14 @@ class TestB15DockDoesNotObscureBottomContent(TestCase):
 
 class TestB16ExtremelyLongStringsWrapped(TestCase):
     def __init__(self):
-        super().__init__("T2_B16_01", "F16", 2, "Long hashes or URLs use break-all or truncate to prevent horizontal blowouts")
+        super().__init__("T2_B16_01", "F16", 2, "Long hashes or URLs use break-all, wrap-anywhere, or truncate to prevent horizontal blowouts")
 
     def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
         audit = inspector.read_file(AUDIT_RS)
-        self.assert_true(bool(audit and "break-all" in audit), "B16: Wide strings in audit payloads must wrap with break-all")
+        self.assert_true(
+            bool(audit and ("break-all" in audit or "wrap-anywhere" in audit)),
+            "B16: Wide strings in audit payloads must wrap with break-all or wrap-anywhere",
+        )
 
 
 class TestB16NestedFlexContainersDeclareMinWZero(TestCase):
@@ -458,6 +462,36 @@ class TestB18DataGridEmptyStateMessage(TestCase):
         self.assert_true(bool(grid and "EmptyState" in grid and "Grid.noMatchingRows" in grid), "B18: DataGrid must handle empty data rows")
 
 
+class TestB18FormattedDateColumnsSortOnRawValue(TestCase):
+    def __init__(self):
+        super().__init__("T2_B18_06", "F18", 2, "Formatted date columns sort on a raw value key, never on display text (D24)")
+
+    def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
+        grid = inspector.read_file(GRID_RS) or ""
+        users = inspector.read_file(USERS_RS) or ""
+        self.assert_true(
+            bool(re.search(r"pub fn sort_by\s*\(", grid)),
+            "B18/D24: DataGrid GridColumn must expose an opt-in sort_by(key) raw sort key",
+        )
+        created = re.search(r'GridColumn::\w+\(\s*"created\w*"\s*,\s*"Created"\s*\)(?P<chain>(?:\s*\.\w+\([^()]*\))*)', users)
+        self.assert_true(bool(created), "B18/D24: Users must declare a Created grid column")
+        self.assert_true(
+            bool(created and re.search(r'\.sort_by\(\s*"[a-z_]+"\s*\)', created.group("chain"))),
+            "B18/D24: the Users Created column must sort on its raw timestamp via .sort_by(..), not on the formatted label",
+        )
+
+
+class TestB18AuditSingleFooterLine(TestCase):
+    def __init__(self):
+        super().__init__("T2_B18_07", "F18", 2, "Audit grid hides its own footer and shows one aria-hidden keyboard hint in the pager row (D20)")
+
+    def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
+        audit = inspector.read_file(AUDIT_RS) or ""
+        self.assert_true("hide_footer=true" in audit, "B18/D20: Audit DataGrid must pass hide_footer=true so its footer is sr-only")
+        hint = re.search(r'<[a-z]+[^>]*aria-hidden="true"[^>]*>\s*\{move \|\| tt\(context, "Audit\.keyboardHint"\)\}', audit)
+        self.assert_true(bool(hint), "B18/D20: the visible Audit keyboard hint must be aria-hidden so it is not read twice")
+
+
 def get_tests():
     return [
         TestB13TextContrastRatioCompliant(), TestB13BodyPointerEventsNotBlocked(), TestB13NegativeZIndexStacking(), TestB13OpaqueWrapperDivsPurged(), TestB13PrintStylesDegradeCleanly(),
@@ -465,5 +499,6 @@ def get_tests():
         TestB15TouchTargetsMinimum44Pixels(), TestB15MobileDrawerBackdropClickCloses(), TestB15ResponsiveBreakpointZeroHydrationError(), TestB15ActiveNavigationIndicatorVisible(), TestB15DockDoesNotObscureBottomContent(),
         TestB16ExtremelyLongStringsWrapped(), TestB16NestedFlexContainersDeclareMinWZero(), TestB16StickyHeadersRetainedDuringHorizontalScroll(), TestB16MobileViewportZeroHorizontalShake(), TestB16TouchScrollPhysicsEnabled(),
         TestB17ZeroPercentAuroraOpacity(), TestB17HundredPercentAuroraOpacity(), TestB17CorruptedLocalStorageFallback(), TestB17HighFrequencyToggleNoMemoryLeak(), TestB17ResetToDefaultsRestoresObsidianTokens(),
-        TestB18DisabledButtonState(), TestB18ModalFocusTrapAndEscape(), TestB18InputErrorStateContrast(), TestB18ConsentPageUsesGlassContainers(), TestB18DataGridEmptyStateMessage()
+        TestB18DisabledButtonState(), TestB18ModalFocusTrapAndEscape(), TestB18InputErrorStateContrast(), TestB18ConsentPageUsesGlassContainers(), TestB18DataGridEmptyStateMessage(),
+        TestB18FormattedDateColumnsSortOnRawValue(), TestB18AuditSingleFooterLine()
     ]

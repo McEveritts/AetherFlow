@@ -438,7 +438,8 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       expect(identity.headers()['cache-control'], path).toContain('max-age=31536000');
       expect(identity.headers().vary, path).toMatch(/\baccept-encoding\b/i);
       expect(identity.headers()['content-encoding'], path).toBeUndefined();
-      expect(await identity.body(), path).toEqual(expected);
+      const identityBody = await identity.body();
+      expect(identityBody.equals(expected), `${path} identity bytes match disk (${expected.length} B)`).toBe(true);
 
       for (const [encoding, extension] of [['gzip', 'gz'], ['br', 'br']] as const) {
         const sidecarExists = existsSync(`${diskFile}.${extension}`);
@@ -450,7 +451,8 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         expect(compressed.headers().vary).toMatch(/\baccept-encoding\b/i);
         // Playwright decompresses response bodies; this verifies the encoded bytes
         // decode to the exact asset selected from the external runtime directory.
-        expect(await compressed.body(), `${path} ${encoding}`).toEqual(expected);
+        const compressedBody = await compressed.body();
+        expect(compressedBody.equals(expected), `${path} ${encoding} bytes match disk (${expected.length} B)`).toBe(true);
         if (sidecarExists && encoding === 'gzip') gzipSidecars += 1;
         if (sidecarExists && encoding === 'br') brotliSidecars += 1;
       }
@@ -1104,8 +1106,10 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         has: page.getByRole('heading', { name: `${ADMIN_USER} · #${userId}`, exact: true }),
       });
       await expect(row).toContainText(/100(?:[.,]0)?\s*GiB/);
+      await row.getByRole('button', { name: 'Edit limit', exact: true }).click();
       await expect(row.getByLabel('Allocated disk space', { exact: true })).toHaveValue('100 GiB');
       await page.reload();
+      await row.getByRole('button', { name: 'Edit limit', exact: true }).click();
       await expect(row.getByLabel('Allocated disk space', { exact: true })).toHaveValue('100 GiB');
     });
 

@@ -138,8 +138,10 @@ test('real Users role and Notifications alert changes persist for their server i
         await expect(onboarding).toBeHidden();
       }
       const grid = page.getByRole('grid', { name: 'User directory', exact: true });
-      const row = grid.getByRole('row').filter({ has: page.getByRole('gridcell', { name: username, exact: true }) });
-      const details = row.getByRole('button', { name: `Details · ${member.id}`, exact: true });
+      const details = grid.getByRole('button', { name: `Details · ${username}`, exact: true });
+      const row = grid.getByRole('row').filter({
+        has: page.getByRole('button', { name: `Details · ${username}`, exact: true }),
+      });
       await expect(details).toBeVisible();
       await details.click();
       const dialog = page.getByRole('dialog', { name: 'Manage user', exact: true });

@@ -4536,7 +4536,7 @@ const SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST: &[(&str, &str, &str, &str)] = 
         "hover fill (background-color, not a border) one step above --af-svc-outline-ctrl-bg on the dark v1 Network host; v2 dialog and light hosts reset it to surface-3",
     ),
     (
-        r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings))"#,
+        r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit))"#,
         "--af-chart-hover-stroke",
         "var(--af-v2-border-strong)",
         "Dashboard chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
@@ -4623,7 +4623,7 @@ fn svcmkt_v2_heavy_custom_properties_are_allow_listed() {
   --af-svc-outline-divider: var(--af-v2-border-default);
 }
 [data-ui="v2"] .af-mkt-card { --af-mkt-edge: var(--af-v2-border-strong); }
-[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 [data-ui="v2"]:where(.af-streaming) .af-chart { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 :root { --af-v2-border-default: #1f2937; }
 "#;
@@ -5136,11 +5136,11 @@ fn confirm_dialog_cancel_uses_the_shared_ghost_skin() {
 
 /// The zero-specificity guard every rule in the Svc/Mkt shared section carries on its subject
 /// compound. `:where` keeps cascade outcomes against the page sections unchanged, and a complex
-/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)` on the subject cannot be
+/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)` on the subject cannot be
 /// satisfied by some other `[data-ui="v2"]` ancestor. It keeps the generic skins off the signed-off
-/// v2 pages: FlowAI, the Dashboard (Overview), Network, Cluster and Settings.
+/// v2 pages: FlowAI, the Dashboard (Overview), Network, Cluster, Settings, Users, Quotas and Audit.
 const SVCMKT_V2_FLOWAI_GUARD: &str =
-    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *))";
+    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))";
 const FLOWAI_PAGE_CSS_END_MARKER: &str = "/* === end FlowAI v2 (B3) === */";
 
 fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
@@ -5152,7 +5152,7 @@ fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
 
 /// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must carry `SVCMKT_V2_FLOWAI_GUARD` on its
 /// subject compound (before any pseudo-element), may not mention `.af-flowai`, `.af-overview`,
-/// `.af-network`, `.af-cluster` or `.af-settings` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
+/// `.af-network`, `.af-cluster`, `.af-settings`, `.af-users`, `.af-quotas` or `.af-audit` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
 /// specificity, and Services' fact grid relies on ours coming later.
 fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -5196,19 +5196,22 @@ fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
                 "af-network",
                 "af-cluster",
                 "af-settings",
+                "af-users",
+                "af-quotas",
+                "af-audit",
             ]
             .iter()
             .any(|page| unguarded.contains(page))
             {
                 violations.push(format!(
-                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster` or `.af-settings` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
+                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-users`, `.af-quotas` or `.af-audit` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
                 ));
                 continue;
             }
             let subject = selector_subject(sel);
             match subject.find(SVCMKT_V2_FLOWAI_GUARD) {
                 None => violations.push(format!(
-                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster` or `.af-settings`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
+                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-users`, `.af-quotas` or `.af-audit`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
                 )),
                 Some(at) => {
                     if subject.find("::").is_some_and(|pe| pe < at) {
@@ -5247,14 +5250,14 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         )
     };
     let good = wrap(
-        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { gap: 7px; }
-  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *))::-webkit-scrollbar { display: none; }
+        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { gap: 7px; }
+  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))::-webkit-scrollbar { display: none; }
   html[data-touch-mode="true"] [data-ui="v2"] :is(
     .af-btn,
     .af-menu > button
-  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { min-height: 44px; }
+  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { min-height: 44px; }
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { color: red; }
+    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { color: red; }
   }"#,
     );
     let ok = check_svcmkt_shared_section_flowai_guard(&good);
@@ -5266,11 +5269,11 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) .af-v2-facts { display: grid; }"#,
+            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) .af-v2-facts { display: grid; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
@@ -5282,7 +5285,7 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { display: none; }"#,
+            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { display: none; }"#,
             "[v2-flowai-guard-after-pseudo-element]",
         ),
         // The FlowAI-only guard no longer suffices: the skin would still reach the Overview.
@@ -5295,7 +5298,7 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { display: grid; }"#,
+            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { display: grid; }"#,
             "[v2-flowai-guard-form]",
         ),
         // The two-page guard no longer suffices either: the skin would still reach Network and Cluster.
@@ -5309,6 +5312,15 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         ),
         (
             r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *)) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        // Settings' five-page guard no longer suffices: the skin would still reach Users, Quotas and Audit.
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { gap: 7px; }"#,
+            "[v2-flowai-guard-form]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-users *, .af-quotas *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
     ];
@@ -5561,7 +5573,7 @@ fn nc_page_section_ranges_cover_the_network_and_cluster_sections() {
         .iter()
         .position(|line| {
             line.trim()
-                == r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
+                == r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
         })
         .map(|idx| idx + 1)
         .expect("the Dashboard selected-row left rule is present");
@@ -6749,9 +6761,13 @@ fn check_other_pages_shared_skins_exclude_nc(
                 // A rule on `:root` itself declares tokens; `:root … .x` is checked like any other.
                 .filter(|s| !s.is_empty() && !selector_subject(s).starts_with(":root"))
             {
-                // Settings' root exclusion is `settings_v2_css_is_scoped_and_other_pages_exclude_it`'s
-                // to check; it does not change which selector this is.
-                let identity = sel.replace(SETTINGS_V2_ROOT_GUARD, "");
+                // Settings' and the admin pages' root exclusions are their own guards' to check
+                // (`settings_v2_css_is_scoped_and_other_pages_exclude_it`,
+                // `admin_v2_exclusions_keep_shared_skins_off_users_quotas_and_audit`); they do not
+                // change which selector this is.
+                let identity = sel
+                    .replace(SETTINGS_V2_ROOT_GUARD, "")
+                    .replace(ADMIN_V2_ROOT_GUARD, "");
                 if is_dashboard && identity == NC_INERT_DASHBOARD_SELECTOR {
                     if rule
                         .declarations
@@ -7188,6 +7204,9 @@ const SETTINGS_V2_LATER_PAGE_ROOTS: &[&str] = &[
     "af-streaming",
     "af-network",
     "af-cluster",
+    "af-users",
+    "af-quotas",
+    "af-audit",
 ];
 
 /// The one Dashboard shared form that needs no exclusion: it is positively scoped to the Overview
@@ -7551,6 +7570,463 @@ fn settings_v2_scope_guard_rejects_leaks() {
         assert!(
             caught.len() == 1 && caught[0].contains(tag),
             "{tag} expected: {caught:?}"
+        );
+    }
+}
+
+#[test]
+fn v2_shared_addition_primitives_are_present_and_scoped() {
+    let css = strip_css_comments(&read_input_css());
+    let rules = parse_css_rules(&css);
+    let required = [
+        ".af-v2-panel--pad",
+        ".af-v2-panel-head",
+        ".af-v2-section-head",
+        ".af-v2-stats",
+        ".af-v2-stat",
+        ".af-v2-meter",
+        ".af-v2-stack",
+        ".af-v2-legend",
+        ".af-v2-facts",
+        ".af-v2-rows",
+        ".af-v2-callout",
+        ".af-v2-avatar",
+        ".af-v2-field",
+        ".af-v2-select",
+        ".af-v2-switch",
+        ".af-v2-disclosure",
+        ".af-v2-table",
+        ".af-v2-code",
+        ".af-v2-toolbar",
+        ".af-v2-intro",
+        ".af-v2-pager",
+        ".af-v2-note",
+        ".af-v2-sheet-head",
+        ".af-v2-sheet-section",
+        ".af-v2-filters",
+        ".af-v2-row-sel",
+    ];
+    let mut found: BTreeSet<&str> = BTreeSet::new();
+    for rule in &rules {
+        if !rule.at_rules.iter().any(|at| at == "@layer components") {
+            continue;
+        }
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if is_v2_scoped_selector(sel) {
+                for &prim in &required {
+                    if line_has_token_boundary(sel, prim) {
+                        found.insert(prim);
+                    }
+                }
+            }
+        }
+    }
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|prim| !found.contains(prim))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Missing scoped UI v2 shared addition primitives in @layer components: {missing:?} (see {DESIGN_DOC_REF})"
+    );
+}
+
+// --- Users, Quotas and Audit (D53): nightly's shared skins exclude the admin pages ---
+//
+// The admin pages were designed and reviewed without the Dashboard's and Services/Marketplace's
+// shared CSS, like Network, Cluster and Settings. They follow Settings' convention: every selector
+// Settings excludes also excludes `.af-users`, `.af-quotas` and `.af-audit`, in the same form and
+// at zero added specificity, so Settings' Overview-scoped exceptions stay exceptions here too.
+// FlowAI's page CSS has five selectors written to reach other pages (they carry Streaming's
+// exclusion); they exclude the admin pages too, beside Streaming's exclusion.
+
+/// The admin pages' root exclusion, written right after the partner's on the same
+/// `[data-ui="v2"]` compound.
+const ADMIN_V2_ROOT_GUARD: &str = ":where(:not(.af-users, .af-quotas, .af-audit))";
+/// The admin pages' arms, right after Settings' in a `:where(:not(…))` list the subject carries.
+const ADMIN_V2_DESCENDANT_ARMS: [&str; 3] = [".af-users *", ".af-quotas *", ".af-audit *"];
+const ADMIN_V2_STREAMING_GUARD: &str = ":where(:not(.af-streaming))";
+
+/// Whose exclusion the admin exclusion sits beside in a block.
+#[derive(Clone, Copy, PartialEq)]
+enum AdminV2Partner {
+    /// Settings' two forms: the root form, or `.af-settings *` in a subject list.
+    Settings,
+    /// Streaming's root form only (FlowAI's page CSS, which Settings does not exclude).
+    Streaming,
+}
+
+/// The blocks that carry the admin exclusion, with the pinned number of selectors per form:
+/// (start marker, end marker, partner, root form, list form).
+const ADMIN_V2_EXCLUDED_BLOCKS: [(&str, &str, AdminV2Partner, usize, usize); 6] = [
+    (
+        "/* === FlowAI v2: transcript, composer, welcome (B3) === */",
+        "/* === end FlowAI v2 (B3) === */",
+        AdminV2Partner::Streaming,
+        5,
+        0,
+    ),
+    (
+        "/* === UI v2 shared additions (Dashboard B1) === */",
+        "/* === end UI v2 shared additions (Dashboard B1) === */",
+        AdminV2Partner::Settings,
+        142,
+        74,
+    ),
+    (
+        "/* === Dashboard v2: resources and services (B3) === */",
+        "/* === end Dashboard v2: resources and services (B3) === */",
+        AdminV2Partner::Settings,
+        117,
+        0,
+    ),
+    (
+        "/* === UI v2 shared additions (Svc/Mkt B1) === */",
+        "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+        AdminV2Partner::Settings,
+        0,
+        313,
+    ),
+    (
+        "/* === Services v2: dialogs (B3) === */",
+        "/* === end Services v2: dialogs (B3) === */",
+        AdminV2Partner::Settings,
+        3,
+        0,
+    ),
+    (
+        "/* === Marketplace v2 (B4) === */",
+        "/* === end Marketplace v2 (B4) === */",
+        AdminV2Partner::Settings,
+        3,
+        0,
+    ),
+];
+
+/// True when a subject `:where(:not(…))` list, before any pseudo-element, holds `arm`.
+fn css_subject_list_has_arm(sel: &str, arm: &str) -> bool {
+    let compounds = selector_compounds(sel.trim());
+    let Some(subject) = compounds.last() else {
+        return false;
+    };
+    css_simple_selectors(subject)
+        .into_iter()
+        .take_while(|simple| !simple.starts_with("::"))
+        .filter_map(|simple| css_pseudo_argument(simple, &[":where"]))
+        .filter_map(|inner| css_pseudo_argument(inner.trim(), &[":not"]))
+        .any(|list| {
+            split_top_level_commas(list)
+                .into_iter()
+                .any(|listed| listed.trim() == arm)
+        })
+}
+
+/// The admin exclusion a selector carries: `Some(true)` for `ADMIN_V2_ROOT_GUARD` on a
+/// `[data-ui="v2"]` compound, `Some(false)` for all three arms in a subject `:where(:not(…))` list
+/// (before any pseudo-element), `None` for neither. The second value says whether it sits right
+/// beside the partner's exclusion in the same form, as nightly's convention writes it.
+fn admin_v2_exclusion_form(sel: &str, partner: AdminV2Partner) -> (Option<bool>, bool) {
+    if css_v2_compound_has(sel, ADMIN_V2_ROOT_GUARD) {
+        let guard = match partner {
+            AdminV2Partner::Settings => SETTINGS_V2_ROOT_GUARD,
+            AdminV2Partner::Streaming => ADMIN_V2_STREAMING_GUARD,
+        };
+        return (
+            Some(true),
+            sel.contains(&format!("{guard}{ADMIN_V2_ROOT_GUARD}")),
+        );
+    }
+    if ADMIN_V2_DESCENDANT_ARMS
+        .iter()
+        .all(|arm| css_subject_list_has_arm(sel, arm))
+    {
+        let arms = format!(
+            "{SETTINGS_V2_DESCENDANT_ARM}, {}",
+            ADMIN_V2_DESCENDANT_ARMS.join(", ")
+        );
+        let paired = partner == AdminV2Partner::Settings && selector_subject(sel).contains(&arms);
+        return (Some(false), paired);
+    }
+    (None, false)
+}
+
+fn check_admin_v2_exclusions(
+    raw_css: &str,
+    pinned: &[(&str, &str, AdminV2Partner, usize, usize)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = strip_css_comments(raw_css);
+    let rules = parse_css_rules(&stripped);
+    let mut blocks = Vec::new();
+    for &(start_marker, end_marker, partner, root_form, list_form) in pinned {
+        match (
+            css_marker_line(raw_css, start_marker),
+            css_marker_line(raw_css, end_marker),
+        ) {
+            (Some(start), Some(end)) if start < end => {
+                blocks.push((start_marker, start, end, partner, root_form, list_form))
+            }
+            _ => violations.push(format!(
+                "[admin-v2-exclusion-section-missing] frontend-rs/styles/input.css has no marker pair `{start_marker}` .. `{end_marker}`"
+            )),
+        }
+    }
+    let mut found = vec![(0usize, 0usize); blocks.len()];
+    let admin_class = |text: &str| {
+        [".af-users", ".af-quotas", ".af-audit"]
+            .iter()
+            .any(|class| line_has_token_boundary(text, class))
+    };
+    for rule in &rules {
+        if rule.at_rules.iter().any(|at| at.contains("keyframes")) {
+            continue;
+        }
+        let line = rule.selector_line;
+        let block = blocks
+            .iter()
+            .position(|&(_, start, end, ..)| line > start && line < end);
+        for sel in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let partner = block.map_or(AdminV2Partner::Settings, |at| blocks[at].3);
+            let (form, paired) = admin_v2_exclusion_form(sel, partner);
+            // Any mention of an admin root besides the recognised form: a bare `:not()` (adds
+            // specificity), an exclusion on an ancestor or after a pseudo-element (excludes
+            // nothing on the subject), or a positive scope that does not belong in another
+            // page's CSS.
+            let rest = match form {
+                Some(true) => sel.replace(ADMIN_V2_ROOT_GUARD, ""),
+                Some(false) => sel.replace(&ADMIN_V2_DESCENDANT_ARMS.join(", "), ""),
+                None => sel.to_string(),
+            };
+            let Some(at) = block else {
+                // Outside these blocks the admin pages exclude nothing: their own sections scope
+                // themselves positively and every other page's CSS is scoped to its own root.
+                if form.is_some() {
+                    violations.push(format!(
+                        "[admin-v2-exclusion-stray] frontend-rs/styles/input.css:{line} `{sel}` carries the admin exclusion outside the blocks that pin it"
+                    ));
+                }
+                continue;
+            };
+            let name = blocks[at].0;
+            if admin_class(&rest) {
+                violations.push(format!(
+                    "[admin-v2-exclusion-form] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` names `.af-users`, `.af-quotas` or `.af-audit` outside the zero-specificity forms"
+                ));
+            }
+            let (partner_excludes, partner_name, list_hint) = match partner {
+                AdminV2Partner::Settings => (
+                    css_selector_excludes_settings(sel),
+                    "Settings",
+                    format!(
+                        ", or `{}` right after `{SETTINGS_V2_DESCENDANT_ARM}`",
+                        ADMIN_V2_DESCENDANT_ARMS.join(", ")
+                    ),
+                ),
+                AdminV2Partner::Streaming => (
+                    css_v2_compound_has(sel, ADMIN_V2_STREAMING_GUARD),
+                    "Streaming",
+                    String::new(),
+                ),
+            };
+            match (partner_excludes, form) {
+                (true, Some(root_form)) if paired => {
+                    if root_form {
+                        found[at].0 += 1;
+                    } else {
+                        found[at].1 += 1;
+                    }
+                }
+                (true, None) => violations.push(format!(
+                    "[admin-v2-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` excludes {partner_name} but can reach Users, Quotas or Audit: add `{ADMIN_V2_ROOT_GUARD}` right after its root exclusion{list_hint}"
+                )),
+                (_, Some(_)) => violations.push(format!(
+                    "[admin-v2-exclusion-unpaired] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` excludes the admin pages, but not right beside the {partner_name} exclusion in the same form"
+                )),
+                (false, None) => {}
+            }
+        }
+    }
+    for (at, &(name, _, _, _, root_form, list_form)) in blocks.iter().enumerate() {
+        let (roots, lists) = found[at];
+        if (roots, lists) != (root_form, list_form) {
+            violations.push(format!(
+                "[admin-v2-exclusion-inventory] `{name}` has {roots} root-form and {lists} list-form admin exclusions; pinned {root_form} and {list_form}"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn admin_v2_exclusions_keep_shared_skins_off_users_quotas_and_audit() {
+    let violations = check_admin_v2_exclusions(&read_input_css(), &ADMIN_V2_EXCLUDED_BLOCKS);
+    assert!(
+        violations.is_empty(),
+        "admin v2 exclusion violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
+    let pinned = [
+        (
+            "/* === FlowAI v2: transcript, composer, welcome (B3) === */",
+            "/* === end FlowAI v2 (B3) === */",
+            AdminV2Partner::Streaming,
+            1,
+            0,
+        ),
+        (
+            "/* === UI v2 shared additions (Dashboard B1) === */",
+            "/* === end UI v2 shared additions (Dashboard B1) === */",
+            AdminV2Partner::Settings,
+            2,
+            1,
+        ),
+        (
+            "/* === UI v2 shared additions (Svc/Mkt B1) === */",
+            "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+            AdminV2Partner::Settings,
+            0,
+            1,
+        ),
+    ];
+    let wrap = |flowai: &str, dashboard: &str, svcmkt: &str, after: &str| {
+        format!(
+            "/* === FlowAI v2: transcript, composer, welcome (B3) === */\n@layer components {{\n{flowai}\n}}\n/* === end FlowAI v2 (B3) === */\n/* === UI v2 shared additions (Dashboard B1) === */\n@layer components {{\n{dashboard}\n}}\n/* === end UI v2 shared additions (Dashboard B1) === */\n/* === UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {{\n{svcmkt}\n}}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {{\n{after}\n}}\n"
+        )
+    };
+    let flowai = r#"  [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts { gap: 0; }
+  [data-ui="v2"] .af-v2-fact { flex: 1 1 auto; }"#;
+    let dashboard = r#"  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout { gap: 8px; }
+  [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-seg { gap: 8px; }
+  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dt { gap: 8px; }
+  [data-ui="v2"] .af-btn:where(:not(.af-services *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))::before { gap: 8px; }"#;
+    let svcmkt = r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-users *, .af-quotas *, .af-audit *)) { gap: 8px; }"#;
+    let after =
+        r#"  [data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip { gap: 8px; }"#;
+    let ok = check_admin_v2_exclusions(&wrap(flowai, dashboard, svcmkt, after), &pinned);
+    assert!(ok.is_empty(), "the excluded fixture must pass: {ok:?}");
+
+    let missing = "[admin-v2-exclusion-missing]";
+    let unpaired = "[admin-v2-exclusion-unpaired]";
+    let form = "[admin-v2-exclusion-form]";
+    let stray = "[admin-v2-exclusion-stray]";
+    let inventory = "[admin-v2-exclusion-inventory]";
+    let cases: [(&str, &str, &str, &[&str]); 11] = [
+        // One exclusion dropped: root form beside Settings', list form, one arm, beside Streaming's.
+        (
+            r#":where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
+            r#":where(:not(.af-settings)) .af-v2-callout"#,
+            "dashboard",
+            &[missing, inventory],
+        ),
+        (
+            ".af-settings *, .af-users *, .af-quotas *, .af-audit *))::before",
+            ".af-settings *))::before",
+            "dashboard",
+            &[missing, inventory],
+        ),
+        (
+            ".af-settings *, .af-users *, .af-quotas *, .af-audit *)) { gap",
+            ".af-settings *, .af-users *, .af-quotas *)) { gap",
+            "svcmkt",
+            &[missing, form, inventory],
+        ),
+        (
+            r#":where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts"#,
+            r#":where(:not(.af-streaming)) .af-v2-facts"#,
+            "flowai",
+            &[missing, inventory],
+        ),
+        // The exclusion on an ancestor that is not the `[data-ui="v2"]` compound.
+        (
+            r#"[data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))"#,
+            r#"[data-ui="v2"] .af-menu:where(:not(.af-users *, .af-quotas *, .af-audit *)) .af-btn:where(:not(.af-flowai *, .af-settings *))"#,
+            "svcmkt",
+            &[missing, form, inventory],
+        ),
+        // After a pseudo-element: the list no longer sits on the subject.
+        (
+            r#".af-btn:where(:not(.af-services *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))::before"#,
+            r#".af-btn::before:where(:not(.af-services *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))"#,
+            "dashboard",
+            &[form, inventory],
+        ),
+        // A bare `:not()` adds specificity.
+        (
+            r#":where(:not(.af-settings)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-callout"#,
+            r#":where(:not(.af-settings)):not(.af-users, .af-quotas, .af-audit) .af-v2-callout"#,
+            "dashboard",
+            &[missing, form, inventory],
+        ),
+        // Excluding the admin pages where Settings is not excluded (an Overview-scoped exception).
+        (
+            r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dt"#,
+            r#"[data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts dt"#,
+            "dashboard",
+            &[unpaired],
+        ),
+        // Settings' arm and ours split over two lists.
+        (
+            ".af-flowai *, .af-settings *, .af-users *, .af-quotas *, .af-audit *))",
+            ".af-flowai *, .af-settings *)):where(:not(.af-users *, .af-quotas *, .af-audit *))",
+            "svcmkt",
+            &[unpaired, inventory],
+        ),
+        // A FlowAI selector that never reached other pages needs no exclusion.
+        (
+            r#"[data-ui="v2"] .af-v2-fact {"#,
+            r#"[data-ui="v2"]:where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-fact {"#,
+            "flowai",
+            &[unpaired],
+        ),
+        // An exclusion outside the pinned blocks.
+        (
+            r#"[data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip"#,
+            r#"[data-ui="v2"]:where(.af-users, .af-quotas, .af-audit) .af-v2-chip:where(:not(.af-settings *, .af-users *, .af-quotas *, .af-audit *))"#,
+            "after",
+            &[stray],
+        ),
+    ];
+    for (from, to, region, tags) in cases {
+        let (mut f, mut d, mut s, mut a) = (
+            flowai.to_string(),
+            dashboard.to_string(),
+            svcmkt.to_string(),
+            after.to_string(),
+        );
+        let target = match region {
+            "flowai" => &mut f,
+            "dashboard" => &mut d,
+            "svcmkt" => &mut s,
+            _ => &mut a,
+        };
+        assert_eq!(target.matches(from).count(), 1, "fixture anchor `{from}`");
+        *target = target.replace(from, to);
+        let caught = check_admin_v2_exclusions(&wrap(&f, &d, &s, &a), &pinned);
+        for tag in tags {
+            assert!(
+                caught.iter().any(|v| v.contains(tag)),
+                "{tag} expected for `{to}`: {caught:?}"
+            );
+        }
+        assert!(
+            caught
+                .iter()
+                .all(|v| tags.iter().any(|tag| v.contains(tag))),
+            "only {tags:?} expected for `{to}`: {caught:?}"
         );
     }
 }

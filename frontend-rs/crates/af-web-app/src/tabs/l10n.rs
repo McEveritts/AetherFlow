@@ -39,6 +39,50 @@ pub fn fmt_or_dash(raw: &str) -> String {
     af_web_core::format::or_empty_mark(raw)
 }
 
+/// Group digits of a non-negative integer for a specific locale (`1,284` in
+/// `en`/`zh`, `1.284` in `de`/`dk`/`es`, `1\u{202f}284` in `fr`).
+pub fn format_count_for_locale(n: u64, locale: &str) -> String {
+    let digits = n.to_string();
+    if digits.len() <= 3 {
+        return digits;
+    }
+    let primary = locale
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let sep = match primary.as_str() {
+        "de" | "dk" | "da" | "es" => ".",
+        "fr" => "\u{202f}",
+        _ => ",",
+    };
+    let len = digits.len();
+    let first_group = match len % 3 {
+        0 => 3,
+        rem => rem,
+    };
+    let mut out = String::with_capacity(len + ((len - 1) / 3) * sep.len());
+    out.push_str(&digits[..first_group]);
+    let mut offset = first_group;
+    while offset < len {
+        out.push_str(sep);
+        out.push_str(&digits[offset..offset + 3]);
+        offset += 3;
+    }
+    out
+}
+
+/// Format a non-negative count or exact byte integer with digit grouping for
+/// the active locale. Tracks the active `AppContext` locale when called inside
+/// a reactive scope, and falls back to `"en"` outside one.
+pub fn format_count(n: u64) -> String {
+    let active_locale = use_context::<AppContext>()
+        .map(locale)
+        .unwrap_or_else(|| "en".to_owned());
+    format_count_for_locale(n, &active_locale)
+}
+
 pub use af_web_ui::{
     ActionMenu, Badge, DataGrid, Drawer, EmptyState, Modal, SearchInput, Section, TabPanel, TabsBar,
 };
@@ -106,6 +150,24 @@ pub fn confirm_dialog_title(context: AppContext, title: &str, server_name: Optio
             &[("title", &localized), ("server", server)],
         ),
         _ => localized,
+    }
+}
+
+/// D55 (r11): the sub-line of a stat tile whose value failed to load (the tile shows "—"). A muted, real-text
+/// "Unavailable" (`Common.statUnavailable`) is laid over an invisible, `aria-hidden` copy of the tile's loaded
+/// sub-line (`children`: the `.af-v2-stat-reserve` meter / sub-line copies), both in one grid cell, so the
+/// tile says what the dash means and keeps exactly the height it has when loaded (no jump on retry).
+/// Styled by `.af-v2-stat-unavailable` in the Admin-only B1 section.
+#[component]
+pub fn StatUnavailable(children: Children) -> impl IntoView {
+    let context = app();
+    view! {
+        <div class="af-v2-stat-unavailable">
+            <div class="af-v2-stat-sub">{move || tt(context, "Common.statUnavailable")}</div>
+            <div class="af-v2-stat-reserve-stack" aria-hidden="true">
+                {children()}
+            </div>
+        </div>
     }
 }
 
@@ -345,6 +407,101 @@ mod tests {
                 );
                 assert!(banner.contains("Beta Media"), "{locale}: {banner}");
                 assert_ne!(banner, "PeerSwitch.managingBanner", "{locale}");
+            }
+        });
+    }
+
+    #[test]
+    fn format_count_groups_digits_across_all_locales() {
+        let cases: &[(&str, &[(u64, &str)])] = &[
+            (
+                "en",
+                &[
+                    (0, "0"),
+                    (999, "999"),
+                    (1000, "1,000"),
+                    (1284, "1,284"),
+                    (1_000_000, "1,000,000"),
+                    (2_199_023_255_552, "2,199,023,255,552"),
+                ],
+            ),
+            (
+                "zh",
+                &[
+                    (0, "0"),
+                    (999, "999"),
+                    (1000, "1,000"),
+                    (2_199_023_255_552, "2,199,023,255,552"),
+                ],
+            ),
+            (
+                "de",
+                &[
+                    (0, "0"),
+                    (999, "999"),
+                    (1000, "1.000"),
+                    (2_199_023_255_552, "2.199.023.255.552"),
+                ],
+            ),
+            (
+                "dk",
+                &[
+                    (0, "0"),
+                    (999, "999"),
+                    (1000, "1.000"),
+                    (2_199_023_255_552, "2.199.023.255.552"),
+                ],
+            ),
+            (
+                "es",
+                &[
+                    (0, "0"),
+                    (999, "999"),
+                    (1000, "1.000"),
+                    (2_199_023_255_552, "2.199.023.255.552"),
+                ],
+            ),
+            (
+                "fr",
+                &[
+                    (0, "0"),
+                    (999, "999"),
+                    (1000, "1\u{202f}000"),
+                    (
+                        2_199_023_255_552,
+                        "2\u{202f}199\u{202f}023\u{202f}255\u{202f}552",
+                    ),
+                ],
+            ),
+        ];
+
+        // Pure helper check
+        for (loc, pairs) in cases {
+            for &(n, expected) in *pairs {
+                assert_eq!(format_count_for_locale(n, loc), expected, "{loc} {n}");
+            }
+        }
+
+        // Fallback outside reactive AppContext defaults to English
+        assert_eq!(format_count(2_199_023_255_552), "2,199,023,255,552");
+
+        // Reactive AppContext locale tracking
+        let owner = Owner::new();
+        owner.with(|| {
+            let context = AppContext::new();
+            provide_context(context);
+            let grouped = Memo::new(|_| format_count(2_199_023_255_552));
+            for (loc, pairs) in cases {
+                context.locale.set((*loc).into());
+                for &(n, expected) in *pairs {
+                    assert_eq!(format_count(n), expected, "reactive {loc} {n}");
+                }
+                let expected_big = pairs
+                    .iter()
+                    .find(|(n, _)| *n == 2_199_023_255_552)
+                    .unwrap()
+                    .1;
+                assert_eq!(grouped.get(), expected_big, "memo {loc}");
             }
         });
     }
