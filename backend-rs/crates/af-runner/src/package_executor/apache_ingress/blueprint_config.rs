@@ -624,6 +624,9 @@ pub fn collect_blueprint_target_paths(pkg_id: &str, fs_root: Option<&Path>) -> V
             paths.push(rebase("/var/lib/jackett/Jackett/ServerConfig.json"));
             paths.push(rebase("/var/lib/jackett/.config/Jackett/ServerConfig.json"));
         }
+        "silo" => {
+            paths.push(rebase("/etc/silo/silo.env"));
+        }
         _ => {}
     }
 
@@ -949,6 +952,29 @@ pub(in crate::package_executor) fn apply_runner_blueprint_app_config_changes(
                     changes.capture(&p)?;
                     runner_mutate_json_key(&p, "Port", serde_json::json!(listen_port), fs_root)?;
                 }
+            }
+        }
+        "silo" => {
+            let p = rebase("/etc/silo/silo.env");
+            if runner_candidate_exists_or_symlink(&p)? {
+                validate_regular_config_candidate(&p, fs_root)?;
+                let existing = fs::read_to_string(&p)?;
+                for compat_key in ["JF_PORT", "ABS_PORT"] {
+                    if crate::blueprint::extract_ini_value(&existing, &[compat_key])
+                        .as_deref()
+                        .is_some_and(|val| val.trim() == port_str)
+                    {
+                        return Err(PackageExecutorError::VerificationFailed(format!(
+                            "Silo PORT {} conflicts with configured {} in {}",
+                            listen_port,
+                            compat_key,
+                            p.display()
+                        )));
+                    }
+                }
+                changes.capture(&p)?;
+                crate::blueprint::mutate_env_key(&p, "PORT", &port_str)
+                    .map_err(PackageExecutorError::VerificationFailed)?;
             }
         }
         _ => {}

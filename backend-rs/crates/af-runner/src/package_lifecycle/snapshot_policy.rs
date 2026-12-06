@@ -5,6 +5,7 @@ pub(super) enum RuntimeFilter {
     None,
     Plex,
     MediaServer,
+    Silo,
     Nextcloud,
     Paperless,
     Calibre,
@@ -20,6 +21,7 @@ impl RuntimeFilter {
             ("plex", Some("var/lib/plexmediaserver")) => Self::Plex,
             ("jellyfin", Some("var/lib/jellyfin"))
             | ("emby", Some("var/lib/emby" | "var/lib/emby-server")) => Self::MediaServer,
+            ("silo", Some("var/lib/silo")) => Self::Silo,
             ("nextcloud", Some("var/www/nextcloud" | "var/www/html/nextcloud")) => Self::Nextcloud,
             ("paperless-ngx", Some("var/lib/paperless")) => Self::Paperless,
             ("calibreweb", Some("var/lib/calibre-library")) => Self::Calibre,
@@ -52,6 +54,10 @@ impl RuntimeFilter {
             Self::MediaServer => matches!(
                 name.to_ascii_lowercase().as_str(),
                 "cache" | "transcodes" | "metadata" | "log" | "logs"
+            ),
+            Self::Silo => matches!(
+                name.to_ascii_lowercase().as_str(),
+                "cache" | "downloads" | "transcode" | "transcodes" | "log" | "logs"
             ),
             Self::Nextcloud => {
                 relative.components().count() == 1
@@ -347,6 +353,21 @@ mod tests {
                "Library/Application Support/Plex Media Server/Metadata/poster"][..]),
             ("jellyfin", "var/lib/jellyfin", &["data/library.db"], &["cache/data", "data/transcodes/stream", "logs/log"]),
             ("emby", "var/lib/emby-server", &["config/system.xml"], &["metadata/poster", "log/log"]),
+            (
+                "silo",
+                "var/lib/silo",
+                &[
+                    "config/silo.json",
+                    "plugins/custom/plugin.so",
+                    "artwork/poster.jpg",
+                ],
+                &[
+                    "downloads/movie.mkv",
+                    "transcode/seg0.ts",
+                    "cache/thumb.webp",
+                    "logs/silo.log",
+                ],
+            ),
             ("nextcloud", "var/www/nextcloud", &["config/config.php", "apps/example/appinfo/info.xml"], &["data/user/file", "updater-123/archive"]),
             ("paperless-ngx", "var/lib/paperless", &["data/db.sqlite3"], &["media/archive.pdf", "data/index/data"]),
             ("calibreweb", "var/lib/calibre-library", &["metadata.db", "app.db", "gdrive.db", "app.json"], &["Author/Title/book.epub", "Author/Title/book.pdf"]),

@@ -84,11 +84,11 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 
 ### 3. AetherMarketplace (`/api/v1/public/marketplace`, `/api/v1/admin/packages`)
 
-Controls the lifecycle of the **79 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
+Controls the lifecycle of the **80 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/public/marketplace` | Lists all 79 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
+| `GET` | `/api/v1/public/marketplace` | Lists all 80 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
 | `GET` | `/api/v1/auth/packages/{id}/progress` | Returns progress or the terminal lifecycle receipt. Pass `?job_id=<id>` to follow a specific operation across later jobs on the same package. |
 | `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`). |
 | `POST` | `/api/v1/admin/packages/{id}/update` | Performs an in-place package update with service stop/restart and staged backup/rollback support where implemented by the installer or recipe. Over the peer proxy, `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages). |

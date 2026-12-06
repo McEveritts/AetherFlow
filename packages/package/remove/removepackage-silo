@@ -1,0 +1,98 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Silo Server
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+require_root
+export LOGFILE="/var/log/aetherflow/remove-silo.log"
+mkdir -p /run/lock
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+exec 9>/run/lock/aetherflow-silo.lock
+flock -n 9 || { print_error "Another Silo Server operation is running."; exit 1; }
+
+drop_silo_db_and_role() {
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+DROP DATABASE IF EXISTS af_silo WITH (FORCE);
+DROP ROLE IF EXISTS af_silo;
+SQL
+}
+
+cleanup_silo_managed_pgdg() {
+    local pgdg_sources="/etc/apt/sources.list.d/pgdg.sources"
+    local pgdg_pref="/etc/apt/preferences.d/aetherflow-silo-pgdg.pref"
+    local pgdg_key="/etc/apt/keyrings/pgdg.asc"
+    local marker="# managed-by: aetherflow-silo"
+
+    if [[ -f "$pgdg_sources" ]] && grep -Fq "$marker" "$pgdg_sources" 2>/dev/null; then
+        # Only remove Silo's managed PGDG repo if no other non-pgvector PGDG PostgreSQL package is installed.
+        if ! dpkg-query -W -f='${Package} ${Version}\n' 'postgresql*' 2>/dev/null | grep -i 'pgdg' | grep -vq 'pgvector'; then
+            rm -f "$pgdg_sources"
+            if [[ -f "$pgdg_pref" ]] && grep -Fq "$marker" "$pgdg_pref" 2>/dev/null; then
+                rm -f "$pgdg_pref"
+            fi
+            if [[ -f "$pgdg_key" ]] && ! grep -Rqs "pgdg\.asc" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+                rm -f "$pgdg_key"
+            fi
+        fi
+    elif [[ ! -f "$pgdg_sources" && ! -f /etc/apt/sources.list.d/pgdg.list ]]; then
+        if [[ -f "$pgdg_pref" ]] && grep -Fq "$marker" "$pgdg_pref" 2>/dev/null; then
+            rm -f "$pgdg_pref"
+        fi
+    fi
+}
+
+report_progress 20 "Stopping Silo Server..."
+purge_systemd_unit af-silo
+safe_rm_rf /opt/silo
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 60 "Deleting Silo Server database, cache, backups, and secrets..."
+    # Drop only Silo's database and role (tolerating PostgreSQL being stopped/absent); keep shared PostgreSQL and Redis intact.
+    if command -v psql >/dev/null 2>&1; then
+        if ! drop_silo_db_and_role; then
+            print_warn "Could not drop PostgreSQL database/role af_silo (PostgreSQL may be stopped or absent); continuing purge."
+        fi
+    fi
+    if command -v redis-cli >/dev/null 2>&1; then
+        af_logged redis-cli -h 127.0.0.1 -p 6379 -n 2 FLUSHDB || true
+    fi
+    safe_rm_rf /var/lib/silo /var/cache/silo /etc/silo
+    cleanup_silo_managed_pgdg
+    for backup_entry in /var/backups/aetherflow-silo.*; do
+        [[ -e "$backup_entry" || -L "$backup_entry" ]] || continue
+        safe_rm_rf "$backup_entry"
+    done
+    purge_system_user silo
+else
+    print_info "Preserved /var/lib/silo, /var/cache/silo, /etc/silo, and PostgreSQL database af_silo for reinstall."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock silo
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "Silo Server removed and application data purged."
+else
+    report_progress 100 "Silo Server removed. Existing backups remain in /var/backups/aetherflow-silo.*."
+fi

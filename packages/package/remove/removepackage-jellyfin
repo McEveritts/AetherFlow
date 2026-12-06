@@ -38,8 +38,18 @@ report_progress 20 "Stopping and disabling jellyfin service..."
 purge_systemd_unit "jellyfin"
 
 report_progress 50 "Purging jellyfin APT packages and repository..."
-DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq "jellyfin*"
-rm -f /etc/apt/sources.list.d/jellyfin.list /etc/apt/sources.list.d/jellyfin.sources /etc/apt/keyrings/jellyfin.gpg
+if [[ -f "${LOCK_DIR:-/install}/.silo.lock" ]]; then
+    # Keep jellyfin-ffmpeg* and the shared Jellyfin APT source intact while Silo Server is installed.
+    # Mark any installed jellyfin-ffmpeg* packages as manually installed so APT dependency cleanup cannot orphan Silo's FFmpeg.
+    mapfile -t SILO_FFMPEG_PKGS < <((dpkg-query -W -f='${Status}\t${Package}\n' 'jellyfin-ffmpeg*' 2>/dev/null || true) | awk -F'\t' '$1 == "install ok installed" {print $2}')
+    if (( ${#SILO_FFMPEG_PKGS[@]} > 0 )) && command -v apt-mark >/dev/null 2>&1; then
+        af_logged apt-mark manual "${SILO_FFMPEG_PKGS[@]}" || true
+    fi
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq jellyfin jellyfin-server jellyfin-web
+else
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq "jellyfin*"
+    rm -f /etc/apt/sources.list.d/jellyfin.list /etc/apt/sources.list.d/jellyfin.sources /etc/apt/keyrings/jellyfin.gpg
+fi
 
 report_progress 80 "Removing Jellyfin state, caches, logs, and user account..."
 safe_rm_rf /var/cache/jellyfin /var/log/jellyfin /usr/share/jellyfin

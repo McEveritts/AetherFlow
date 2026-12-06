@@ -14,9 +14,9 @@ pub(crate) use apply::{
 };
 pub use fs_mutators::{
     backup_config_file, extract_ini_value, extract_xml_tag_text, mutate_dispatcharr_port,
-    mutate_ini_key, mutate_json_key, mutate_pihole_toml, mutate_systemd_aspnetcore_urls,
-    mutate_xml_element, mutate_yaml_section_key, read_metadata_config, read_xml_element,
-    write_file_atomic, write_file_atomic_mode,
+    mutate_env_key, mutate_ini_key, mutate_json_key, mutate_pihole_toml,
+    mutate_systemd_aspnetcore_urls, mutate_xml_element, mutate_yaml_section_key,
+    read_metadata_config, read_xml_element, write_file_atomic, write_file_atomic_mode,
 };
 pub(crate) use fs_mutators::{
     mutate_systemd_port, mutate_transmission_whitelist, open_mutation_file,

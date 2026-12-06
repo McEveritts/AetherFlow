@@ -308,6 +308,10 @@ impl CoordinatedOperation {
                 &request.package_id,
                 fs_root.as_deref(),
             ));
+            reserved.extend(crate::silo_extra_reserved_ports(
+                &request.package_id,
+                fs_root.as_deref(),
+            ));
             let candidate_port = if request.app_port > 0 {
                 Some(request.app_port)
             } else {
@@ -583,8 +587,12 @@ impl CoordinatedOperation {
         // Pre-resolve all host filesystem config/receipt reads at effective credentials BEFORE
         // dropping thread fsuid for SQLite writes so private service-owned configs (0600/0750)
         // remain readable by root runner.
-        let extra_reserved =
+        let mut extra_reserved =
             crate::rclone_extra_reserved_ports(&self.request.package_id, fs_root.as_deref());
+        extra_reserved.extend(crate::silo_extra_reserved_ports(
+            &self.request.package_id,
+            fs_root.as_deref(),
+        ));
         let pre_runtime_port = if self.request.action == "update" || installed_or_legacy {
             backend.runtime_port(&self.request.package_id)
         } else {
@@ -1262,6 +1270,7 @@ impl CoordinatedOperation {
                 .as_deref()
                 .map(|ach| {
                     af_release::lifecycle::package_version_matches_target(&package_id, ach, target)
+                        || super::silo_image_version_matches_target(&package_id, target, &env_cfg)
                 })
                 .unwrap_or(false);
             if !matches {

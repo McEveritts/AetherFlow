@@ -25,6 +25,7 @@ pub fn normalize_app_slug(app_name: &str) -> String {
         "pyload-ng" => "pyload".to_string(),
         "af-maintainerr" => "maintainerr".to_string(),
         "af-palate" => "palate".to_string(),
+        "af-silo" => "silo".to_string(),
         "af-kasmvnc" => "kasmvnc".to_string(),
         "af-mcvnc" => "mcvnc".to_string(),
         "af-piped" => "piped".to_string(),

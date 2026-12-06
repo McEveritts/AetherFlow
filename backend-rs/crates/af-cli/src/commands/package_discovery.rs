@@ -158,7 +158,10 @@ fn decode_chunked_http_body(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn http_get_text(url: &str) -> Result<String, String> {
+fn http_get_bytes_with_headers(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
     if let Some(rest) = url.strip_prefix("http://") {
         use std::io::{Read, Write};
         use std::net::{TcpStream, ToSocketAddrs};
@@ -182,9 +185,20 @@ fn http_get_text(url: &str) -> Result<String, String> {
             .map_err(|e| format!("failed to connect to {host_port}: {e}"))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let req = format!(
-            "GET {path_part} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: AetherFlow-CLI\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        let mut req = format!(
+            "GET {path_part} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: AetherFlow-CLI\r\nConnection: close\r\n"
         );
+        let mut has_accept = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            }
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_accept {
+            req.push_str("Accept: application/json\r\n");
+        }
+        req.push_str("\r\n");
         stream
             .write_all(req.as_bytes())
             .map_err(|e| format!("failed writing HTTP request to {host_port}: {e}"))?;
@@ -215,25 +229,34 @@ fn http_get_text(url: &str) -> Result<String, String> {
         } else {
             body_bytes.to_vec()
         };
-        return String::from_utf8(decoded)
-            .map_err(|e| format!("non-UTF8 upstream response from {url}: {e}"));
+        return Ok(decoded);
     }
 
     let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "8",
-        "-H",
-        "Accept: application/json",
-        "-A",
-        "AetherFlow-CLI",
-    ]);
-    if let Ok(token) = std::env::var("AF_GITHUB_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")) {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() && url.contains("github.com") {
-            cmd.arg("-H")
-                .arg(format!("Authorization: Bearer {trimmed}"));
+    cmd.args(["-fsSL", "--max-time", "8", "-A", "AetherFlow-CLI"]);
+    let mut has_accept = false;
+    let mut has_auth = false;
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("accept") {
+            has_accept = true;
+        }
+        if k.eq_ignore_ascii_case("authorization") {
+            has_auth = true;
+        }
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    if !has_accept {
+        cmd.args(["-H", "Accept: application/json"]);
+    }
+    if !has_auth {
+        if let Ok(token) =
+            std::env::var("AF_GITHUB_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN"))
+        {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() && url.contains("github.com") {
+                cmd.arg("-H")
+                    .arg(format!("Authorization: Bearer {trimmed}"));
+            }
         }
     }
     let output = cmd
@@ -247,7 +270,165 @@ fn http_get_text(url: &str) -> Result<String, String> {
             stderr.trim()
         ));
     }
-    String::from_utf8(output.stdout).map_err(|e| format!("invalid UTF-8 from upstream {url}: {e}"))
+    Ok(output.stdout)
+}
+
+fn http_get_text(url: &str) -> Result<String, String> {
+    let bytes = http_get_bytes_with_headers(url, &[])?;
+    String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 from upstream {url}: {e}"))
+}
+
+pub(crate) fn discover_latest_silo_oci_revision(host_arch: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let oci_arch = match host_arch {
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        other => {
+            return Err(format!(
+                "Silo Server official OCI images support linux/amd64 and linux/arm64 (host arch: {other})"
+            ));
+        }
+    };
+
+    let ghcr_base = std::env::var("AETHERFLOW_SILO_GHCR_BASE")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://ghcr.io".to_string());
+
+    let token_url = format!("{ghcr_base}/token?scope=repository:silo-server/silo-server:pull");
+    let token_bytes = http_get_bytes_with_headers(&token_url, &[])?;
+    let token_resp: serde_json::Value = serde_json::from_slice(&token_bytes)
+        .map_err(|e| format!("invalid GHCR token JSON: {e}"))?;
+    let token = token_resp
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing GHCR pull token for silo-server/silo-server".to_string())?;
+    let auth_header = format!("Bearer {token}");
+
+    let accept = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
+    let reg_base = format!("{ghcr_base}/v2/silo-server/silo-server");
+    let manifest_headers = [("Authorization", auth_header.as_str()), ("Accept", accept)];
+
+    let index_bytes =
+        http_get_bytes_with_headers(&format!("{reg_base}/manifests/latest"), &manifest_headers)?;
+    let index: serde_json::Value = serde_json::from_slice(&index_bytes)
+        .map_err(|e| format!("invalid Silo GHCR manifest JSON: {e}"))?;
+
+    let is_sha256_digest = |d: &str| {
+        d.strip_prefix("sha256:")
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let verify_sha256_bytes = |bytes: &[u8], expected: &str, label: &str| -> Result<(), String> {
+        let expected_hex = expected
+            .strip_prefix("sha256:")
+            .ok_or_else(|| format!("invalid sha256 digest for {label}: {expected}"))?
+            .to_ascii_lowercase();
+        let actual_hex = hex::encode(Sha256::digest(bytes));
+        if actual_hex != expected_hex {
+            return Err(format!(
+                "{label} SHA-256 digest mismatch: expected {expected_hex}, got {actual_hex}"
+            ));
+        }
+        Ok(())
+    };
+
+    let manifest: serde_json::Value =
+        if let Some(manifests) = index.get("manifests").and_then(|v| v.as_array()) {
+            let plat_digest = manifests
+                .iter()
+                .find(|m| {
+                    m.get("platform")
+                        .and_then(|p| p.get("os"))
+                        .and_then(|v| v.as_str())
+                        == Some("linux")
+                        && m.get("platform")
+                            .and_then(|p| p.get("architecture"))
+                            .and_then(|v| v.as_str())
+                            == Some(oci_arch)
+                })
+                .and_then(|m| m.get("digest"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    format!("Silo Server GHCR latest image has no linux/{oci_arch} manifest")
+                })?;
+            if !is_sha256_digest(plat_digest) {
+                return Err(format!(
+                    "invalid Silo Server GHCR manifest digest: {plat_digest}"
+                ));
+            }
+            let plat_bytes = http_get_bytes_with_headers(
+                &format!("{reg_base}/manifests/{plat_digest}"),
+                &manifest_headers,
+            )?;
+            verify_sha256_bytes(&plat_bytes, plat_digest, "Silo Server GHCR manifest")?;
+            serde_json::from_slice(&plat_bytes)
+                .map_err(|e| format!("invalid Silo platform manifest JSON: {e}"))?
+        } else {
+            index
+        };
+
+    let config_digest = manifest
+        .get("config")
+        .and_then(|c| c.get("digest"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing config digest in Silo Server GHCR manifest".to_string())?;
+    if !is_sha256_digest(config_digest) {
+        return Err(format!(
+            "invalid Silo Server GHCR config digest: {config_digest}"
+        ));
+    }
+
+    let config_bytes = http_get_bytes_with_headers(
+        &format!("{reg_base}/blobs/{config_digest}"),
+        &[("Authorization", auth_header.as_str())],
+    )?;
+    verify_sha256_bytes(&config_bytes, config_digest, "Silo Server GHCR config blob")?;
+    let config: serde_json::Value = serde_json::from_slice(&config_bytes)
+        .map_err(|e| format!("invalid Silo OCI config JSON: {e}"))?;
+
+    let img_os = config
+        .get("os")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !img_os.eq_ignore_ascii_case("linux") {
+        return Err(format!(
+            "unexpected Silo Server GHCR image OS: {}",
+            if img_os.is_empty() {
+                "<missing>"
+            } else {
+                img_os
+            }
+        ));
+    }
+    let img_arch = config
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !img_arch.eq_ignore_ascii_case(oci_arch) {
+        return Err(format!(
+            "unexpected Silo Server GHCR image arch: {} (expected {oci_arch})",
+            if img_arch.is_empty() {
+                "<missing>"
+            } else {
+                img_arch
+            }
+        ));
+    }
+
+    config
+        .get("config")
+        .and_then(|c| c.get("Labels"))
+        .and_then(|l| l.get("org.opencontainers.image.revision"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "Silo Server GHCR image missing valid 40-char revision label".to_string())
 }
 
 fn load_package_automation_spec(
@@ -644,6 +825,9 @@ fn discover_live_upstream_target_version(
                 .ok_or_else(|| format!("invalid PyPI version {:?} for {pypi_pkg}", ver))
         }
         "git" => {
+            if pkg_id.eq_ignore_ascii_case("silo") {
+                return discover_latest_silo_oci_revision(std::env::consts::ARCH);
+            }
             let normalize_short_sha =
                 |sha: &str| normalize_discovered_target_version(sha.get(..12).unwrap_or(sha));
             if let Some(repo) = spec_non_empty_str(&spec, "update_repo") {

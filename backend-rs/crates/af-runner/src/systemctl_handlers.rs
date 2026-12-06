@@ -124,6 +124,8 @@ pub fn is_managed_runner_systemd_unit(raw_unit: &str) -> bool {
             | "af-maintainerr"
             | "palate"
             | "af-palate"
+            | "silo"
+            | "af-silo"
             | "kasmvnc"
             | "af-kasmvnc"
             | "mcvnc"

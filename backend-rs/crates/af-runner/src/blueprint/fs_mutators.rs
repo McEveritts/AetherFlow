@@ -779,25 +779,25 @@ pub fn mutate_systemd_aspnetcore_urls(file_path: &Path, port: i32) -> Result<boo
     Ok(true)
 }
 
-pub fn mutate_dispatcharr_port(file_path: &Path, port: i32) -> Result<bool, String> {
+pub fn mutate_env_key(file_path: &Path, key: &str, value: &str) -> Result<bool, String> {
     let existing = read_mutation_text(file_path).map_err(|error| error.to_string())?;
-    let port_str = port.to_string();
     for line in existing.lines() {
         let trimmed = line.trim();
         if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            if lhs.trim() == "DISPATCHARR_PORT" {
+            if lhs.trim() == key {
                 let clean_rhs = rhs.trim().trim_matches('"').trim_matches('\'').trim();
-                if clean_rhs == port_str {
+                if clean_rhs == value {
                     return Ok(false);
                 }
             }
         }
     }
-    let setting = format!("DISPATCHARR_PORT={}", port);
-    let pattern = Regex::new(r"(?m)^\s*DISPATCHARR_PORT\s*=.*$").unwrap();
+    let setting = format!("{}={}", key, value);
+    let escaped_key = regex::escape(key);
+    let pattern = Regex::new(&format!(r"(?m)^\s*{}\s*=.*$", escaped_key)).unwrap();
     let updated = if pattern.is_match(&existing) {
         pattern
-            .replace_all(&existing, setting.as_str())
+            .replace_all(&existing, regex::NoExpand(setting.as_str()))
             .into_owned()
     } else {
         format!(
@@ -817,6 +817,10 @@ pub fn mutate_dispatcharr_port(file_path: &Path, port: i32) -> Result<bool, Stri
     backup_config_file(file_path)?;
     write_file_atomic(file_path, updated.as_bytes())?;
     Ok(true)
+}
+
+pub fn mutate_dispatcharr_port(file_path: &Path, port: i32) -> Result<bool, String> {
+    mutate_env_key(file_path, "DISPATCHARR_PORT", &port.to_string())
 }
 
 pub(crate) fn mutate_transmission_whitelist(

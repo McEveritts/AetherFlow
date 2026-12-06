@@ -574,6 +574,25 @@ fn extract_service_app_runtime_meta(
             }
         }
 
+        "silo" => {
+            if let Some(content) = read_runner_config_text("/etc/silo/silo.env") {
+                let port = parse_valid_runner_port(&extract_runner_ini_value(&content, &["PORT"]));
+                if port > 0 {
+                    meta.configured_port = port;
+                }
+            }
+            if meta.configured_port == 0 {
+                if let Some(content) =
+                    read_runner_config_text("/etc/systemd/system/af-silo.service")
+                {
+                    let port = extract_runner_systemd_or_apache_port(&content);
+                    if port > 0 {
+                        meta.configured_port = port;
+                    }
+                }
+            }
+        }
+
         "duplicati" => {
             for raw_path in &[
                 "/etc/duplicati/duplicati.env",

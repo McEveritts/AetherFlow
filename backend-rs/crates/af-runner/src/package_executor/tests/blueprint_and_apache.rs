@@ -1082,3 +1082,44 @@ fn apache_htpasswd_provisions_bcrypt_and_fails_closed_without_credentials() {
     assert_eq!(fs::read_to_string(&path).unwrap(), entry);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn silo_blueprint_config_mutates_port_preserves_env_and_rejects_compat_collisions() {
+    let root = create_isolated_test_dir("blueprint-silo-env");
+    let env_file = root.join("etc/silo/silo.env");
+    fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    fs::write(
+        &env_file,
+        "SECRET_KEY=silo-preserve-key\nJF_PORT=8097\nABS_PORT=13379\nPORT=8090\n",
+    )
+    .unwrap();
+
+    try_apply_runner_blueprint_app_config_with_ingress(Some(&root), "silo", 18090, |_| Ok(None))
+        .expect("silo blueprint_config mutation should succeed");
+
+    let updated = fs::read_to_string(&env_file).unwrap();
+    assert!(updated.contains("PORT=18090"), "updated={updated}");
+    assert!(
+        updated.contains("SECRET_KEY=silo-preserve-key"),
+        "updated={updated}"
+    );
+    assert!(updated.contains("JF_PORT=8097"), "updated={updated}");
+    assert!(updated.contains("ABS_PORT=13379"), "updated={updated}");
+
+    for (conflict_port, compat_key) in [(8097, "JF_PORT"), (13379, "ABS_PORT")] {
+        let err = try_apply_runner_blueprint_app_config_with_ingress(
+            Some(&root),
+            "silo",
+            conflict_port,
+            |_| Ok(None),
+        )
+        .expect_err("expected silo compat port collision to fail");
+        assert!(
+            err.to_string().contains(compat_key),
+            "expected {compat_key} error, got: {err}"
+        );
+        assert_eq!(fs::read_to_string(&env_file).unwrap(), updated);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

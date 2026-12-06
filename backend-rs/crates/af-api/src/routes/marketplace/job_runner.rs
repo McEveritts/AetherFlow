@@ -681,8 +681,14 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
             let matches_target = match achieved_ver.as_deref() {
                 Some(achieved) if !achieved.trim().is_empty() => {
                     if !target.is_empty() {
+                        let mut env_cfg = af_runner::PackageExecutionEnv::default();
+                        if let Some(root) = fs_root_override.as_deref() {
+                            env_cfg.fs_root = Some(std::path::PathBuf::from(root));
+                        }
                         af_runner::af_release::lifecycle::package_version_matches_target(
                             &clean_id, achieved, target,
+                        ) || af_runner::package_lifecycle::silo_image_version_matches_target(
+                            &clean_id, target, &env_cfg,
                         )
                     } else {
                         true

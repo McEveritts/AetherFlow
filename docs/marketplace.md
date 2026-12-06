@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **79 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **80 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,13 +11,13 @@ AetherMarketplace manages a catalog of **79 native Linux applications** for medi
 
 ---
 
-## Managed Application Library (79 Packages)
+## Managed Application Library (80 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
 | Marketplace category | Applications |
 | :--- | :--- |
-| Media | Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
+| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
 | Downloaders | qBittorrent, Deluge, Transmission, SABnzbd, NZBGet, Flood, Autobrr, Qui, rTorrent, ruTorrent, pyLoad, SeedCross |
 | Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati |
 | Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
@@ -70,6 +70,13 @@ Piped and Invidious are experimental and have [additional installation requireme
 - Standard or pinned updates verify the official `Listenarrs/Listenarr` asset URL and SHA-256 digest before extracting `Listenarr.Api`, and inspect `/opt/Listenarr/.af-version` without running the server binary (`sudo af package update listenarr --target-version <ver>` passes `expected_target_version` in the runner request).
   - For a pinned fresh install via `af-runner`, run `sudo env AF_TARGET_VERSION=<ver> af package install listenarr` (`af package install` reads `AF_TARGET_VERSION` despite having no `--target-version` flag). Direct root `bash /opt/AetherFlow/current/packages/package/install/installpackage-listenarr` bypasses `af-runner` locks, quiescence, and `app_ingress_configs` (`AF_PACKAGE_ACTION` defaults to `install`; optional `AF_APP_PORT`) — avoid it during active UI/CLI jobs and reconcile **Services** / **External access** if overriding ports or ingress.
 - Listenarr stores its runtime database, `appsettings.json`, and keys under `/var/lib/listenarr/config`, mounted onto the real directory `/opt/Listenarr/config` via systemd `BindPaths=/var/lib/listenarr/config:/opt/Listenarr/config` (not a symlink, because Listenarr >= v1.10.6 rejects symlinks outside its content root). Updates and reinstalls preserve configured port, bind address, and custom service `Environment=` lines and safely migrate legacy `/opt/Listenarr/config` directories with rollback protection. Ordinary uninstall retains `/var/lib/listenarr`; explicit `DELETE_DATA=true` purges it.
+
+### Silo Server
+
+- **Silo Server** ([siloserver.org](https://siloserver.org/), [Silo-Server/silo-server](https://github.com/Silo-Server/silo-server)) is a pre-release Go + React 19 media server deployed natively under `af-silo.service` on Linux `amd64` and `arm64`. **Requires `libvips >= 8.13`** (supported on Debian 12/13 and Ubuntu 24.04+; Ubuntu 22.04 ships `libvips 8.12.1` and is unsupported). The installer extracts only `/usr/local/bin/silo` from the official multi-platform GHCR OCI image (`ghcr.io/silo-server/silo-server`) after verifying the OCI manifest, config, architecture, and layer SHA-256 digests, checks runtime linkage with `ldd -r`, and records the exact 40-character commit revision in `/opt/silo/.af-version`. Update discovery queries GHCR `latest` so updates are only advertised when a matching platform image is published.
+- **PostgreSQL + `pgvector` (>= 0.7.0) & Redis**: Silo stores its catalog in a dedicated `af_silo` PostgreSQL database (with `POSTGRES_TUNE=off` so shared AetherFlow PostgreSQL settings are untouched) and uses local Redis DB `2` (`redis://127.0.0.1:6379/2`). If the host distribution lacks `pgvector >= 0.7.0` (required for Silo's `halfvec` indexes), the installer automatically configures the official PGDG APT repository (after verifying its pinned signing-key SHA-256) with strict APT pinning (`/etc/apt/preferences.d/aetherflow-silo-pgdg.pref`, priority 100 default, 500 only for `postgresql-<major>-pgvector` and `postgresql-client-<major>`) so the shared PostgreSQL cluster is never upgraded to a new major version.
+- **Zero-conflict Jellyfin & Audiobookshelf coexistence**: Silo's web UI listens on port **8090** (or AetherFlow's allocated fallback port), while its Jellyfin-compatible and Audiobookshelf-compatible endpoints default to non-conflicting ports **8091** (`JF_PORT`) and **13379** (`ABS_PORT`) — reserving `8096` for Jellyfin, `8097` for Emby, and `13378` for Audiobookshelf across both the installer and AetherFlow's port allocator. FFmpeg reuses `/usr/lib/jellyfin-ffmpeg/ffmpeg` when Jellyfin is already installed, shares `/etc/apt/sources.list.d/jellyfin.sources` cleanly, marks `jellyfin-ffmpeg*` manual, and `removepackage-jellyfin` keeps `jellyfin-ffmpeg*` and the shared repo intact while Silo is installed. Silo's optional runtime Jellyfin Web UI builder (`compat-web install`) requires `git`, Node.js >= 24, and `npm` if enabled by the operator.
+- **Storage, secrets & backup**: Persistent transcode, download-artifact, and artwork paths are pinned to `/var/cache/silo/transcode`, `/var/lib/silo/downloads`, and `/var/lib/silo/artwork` (keeping them out of `PrivateTmp=yes` tmpfs). `SECRET_KEY` and `SILO_DB_PASSWORD` are generated once in `/etc/silo/silo.env` (`0640`, `root:silo`) and preserved across updates and ordinary uninstalls. Back up `/etc/silo/silo.env` separately from database dumps (`SECRET_KEY` is required to decrypt stored credentials). Explicit purge (`DELETE_DATA=true`) terminates active sessions (`DROP DATABASE ... WITH (FORCE)`), flushes Redis DB 2, and removes `/var/lib/silo`, `/var/cache/silo`, `/etc/silo`, `/var/backups/aetherflow-silo.*`, and the `silo` service account.
 
 ### Dispatcharr
 
@@ -151,7 +158,7 @@ By default, clients need **28442/TCP and UDP**. Allow **28441/TCP** from the des
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 79-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 80-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 

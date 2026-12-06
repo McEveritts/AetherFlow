@@ -3828,3 +3828,79 @@ fn w1b_01_open_and_read_regular_config_allows_managed_current_symlink_and_reject
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn silo_version_probe_certifies_receipt_without_git_checkout_and_supports_image_version_receipt() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = env::temp_dir().join(format!("af-runner-silo-probe-{}", uuid::Uuid::new_v4()));
+    let opt_silo = root.join("opt/silo");
+    fs::create_dir_all(&opt_silo).unwrap();
+    let rev = "b21744ba97aabd33569629c2f18dacc4ea77b134";
+    fs::write(opt_silo.join(".af-version"), format!("{rev}\n")).unwrap();
+    fs::write(opt_silo.join(".af-image-version"), "build-3332\n").unwrap();
+    let bin = opt_silo.join("silo");
+    fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env_cfg = PackageExecutionEnv {
+        fs_root: Some(root.clone()),
+        ..Default::default()
+    };
+
+    // Silo has update_source="git" for GHCR revision tracking, but no .git checkout on disk.
+    let live = crate::package_lifecycle::probe_live_runtime_version("silo", &env_cfg);
+    assert!(
+        matches!(
+            live,
+            crate::package_lifecycle::LiveRuntimeProbeOutcome::NotConfigured
+        ),
+        "expected NotConfigured for silo without .git checkout, got: {live:?}"
+    );
+    let verified = crate::package_lifecycle::resolve_verified_installed_version("silo", &env_cfg);
+    assert_eq!(verified.as_deref(), Some(rev));
+    assert!(crate::package_lifecycle::silo_image_version_matches_target(
+        "silo",
+        "build-3332",
+        &env_cfg
+    ));
+    assert!(
+        !crate::package_lifecycle::silo_image_version_matches_target(
+            "silo",
+            "build-9999",
+            &env_cfg
+        )
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn silo_compat_ports_fall_back_to_world_readable_af_ports_and_env_mutator_escapes_dollar() {
+    let root = env::temp_dir().join(format!("af-runner-silo-ports-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("opt/silo")).unwrap();
+    fs::write(
+        root.join("opt/silo/.af-ports"),
+        "PORT=8090\nJF_PORT=18096\nABS_PORT=18378\n",
+    )
+    .unwrap();
+
+    // Without /etc/silo/silo.env (e.g. unprivileged af-api), .af-ports supplies custom compat ports.
+    let ports = crate::extract_silo_compat_ports_for_root(Some(&root));
+    assert_eq!(ports, std::collections::BTreeSet::from([18096, 18378]));
+
+    // mutate_env_key must treat `$` literally rather than as regex capture expansion.
+    let env_file = root.join("opt/silo/test.env");
+    fs::write(&env_file, "SECRET_KEY=old\n").unwrap();
+    let changed =
+        crate::blueprint::mutate_env_key(&env_file, "SECRET_KEY", "$0$1$$literal").unwrap();
+    assert!(changed);
+    assert_eq!(
+        fs::read_to_string(&env_file).unwrap(),
+        "SECRET_KEY=$0$1$$literal\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

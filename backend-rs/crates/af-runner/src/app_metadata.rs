@@ -27,7 +27,8 @@ pub(super) use parsers::dispatcharr_runtime_port;
 pub(super) use parsers::{app_metadata_users, resolve_runner_fs_path};
 pub use parsers::{query_app_metadata_sqlite, read_app_metadata_config};
 pub use rclone::{
-    extract_rclone_runtime_api_port_for_root, parse_rclone_env_api_port, parse_rclone_port_value,
-    parse_rclone_unit_ports, rclone_extra_reserved_ports, rclone_secondary_port_update_for_root,
-    read_rclone_unit_text_for_root, RcloneUnitPorts,
+    extract_rclone_runtime_api_port_for_root, extract_silo_compat_ports_for_root,
+    parse_rclone_env_api_port, parse_rclone_port_value, parse_rclone_unit_ports,
+    rclone_extra_reserved_ports, rclone_secondary_port_update_for_root,
+    read_rclone_unit_text_for_root, silo_extra_reserved_ports, RcloneUnitPorts,
 };

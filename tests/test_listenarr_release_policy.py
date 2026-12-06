@@ -102,8 +102,8 @@ class ListenarrReleasePolicyTests(unittest.TestCase):
         packages = json.loads((ROOT / "config/packages.json").read_text())
         automation = json.loads((ROOT / "config/package_automation.json").read_text())
 
-        self.assertEqual(len(packages), 79)
-        self.assertEqual(len(automation), 79)
+        self.assertEqual(len(packages), 80)
+        self.assertEqual(len(automation), 80)
 
         prerelease_packages = [
             name for name, spec in automation.items()

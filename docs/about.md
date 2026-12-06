@@ -2,7 +2,7 @@
 
 AetherFlow is a self-hosted control plane for bare-metal Linux servers running media servers, seedboxes, and automation services directly under `systemd` and `Apache2`.
 
-Rather than layering container orchestration over host services, AetherFlow consolidates 79 bare-metal Marketplace applications, capability-scoped tenant file management, real-time hardware and streaming telemetry, peer-to-peer multi-server clustering, subdomain TLS ingress, and human-gated AI diagnostics behind a single Rust control plane.
+Rather than layering container orchestration over host services, AetherFlow consolidates 80 bare-metal Marketplace applications, capability-scoped tenant file management, real-time hardware and streaming telemetry, peer-to-peer multi-server clustering, subdomain TLS ingress, and human-gated AI diagnostics behind a single Rust control plane.
 
 > [!NOTE]
 > AetherFlow v4.0.3 compiles the 12-crate `backend-rs` workspace into `aetherflow-api` (unprivileged web API + `aetherflow-api runner` root socket daemon), `bin/af` (unified administrative CLI), `bin/speedtest-backend` (native Rust LibreSpeed server), and `bin/af-transcode` (Jellyfin FFmpeg shim and remote transcode worker), paired with the 4-crate Leptos Rust/WASM dashboard (`frontend-rs`) shipped as external `web/dist` assets.
@@ -57,9 +57,9 @@ A multi-provider assistant integrated into the control plane (Gemini, Anthropic 
 - **Service Action Detection**: Extracts supported service `stop` and `restart` proposals for allowlisted service names from assistant responses for administrator callers.
 - **Action Approval Gate**: Queues proposed service actions in SQLite (`pending_actions`) inside the **Approval Inbox** for explicit administrator approval or rejection before execution.
 
-### 4. AetherMarketplace (79 Bare-Metal Apps) & Plugin Platform
+### 4. AetherMarketplace (80 Bare-Metal Apps) & Plugin Platform
 
-A managed catalog of **79 native Linux applications** including Plex, Jellyfin, the `*Arr` stack, Palate, Maintainerr, Dispatcharr, Threadfin, qBittorrent, Qui, Autobrr, McVNC, KasmVNC, Tailscale, and WireGuard ([AetherMarketplace](./marketplace.md)):
+A managed catalog of **80 native Linux applications** including Plex, Jellyfin, Silo Server, the `*Arr` stack, Palate, Maintainerr, Dispatcharr, Threadfin, qBittorrent, Qui, Autobrr, McVNC, KasmVNC, Tailscale, and WireGuard ([AetherMarketplace](./marketplace.md)):
 
 - **Managed Lifecycles**: Installation, in-place update, reinstall, and data-preserving removal workflows backed by locked Bash installers by default and 9 opt-in declarative Rust recipes (`AETHERFLOW_ENABLE_RUST_PACKAGES=1`).
 - **Automatic Subdomain Ingress**: Provisions `<app>.<baseDomain>` for HTTP-capable applications through Apache2, the reverse-proxy [Subdomain Gateway](./security.md#authentication--perimeter-sso), and `af-certbot-sync` (the root Let's Encrypt certificate synchronization helper).

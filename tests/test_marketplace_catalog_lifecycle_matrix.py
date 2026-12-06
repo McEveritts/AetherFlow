@@ -38,7 +38,7 @@ CATALOG_APPS = (
     "kavita", "calibreweb", "librespeed", "thelounge", "znc", "scrutiny", "paperless-ngx",
     "n8n", "palate", "gitea", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
-    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy",
+    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy", "silo",
 )
 CATALOG = {entry["name"]: entry for entry in json.loads((ROOT / "config/packages.json").read_text())}
 PORT_CONFIG_EXPECTATIONS = {
@@ -140,6 +140,12 @@ PORT_CONFIG_EXPECTATIONS = {
         ("etc/outlinevpn/outlinevpn.env", r"(?m)^SB_API_PORT=28441$"),
         ("var/lib/outlinevpn/shadowbox_server_config.json", r"\"portForNewAccessKeys\": 28442\b"),
     ),
+    "silo": (
+        ("etc/silo/silo.env", r"(?m)^PORT={port}$"),
+        ("etc/silo/silo.env", r"(?m)^JF_PORT=8091$"),
+        ("etc/silo/silo.env", r"(?m)^ABS_PORT=13379$"),
+        ("etc/silo/silo.env", r"(?m)^POSTGRES_TUNE=off$"),
+    ),
 }
 
 VERSION_RECEIPT_EXPECTATIONS = {
@@ -183,6 +189,7 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "unmanic": ("opt/unmanic/.af-version",), "xrdp": ("var/lib/xrdp/.af-version",),
     "x2go": ("var/lib/x2go/.af-version",), "piped": ("opt/piped/.af-version",),
     "invidious": ("opt/invidious/.af-version",), "outlinevpn": ("opt/outlinevpn/.af-version",),
+    "silo": ("opt/silo/.af-version",),
 }
 
 CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
@@ -326,6 +333,11 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
         "etc/invidious/operator-data.sentinel",
     ),
     "outlinevpn": ("var/lib/outlinevpn/operator-data.sentinel", "etc/outlinevpn/operator-data.sentinel"),
+    "silo": (
+        "var/lib/silo/operator-data.sentinel",
+        "var/cache/silo/operator-data.sentinel",
+        "etc/silo/operator-data.sentinel",
+    ),
 }
 
 
@@ -455,6 +467,8 @@ if command == 'systemctl':
             print('')
         elif 'ExecMainPID' in arguments and '--value' in arguments:
             print('123' if active else '0')
+        elif 'NRestarts' in arguments and '--value' in arguments:
+            print('0')
         elif '-P' in arguments and 'User' in arguments:
             print(app)
         else:
@@ -570,6 +584,7 @@ elif command in ('curl', 'wget'):
             return
         pathlib.Path(str(destination) + '.sha256').write_text(hashlib.sha256(payload).hexdigest() + '\n')
     vaultwarden_registry = 'https://ghcr.io/v2/dani-garcia/vaultwarden/'
+    silo_registry = 'https://ghcr.io/v2/silo-server/silo-server/'
     if app == 'vaultwarden' and url.startswith(vaultwarden_registry):
         resource = url.removeprefix(vaultwarden_registry)
         release = (root / 'release.tar.gz').read_bytes()
@@ -624,6 +639,42 @@ elif command in ('curl', 'wget'):
             pathlib.Path(target).write_bytes(base_layer)
         elif resource == 'blobs/' + layer_digests[1]:
             pathlib.Path(target).write_bytes(b'corrupt layer' if failure == 'archive' else outline_layer)
+        else:
+            sys.exit(22)
+    elif app == 'silo' and url.startswith(silo_registry):
+        resource = url.removeprefix(silo_registry)
+        release = (root / 'release.tar.gz').read_bytes()
+        layer_digest = 'sha256:' + hashlib.sha256(release).hexdigest()
+        if failure == 'oci-layer-checksum':
+            layer_digest = 'sha256:' + '0' * 64
+        elif failure == 'oci-layer-digest':
+            layer_digest = 'sha256:fixture-layer'
+        image_rev = os.environ.get('AF_FIXTURE_SILO_REVISION', hashlib.sha1(version.encode()).hexdigest())
+        if failure == 'oci-version':
+            image_rev = '0' * 40
+        config = json.dumps({
+            'os': 'linux',
+            'architecture': 'amd64',
+            'config': {'Labels': {
+                'org.opencontainers.image.revision': image_rev,
+                'org.opencontainers.image.version': version,
+            }},
+            'history': [{'created_by': 'COPY /silo /usr/local/bin/silo # buildkit'}],
+        }).encode()
+        config_digest = 'sha256:' + hashlib.sha256(config).hexdigest()
+        manifest = json.dumps({'config': {'digest': config_digest}, 'layers': [{'digest': layer_digest}]}).encode()
+        manifest_digest = 'sha256:' + hashlib.sha256(manifest).hexdigest()
+        if failure == 'download':
+            sys.exit(22)
+        if resource.startswith('manifests/') and resource != 'manifests/' + manifest_digest:
+            index = {'manifests': [{'digest': manifest_digest, 'platform': {'architecture': 'amd64', 'os': 'linux'}}]}
+            sys.stdout.write(json.dumps(index))
+        elif resource == 'manifests/' + manifest_digest:
+            pathlib.Path(target).write_bytes(manifest)
+        elif resource == 'blobs/' + config_digest:
+            pathlib.Path(target).write_bytes(config + (b' ' if failure == 'oci-config-checksum' else b''))
+        elif resource == 'blobs/' + layer_digest:
+            pathlib.Path(target).write_bytes(b'corrupt release' if failure == 'archive' else release)
         else:
             sys.exit(22)
     elif target and target != '/dev/null':
@@ -732,7 +783,7 @@ elif command == 'jq':
     if app == 'notifiarr' and os.environ.get('AF_FIXTURE_NOTIFIARR_GZIP'):
         sys.exit(subprocess.run(['/usr/bin/jq', *arguments], input=incoming, text=True).returncode)
     elif 'token' in query: print('fixture-token')
-    elif app == 'vaultwarden':
+    elif app in ('vaultwarden', 'silo'):
         data = json.loads(incoming)
         if '.manifests' in query:
             arch = arguments[arguments.index('arch') + 1]
@@ -744,6 +795,8 @@ elif command == 'jq':
                         break
         elif '.config.digest' in query:
             print(data.get('config', {}).get('digest', ''))
+        elif 'org.opencontainers.image.revision' in query:
+            print(data.get('config', {}).get('Labels', {}).get('org.opencontainers.image.revision', ''))
         elif 'org.opencontainers.image.version' in query:
             print(data.get('config', {}).get('Labels', {}).get('org.opencontainers.image.version', ''))
         elif '.layers' in query:
@@ -810,6 +863,14 @@ elif command in ('sudo', 'runuser', 'su'):
         print('AdGuard Home, version v' + version)
     if command == 'runuser' and 'psql' in arguments and 'SELECT (SELECT count(*) FROM pg_database' in program:
         print('0')
+    if command == 'runuser' and 'psql' in arguments:
+        joined_args = ' '.join(arguments)
+        if 'SHOW server_version_num' in joined_args:
+            print('170004')
+        elif 'SHOW port' in joined_args:
+            print('5432')
+        elif 'pg_available_extensions' in joined_args:
+            print('0.8.0')
     if app == 'seedcross' and 'operator_settings = importlib.import_module' in program:
         assert command == 'su' and arguments[:3] == ['-s', '/bin/bash', 'seedcross']
         sys.exit(subprocess.run(['/usr/bin/python3', '-c', program], cwd=root / 'opt/seedcross').returncode)
@@ -925,7 +986,7 @@ elif command == 'dpkg':
     print('amd64' if '--print-architecture' in arguments else '')
 elif command == 'dpkg-deb': print(version)
 elif command == 'dpkg-query':
-    selected = version
+    selected = '8.16.1-1' if arguments and arguments[-1] in ('libvips42t64', 'libvips42') else version
     if os.environ.get('AF_FIXTURE_PERSISTENT_APT') == '1':
         state_file = root / 'dpkg-state.json'
         state = json.loads(state_file.read_text()) if state_file.exists() else {}
@@ -1252,6 +1313,7 @@ youtube_private_port() {
         files["Ombi"] = executable
         files["flaresolverr/flaresolverr"] = executable
         files["Listenarr.Api"] = executable
+        files["usr/local/bin/silo"] = executable
         files["web-vault/index.html"] = "fixture vault\n"
         files["frontend/server/app.js"] = executable
         repository = self.root / "repository"
@@ -2110,8 +2172,8 @@ if command == 'sudo' and 'maintenance:install' in arguments and os.environ.get('
                 self.assertEqual(observed.returncode, 0, observed.stderr)
                 self.assertTrue(observed.stdout.strip())
 
-    def test_catalog_has_exactly_the_explicit_78_apps(self):
-        self.assertEqual(len(CATALOG_APPS), 79)
+    def test_catalog_has_exactly_the_explicit_80_apps(self):
+        self.assertEqual(len(CATALOG_APPS), 80)
         self.assertEqual(set(CATALOG_APPS), set(CATALOG))
         self.assertEqual(set(CANONICAL_APP_STATE_SENTINELS), set(CATALOG_APPS))
         self.assertEqual(set(PORT_CONFIG_EXPECTATIONS), set(CATALOG_APPS))
@@ -2285,8 +2347,8 @@ ensure_node {major}
                         self.assertTrue(any("nodejs" in command for command in commands))
                         self.assertIn(f"[BOOTSTRAP-PROVENANCE] url={expected_url} sha256={fixture_nodesource_digest}", log_text)
 
-    def test_all_78_remove_scripts_purge_canonical_state_sentinels(self):
-        self.assertEqual(len(CATALOG_APPS), 79)
+    def test_all_80_remove_scripts_purge_canonical_state_sentinels(self):
+        self.assertEqual(len(CATALOG_APPS), 80)
         sentinel_coverage_gaps = []
         for app in CATALOG_APPS:
             source = (ROOT / f"packages/package/remove/removepackage-{app}").read_text()

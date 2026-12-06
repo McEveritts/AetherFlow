@@ -825,5 +825,16 @@
         "service_name": "af-invidious",
         "default_port": 8281,
         "web_path": "/"
+    },
+    {
+        "name": "silo",
+        "label": "Silo Server",
+        "description": "Modern self-hosted media server with Go backend, React UI, hardware transcoding, PostgreSQL + pgvector, and non-conflicting Jellyfin/Audiobookshelf compatibility ports. Pre-release tracking official GHCR builds (Debian 12/13 or Ubuntu 24.04+; requires libvips >= 8.13).",
+        "lock_file": "/install/.silo.lock",
+        "category": "Media",
+        "service_type": "systemd",
+        "service_name": "af-silo",
+        "default_port": 8090,
+        "web_path": "/"
     }
 ]

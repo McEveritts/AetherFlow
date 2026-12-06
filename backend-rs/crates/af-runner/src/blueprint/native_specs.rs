@@ -211,6 +211,10 @@ pub fn native_app_spec(canonical_app: &str, bp_config_path: &str) -> NativeAppSp
             config_paths: vec!["/etc/dispatcharr/dispatcharr.env".to_string()],
             sqlite_db_path: None,
         },
+        "silo" => NativeAppSpec {
+            config_paths: vec!["/etc/silo/silo.env".to_string()],
+            sqlite_db_path: None,
+        },
         "gitea" => NativeAppSpec {
             config_paths: vec!["/etc/gitea/app.ini".to_string()],
             sqlite_db_path: None,

@@ -27,7 +27,7 @@ fn package_list_matches_the_resolved_catalog_in_id_order() {
     let mut catalog: Vec<af_models::Package> =
         serde_json::from_str(include_str!("../../../../../config/packages.json")).unwrap();
     catalog.sort_by(|left, right| left.name.cmp(&right.name));
-    assert_eq!(catalog.len(), 79);
+    assert_eq!(catalog.len(), 80);
     let actual = entries();
     assert_eq!(actual.len(), catalog.len());
     for (entry, package) in actual.iter().zip(&catalog) {
@@ -920,4 +920,128 @@ fn outline_cli_resolves_server_tag_to_install_target() {
     .unwrap();
     assert_eq!(target, "1.12.3");
     server.join().unwrap();
+}
+
+#[test]
+fn silo_cli_live_discovery_queries_ghcr_oci_revision_with_sha256_verification() {
+    use sha2::{Digest, Sha256};
+
+    let sha256_digest = |body: &str| -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(body.as_bytes())))
+    };
+
+    let oci_arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => panic!("unexpected test host arch: {other}"),
+    };
+    let rev = "b21744ba97aabd33569629c2f18dacc4ea77b134";
+    let cfg_body = format!(
+        r#"{{"os":"linux","architecture":"{oci_arch}","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}"}}}}}}"#
+    );
+    let cfg_digest = sha256_digest(&cfg_body);
+    let plat_body = format!(r#"{{"config":{{"digest":"{cfg_digest}"}},"layers":[]}}"#);
+    let plat_digest = sha256_digest(&plat_body);
+    let index_body = format!(
+        r#"{{"manifests":[{{"digest":"{plat_digest}","platform":{{"os":"linux","architecture":"{oci_arch}"}}}}]}}"#
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let plat_path = format!("/v2/silo-server/silo-server/manifests/{plat_digest}");
+    let cfg_path = format!("/v2/silo-server/silo-server/blobs/{cfg_digest}");
+    let server_handle = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let body = if path.starts_with("/token") {
+                r#"{"token":"cli-test-token"}"#.to_string()
+            } else if path == "/v2/silo-server/silo-server/manifests/latest" {
+                index_body.clone()
+            } else if path == plat_path {
+                plat_body.clone()
+            } else if path == cfg_path {
+                cfg_body.clone()
+            } else {
+                panic!("unexpected Silo GHCR request path: {path}");
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!("af-cli-silo-ghcr-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("install")).unwrap();
+    std::fs::write(root.join("install/.silo.lock"), "installed\n").unwrap();
+    std::fs::create_dir_all(root.join("etc/silo")).unwrap();
+    std::fs::write(root.join("etc/silo/silo.env"), "PORT=8090\n").unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let repo_packages_json = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../config/packages.json")
+        .canonicalize()
+        .unwrap();
+    std::fs::copy(&repo_packages_json, root.join("config/packages.json")).unwrap();
+    std::fs::write(
+        root.join("config/package_automation.json"),
+        serde_json::to_string(&json!({
+            "silo": {
+                "update_source": "git",
+                "update_repo": "Silo-Server/silo-server",
+                "update_repo_url": "https://github.com/Silo-Server/silo-server.git"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    struct RestoreEnv {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _guard_base = RestoreEnv {
+        key: "AETHERFLOW_SILO_GHCR_BASE",
+        prev: std::env::var("AETHERFLOW_SILO_GHCR_BASE").ok(),
+    };
+    let _guard_pkgs = RestoreEnv {
+        key: "AETHERFLOW_PACKAGES_CONFIG",
+        prev: std::env::var("AETHERFLOW_PACKAGES_CONFIG").ok(),
+    };
+    std::env::set_var("AETHERFLOW_SILO_GHCR_BASE", format!("http://{addr}"));
+    std::env::set_var("AETHERFLOW_PACKAGES_CONFIG", &repo_packages_json);
+
+    let root_str = root.to_string_lossy().to_string();
+    let client = UnixSocketRunnerClient::new(Path::new("/nonexistent/af-runner.sock"));
+    let inv =
+        parse_cli_args(["--json", "--dry-run", "--root", &root_str, "update", "silo"]).unwrap();
+    let env_res = execute_invocation(&inv, &client);
+
+    drop(_guard_pkgs);
+    drop(_guard_base);
+    server_handle.join().unwrap();
+
+    assert_eq!(env_res.status, "ok", "{}", env_res.message);
+    assert_eq!(
+        env_res.data.as_ref().unwrap()["request"]["expected_target_version"],
+        rev
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

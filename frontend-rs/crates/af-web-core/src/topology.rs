@@ -345,6 +345,7 @@ pub fn format_service_name(slug: &str) -> String {
         "wireguard" => "WireGuard".into(),
         "outlinevpn" | "af-outlinevpn" => "Outline VPN".into(),
         "paperless" => "Paperless-ngx".into(),
+        "silo" | "af-silo" => "Silo Server".into(),
         _ => slug
             .split(['-', '_'])
             .map(|word| {
@@ -537,6 +538,8 @@ fn classify_icon(id: &str, service_id: &str, tier: TopologyTier) -> TopologyIcon
             || norm.starts_with("calibre")
             || norm.starts_with("kavita")
             || norm.starts_with("tautulli")
+            || norm.starts_with("silo")
+            || norm.starts_with("afsilo")
             || norm.contains("media")
         {
             return TopologyIconKind::Media;
@@ -2316,6 +2319,16 @@ mod tests {
         assert_eq!(
             format_service_name("aetherflow-runner"),
             "AetherFlow Runner"
+        );
+        assert_eq!(format_service_name("silo"), "Silo Server");
+        assert_eq!(format_service_name("af-silo"), "Silo Server");
+        assert_eq!(
+            classify_icon("Silo Server", "silo", TopologyTier::Service),
+            TopologyIconKind::Media
+        );
+        assert_eq!(
+            classify_icon("af-silo", "af-silo", TopologyTier::Service),
+            TopologyIconKind::Media
         );
     }
 

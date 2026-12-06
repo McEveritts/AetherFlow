@@ -141,6 +141,7 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
     match clean.as_str() {
         "af-maintainerr" => "maintainerr".to_string(),
         "af-palate" => "palate".to_string(),
+        "af-silo" => "silo".to_string(),
         "af-kasmvnc" => "kasmvnc".to_string(),
         "af-mcvnc" => "mcvnc".to_string(),
         "af-outlinevpn" => "outlinevpn".to_string(),
@@ -523,6 +524,7 @@ pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Packag
         ],
         "maintainerr" => vec!["af-maintainerr".to_string()],
         "palate" => vec!["af-palate".to_string()],
+        "silo" => vec!["af-silo".to_string()],
         "wireguard" => vec!["wg-quick@wg0".to_string()],
         "tailscale" => vec!["tailscaled".to_string()],
         "outlinevpn" | "af-outlinevpn" => vec!["af-outlinevpn".to_string()],

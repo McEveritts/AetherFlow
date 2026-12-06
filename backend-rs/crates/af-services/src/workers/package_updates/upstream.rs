@@ -285,6 +285,9 @@ pub(in crate::workers) async fn detect_latest_version(
     {
         return detect_latest_piped_manifest().await;
     }
+    if pkg.name.eq_ignore_ascii_case("silo") {
+        return detect_latest_silo_oci_revision(client, env::consts::ARCH).await;
+    }
     let (update_source, apt_package) = effective_update_source_and_apt_package(pkg);
     match update_source {
         "vendor" => Ok((String::new(), String::new(), Utc::now().to_rfc3339())),
@@ -1261,4 +1264,512 @@ pub async fn detect_latest_git_tag(
     repo: &str,
 ) -> anyhow::Result<(String, String, String)> {
     detect_latest_git_tag_for_channel(repo_url, repo, "stable").await
+}
+
+pub async fn detect_latest_silo_oci_revision(
+    client: &reqwest::Client,
+    host_arch: &str,
+) -> anyhow::Result<(String, String, String)> {
+    let oci_arch = match host_arch {
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        other => {
+            anyhow::bail!(
+                "Silo Server official GHCR builds support linux/amd64 and linux/arm64 only (host arch: {})",
+                other
+            );
+        }
+    };
+    let ghcr_base = env::var("AETHERFLOW_SILO_GHCR_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://ghcr.io".to_string());
+
+    let token_url = format!(
+        "{}/token?scope=repository:silo-server/silo-server:pull",
+        ghcr_base
+    );
+    let token_resp: serde_json::Value = client
+        .get(&token_url)
+        .header("User-Agent", "AetherFlow-Updater")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = token_resp
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing GHCR pull token for silo-server/silo-server"))?;
+
+    let accept = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
+    let reg_base = format!("{}/v2/silo-server/silo-server", ghcr_base);
+
+    let index: serde_json::Value = client
+        .get(format!("{}/manifests/latest", reg_base))
+        .bearer_auth(token)
+        .header("Accept", accept)
+        .header("User-Agent", "AetherFlow-Updater")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let is_sha256_digest = |d: &str| {
+        d.strip_prefix("sha256:")
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let verify_sha256_bytes = |bytes: &[u8],
+                               expected_digest: &str,
+                               label: &str|
+     -> anyhow::Result<()> {
+        use sha2::{Digest, Sha256};
+        let expected_hex = expected_digest
+            .strip_prefix("sha256:")
+            .ok_or_else(|| anyhow::anyhow!("invalid sha256 digest for {label}: {expected_digest}"))?
+            .to_ascii_lowercase();
+        let actual_hex = hex::encode(Sha256::digest(bytes));
+        anyhow::ensure!(
+            actual_hex == expected_hex,
+            "{label} SHA-256 digest mismatch: expected {expected_hex}, got {actual_hex}"
+        );
+        Ok(())
+    };
+
+    let manifest: serde_json::Value =
+        if let Some(manifests) = index.get("manifests").and_then(|v| v.as_array()) {
+            let plat_digest = manifests
+                .iter()
+                .find(|m| {
+                    m.get("platform")
+                        .and_then(|p| p.get("os"))
+                        .and_then(|v| v.as_str())
+                        == Some("linux")
+                        && m.get("platform")
+                            .and_then(|p| p.get("architecture"))
+                            .and_then(|v| v.as_str())
+                            == Some(oci_arch)
+                })
+                .and_then(|m| m.get("digest"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Silo Server GHCR latest image has no linux/{} manifest",
+                        oci_arch
+                    )
+                })?;
+            anyhow::ensure!(
+                is_sha256_digest(plat_digest),
+                "invalid Silo Server GHCR manifest digest: {}",
+                plat_digest
+            );
+            let plat_bytes = client
+                .get(format!("{}/manifests/{}", reg_base, plat_digest))
+                .bearer_auth(token)
+                .header("Accept", accept)
+                .header("User-Agent", "AetherFlow-Updater")
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            verify_sha256_bytes(&plat_bytes, plat_digest, "Silo Server GHCR manifest")?;
+            serde_json::from_slice(&plat_bytes)?
+        } else {
+            index
+        };
+
+    let config_digest = manifest
+        .get("config")
+        .and_then(|c| c.get("digest"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("missing config digest in Silo Server GHCR manifest"))?;
+    anyhow::ensure!(
+        is_sha256_digest(config_digest),
+        "invalid Silo Server GHCR config digest: {}",
+        config_digest
+    );
+
+    let config_bytes = client
+        .get(format!("{}/blobs/{}", reg_base, config_digest))
+        .bearer_auth(token)
+        .header("User-Agent", "AetherFlow-Updater")
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    verify_sha256_bytes(&config_bytes, config_digest, "Silo Server GHCR config blob")?;
+    let config: serde_json::Value = serde_json::from_slice(&config_bytes)?;
+
+    let img_os = config
+        .get("os")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    anyhow::ensure!(
+        img_os.eq_ignore_ascii_case("linux"),
+        "unexpected Silo Server GHCR image OS: {}",
+        if img_os.is_empty() {
+            "<missing>"
+        } else {
+            img_os
+        }
+    );
+    let img_arch = config
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    anyhow::ensure!(
+        img_arch.eq_ignore_ascii_case(oci_arch),
+        "unexpected Silo Server GHCR image arch: {} (expected {})",
+        if img_arch.is_empty() {
+            "<missing>"
+        } else {
+            img_arch
+        },
+        oci_arch
+    );
+
+    let labels = config
+        .get("config")
+        .and_then(|c| c.get("Labels"))
+        .and_then(|l| l.as_object());
+    let revision = labels
+        .and_then(|l| l.get("org.opencontainers.image.revision"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Silo Server GHCR image missing valid 40-char revision label")
+        })?;
+    let published_at = labels
+        .and_then(|l| l.get("org.opencontainers.image.created"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+
+    Ok((
+        revision.clone(),
+        format!(
+            "https://github.com/Silo-Server/silo-server/commit/{}",
+            revision
+        ),
+        published_at,
+    ))
+}
+
+#[cfg(test)]
+mod silo_oci_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static SILO_ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct RestoreSiloGhcrBase(Option<String>);
+    impl Drop for RestoreSiloGhcrBase {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => env::set_var("AETHERFLOW_SILO_GHCR_BASE", v),
+                None => env::remove_var("AETHERFLOW_SILO_GHCR_BASE"),
+            }
+        }
+    }
+
+    async fn spawn_mock_ghcr<F>(
+        expected_reqs: usize,
+        handler: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for _ in 0..expected_reqs {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = handler(path);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    async fn probe_with_mock<F>(
+        expected_reqs: usize,
+        host_arch: &str,
+        handler: F,
+    ) -> anyhow::Result<(String, String, String)>
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        let _guard = SILO_ENV_MUTEX.lock().await;
+        let _restore = RestoreSiloGhcrBase(env::var("AETHERFLOW_SILO_GHCR_BASE").ok());
+        let (base_url, server) = spawn_mock_ghcr(expected_reqs, handler).await;
+        env::set_var("AETHERFLOW_SILO_GHCR_BASE", base_url);
+        let client = reqwest::Client::new();
+        let res = detect_latest_silo_oci_revision(&client, host_arch).await;
+        server.await.unwrap();
+        res
+    }
+
+    fn sha256_digest(body: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(body.as_bytes())))
+    }
+
+    #[tokio::test]
+    async fn detect_latest_silo_oci_revision_reads_platform_config_label_and_rejects_bad_arch() {
+        let client = reqwest::Client::new();
+        let bad_arch = detect_latest_silo_oci_revision(&client, "riscv64")
+            .await
+            .expect_err("expected unsupported arch to fail");
+        assert!(bad_arch.to_string().contains("linux/amd64 and linux/arm64"));
+
+        let rev = "b21744ba97aabd33569629c2f18dacc4ea77b134";
+        let cfg_body = format!(
+            r#"{{"os":"linux","architecture":"amd64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}","org.opencontainers.image.created":"2026-12-06T02:50:01Z"}}}}}}"#
+        );
+        let cfg_digest = sha256_digest(&cfg_body);
+        let plat_body = format!(r#"{{"config":{{"digest":"{cfg_digest}"}},"layers":[]}}"#);
+        let plat_digest = sha256_digest(&plat_body);
+        let plat_owned = plat_digest.clone();
+        let plat_body_owned = plat_body.clone();
+        let cfg_body_owned = cfg_body.clone();
+
+        let res = probe_with_mock(4, "x86_64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(
+                    r#"{{"manifests":[{{"digest":"{plat_owned}","platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#
+                )
+            } else if path.ends_with(&format!("/manifests/{plat_owned}")) {
+                plat_body_owned.clone()
+            } else {
+                cfg_body_owned.clone()
+            }
+        })
+        .await;
+
+        let (got_rev, got_url, got_ts) = res.expect("silo oci probe should succeed");
+        assert_eq!(got_rev, rev);
+        assert_eq!(
+            got_url,
+            format!("https://github.com/Silo-Server/silo-server/commit/{rev}")
+        );
+        assert_eq!(got_ts, "2026-12-06T02:50:01Z");
+    }
+
+    #[tokio::test]
+    async fn detect_latest_silo_oci_revision_maps_aarch64_to_arm64() {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let amd64_digest = format!("sha256:{}", "1".repeat(64));
+        let arm64_cfg_body = format!(
+            r#"{{"os":"linux","architecture":"arm64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}","org.opencontainers.image.created":"2026-12-06T03:00:00Z"}}}}}}"#
+        );
+        let arm64_cfg = sha256_digest(&arm64_cfg_body);
+        let arm64_manifest = format!(r#"{{"config":{{"digest":"{arm64_cfg}"}},"layers":[]}}"#);
+        let arm64_digest = sha256_digest(&arm64_manifest);
+
+        let res = probe_with_mock(4, "aarch64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(
+                    r#"{{"manifests":[{{"digest":"{amd64_digest}","platform":{{"os":"linux","architecture":"amd64"}}}},{{"digest":"{arm64_digest}","platform":{{"os":"linux","architecture":"arm64"}}}}]}}"#
+                )
+            } else if path.ends_with(&format!("/manifests/{arm64_digest}")) {
+                arm64_manifest.clone()
+            } else if path.ends_with(&format!("/blobs/{arm64_cfg}")) {
+                arm64_cfg_body.clone()
+            } else {
+                panic!("unexpected path requested for arm64 probe: {path}");
+            }
+        })
+        .await;
+
+        let (got_rev, got_url, got_ts) = res.expect("aarch64 -> arm64 probe should succeed");
+        assert_eq!(got_rev, rev);
+        assert_eq!(
+            got_url,
+            format!("https://github.com/Silo-Server/silo-server/commit/{rev}")
+        );
+        assert_eq!(got_ts, "2026-12-06T03:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn detect_latest_silo_oci_revision_supports_single_platform_manifest() {
+        let rev = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let cfg_body = format!(
+            r#"{{"os":"linux","architecture":"amd64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}","org.opencontainers.image.created":"2026-12-06T04:00:00Z"}}}}}}"#
+        );
+        let cfg_digest = sha256_digest(&cfg_body);
+
+        let res = probe_with_mock(3, "x86_64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(r#"{{"config":{{"digest":"{cfg_digest}"}},"layers":[]}}"#)
+            } else {
+                cfg_body.clone()
+            }
+        })
+        .await;
+
+        let (got_rev, got_url, got_ts) = res.expect("single-platform manifest should succeed");
+        assert_eq!(got_rev, rev.to_ascii_lowercase());
+        assert_eq!(
+            got_url,
+            format!(
+                "https://github.com/Silo-Server/silo-server/commit/{}",
+                rev.to_ascii_lowercase()
+            )
+        );
+        assert_eq!(got_ts, "2026-12-06T04:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn detect_latest_silo_oci_revision_rejects_mismatched_or_missing_os_arch_and_bad_digest()
+    {
+        let rev = "b21744ba97aabd33569629c2f18dacc4ea77b134";
+
+        let bad_os_body = format!(
+            r#"{{"os":"windows","architecture":"amd64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}"}}}}}}"#
+        );
+        let bad_os_digest = sha256_digest(&bad_os_body);
+        let bad_os = probe_with_mock(3, "x86_64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(r#"{{"config":{{"digest":"{bad_os_digest}"}},"layers":[]}}"#)
+            } else {
+                bad_os_body.clone()
+            }
+        })
+        .await
+        .expect_err("expected non-linux OS to fail");
+        assert!(
+            bad_os
+                .to_string()
+                .contains("unexpected Silo Server GHCR image OS"),
+            "unexpected error: {bad_os}"
+        );
+
+        let missing_os_body = format!(
+            r#"{{"architecture":"amd64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}"}}}}}}"#
+        );
+        let missing_os_digest = sha256_digest(&missing_os_body);
+        let missing_os = probe_with_mock(3, "x86_64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(r#"{{"config":{{"digest":"{missing_os_digest}"}},"layers":[]}}"#)
+            } else {
+                missing_os_body.clone()
+            }
+        })
+        .await
+        .expect_err("expected missing OS to fail closed");
+        assert!(
+            missing_os
+                .to_string()
+                .contains("unexpected Silo Server GHCR image OS"),
+            "unexpected error: {missing_os}"
+        );
+
+        let bad_arch_body = format!(
+            r#"{{"os":"linux","architecture":"arm64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}"}}}}}}"#
+        );
+        let bad_arch_digest = sha256_digest(&bad_arch_body);
+        let bad_arch = probe_with_mock(3, "x86_64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(r#"{{"config":{{"digest":"{bad_arch_digest}"}},"layers":[]}}"#)
+            } else {
+                bad_arch_body.clone()
+            }
+        })
+        .await
+        .expect_err("expected mismatched arch to fail");
+        assert!(
+            bad_arch
+                .to_string()
+                .contains("unexpected Silo Server GHCR image arch"),
+            "unexpected error: {bad_arch}"
+        );
+
+        let bad_digest = format!("sha256:{}", "0".repeat(64));
+        let tampered = probe_with_mock(3, "x86_64", move |path| {
+            if path.starts_with("/token") {
+                r#"{"token":"test-token"}"#.to_string()
+            } else if path.ends_with("/manifests/latest") {
+                format!(r#"{{"config":{{"digest":"{bad_digest}"}},"layers":[]}}"#)
+            } else {
+                format!(
+                    r#"{{"os":"linux","architecture":"amd64","config":{{"Labels":{{"org.opencontainers.image.revision":"{rev}"}}}}}}"#
+                )
+            }
+        })
+        .await
+        .expect_err("expected tampered config digest to fail");
+        assert!(
+            tampered.to_string().contains("SHA-256 digest mismatch"),
+            "unexpected error: {tampered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_latest_silo_oci_revision_rejects_missing_or_malformed_revision_label() {
+        for bad_labels in [
+            r#"{}"#.to_string(),
+            r#"{"org.opencontainers.image.revision":"abc123"}"#.to_string(),
+            format!(
+                r#"{{"org.opencontainers.image.revision":"{}z"}}"#,
+                "a".repeat(39)
+            ),
+        ] {
+            let cfg_body = format!(
+                r#"{{"os":"linux","architecture":"amd64","config":{{"Labels":{bad_labels}}}}}"#
+            );
+            let cfg_digest = sha256_digest(&cfg_body);
+            let err = probe_with_mock(3, "x86_64", move |path| {
+                if path.starts_with("/token") {
+                    r#"{"token":"test-token"}"#.to_string()
+                } else if path.ends_with("/manifests/latest") {
+                    format!(r#"{{"config":{{"digest":"{cfg_digest}"}},"layers":[]}}"#)
+                } else {
+                    cfg_body.clone()
+                }
+            })
+            .await
+            .expect_err("expected missing/malformed revision label to fail");
+            assert!(
+                err.to_string()
+                    .contains("missing valid 40-char revision label"),
+                "unexpected error for {bad_labels}: {err}"
+            );
+        }
+    }
 }

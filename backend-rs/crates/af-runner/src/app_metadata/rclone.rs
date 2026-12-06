@@ -165,6 +165,59 @@ pub fn rclone_extra_reserved_ports(
     extra
 }
 
+fn parse_silo_compat_ports(text: &str) -> std::collections::BTreeSet<i32> {
+    let mut ports = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let key = lhs.trim();
+            if key == "JF_PORT" || key == "ABS_PORT" {
+                let clean = rhs.trim().trim_matches('"').trim_matches('\'').trim();
+                if let Ok(port) = clean.parse::<i32>() {
+                    if (1..=65535).contains(&port) {
+                        ports.insert(port);
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+pub fn extract_silo_compat_ports_for_root(
+    fs_root: Option<&Path>,
+) -> std::collections::BTreeSet<i32> {
+    let root = fs_root.unwrap_or(Path::new("/"));
+    // Prefer /etc/silo/silo.env (readable as root in af-runner), then fall back to the
+    // world-readable non-secret /opt/silo/.af-ports metadata (readable by unprivileged af-api).
+    for rel in ["etc/silo/silo.env", "opt/silo/.af-ports"] {
+        let path = root.join(rel);
+        if let Ok(text) = crate::open_and_read_regular_config(&path) {
+            let ports = parse_silo_compat_ports(&text);
+            if !ports.is_empty() {
+                return ports;
+            }
+        }
+    }
+    let mut ports = std::collections::BTreeSet::new();
+    if root.join("install/.silo.lock").exists() {
+        ports.insert(8091);
+        ports.insert(13379);
+    }
+    ports
+}
+
+pub fn silo_extra_reserved_ports(
+    _app_name: &str,
+    fs_root: Option<&Path>,
+) -> std::collections::BTreeSet<i32> {
+    // Silo's JF_PORT and ABS_PORT must never be handed to another app OR to Silo's own primary PORT.
+    extract_silo_compat_ports_for_root(fs_root)
+}
+
 pub fn rclone_secondary_port_update_for_root(
     fs_root: Option<&Path>,
     primary_port: i32,

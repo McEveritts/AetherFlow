@@ -333,6 +333,7 @@ pub(super) fn candidate_runtime_targets(
             "scrutiny-collector.service".into(),
             "scrutiny-collector.timer".into(),
         ]),
+        "silo" => all_units.push("af-silo.service".into()),
         "tailscale" => all_units.push("tailscaled.service".into()),
         "transmission" => all_units.push("transmission-daemon.service".into()),
         "uptimekuma" => all_units.push("uptime-kuma.service".into()),

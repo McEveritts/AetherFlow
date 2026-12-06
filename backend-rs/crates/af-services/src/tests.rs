@@ -573,6 +573,8 @@ fn test_service_capabilities_and_scopes() {
         );
     }
     assert_eq!(resolve_service_bind_scope("jellyfin"), "network");
+    assert_eq!(resolve_service_bind_scope("silo"), "network");
+    assert_eq!(resolve_service_web_scheme("silo", 8090), "http");
     assert_eq!(resolve_service_web_scheme("kasmvnc", 6081), "https");
     assert_eq!(resolve_service_web_scheme("radarr", 7878), "http");
 
@@ -1149,7 +1151,7 @@ fn test_catalog_require_download_sha256_and_blueprint_metadata_parity() {
             .is_network_app
     );
     let catalog = get_package_catalog().expect("load package catalog");
-    assert_eq!(catalog.len(), 79, "expected all 79 catalog packages");
+    assert_eq!(catalog.len(), 80, "expected all 80 catalog packages");
     for pkg in &catalog {
         assert!(
             pkg.require_download_sha256,
@@ -1161,10 +1163,17 @@ fn test_catalog_require_download_sha256_and_blueprint_metadata_parity() {
     let adguard_bp = get_blueprint("adguardhome").expect("adguardhome blueprint");
     assert!(adguard_bp.is_network_app);
 
+    let silo_bp = get_blueprint("silo").expect("silo blueprint");
+    assert_eq!(silo_bp.default_port, 8090);
+    assert_eq!(silo_bp.health_check_path, "/api/v1/health");
+    assert_eq!(silo_bp.config_file_path, "/etc/silo/silo.env");
+    assert!(silo_bp.supports_dynamic_port);
+
     for (app, expected_path) in [
         ("listenarr", "/etc/systemd/system/listenarr.service"),
         ("overseerr", "/etc/systemd/system/overseerr.service"),
         ("jellyseerr", "/etc/systemd/system/jellyseerr.service"),
+        ("silo", "/etc/silo/silo.env"),
     ] {
         let bp = get_blueprint(app).unwrap_or_else(|| panic!("{app} blueprint"));
         assert_eq!(bp.config_file_path, expected_path);

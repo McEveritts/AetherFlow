@@ -378,8 +378,9 @@ pub fn probe_live_runtime_version(
         }
     }
 
-    // 2. Live git `rev-parse HEAD` in `/opt/<pkg>/source` or `/opt/<pkg>` (e.g. invidious, git packages)
-    if !package_id.eq_ignore_ascii_case("piped") {
+    // 2. Live git `rev-parse HEAD` in `/opt/<pkg>/source` or `/opt/<pkg>` (e.g. invidious, git packages).
+    // Piped (multi-repo) and Silo (OCI-extracted binary without a .git checkout) are verified via receipts + runtime evidence.
+    if !package_id.eq_ignore_ascii_case("piped") && !package_id.eq_ignore_ascii_case("silo") {
         let is_git_package = pkg.update_source.eq_ignore_ascii_case("git_tags")
             || pkg.update_source.eq_ignore_ascii_case("git")
             || !pkg.update_repo_url.is_empty();
@@ -1204,6 +1205,43 @@ pub fn has_independent_runtime_evidence(
     }
 
     false
+}
+
+/// For Silo Server, `/opt/silo/.af-version` stores the canonical 40-char OCI commit SHA while
+/// `/opt/silo/.af-image-version` stores the OCI `org.opencontainers.image.version` label (e.g. `build-3332`).
+/// When an operator explicitly pins a `build-N` or SemVer tag, allow matching against that receipt
+/// only after independent runtime evidence has already been verified.
+pub fn silo_image_version_matches_target(
+    package_id: &str,
+    target: &str,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> bool {
+    if !package_id.eq_ignore_ascii_case("silo") {
+        return false;
+    }
+    let Ok(path) = env_cfg.resolve_path("/opt/silo/.af-image-version") else {
+        return false;
+    };
+    let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&path) else {
+        return false;
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let target_trimmed = target.trim();
+    if trimmed.is_empty() || target_trimmed.is_empty() {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (
+        trimmed.strip_prefix("build-"),
+        target_trimmed.strip_prefix("build-"),
+    ) {
+        if !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && a == b {
+            return true;
+        }
+    }
+    af_release::lifecycle::versions_match_target(trimmed, target_trimmed)
 }
 
 pub fn resolve_verified_installed_version(

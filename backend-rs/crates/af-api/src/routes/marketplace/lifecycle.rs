@@ -314,6 +314,10 @@ fn load_reserved_ports_for_api(app_name: &str) -> anyhow::Result<std::collection
         app_name,
         fs_root.as_deref(),
     ));
+    reserved.extend(af_runner::silo_extra_reserved_ports(
+        app_name,
+        fs_root.as_deref(),
+    ));
     Ok(reserved)
 }
 
@@ -337,7 +341,8 @@ pub(in crate::routes) fn allocate_or_resolve_app_port_for_job(
     let Ok(mut conn) = af_db::get_conn() else {
         return 0;
     };
-    let extra_reserved = af_runner::rclone_extra_reserved_ports(app_name, fs_root);
+    let mut extra_reserved = af_runner::rclone_extra_reserved_ports(app_name, fs_root);
+    extra_reserved.extend(af_runner::silo_extra_reserved_ports(app_name, fs_root));
     af_db::reserve_lifecycle_port_in_tx(&mut conn, app_name, job_id, Some(action), |tx, base| {
         let mut reserved = base.clone();
         reserved.extend(extra_reserved.iter().copied());
@@ -374,7 +379,8 @@ pub(in crate::routes) fn reserve_api_lifecycle_ports(
         return Ok(());
     }
     let mut conn = af_db::get_conn().map_err(|e| e.to_string())?;
-    let extra_reserved = af_runner::rclone_extra_reserved_ports(app_name, fs_root);
+    let mut extra_reserved = af_runner::rclone_extra_reserved_ports(app_name, fs_root);
+    extra_reserved.extend(af_runner::silo_extra_reserved_ports(app_name, fs_root));
     if (1024..=65535).contains(&resolved_port) {
         af_db::reserve_lifecycle_port_in_tx(
             &mut conn,

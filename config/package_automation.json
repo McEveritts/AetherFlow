@@ -1674,5 +1674,30 @@
       "af-invidious.service",
       "af-invidious-companion.service"
     ]
+  },
+  "silo": {
+    "update_source": "git",
+    "require_download_sha256": true,
+    "update_repo": "Silo-Server/silo-server",
+    "update_repo_url": "https://github.com/Silo-Server/silo-server.git",
+    "version_command": [
+      "cat",
+      "/opt/silo/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/silo",
+      "/var/cache/silo",
+      "{{SERVICE_HOME}}",
+      "/tmp",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-silo.service"
+    ]
   }
 }

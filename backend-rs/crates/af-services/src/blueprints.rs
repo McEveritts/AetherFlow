@@ -102,6 +102,7 @@ pub(crate) fn default_blueprint_mutator_meta(
             "/etc/dispatcharr/dispatcharr.env".to_string(),
             "DISPATCHARR_PORT",
         ),
+        "silo" => ("ini", "/etc/silo/silo.env".to_string(), "PORT"),
         "jellyfin" => (
             "xml",
             "/etc/jellyfin/network.xml".to_string(),
@@ -175,6 +176,8 @@ pub fn get_blueprint(app_name: &str) -> Option<AppBlueprint> {
             "/login".to_string()
         } else if p.name == "maintainerr" {
             "/api/health/ready".to_string()
+        } else if p.name == "silo" {
+            "/api/v1/health".to_string()
         } else {
             "/".to_string()
         },

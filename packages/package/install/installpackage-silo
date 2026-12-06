@@ -1,0 +1,1240 @@
+#!/bin/bash
+# AetherFlow Package Installer: Silo Server (native GHCR OCI binary + PostgreSQL/pgvector + Redis)
+# Primary Port: 8090 (non-conflicting Jellyfin-compat: 8091, ABS-compat: 13379)
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+require_root
+PACKAGE_NAME="silo"
+export LOGFILE="/var/log/aetherflow/install-silo.log"
+APP_DIR=/opt/silo
+DATA_DIR=/var/lib/silo
+CACHE_DIR=/var/cache/silo
+CONFIG_DIR=/etc/silo
+ENV_FILE="${CONFIG_DIR}/silo.env"
+UNIT_FILE=/etc/systemd/system/af-silo.service
+PGDG_PREF_FILE=/etc/apt/preferences.d/aetherflow-silo-pgdg.pref
+REQUESTED_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+# Pinned SHA-256 of the official PGDG signing key (https://apt.postgresql.org/pub/repos/apt/ACCC4CF8.asc,
+# primary key B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8), matching Silo Server's upstream Dockerfile.
+PGDG_KEY_SHA256="${AF_PGDG_KEY_SHA256:-0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76}"
+OCI_REPO="silo-server/silo-server"
+OCI_REGISTRY="https://ghcr.io/v2/${OCI_REPO}"
+OCI_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+
+STAGE_DIR=""
+TMP_EXTRACT=""
+BACKUP_DIR=""
+ENV_BACKUP=""
+ENV_CREATED_FRESH=0
+DB_CREATED_FRESH=0
+ROLE_CREATED_FRESH=0
+DB_EXISTED=""
+ROLE_EXISTED=""
+OLD_APP_MOVED=0
+NEW_APP_MOVED=0
+UNIT_WRITTEN=0
+WAS_ACTIVE=0
+SERVICE_STOPPED=0
+SUCCESS=0
+
+mkdir -p /install /run/lock /opt /var/backups
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+exec 9>/run/lock/aetherflow-silo.lock
+flock -n 9 || { print_error "Another Silo Server operation is running."; exit 1; }
+
+# Record initial service state once before any mutation so rollback only restarts if Silo was already active.
+if systemctl is-active --quiet af-silo.service; then
+    WAS_ACTIVE=1
+fi
+
+cleanup() {
+    local status=$? restore_failed=false quiesced=1
+    trap - EXIT
+    set +e
+    if [[ "$SUCCESS" -ne 1 ]]; then
+        print_error "Silo Server installation failed; see ${LOGFILE}."
+        if [[ -n "$ENV_BACKUP" || "$ENV_CREATED_FRESH" -eq 1 || "$DB_CREATED_FRESH" -eq 1 || "$ROLE_CREATED_FRESH" -eq 1 || "$NEW_APP_MOVED" -eq 1 || "$OLD_APP_MOVED" -eq 1 || -n "$BACKUP_DIR" || "$UNIT_WRITTEN" -eq 1 ]]; then
+            AF_ROLLBACK_BACKUP="${BACKUP_DIR:-$ENV_BACKUP}"
+            if quiesce_services_for_rollback af-silo.service; then
+                SERVICE_STOPPED=1
+            else
+                restore_failed=true
+                quiesced=0
+            fi
+        fi
+        if [[ "$quiesced" -eq 1 ]]; then
+            if [[ -n "$ENV_BACKUP" ]]; then
+                safe_restore_path_from_backup "$ENV_BACKUP" "$ENV_FILE" || restore_failed=true
+            elif [[ "$ENV_CREATED_FRESH" -eq 1 ]]; then
+                rm -f -- "$ENV_FILE" || restore_failed=true
+            fi
+            if [[ "$NEW_APP_MOVED" -eq 1 ]]; then
+                rm -rf -- "$APP_DIR" || restore_failed=true
+            fi
+            if [[ "$OLD_APP_MOVED" -eq 1 && -d "$BACKUP_DIR/app" ]]; then
+                mv -- "$BACKUP_DIR/app" "$APP_DIR" || restore_failed=true
+            fi
+            if [[ "$UNIT_WRITTEN" -eq 1 ]]; then
+                if [[ -n "$BACKUP_DIR" && -f "$BACKUP_DIR/af-silo.service" ]]; then
+                    safe_restore_path_from_backup "$BACKUP_DIR/af-silo.service" "$UNIT_FILE" || restore_failed=true
+                else
+                    af_logged systemctl disable af-silo.service || restore_failed=true
+                    rm -f -- "$UNIT_FILE" || restore_failed=true
+                fi
+                af_logged systemctl daemon-reload || restore_failed=true
+            fi
+            if [[ "$DB_CREATED_FRESH" -eq 1 ]]; then
+                af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+                    psql -Xq -v ON_ERROR_STOP=1 -d postgres <<'SQL' || restore_failed=true
+DROP DATABASE IF EXISTS af_silo WITH (FORCE);
+SQL
+                if [[ "$ROLE_CREATED_FRESH" -eq 1 && "$restore_failed" == false ]]; then
+                    af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+                        psql -Xq -v ON_ERROR_STOP=1 -d postgres <<'SQL' || restore_failed=true
+DROP ROLE IF EXISTS af_silo;
+SQL
+                fi
+            elif [[ -n "$BACKUP_DIR" && -f "$BACKUP_DIR/.af-database-ready" ]]; then
+                if ! restore_postgresql_database "$BACKUP_DIR" af_silo; then
+                    restore_failed=true
+                    print_error "Silo Server recovery incomplete; backups retained in $BACKUP_DIR"
+                fi
+            elif [[ "$ROLE_CREATED_FRESH" -eq 1 && "${DB_EXISTED:-}" != "1" ]]; then
+                af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+                    psql -Xq -v ON_ERROR_STOP=1 -d postgres <<'SQL' || restore_failed=true
+DROP ROLE IF EXISTS af_silo;
+SQL
+            fi
+            if [[ "$restore_failed" == false && "$SERVICE_STOPPED" -eq 1 && "$WAS_ACTIVE" -eq 1 ]]; then
+                af_logged systemctl start af-silo.service || restore_failed=true
+            fi
+        fi
+        if [[ -n "$BACKUP_DIR" ]]; then
+            if [[ "$restore_failed" == false ]]; then
+                rm -rf -- "$BACKUP_DIR"
+            else
+                print_error "Silo Server backups are in ${BACKUP_DIR}."
+            fi
+        fi
+    fi
+    [[ -z "$STAGE_DIR" ]] || rm -rf -- "$STAGE_DIR"
+    [[ -z "$TMP_EXTRACT" ]] || rm -rf -- "$TMP_EXTRACT"
+    if [[ "$restore_failed" == true ]]; then
+        status=1
+        print_warn "Rollback incomplete; recovery backup preserved at ${BACKUP_DIR:-${ENV_BACKUP:-unknown}}"
+    else
+        [[ -z "$ENV_BACKUP" ]] || rm -f -- "$ENV_BACKUP"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+read_silo_env_key() {
+    local env_path="$1"
+    local key_name="$2"
+    python3 -I - "$env_path" "$key_name" <<'PYENV' 2>/dev/null || true
+import os, pathlib, stat, sys
+
+env_path = os.path.abspath(sys.argv[1])
+key_name = sys.argv[2]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(env_path)
+if ".." in p.parts or not p.name:
+    raise SystemExit(0)
+try:
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+except OSError:
+    raise SystemExit(0)
+try:
+    for part in p.parts[1:-1]:
+        nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt
+    fd = os.open(p.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur_fd)
+except OSError:
+    os.close(cur_fd)
+    raise SystemExit(0)
+os.close(cur_fd)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 65536:
+        raise SystemExit(0)
+    raw = os.read(fd, 65537)
+    if len(raw) > 65536:
+        raise SystemExit(0)
+finally:
+    os.close(fd)
+
+val = ""
+for line in raw.decode("utf-8", errors="replace").splitlines():
+    s = line.strip()
+    if not s or s.startswith("#") or "=" not in s:
+        continue
+    k, v = s.split("=", 1)
+    if k.strip() == key_name:
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        val = v
+if val:
+    print(val)
+PYENV
+}
+
+port_is_valid() {
+    local p="${1:-}"
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 ))
+}
+
+port_is_in_use_tcp() {
+    local p="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\])${p}$"
+        return $?
+    fi
+    return 1
+}
+
+choose_non_conflicting_port() {
+    local preferred="$1"
+    shift
+    local avoid_csv="$1"
+    shift
+    local cand
+    for cand in "$preferred" "$@"; do
+        port_is_valid "$cand" || continue
+        case ",${avoid_csv}," in
+            *",${cand},"*) continue ;;
+        esac
+        if ! port_is_in_use_tcp "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_distro_codename() {
+    DISTRO_ID="debian"
+    CODENAME="trixie"
+    DISTRO_VERSION_ID=""
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        . /etc/os-release
+        if [[ "${ID:-}" == "ubuntu" ]]; then
+            DISTRO_ID="ubuntu"
+        else
+            DISTRO_ID="debian"
+        fi
+        DISTRO_VERSION_ID="${VERSION_ID:-}"
+        CODENAME="${VERSION_CODENAME:-$(lsb_release -c -s 2>/dev/null || echo trixie)}"
+    fi
+}
+
+version_ge() {
+    python3 -I - "$1" "$2" <<'PYVER'
+import re, sys
+def parse(v):
+    nums = [int(x) for x in re.findall(r"\d+", v or "")]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+raise SystemExit(0 if parse(sys.argv[1]) >= parse(sys.argv[2]) else 1)
+PYVER
+}
+
+ensure_silo_dirs_nofollow() {
+    local owner_user="$1"
+    local owner_group="$2"
+    local dir_mode="$3"
+    shift 3
+    python3 -I - "$owner_user" "$owner_group" "$dir_mode" "$@" <<'PYDIRS'
+import grp, os, pathlib, pwd, stat, sys
+
+owner_user = sys.argv[1]
+owner_group = sys.argv[2]
+mode = int(sys.argv[3], 8)
+targets = sys.argv[4:]
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def resolve_ids():
+    if os.geteuid() != 0:
+        return None, None
+    uid = 0 if owner_user == "root" else pwd.getpwnam(owner_user).pw_uid
+    gid = 0 if owner_group == "root" else grp.getgrnam(owner_group).gr_gid
+    return uid, gid
+
+uid, gid = resolve_ids()
+
+for raw in targets:
+    p = pathlib.PurePosixPath(os.path.abspath(raw))
+    if ".." in p.parts or not p.is_absolute() or len(p.parts) < 2:
+        raise SystemExit(f"refusing unsafe directory path: {raw}")
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for idx, part in enumerate(p.parts[1:]):
+            is_last = idx == len(p.parts) - 2
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, mode if is_last else 0o755, dir_fd=cur_fd)
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                raise SystemExit(f"refusing non-directory or symlink path component '{part}' in {raw}: {exc}")
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"target is not a directory: {raw}")
+        if uid is not None and gid is not None:
+            os.fchown(cur_fd, uid, gid)
+        os.fchmod(cur_fd, mode)
+    finally:
+        os.close(cur_fd)
+PYDIRS
+}
+
+parse_go_duration_seconds() {
+    python3 -I - "$1" <<'PYDUR'
+import re, sys
+raw = (sys.argv[1] or "").strip()
+if not raw:
+    print(1200)
+    raise SystemExit(0)
+if raw.isdigit():
+    print(max(int(raw), 1))
+    raise SystemExit(0)
+units = {"s": 1, "m": 60, "h": 3600}
+total = 0.0
+pos = 0
+for m in re.finditer(r"(\d+(?:\.\d+)?)([hms])", raw):
+    if m.start() != pos:
+        print(1200)
+        raise SystemExit(0)
+    total += float(m.group(1)) * units[m.group(2)]
+    pos = m.end()
+if pos != len(raw) or total <= 0:
+    print(1200)
+else:
+    print(int(total))
+PYDUR
+}
+
+check_disk_headroom_mb() {
+    local target_dir="$1"
+    local min_mb="$2"
+    local avail_kb
+    avail_kb="$(df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < min_mb * 1024 )); then
+        print_error "Insufficient free disk space in ${target_dir}: $(( avail_kb / 1024 )) MB available, ${min_mb} MB required for Silo Server."
+        return 1
+    fi
+    return 0
+}
+
+validate_config_paths \
+    "$ENV_FILE" \
+    "$PGDG_PREF_FILE" \
+    /etc/apt/keyrings/pgdg.asc \
+    /etc/apt/sources.list.d/pgdg.sources \
+    /etc/apt/keyrings/jellyfin.gpg \
+    /etc/apt/sources.list.d/jellyfin.sources
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) OCI_ARCH="amd64" ;;
+    arm64) OCI_ARCH="arm64" ;;
+    *)
+        print_error "Unsupported architecture for Silo Server: ${ARCH} (supported: amd64, arm64)"
+        exit 1
+        ;;
+esac
+
+detect_distro_codename
+
+# Resolve target OCI tag (exact 40-char commit SHA, build-N, SemVer, or latest).
+RAW_TARGET="${AF_TARGET_VERSION:-}"
+OCI_TAG="latest"
+EXPECT_REVISION=""
+EXPECT_VERSION=""
+if [[ -n "$RAW_TARGET" ]]; then
+    if [[ "$RAW_TARGET" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        OCI_TAG="${RAW_TARGET,,}"
+        EXPECT_REVISION="${RAW_TARGET,,}"
+    elif [[ "$RAW_TARGET" =~ ^build-[0-9]+$ ]]; then
+        OCI_TAG="$RAW_TARGET"
+        EXPECT_VERSION="$RAW_TARGET"
+    elif [[ "$RAW_TARGET" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+        OCI_TAG="${RAW_TARGET#v}"
+        EXPECT_VERSION="$RAW_TARGET"
+    else
+        print_error "Invalid Silo Server target version: ${RAW_TARGET}"
+        exit 1
+    fi
+elif [[ -n "${AF_SILO_OCI_TAG:-}" ]]; then
+    if [[ ! "${AF_SILO_OCI_TAG}" =~ ^(latest|build-[0-9]+|[0-9a-fA-F]{40}|v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?)$ ]]; then
+        print_error "Invalid AF_SILO_OCI_TAG: ${AF_SILO_OCI_TAG}"
+        exit 1
+    fi
+    OCI_TAG="${AF_SILO_OCI_TAG}"
+fi
+
+# Resolve primary port and non-conflicting compatibility ports (never colliding with Jellyfin 8096 or Audiobookshelf 13378).
+EXISTING_PORT=""
+EXISTING_JF_PORT=""
+EXISTING_ABS_PORT=""
+EXISTING_UDP_PORT=""
+if [[ -f "$ENV_FILE" ]]; then
+    EXISTING_PORT="$(read_silo_env_key "$ENV_FILE" "PORT")"
+    EXISTING_JF_PORT="$(read_silo_env_key "$ENV_FILE" "JF_PORT")"
+    EXISTING_ABS_PORT="$(read_silo_env_key "$ENV_FILE" "ABS_PORT")"
+    EXISTING_UDP_PORT="$(read_silo_env_key "$ENV_FILE" "SILO_NET_DIRECT_UDP_PORT")"
+fi
+
+APP_PORT="${REQUESTED_PORT:-${EXISTING_PORT:-8090}}"
+if ! port_is_valid "$APP_PORT"; then
+    print_error "Invalid Silo Server port: ${APP_PORT}"
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+
+if [[ -n "${AF_SILO_JF_PORT:-}" ]]; then
+    JF_PORT="${AF_SILO_JF_PORT}"
+elif port_is_valid "$EXISTING_JF_PORT" && [[ "$EXISTING_JF_PORT" != "$APP_PORT" ]]; then
+    JF_PORT="$EXISTING_JF_PORT"
+else
+    # Reserve 8096 (Jellyfin) and 8097 (Emby) so Silo never collides with them.
+    if ! JF_PORT="$(choose_non_conflicting_port 8091 "${APP_PORT},8096,8097,8095" 8092 8093 18096 18097 18098)"; then
+        print_error "No free non-conflicting Jellyfin-compat port available for Silo Server; set AF_SILO_JF_PORT explicitly."
+        exit 1
+    fi
+fi
+if ! port_is_valid "$JF_PORT" || [[ "$JF_PORT" == "$APP_PORT" ]]; then
+    print_error "Invalid or conflicting Silo Jellyfin-compat port: ${JF_PORT}"
+    exit 1
+fi
+
+if [[ -n "${AF_SILO_ABS_PORT:-}" ]]; then
+    ABS_PORT="${AF_SILO_ABS_PORT}"
+elif port_is_valid "$EXISTING_ABS_PORT" && [[ "$EXISTING_ABS_PORT" != "$APP_PORT" && "$EXISTING_ABS_PORT" != "$JF_PORT" ]]; then
+    ABS_PORT="$EXISTING_ABS_PORT"
+else
+    # Reserve 13378 (Audiobookshelf) so Silo never collides with it.
+    if ! ABS_PORT="$(choose_non_conflicting_port 13379 "${APP_PORT},${JF_PORT},13378,8096,8097" 13380 13381 18378)"; then
+        print_error "No free non-conflicting Audiobookshelf-compat port available for Silo Server; set AF_SILO_ABS_PORT explicitly."
+        exit 1
+    fi
+fi
+if ! port_is_valid "$ABS_PORT" || [[ "$ABS_PORT" == "$APP_PORT" || "$ABS_PORT" == "$JF_PORT" ]]; then
+    print_error "Invalid or conflicting Silo Audiobookshelf-compat port: ${ABS_PORT}"
+    exit 1
+fi
+
+if [[ -n "${AF_SILO_DIRECT_UDP_PORT:-}" ]]; then
+    DIRECT_UDP_PORT="${AF_SILO_DIRECT_UDP_PORT}"
+elif port_is_valid "$EXISTING_UDP_PORT"; then
+    DIRECT_UDP_PORT="$EXISTING_UDP_PORT"
+else
+    DIRECT_UDP_PORT="8094"
+fi
+if ! port_is_valid "$DIRECT_UDP_PORT"; then
+    print_error "Invalid Silo direct UDP port: ${DIRECT_UDP_PORT}"
+    exit 1
+fi
+
+check_disk_headroom_mb /opt 700
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+check_disk_headroom_mb "${AF_JOB_SCRATCH_ROOT:-/var/tmp}" 700
+mkdir -p /var/backups
+check_disk_headroom_mb /var/backups 700
+
+# Early OS compatibility check before installing PostgreSQL, Redis, or fonts (Ubuntu 22.04 ships libvips 8.12 < 8.13).
+if [[ "$DISTRO_ID" == "ubuntu" && "$DISTRO_VERSION_ID" =~ ^[0-9]+(\.[0-9]+)*$ ]] && ! version_ge "$DISTRO_VERSION_ID" "24.04"; then
+    print_error "Silo Server requires libvips >= 8.13; Ubuntu ${DISTRO_VERSION_ID} (${CODENAME}) is unsupported. Use Debian 12/13 or Ubuntu 24.04+."
+    exit 1
+fi
+if [[ "$DISTRO_ID" == "debian" && "$DISTRO_VERSION_ID" =~ ^[0-9]+(\.[0-9]+)*$ ]] && ! version_ge "$DISTRO_VERSION_ID" "12.0"; then
+    print_error "Silo Server requires libvips >= 8.13; Debian ${DISTRO_VERSION_ID} (${CODENAME}) is unsupported. Use Debian 12/13 or Ubuntu 24.04+."
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (port=${APP_PORT}, jf_compat=${JF_PORT}, abs_compat=${ABS_PORT}, arch=${OCI_ARCH})..."
+report_progress 10 "Installing runtime dependencies for Silo Server..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+
+# Pre-check candidate/installed libvips version before pulling PostgreSQL, Redis, or fonts.
+PRECHECK_LIBVIPS_VER="$(dpkg-query -W -f='${Version}\n' libvips42t64 2>/dev/null || dpkg-query -W -f='${Version}\n' libvips42 2>/dev/null || true)"
+PRECHECK_LIBVIPS_VER="$(printf '%s\n' "$PRECHECK_LIBVIPS_VER" | head -n 1 | tr -d '[:space:]')"
+if [[ -z "$PRECHECK_LIBVIPS_VER" ]] && command -v apt-cache >/dev/null 2>&1; then
+    PRECHECK_LIBVIPS_VER="$(apt-cache policy libvips42t64 libvips42 2>/dev/null | awk '/Candidate:/ && $2 != "(none)" {print $2; exit}' || true)"
+fi
+if [[ -n "$PRECHECK_LIBVIPS_VER" && "$PRECHECK_LIBVIPS_VER" =~ ^[0-9]+\.[0-9]+ ]] && ! version_ge "$PRECHECK_LIBVIPS_VER" "8.13.0"; then
+    print_error "Silo Server requires libvips >= 8.13 (found ${PRECHECK_LIBVIPS_VER}); Ubuntu 22.04 (libvips 8.12) is unsupported. Use Debian 12/13 or Ubuntu 24.04+."
+    exit 1
+fi
+
+BASE_PKGS=(curl jq tar openssl ca-certificates gnupg python3 redis-server fonts-noto-core fonts-noto-cjk)
+# Avoid installing the postgresql meta-package when any PostgreSQL cluster or versioned postgresql-NN package is already present
+# (prevents creating a second cluster or upgrading an existing shared cluster).
+HAS_EXISTING_PG=0
+if dpkg-query -W -f='${Status}\n' postgresql 2>/dev/null | grep -q "install ok installed"; then
+    HAS_EXISTING_PG=1
+elif dpkg-query -W -f='${Status}\t${Package}\n' 'postgresql-[0-9]*' 2>/dev/null | grep -Eq '^install ok installed[[:space:]]+postgresql-[0-9]+$'; then
+    HAS_EXISTING_PG=1
+elif command -v pg_lsclusters >/dev/null 2>&1 && [[ -n "$(pg_lsclusters -h 2>/dev/null || true)" ]]; then
+    HAS_EXISTING_PG=1
+fi
+if [[ "$HAS_EXISTING_PG" -eq 0 ]]; then
+    BASE_PKGS+=(postgresql postgresql-client)
+fi
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq "${BASE_PKGS[@]}"
+
+# Install libvips shared library (Debian 13 / Ubuntu 24.04 use libvips42t64; Debian 12 uses libvips42).
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq libvips42t64; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq libvips42
+fi
+
+# Silo imports vips_block_untrusted_set / vips_operation_block_set (added in libvips 8.13); Ubuntu 22.04 ships 8.12.1.
+LIBVIPS_VER="$(dpkg-query -W -f='${Version}\n' libvips42t64 2>/dev/null || dpkg-query -W -f='${Version}\n' libvips42 2>/dev/null || true)"
+LIBVIPS_VER="$(printf '%s\n' "$LIBVIPS_VER" | head -n 1 | tr -d '[:space:]')"
+if [[ -n "$LIBVIPS_VER" && "$LIBVIPS_VER" =~ ^[0-9]+\.[0-9]+ ]] && ! version_ge "$LIBVIPS_VER" "8.13.0"; then
+    print_error "Silo Server requires libvips >= 8.13 (found ${LIBVIPS_VER}); Ubuntu 22.04 (libvips 8.12) is unsupported. Use Debian 12/13 or Ubuntu 24.04+."
+    exit 1
+fi
+
+af_logged systemctl enable --now postgresql.service
+af_logged systemctl enable --now redis-server.service || true
+
+report_progress 20 "Configuring PostgreSQL pgvector (>= 0.7.0) and client tools..."
+
+PG_VERSION_NUM="$(runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" psql -XAt -d postgres -c 'SHOW server_version_num' 2>/dev/null | tr -dc '0-9' || true)"
+PG_MAJOR=""
+if [[ -n "$PG_VERSION_NUM" && "$PG_VERSION_NUM" =~ ^[0-9]+$ ]] && (( PG_VERSION_NUM >= 100000 )); then
+    PG_MAJOR=$(( PG_VERSION_NUM / 10000 ))
+fi
+if [[ -z "$PG_MAJOR" ]]; then
+    print_error "Unable to detect active PostgreSQL major version; ensure postgresql.service is running and reachable."
+    exit 1
+fi
+
+get_pgvector_version() {
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -XAt -d postgres -c "SELECT default_version FROM pg_available_extensions WHERE name = 'vector'" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true
+}
+
+PGDG_MANAGED_MARKER="# managed-by: aetherflow-silo"
+
+host_has_operator_pgdg() {
+    if [[ -f /etc/apt/sources.list.d/pgdg.list ]]; then
+        return 0
+    fi
+    if [[ -f /etc/apt/sources.list.d/pgdg.sources ]] && ! grep -Fq "$PGDG_MANAGED_MARKER" /etc/apt/sources.list.d/pgdg.sources 2>/dev/null; then
+        return 0
+    fi
+    local pg_pkg_ver
+    pg_pkg_ver="$(dpkg-query -W -f='${Version}\n' "postgresql-${PG_MAJOR}" 2>/dev/null || true)"
+    if [[ "${pg_pkg_ver,,}" == *pgdg* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+write_pgdg_pinning() {
+    local pg_major="$1"
+    install -m 0755 -d /etc/apt/preferences.d
+    # Pin PGDG default priority to 100 so postgresql/postgresql-client/postgresql-common/libpq5 stay on the host distro,
+    # allowing only postgresql-<major>-pgvector to come from PGDG (the distro postgresql-client-<major> already matches the distro server).
+    cat > "$PGDG_PREF_FILE" <<EOF
+${PGDG_MANAGED_MARKER}
+Package: *
+Pin: origin "apt.postgresql.org"
+Pin-Priority: 100
+
+Package: postgresql-${pg_major}-pgvector
+Pin: origin "apt.postgresql.org"
+Pin-Priority: 500
+EOF
+    chmod 0644 "$PGDG_PREF_FILE"
+}
+
+ensure_pgdg_repo() {
+    local pgdg_key="/etc/apt/keyrings/pgdg.asc"
+    local pgdg_sources="/etc/apt/sources.list.d/pgdg.sources"
+    local tmp_key
+    if host_has_operator_pgdg; then
+        print_info "Detected operator-managed PGDG repository or PGDG PostgreSQL cluster; leaving operator PGDG sources and pinning untouched."
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+        return 0
+    fi
+    install -m 0755 -d /etc/apt/keyrings
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    tmp_key="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/pgdg-key-XXXXXX.asc")"
+    af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 5 --retry-all-errors \
+        "https://apt.postgresql.org/pub/repos/apt/ACCC4CF8.asc" -o "$tmp_key"
+    if ! verify_sha256 "$tmp_key" "$PGDG_KEY_SHA256" "PGDG APT signing key"; then
+        rm -f -- "$tmp_key"
+        return 1
+    fi
+    install -m 0644 "$tmp_key" "$pgdg_key"
+    rm -f -- "$tmp_key"
+    write_pgdg_pinning "$PG_MAJOR"
+    cat > "$pgdg_sources" <<EOF
+${PGDG_MANAGED_MARKER}
+Types: deb
+URIs: https://apt.postgresql.org/pub/repos/apt
+Suites: ${CODENAME}-pgdg
+Components: main
+Architectures: ${ARCH}
+Signed-By: ${pgdg_key}
+EOF
+    chmod 0644 "$pgdg_sources"
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+}
+
+# Refresh pinning only for PGDG sources managed by Silo (never pin over an operator-managed PGDG installation).
+if [[ -f /etc/apt/sources.list.d/pgdg.sources ]] && grep -Fq "$PGDG_MANAGED_MARKER" /etc/apt/sources.list.d/pgdg.sources 2>/dev/null && ! host_has_operator_pgdg; then
+    write_pgdg_pinning "$PG_MAJOR"
+fi
+
+PGVECTOR_VER="$(get_pgvector_version)"
+if [[ -z "$PGVECTOR_VER" ]] || ! version_ge "$PGVECTOR_VER" "0.7.0"; then
+    # Try the host distribution's package first (Debian 13 ships pgvector 0.8.0 natively).
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq "postgresql-${PG_MAJOR}-pgvector" || true
+    PGVECTOR_VER="$(get_pgvector_version)"
+fi
+if [[ -z "$PGVECTOR_VER" ]] || ! version_ge "$PGVECTOR_VER" "0.7.0"; then
+    print_info "Host pgvector (${PGVECTOR_VER:-absent}) is missing or < 0.7.0; configuring PGDG APT repository for PostgreSQL ${PG_MAJOR} pgvector..."
+    ensure_pgdg_repo
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq "postgresql-${PG_MAJOR}-pgvector"
+    PGVECTOR_VER="$(get_pgvector_version)"
+fi
+if [[ -z "$PGVECTOR_VER" ]] || ! version_ge "$PGVECTOR_VER" "0.7.0"; then
+    print_error "Silo Server requires PostgreSQL pgvector >= 0.7.0 (for halfvec indexes); detected '${PGVECTOR_VER:-none}' on PostgreSQL ${PG_MAJOR}."
+    exit 1
+fi
+# Ensure pg_dump matches the running PostgreSQL major version (Silo runs pg_dump before migrations).
+if [[ ! -x "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_dump" ]]; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq "postgresql-client-${PG_MAJOR}" || true
+fi
+
+report_progress 30 "Ensuring FFmpeg without conflicting with Jellyfin..."
+
+install -m 0755 -d /etc/apt/keyrings
+if [[ ! -f /etc/apt/keyrings/jellyfin.gpg ]]; then
+    af_logged install_apt_signing_key https://repo.jellyfin.org/jellyfin_team.gpg.key /etc/apt/keyrings/jellyfin.gpg
+    chmod 0644 /etc/apt/keyrings/jellyfin.gpg
+fi
+# Always ensure the shared deb822 Jellyfin APT source exists (reusing installpackage-jellyfin's exact layout).
+if [[ ! -f /etc/apt/sources.list.d/jellyfin.sources ]]; then
+    cat > /etc/apt/sources.list.d/jellyfin.sources <<EOF
+Types: deb
+URIs: https://repo.jellyfin.org/${DISTRO_ID}
+Suites: ${CODENAME}
+Components: main
+Architectures: ${ARCH}
+Signed-By: /etc/apt/keyrings/jellyfin.gpg
+EOF
+    chmod 0644 /etc/apt/sources.list.d/jellyfin.sources
+    rm -f /etc/apt/sources.list.d/jellyfin.list
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+fi
+
+SELECTED_FFMPEG_PATH=""
+if [[ -x /usr/lib/jellyfin-ffmpeg/ffmpeg ]]; then
+    SELECTED_FFMPEG_PATH="/usr/lib/jellyfin-ffmpeg/ffmpeg"
+else
+    if DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq jellyfin-ffmpeg8; then
+        SELECTED_FFMPEG_PATH="/usr/lib/jellyfin-ffmpeg/ffmpeg"
+    elif DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq jellyfin-ffmpeg7; then
+        SELECTED_FFMPEG_PATH="/usr/lib/jellyfin-ffmpeg/ffmpeg"
+    else
+        print_warn "jellyfin-ffmpeg8/7 unavailable; falling back to distro ffmpeg (HDR tonemapx hardware filters will be unavailable)."
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq ffmpeg
+        SELECTED_FFMPEG_PATH="$(command -v ffmpeg || true)"
+    fi
+fi
+# Mark installed jellyfin-ffmpeg package manual so removing Jellyfin never auto-removes Silo's FFmpeg.
+for jf_pkg in jellyfin-ffmpeg8 jellyfin-ffmpeg7 jellyfin-ffmpeg6; do
+    if dpkg-query -W -f='${Status}\n' "$jf_pkg" 2>/dev/null | grep -q "install ok installed"; then
+        command -v apt-mark >/dev/null 2>&1 && af_logged apt-mark manual "$jf_pkg" || true
+    fi
+done
+
+report_progress 40 "Resolving Silo Server OCI image (${OCI_TAG}, linux/${OCI_ARCH})..."
+
+TOKEN="$(curl --proto '=https' --proto-redir '=https' -fsSL "https://ghcr.io/token?scope=repository:${OCI_REPO}:pull" | jq -er '.token // empty')"
+if [[ -z "$TOKEN" ]]; then
+    print_error "Failed to acquire GHCR pull token for ${OCI_REPO}"
+    exit 1
+fi
+
+silo_oci_fetch() {
+    printf 'Authorization: Bearer %s\n' "$TOKEN" |
+        curl --proto '=https' --proto-redir '=https' -fsSL -H @- "$@"
+}
+
+if ! MANIFEST="$(silo_oci_fetch -H "Accept: $OCI_ACCEPT" "${OCI_REGISTRY}/manifests/${OCI_TAG}" 2>/dev/null)"; then
+    if [[ -n "$EXPECT_VERSION" && "$OCI_TAG" != v* && "$OCI_TAG" != build-* ]]; then
+        MANIFEST="$(silo_oci_fetch -H "Accept: $OCI_ACCEPT" "${OCI_REGISTRY}/manifests/v${OCI_TAG}" 2>/dev/null)" || {
+            print_error "No official Silo Server OCI image for target ${RAW_TARGET}"
+            exit 1
+        }
+    else
+        print_error "No official Silo Server OCI image for tag ${OCI_TAG}"
+        exit 1
+    fi
+fi
+
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+TMP_EXTRACT="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/silo-oci-XXXXXX")"
+STAGE_DIR="$(mktemp -d /opt/.silo-stage.XXXXXX)"
+chmod 0755 "$STAGE_DIR"
+
+MANIFEST_DIGEST="$(jq -r --arg arch "$OCI_ARCH" '
+    first(.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $arch)) | .digest // empty
+' <<< "$MANIFEST")"
+if [[ -n "$MANIFEST_DIGEST" ]]; then
+    if [[ ! "$MANIFEST_DIGEST" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+        print_error "Invalid Silo Server OCI manifest digest"
+        exit 1
+    fi
+    manifest_file="${TMP_EXTRACT}/manifest.json"
+    silo_oci_fetch -H "Accept: $OCI_ACCEPT" "${OCI_REGISTRY}/manifests/${MANIFEST_DIGEST}" -o "$manifest_file"
+    verify_sha256 "$manifest_file" "${MANIFEST_DIGEST#sha256:}" "Silo Server OCI manifest"
+    MANIFEST="$(< "$manifest_file")"
+    rm -f -- "$manifest_file"
+fi
+
+CONFIG_DIGEST="$(jq -r '.config.digest // empty' <<< "$MANIFEST")"
+if [[ ! "$CONFIG_DIGEST" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+    print_error "No valid Silo Server OCI configuration for linux/${OCI_ARCH} (${OCI_TAG})"
+    exit 1
+fi
+
+IMAGE_CONFIG="${TMP_EXTRACT}/image-config.json"
+silo_oci_fetch "${OCI_REGISTRY}/blobs/${CONFIG_DIGEST}" -o "$IMAGE_CONFIG"
+verify_sha256 "$IMAGE_CONFIG" "${CONFIG_DIGEST#sha256:}" "Silo Server OCI configuration"
+
+# Verify target OS & architecture inside the verified config blob (fail closed if missing or mismatched).
+python3 -I - "$IMAGE_CONFIG" "$OCI_ARCH" <<'PYARCH'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+want_arch = sys.argv[2]
+img_os = (cfg.get("os") or "").strip().lower()
+img_arch = (cfg.get("architecture") or "").strip().lower()
+if img_os != "linux":
+    raise SystemExit(f"Silo Server OCI image OS mismatch or missing: expected linux, got {img_os or 'empty'}")
+if img_arch != want_arch:
+    raise SystemExit(f"Silo Server OCI image architecture mismatch or missing: expected {want_arch}, got {img_arch or 'empty'}")
+PYARCH
+
+IMAGE_REVISION="$(jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' < "$IMAGE_CONFIG" | tr '[:upper:]' '[:lower:]')"
+IMAGE_VERSION="$(jq -r '.config.Labels["org.opencontainers.image.version"] // empty' < "$IMAGE_CONFIG")"
+
+if [[ -n "$EXPECT_REVISION" ]]; then
+    if [[ "$IMAGE_REVISION" != "$EXPECT_REVISION" ]]; then
+        print_error "Silo Server OCI image revision mismatch: expected ${EXPECT_REVISION}, got ${IMAGE_REVISION:-empty}"
+        exit 1
+    fi
+elif [[ -n "$EXPECT_VERSION" ]]; then
+    if [[ "${IMAGE_VERSION#[vV]}" != "${EXPECT_VERSION#[vV]}" ]]; then
+        print_error "Silo Server OCI image version mismatch: expected ${EXPECT_VERSION}, got ${IMAGE_VERSION:-empty}"
+        exit 1
+    fi
+fi
+
+if [[ "$IMAGE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+    RESOLVED_VERSION="$IMAGE_REVISION"
+elif [[ -n "$IMAGE_VERSION" ]]; then
+    RESOLVED_VERSION="$IMAGE_VERSION"
+else
+    print_error "Silo Server OCI image config missing both org.opencontainers.image.revision and org.opencontainers.image.version labels"
+    exit 1
+fi
+
+# After verifying an explicit build-N or SemVer pin against the signed OCI config label, normalize
+# AF_TARGET_VERSION to the canonical commit revision stored in .af-version so commit_app_versions succeeds.
+if [[ -n "$EXPECT_VERSION" && -n "${AF_TARGET_VERSION:-}" ]]; then
+    AF_TARGET_VERSION="$RESOLVED_VERSION"
+fi
+
+report_progress 55 "Extracting verified Silo Server binary (${IMAGE_VERSION:-${RESOLVED_VERSION:0:12}}, linux/${OCI_ARCH})..."
+
+# Traverse OCI layers strictly top-to-bottom so upper-layer whiteouts and replacements are always honored.
+MANIFEST_JSON_FILE="${TMP_EXTRACT}/platform-manifest.json"
+printf '%s\n' "$MANIFEST" > "$MANIFEST_JSON_FILE"
+CANDIDATE_LAYERS="$(python3 -I - "$MANIFEST_JSON_FILE" <<'PYLAYERS'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as mf:
+    manifest = json.load(mf)
+layers = [l.get("digest", "") for l in manifest.get("layers", [])]
+
+seen = set()
+for d in reversed(layers):
+    if d and d not in seen:
+        seen.add(d)
+        print(d)
+PYLAYERS
+)"
+
+if [[ -z "$CANDIDATE_LAYERS" ]]; then
+    print_error "Silo Server OCI manifest contains no layers"
+    exit 1
+fi
+
+FOUND_BINARY=0
+while IFS= read -r LAYER_DIGEST; do
+    [[ -n "$LAYER_DIGEST" ]] || continue
+    if [[ ! "$LAYER_DIGEST" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+        print_error "Invalid Silo Server OCI layer digest: ${LAYER_DIGEST}"
+        exit 1
+    fi
+    BLOB_FILE="${TMP_EXTRACT}/layer.tar.gz"
+    af_logged silo_oci_fetch "${OCI_REGISTRY}/blobs/${LAYER_DIGEST}" -o "$BLOB_FILE"
+    verify_sha256 "$BLOB_FILE" "${LAYER_DIGEST#sha256:}" "Silo Server OCI layer"
+
+    EXTRACT_STATUS=0
+    python3 -I - "$BLOB_FILE" "${STAGE_DIR}/silo" <<'PYEXT' || EXTRACT_STATUS=$?
+import pathlib, shutil, sys, tarfile
+
+WHITEOUT_EXPLICIT = {
+    (".wh.usr",),
+    ("usr", ".wh.local"),
+    ("usr", "local", ".wh.bin"),
+    ("usr", "local", "bin", ".wh.silo"),
+}
+WHITEOUT_OPAQUE = {
+    (".wh..wh..opq",),
+    ("usr", ".wh..wh..opq"),
+    ("usr", "local", ".wh..wh..opq"),
+    ("usr", "local", "bin", ".wh..wh..opq"),
+}
+
+blob_path, dest_path = sys.argv[1], sys.argv[2]
+silo_member = None
+has_explicit_whiteout = False
+has_opaque_whiteout = False
+
+with tarfile.open(blob_path, "r:*") as tf:
+    for member in tf.getmembers():
+        raw = member.name or ""
+        if "\x00" in raw:
+            raise ValueError(f"disallowed NUL byte in OCI layer entry: {raw!r}")
+        stripped = raw
+        while stripped.startswith("./"):
+            stripped = stripped[2:]
+        trimmed_abs = stripped.lstrip("/\\")
+        raw_parts = pathlib.PurePosixPath(raw).parts
+        trimmed_parts = tuple(p for p in pathlib.PurePosixPath(trimmed_abs).parts if p not in ("", "."))
+        in_scope = (
+            trimmed_parts == ("usr", "local", "bin", "silo")
+            or trimmed_parts in WHITEOUT_EXPLICIT
+            or trimmed_parts in WHITEOUT_OPAQUE
+            or (".." in raw_parts and any(x in raw_parts for x in ("silo", ".wh.silo", ".wh..wh..opq")))
+        )
+        if not in_scope:
+            continue
+        if raw.startswith("/") or raw.startswith("\\") or "\\" in raw:
+            raise ValueError(f"disallowed absolute or backslash OCI layer entry: {raw}")
+        if ".." in raw_parts:
+            raise ValueError(f"disallowed path-traversal OCI layer entry: {raw}")
+        norm_parts = tuple(part for part in raw_parts if part not in ("", "."))
+        if norm_parts in WHITEOUT_EXPLICIT:
+            has_explicit_whiteout = True
+            continue
+        if norm_parts in WHITEOUT_OPAQUE:
+            has_opaque_whiteout = True
+            continue
+        if norm_parts != ("usr", "local", "bin", "silo"):
+            continue
+        if not member.isfile() or member.issym() or member.islnk():
+            raise ValueError(f"disallowed non-regular silo binary entry: {raw}")
+        silo_member = member
+
+    if has_explicit_whiteout:
+        raise SystemExit(4)
+    if silo_member is not None:
+        src = tf.extractfile(silo_member)
+        if src is None:
+            raise ValueError("unable to read silo binary from OCI layer")
+        with src, open(dest_path, "wb") as out:
+            shutil.copyfileobj(src, out, 1024 * 1024)
+        raise SystemExit(0)
+    if has_opaque_whiteout:
+        raise SystemExit(4)
+
+raise SystemExit(3)
+PYEXT
+    rm -f -- "$BLOB_FILE"
+    if [[ "$EXTRACT_STATUS" -eq 0 ]]; then
+        FOUND_BINARY=1
+        break
+    elif [[ "$EXTRACT_STATUS" -eq 4 ]]; then
+        print_error "Refusing to extract /usr/local/bin/silo from a lower OCI layer because an upper layer deleted it (whiteout marker present)"
+        exit 1
+    elif [[ "$EXTRACT_STATUS" -ne 3 ]]; then
+        print_error "Unsafe or corrupt Silo Server OCI layer ${LAYER_DIGEST}"
+        exit 1
+    fi
+done <<< "$CANDIDATE_LAYERS"
+
+if [[ "$FOUND_BINARY" -ne 1 || ! -s "${STAGE_DIR}/silo" ]]; then
+    print_error "Failed to extract /usr/local/bin/silo from verified Silo Server OCI image"
+    exit 1
+fi
+chmod 0755 "${STAGE_DIR}/silo"
+chown root:root "${STAGE_DIR}/silo"
+
+# On real ELF binaries, verify all shared libraries and symbols resolve on this host before stopping the running service.
+if command -v ldd >/dev/null 2>&1 && head -c 4 "${STAGE_DIR}/silo" 2>/dev/null | grep -q $'\x7fELF'; then
+    LDD_OUT="$(ldd -r "${STAGE_DIR}/silo" 2>&1 || true)"
+    if grep -qE "not found|undefined symbol:" <<< "$LDD_OUT"; then
+        print_error "Extracted Silo Server binary has unresolved runtime dependencies on this host (check libvips >= 8.13): ${LDD_OUT}"
+        exit 1
+    fi
+fi
+
+report_progress 68 "Configuring Silo Server account, storage, and secrets..."
+
+if ! id -u silo >/dev/null 2>&1; then
+    af_logged useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin --create-home silo
+fi
+
+SUPP_GROUPS=()
+for grp in video render; do
+    if getent group "$grp" >/dev/null 2>&1; then
+        af_logged usermod -aG "$grp" silo || true
+        SUPP_GROUPS+=("$grp")
+    fi
+done
+
+ensure_silo_dirs_nofollow root silo 0750 "$CONFIG_DIR"
+ensure_silo_dirs_nofollow silo silo 0750 \
+    "$DATA_DIR" \
+    "${DATA_DIR}/plugins" \
+    "${DATA_DIR}/artwork" \
+    "${DATA_DIR}/compat" \
+    "${DATA_DIR}/compat/jellyfin-web" \
+    "${DATA_DIR}/downloads" \
+    "$CACHE_DIR" \
+    "${CACHE_DIR}/transcode"
+
+DB_PORT="$(runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" psql -XAt -d postgres -c 'SHOW port' 2>/dev/null | tr -dc '0-9' || true)"
+if ! port_is_valid "${DB_PORT:-}"; then
+    DB_PORT="5432"
+fi
+
+if [[ -f "$ENV_FILE" ]]; then
+    ENV_BACKUP="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/silo-env-backup-XXXXXX")"
+    chmod 0600 "$ENV_BACKUP"
+    cp -p -- "$ENV_FILE" "$ENV_BACKUP"
+else
+    SILO_DB_PASSWORD="$(openssl rand -hex 32)"
+    SILO_SECRET_KEY="$(openssl rand -base64 48 | tr -d '\r\n')"
+    ENV_CREATED_FRESH=1
+    umask 077
+    write_config_file "$ENV_FILE" 0600 <<EOF
+MODE=integrated
+PORT=${APP_PORT}
+JF_PORT=${JF_PORT}
+ABS_PORT=${ABS_PORT}
+SILO_NET_DIRECT_UDP_PORT=${DIRECT_UDP_PORT}
+SECRET_KEY=${SILO_SECRET_KEY}
+SILO_DB_PASSWORD=${SILO_DB_PASSWORD}
+DATABASE_URL=postgres://af_silo:${SILO_DB_PASSWORD}@127.0.0.1:${DB_PORT}/af_silo?sslmode=disable
+REDIS_URL=redis://127.0.0.1:6379/2
+POSTGRES_TUNE=off
+SILO_PLUGIN_CACHE_DIR=${DATA_DIR}/plugins
+SILO_ARTWORK_PATH=${DATA_DIR}/artwork
+SILO_TRANSCODE_DIR=${CACHE_DIR}/transcode
+SILO_DOWNLOAD_ARTIFACT_DIR=${DATA_DIR}/downloads
+SILO_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+SILO_JELLYFIN_ENABLED=true
+SILO_AUDIOBOOKSHELF_ENABLED=true
+SILO_NET_TCP_CONGESTION=off
+SILO_NET_TCP_SEND_BUFFER=off
+EOF
+    umask 022
+fi
+
+chown root:silo "$ENV_FILE"
+chmod 0640 "$ENV_FILE"
+
+SILO_DB_PASSWORD="$(read_silo_env_key "$ENV_FILE" "SILO_DB_PASSWORD")"
+if [[ ! "${SILO_DB_PASSWORD:-}" =~ ^[a-f0-9]{64}$ ]]; then
+    print_error "The managed database password in ${ENV_FILE} is missing or invalid."
+    exit 1
+fi
+SILO_SECRET_KEY="$(read_silo_env_key "$ENV_FILE" "SECRET_KEY")"
+if (( ${#SILO_SECRET_KEY} < 32 )); then
+    print_error "SECRET_KEY in ${ENV_FILE} is missing or shorter than 32 characters."
+    exit 1
+fi
+
+# Synchronize allocated ports and persistent transcode/download/artwork paths while preserving secrets and custom settings.
+safe_config_python "$ENV_FILE" "$APP_PORT" "$JF_PORT" "$ABS_PORT" "$DIRECT_UDP_PORT" "${CACHE_DIR}/transcode" "${DATA_DIR}/downloads" "${DATA_DIR}/artwork" "${SELECTED_FFMPEG_PATH}" <<'PY'
+import sys
+
+path, port, jf_port, abs_port, udp_port, transcode_dir, download_dir, artwork_dir, ffmpeg_path = sys.argv[1:10]
+force_updates = {
+    "PORT": port,
+    "JF_PORT": jf_port,
+    "ABS_PORT": abs_port,
+    "SILO_NET_DIRECT_UDP_PORT": udp_port,
+}
+default_if_missing = {
+    "SILO_TRANSCODE_DIR": transcode_dir,
+    "SILO_DOWNLOAD_ARTIFACT_DIR": download_dir,
+    "SILO_ARTWORK_PATH": artwork_dir,
+}
+if ffmpeg_path:
+    default_if_missing["SILO_FFMPEG_PATH"] = ffmpeg_path
+
+existing_lines = safe_read_text(path).splitlines()
+seen = set()
+out = []
+for line in existing_lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in stripped:
+        key = stripped.split("=", 1)[0].strip()
+        seen.add(key)
+        if key in force_updates:
+            out.append(f"{key}={force_updates[key]}")
+            continue
+    out.append(line)
+for key, val in force_updates.items():
+    if key not in seen:
+        out.append(f"{key}={val}")
+for key, val in default_if_missing.items():
+    if key not in seen:
+        out.append(f"{key}={val}")
+safe_write_text(path, "\n".join(out) + "\n")
+PY
+chown root:silo "$ENV_FILE"
+chmod 0640 "$ENV_FILE"
+
+report_progress 76 "Provisioning PostgreSQL database af_silo with pgvector..."
+
+DB_EXISTED="$(runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+    psql -XAt -d postgres -c "SELECT 1 FROM pg_database WHERE datname = 'af_silo'" 2>/dev/null | tr -d '[:space:]' || true)"
+ROLE_EXISTED="$(runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+    psql -XAt -d postgres -c "SELECT 1 FROM pg_roles WHERE rolname = 'af_silo'" 2>/dev/null | tr -d '[:space:]' || true)"
+
+# Pass the validated hex password via stdin (never in process argv / /proc/*/cmdline).
+if [[ "$ROLE_EXISTED" != "1" ]]; then
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq -v ON_ERROR_STOP=1 -d postgres <<SQL >/dev/null
+SELECT format('CREATE ROLE af_silo LOGIN PASSWORD %L', '${SILO_DB_PASSWORD}')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'af_silo') \gexec
+SQL
+    if [[ -z "$ENV_BACKUP" && ! -d "$APP_DIR" ]]; then
+        ROLE_CREATED_FRESH=1
+    fi
+else
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq -v ON_ERROR_STOP=1 -d postgres <<SQL >/dev/null
+SELECT format('ALTER ROLE af_silo WITH LOGIN PASSWORD %L', '${SILO_DB_PASSWORD}') \gexec
+SQL
+fi
+
+if [[ "$DB_EXISTED" != "1" ]]; then
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq -v ON_ERROR_STOP=1 -d postgres <<'SQL' >/dev/null
+SELECT 'CREATE DATABASE af_silo OWNER af_silo ENCODING ''UTF8'''
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'af_silo') \gexec
+ALTER DATABASE af_silo OWNER TO af_silo;
+SQL
+    if [[ -z "$ENV_BACKUP" && ! -d "$APP_DIR" ]]; then
+        DB_CREATED_FRESH=1
+    fi
+else
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq -v ON_ERROR_STOP=1 -d postgres <<'SQL' >/dev/null
+ALTER DATABASE af_silo OWNER TO af_silo;
+SQL
+fi
+
+runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+    psql -Xq -v ON_ERROR_STOP=1 -d af_silo <<'SQL' >/dev/null
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+SQL
+
+BACKUP_DIR="$(mktemp -d /var/backups/aetherflow-silo.XXXXXX)"
+chmod 0700 "$BACKUP_DIR"
+export AF_TX_DIR="$BACKUP_DIR"
+
+if [[ -f "$UNIT_FILE" ]]; then
+    cp -p -- "$UNIT_FILE" "${BACKUP_DIR}/af-silo.service"
+fi
+
+report_progress 82 "Backing up database and staging Silo Server runtime..."
+
+if [[ "$WAS_ACTIVE" -eq 1 ]]; then
+    af_logged systemctl stop af-silo.service
+    SERVICE_STOPPED=1
+fi
+
+if [[ "$DB_CREATED_FRESH" -eq 0 ]]; then
+    backup_postgresql_database "$BACKUP_DIR" af_silo
+    touch "${BACKUP_DIR}/.af-database-ready"
+fi
+
+queue_app_version "${APP_DIR}/.af-version" "$RESOLVED_VERSION" "$STAGE_DIR" "$BACKUP_DIR"
+if [[ -n "$IMAGE_VERSION" ]]; then
+    printf '%s\n' "$IMAGE_VERSION" > "${STAGE_DIR}/.af-image-version"
+    chmod 0644 "${STAGE_DIR}/.af-image-version"
+fi
+# Publish non-secret port metadata with 0644 permissions so unprivileged af-api can reserve custom compat ports.
+cat > "${STAGE_DIR}/.af-ports" <<EOF
+PORT=${APP_PORT}
+JF_PORT=${JF_PORT}
+ABS_PORT=${ABS_PORT}
+EOF
+chmod 0644 "${STAGE_DIR}/.af-ports"
+
+if [[ -d "$APP_DIR" ]]; then
+    mv -- "$APP_DIR" "${BACKUP_DIR}/app"
+    OLD_APP_MOVED=1
+fi
+mv -- "$STAGE_DIR" "$APP_DIR"
+STAGE_DIR=""
+NEW_APP_MOVED=1
+
+UNIT_PATH_VALUE="/usr/lib/jellyfin-ffmpeg:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [[ -n "$PG_MAJOR" && -d "/usr/lib/postgresql/${PG_MAJOR}/bin" ]]; then
+    UNIT_PATH_VALUE="/usr/lib/jellyfin-ffmpeg:/usr/lib/postgresql/${PG_MAJOR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+SUPP_GROUPS_LINE=""
+if (( ${#SUPP_GROUPS[@]} > 0 )); then
+    SUPP_GROUPS_LINE="SupplementaryGroups=${SUPP_GROUPS[*]}"
+fi
+
+UNIT_WRITTEN=1
+cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=AetherFlow Silo Media Server
+Wants=network-online.target redis-server.service
+After=network-online.target postgresql.service redis-server.service
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=silo
+Group=silo
+${SUPP_GROUPS_LINE}
+WorkingDirectory=${DATA_DIR}
+EnvironmentFile=${ENV_FILE}
+Environment=HOME=${DATA_DIR}
+Environment=PATH=${UNIT_PATH_VALUE}
+ExecStart=${APP_DIR}/silo --env ${ENV_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=120
+UMask=0002
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "$UNIT_FILE"
+
+report_progress 90 "Starting Silo Server and waiting for migrations and /api/v1/health..."
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable af-silo.service
+af_logged systemctl restart af-silo.service
+
+SILO_READY_URL="http://127.0.0.1:${APP_PORT}/api/v1/health"
+MIGRATE_TIMEOUT_RAW="$(read_silo_env_key "$ENV_FILE" "SILO_MIGRATE_TIMEOUT")"
+RUNNER_BUDGET_SEC="${AF_RUNNER_TIMEOUT_BUDGET:-3600}"
+if [[ ! "$RUNNER_BUDGET_SEC" =~ ^[0-9]+$ ]]; then
+    RUNNER_BUDGET_SEC=3600
+fi
+ROLLBACK_MARGIN_SEC=300
+MAX_WAIT_SEC=$(( RUNNER_BUDGET_SEC - SECONDS - ROLLBACK_MARGIN_SEC ))
+if (( MAX_WAIT_SEC < 30 )); then
+    MAX_WAIT_SEC=30
+fi
+if [[ -n "${AF_SILO_READY_TIMEOUT:-}" && "${AF_SILO_READY_TIMEOUT}" =~ ^[0-9]+$ ]]; then
+    READY_TIMEOUT_SEC="${AF_SILO_READY_TIMEOUT}"
+else
+    READY_TIMEOUT_SEC=$(( $(parse_go_duration_seconds "${MIGRATE_TIMEOUT_RAW:-20m}") + 120 ))
+fi
+if (( READY_TIMEOUT_SEC > MAX_WAIT_SEC )); then
+    print_warn "Capping Silo Server readiness wait from ${READY_TIMEOUT_SEC}s to ${MAX_WAIT_SEC}s to preserve rollback margin within ${RUNNER_BUDGET_SEC}s runner budget."
+    READY_TIMEOUT_SEC="$MAX_WAIT_SEC"
+fi
+INITIAL_RESTARTS="$(systemctl show -p NRestarts --value af-silo.service 2>/dev/null | tr -dc '0-9' || true)"
+INITIAL_RESTARTS="${INITIAL_RESTARTS:-0}"
+READY_DEADLINE=$(( $(date +%s) + READY_TIMEOUT_SEC ))
+READY_OK=0
+while true; do
+    if af_logged curl --noproxy '*' --fail --silent --show-error --output /dev/null \
+        --connect-timeout 2 --max-time 5 "$SILO_READY_URL"; then
+        READY_OK=1
+        break
+    fi
+    if ! systemctl is-active --quiet af-silo.service; then
+        print_error "af-silo.service exited before /api/v1/health became ready."
+        exit 1
+    fi
+    CUR_RESTARTS="$(systemctl show -p NRestarts --value af-silo.service 2>/dev/null | tr -dc '0-9' || true)"
+    CUR_RESTARTS="${CUR_RESTARTS:-0}"
+    if (( CUR_RESTARTS > INITIAL_RESTARTS )); then
+        print_error "af-silo.service restarted (${INITIAL_RESTARTS} -> ${CUR_RESTARTS}) while waiting for /api/v1/health."
+        exit 1
+    fi
+    if (( $(date +%s) >= READY_DEADLINE )); then
+        print_error "Timed out after ${READY_TIMEOUT_SEC}s waiting for Silo Server readiness at ${SILO_READY_URL}."
+        exit 1
+    fi
+    sleep 2
+done
+[[ "$READY_OK" -eq 1 ]]
+systemctl is-active --quiet af-silo.service
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+SUCCESS=1
+if declare -F af_emit_readiness_record >/dev/null 2>&1; then
+    af_emit_readiness_record "af-silo.service" "$SILO_READY_URL" false false
+fi
+rm -rf -- "$BACKUP_DIR"
+
+report_progress 100 "Silo Server (${IMAGE_VERSION:-${RESOLVED_VERSION:0:12}}) installed on port ${APP_PORT} (Jellyfin-compat: ${JF_PORT}, ABS-compat: ${ABS_PORT})."
+log_info "${PACKAGE_NAME} installed successfully"

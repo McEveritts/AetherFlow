@@ -1,8 +1,8 @@
 use super::fs_mutators::{
-    extract_ini_value, extract_xml_tag_text, mutate_dispatcharr_port, mutate_ini_key,
-    mutate_json_key, mutate_pihole_toml, mutate_systemd_aspnetcore_urls, mutate_systemd_port,
-    mutate_transmission_whitelist, mutate_xml_element, mutate_yaml_section_key, read_mutation_text,
-    read_xml_element, validate_no_symlink_parents,
+    extract_ini_value, extract_xml_tag_text, mutate_dispatcharr_port, mutate_env_key,
+    mutate_ini_key, mutate_json_key, mutate_pihole_toml, mutate_systemd_aspnetcore_urls,
+    mutate_systemd_port, mutate_transmission_whitelist, mutate_xml_element,
+    mutate_yaml_section_key, read_mutation_text, read_xml_element, validate_no_symlink_parents,
 };
 use super::master_creds::{
     database_master_credentials, derive_app_webui_password, generate_qbittorrent_pbkdf2,
@@ -172,6 +172,28 @@ fn apply_native_config(
             "dispatcharr" => {
                 if effective_port > 0 && mutate_dispatcharr_port(&resolved, effective_port)? {
                     mutated_files.push(resolved.to_string_lossy().to_string());
+                }
+            }
+            "silo" => {
+                if effective_port > 0 {
+                    let existing =
+                        read_mutation_text(&resolved).map_err(|error| error.to_string())?;
+                    for compat_key in ["JF_PORT", "ABS_PORT"] {
+                        if extract_ini_value(&existing, &[compat_key])
+                            .as_deref()
+                            .is_some_and(|val| val.trim() == port_str)
+                        {
+                            return Err(format!(
+                                "Silo PORT {} conflicts with configured {} in {}",
+                                effective_port,
+                                compat_key,
+                                resolved.display()
+                            ));
+                        }
+                    }
+                    if mutate_env_key(&resolved, "PORT", &port_str)? {
+                        mutated_files.push(resolved.to_string_lossy().to_string());
+                    }
                 }
             }
             "gitea" => {
