@@ -358,6 +358,14 @@ pub enum DeclarativeStep {
         progress_pct: u8,
         description: String,
     },
+    /// Reconciles host firewall rules tagged `AetherFlow: <package_id>` on active UFW or
+    /// iptables/ip6tables fallback. An empty `ports` list removes all tagged rules for the package.
+    SyncFirewallPorts {
+        #[serde(default)]
+        ports: Vec<String>,
+        progress_pct: u8,
+        description: String,
+    },
 }
 
 /// Allowed `systemctl` operations in declarative recipes.

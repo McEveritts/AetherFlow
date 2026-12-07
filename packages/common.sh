@@ -59,6 +59,7 @@ for _af_lib_module in \
     state_downloads.sh \
     config_database.sh \
     vpn_dns.sh \
+    firewall.sh \
     apache_dns_locks.sh \
     redaction_receipts.sh \
     systemd_credentials.sh; do

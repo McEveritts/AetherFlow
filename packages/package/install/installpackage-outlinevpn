@@ -348,6 +348,20 @@ PROMETHEUS_PORT="$(read_env_value AF_OUTLINE_PROMETHEUS_PORT)"
 PROMETHEUS_PORT="${PROMETHEUS_PORT:-$DEFAULT_PROMETHEUS_PORT}"
 valid_port "$PROMETHEUS_PORT" || PROMETHEUS_PORT="$DEFAULT_PROMETHEUS_PORT"
 
+# Management API port (default 28441/tcp) stays closed in the host firewall by default
+# because local administration uses outlinectl over 127.0.0.1. Set AF_OUTLINEVPN_EXPOSE_API=1
+# (or true/yes/on) to allow remote Outline Manager desktop app access.
+EXPOSE_API_RAW="${AF_OUTLINEVPN_EXPOSE_API-$(read_env_value AF_OUTLINEVPN_EXPOSE_API)}"
+EXPOSE_API=false
+case "${EXPOSE_API_RAW,,}" in
+    ""|0|false|no|n|off) EXPOSE_API=false ;;
+    1|true|yes|y|on) EXPOSE_API=true ;;
+    *)
+        print_error "Invalid AF_OUTLINEVPN_EXPOSE_API value: ${EXPOSE_API_RAW} (expected 0/1 or false/true)"
+        exit 1
+        ;;
+esac
+
 RETAINED_HOSTNAME="$(read_server_config_value hostname)"
 PUBLIC_HOSTNAME="${AF_OUTLINEVPN_HOSTNAME:-$RETAINED_HOSTNAME}"
 if [[ -z "$PUBLIC_HOSTNAME" ]]; then
@@ -398,7 +412,8 @@ API_HOST="${AF_OUTLINEVPN_HOSTNAME:-$(read_env_value SB_PUBLIC_IP)}"
 API_HOST="${API_HOST:-$PUBLIC_HOSTNAME}"
 valid_hostname "$API_HOST" || { print_error "Invalid retained management hostname"; exit 1; }
 
-(umask 077; write_config_file "$ENV_FILE" 0640 <<EOF
+(umask 077; {
+cat <<EOF
 SB_STATE_DIR=${STATE_DIR}
 SB_API_PORT=${API_PORT}
 SB_API_PREFIX=${API_PREFIX}
@@ -408,7 +423,10 @@ SB_METRICS_URL=https://prod.metrics.getoutline.org
 SB_PUBLIC_IP=${API_HOST}
 AF_OUTLINE_PROMETHEUS_PORT=${PROMETHEUS_PORT}
 EOF
-)
+if [[ "$EXPOSE_API" == true ]]; then
+    printf 'AF_OUTLINEVPN_EXPOSE_API=1\n'
+fi
+} | write_config_file "$ENV_FILE" 0640)
 
 # Outline owns shadowbox_server_config.json at runtime (Manager edits it);
 # only the hostname and new-key port are seeded or explicitly overridden.
@@ -507,6 +525,12 @@ fi
 if [[ "$FRESH_STATE" == true ]]; then
     python3 -I "$OUTLINECTL" create >/dev/null
 fi
+
+OUTLINE_FW_PORTS=("${KEYS_PORT}/tcp" "${KEYS_PORT}/udp")
+if [[ "$EXPOSE_API" == true ]]; then
+    OUTLINE_FW_PORTS+=("${API_PORT}/tcp")
+fi
+af_firewall_sync_package_ports "${PACKAGE_NAME}" "${OUTLINE_FW_PORTS[@]}"
 
 if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
     rm -rf -- "$AF_ARCHIVE_BACKUP/release"

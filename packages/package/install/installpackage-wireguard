@@ -194,9 +194,24 @@ if af_adguard_dns_ready_for_vpn /opt/AdGuardHome/AdGuardHome.yaml true; then
     af_sync_wireguard_client_dns adguard /etc/wireguard/client.conf /etc/wireguard/wg0.conf
 fi
 
+WG_EFFECTIVE_PORT="$(awk -F'=' '
+    BEGIN { in_iface=0 }
+    /^[[:space:]]*\[/ {
+        sec=$0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", sec);
+        in_iface=(tolower(sec)=="interface");
+        next
+    }
+    in_iface && /^[[:space:]]*[Ll][Ii][Ss][Tt][Ee][Nn][Pp][Oo][Rr][Tt][[:space:]]*=/ {
+        val=$2; sub(/#.*/, "", val); gsub(/[[:space:]]/, "", val);
+        if (val ~ /^[1-9][0-9]{0,4}$/) { print val; exit }
+    }
+' /etc/wireguard/wg0.conf 2>/dev/null || true)"
+WG_EFFECTIVE_PORT="${WG_EFFECTIVE_PORT:-$APP_PORT}"
+af_firewall_sync_package_ports "${PACKAGE_NAME}" "${WG_EFFECTIVE_PORT}/udp"
+
 WG_VERSION="$(resolve_installed_apt_package_version wireguard-tools "1.0.20210914")"
 queue_app_version /etc/wireguard/.af-version "${WG_VERSION}"
 commit_app_versions
 write_lock "${PACKAGE_NAME}"
-report_progress 100 "WireGuard VPN installed on UDP port ${APP_PORT}."
+report_progress 100 "WireGuard VPN installed on UDP port ${WG_EFFECTIVE_PORT}."
 log_info "${PACKAGE_NAME} installed successfully"

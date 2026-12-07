@@ -22,6 +22,7 @@ packages/
 │   ├── state_downloads.sh
 │   ├── config_database.sh
 │   ├── vpn_dns.sh
+│   ├── firewall.sh
 │   ├── apache_dns_locks.sh
 │   ├── redaction_receipts.sh
 │   ├── systemd_credentials.sh
@@ -39,7 +40,7 @@ packages/
 
 ## The `common.sh` Library
 
-Every Bash marketplace script **must** use `#!/bin/bash` and source `packages/common.sh` (a lightweight loader that sources the 7 modular helper libraries under `packages/lib/` in order) using the standard 3-way release/legacy fallback and prepared logfile path:
+Every Bash marketplace script **must** use `#!/bin/bash` and source `packages/common.sh` (a lightweight loader that sources the modular helper libraries under `packages/lib/` in order) using the standard 3-way release/legacy fallback and prepared logfile path:
 
 ```bash
 #!/bin/bash
@@ -73,6 +74,7 @@ af_prepare_logfile_path "$LOGFILE"
 | `begin_state_transaction` / `prepare_apt_package_transaction` | `state_downloads.sh` / `versions_apt.sh` | Opens private `/var/backups/aetherflow-recovery/af-state-*` state snapshots (`state_downloads.sh`) or APT rollback transactions (`versions_apt.sh`); both the `apt-get()` wrapper and `rollback_apt_packages()` automatically inject `-o DPkg::Lock::Timeout=<N>` (validated digits-only `DPKG_LOCK_TIMEOUT`, default `120`) unless already provided. |
 | `queue_app_version` / `commit_app_versions` | `versions_apt.sh` | Persists `.af-version` receipts atomically after readiness verification (preventing unintended downgrades unless `AF_ALLOW_DOWNGRADE=1`). |
 | `write_lock <app_id>` | `apache_dns_locks.sh` | Writes `/install/.<app_id>.lock` upon verified readiness and triggers `af-certbot-sync` for `<app_id>.<baseDomain>` TLS ingress. |
+| `af_firewall_sync_package_ports` / `af_firewall_close_package` | `firewall.sh` | Idempotently opens/reconciles/closes `AetherFlow: <app_id>` tagged `<port>/<proto>` rules on active UFW (IPv4 + IPv6) or iptables/ip6tables fallback without resetting/enabling UFW or modifying default policies. |
 | `remove_lock <app_id>` | `apache_dns_locks.sh` | Removes `/install/.<app_id>.lock` and legacy `/etc/Swizzin/.<app_id>.lock`; writes `/install/.<app_id>.retained` on ordinary uninstall; calls `purge_app_backups` (`state_downloads.sh`) on `DELETE_DATA=true` (deleting `/var/backups/aetherflow-<app_id>*`). |
 | `apache_app_enter_maintenance` / `backup_file_once` | `apache_dns_locks.sh` | Swaps a per-app HTTP `503` maintenance vhost and reloads `apache2` without stopping unrelated Apache apps; `backup_file_once` creates a one-time `.bak-af` copy via `cp -a` (without symlink or single-link enforcement; single-link regular-file validation lives in `config_database.sh`). |
 | `write_config_file` / `set_config_value` / `safe_config_python` / `validate_config_paths` | `config_database.sh` | Atomic writes (`write_config_file` defaults to `0640` unless an explicit octal mode is passed; `set_config_value` enforces `0600` for secret keys or `nzbget.conf`/`sabnzbd.ini`/`config.ini`), `safe_config_python` single-link regular-file edits (`ManagedConfig.validate`, `st_nlink == 1`), and `validate_config_paths` ancestor-symlink guards. |

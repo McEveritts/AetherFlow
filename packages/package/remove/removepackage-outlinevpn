@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing af-outlinevpn.service..."
 
 purge_systemd_unit "af-outlinevpn"
+af_firewall_close_package "${PACKAGE_NAME}"
 
 report_progress 65 "Removing the Outline server runtime..."
 safe_rm_rf /opt/outlinevpn

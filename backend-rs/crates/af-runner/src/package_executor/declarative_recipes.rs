@@ -1,6 +1,7 @@
 use super::*;
 
 mod catalog;
+mod firewall;
 mod lifecycle;
 mod rclone_helpers;
 mod readiness_and_fetch;

@@ -603,6 +603,44 @@ pub(super) fn validate_step(step: &DeclarativeStep) -> Result<(), PackageExecuto
             }
             Ok(())
         }
+        DeclarativeStep::SyncFirewallPorts { ports, .. } => {
+            for spec in ports {
+                let trimmed = spec.trim();
+                if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r', '$', '`', ';', ' ']) {
+                    return Err(PackageExecutorError::Validation(format!(
+                        "SyncFirewallPorts contains invalid port specification: {:?}",
+                        spec
+                    )));
+                }
+                let Some((port_part, proto)) = trimmed.split_once('/') else {
+                    return Err(PackageExecutorError::Validation(format!(
+                        "SyncFirewallPorts requires <port>/<proto> entries, got {:?}",
+                        spec
+                    )));
+                };
+                if proto != "tcp" && proto != "udp" {
+                    return Err(PackageExecutorError::Validation(format!(
+                        "SyncFirewallPorts supports only tcp or udp, got {:?}",
+                        spec
+                    )));
+                }
+                let is_template = port_part.starts_with("{{")
+                    && port_part.ends_with("}}")
+                    && port_part.len() > 4
+                    && port_part[2..port_part.len() - 2]
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                let is_numeric =
+                    !port_part.starts_with('0') && port_part.parse::<u16>().is_ok_and(|p| p >= 1);
+                if !is_template && !is_numeric {
+                    return Err(PackageExecutorError::Validation(format!(
+                        "SyncFirewallPorts requires numeric port (1..=65535) or {{{{VAR}}}}, got {:?}",
+                        spec
+                    )));
+                }
+            }
+            Ok(())
+        }
     }
 }
 

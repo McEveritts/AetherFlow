@@ -93,6 +93,8 @@ af_logged systemctl enable --now quasselcore.service
 af_logged systemctl restart quasselcore.service
 systemctl is-active --quiet quasselcore.service
 
+af_firewall_sync_package_ports "${PACKAGE_NAME}" "${LISTEN_PORT}/tcp"
+
 commit_app_versions
 write_lock "${PACKAGE_NAME}"
 report_progress 100 "${APP_NAME} Core installed and listening on TCP port ${LISTEN_PORT}"

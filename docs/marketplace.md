@@ -122,7 +122,19 @@ Use an ID from `list` in place of `0`. To revoke one key, run `sudo /opt/outline
 
 A fresh install creates the first key. Running **Update** or **Reinstall** in Marketplace configures the service again, restores the CLI and regenerates the root-only Manager JSON from the retained identity. Existing keys, names, limits and the TLS identity survive. The CLI equivalents are `sudo af package update outlinevpn` and `sudo af package reinstall outlinevpn`. An ordinary uninstall retains `/etc/outlinevpn` and `/var/lib/outlinevpn`. An explicit purge removes both and the package’s rollback backups.
 
-By default, clients need **28442/TCP and UDP**. Allow **28441/TCP** from the desktop Manager’s address if you manage remotely. CLI-only administration works with the management port closed to external traffic. Metrics start at loopback port 28450. For a direct installer invocation, `AF_OUTLINEVPN_API_PORT`, `AF_OUTLINEVPN_KEYS_PORT` and `AF_OUTLINEVPN_HOSTNAME` override the defaults. Changing the API port requires importing the refreshed Manager JSON.
+By default, the installer opens the configured access-key port (**28442/TCP and UDP** by default, or the overridden/retained port) on an active host firewall (UFW or the iptables/ip6tables fallback) tagged `AetherFlow: outlinevpn`, updates/closes old tagged rules when the port changes, and removes only `AetherFlow: outlinevpn` rules on uninstall. Management API port **28441/TCP** stays **closed by default** because local administration uses `outlinectl` over `127.0.0.1` and **Network → Outline**. To allow remote access for the Outline Manager desktop app, explicitly opt in with `AF_OUTLINEVPN_EXPOSE_API=1` (persisted in `/etc/outlinevpn/outlinevpn.env` across updates; pass `AF_OUTLINEVPN_EXPOSE_API=0` on reinstall to close it again) or add a source-restricted firewall rule for the Manager's address. Metrics start at loopback port 28450. For a direct installer invocation, `AF_OUTLINEVPN_API_PORT`, `AF_OUTLINEVPN_KEYS_PORT`, `AF_OUTLINEVPN_EXPOSE_API`, and `AF_OUTLINEVPN_HOSTNAME` override the defaults. Changing the API port requires importing the refreshed Manager JSON.
+
+### Host Firewall Ports for Direct-Client Packages
+
+AetherFlow's bootstrap firewall defaults to deny incoming (allowing SSH, `80/tcp`, and `443/tcp`). Marketplace packages that serve a public non-HTTP port directly to external clients use the shared firewall helper (`packages/lib/firewall.sh`, and `DeclarativeStep::SyncFirewallPorts` in the opt-in Rust executor) to manage tagged rules (`AetherFlow: <package>`) on active UFW (IPv4 + IPv6) or the iptables/ip6tables fallback (before any catch-all rule, persisted to `/etc/iptables/rules.v4` and `rules.v6`). When no firewall is active, the helper logs that and does nothing; it never resets or enables UFW and never changes default policies. Removal deletes only rules carrying that package's tag.
+
+| Package | Firewall ports opened on install | Notes |
+| :--- | :--- | :--- |
+| **Outline VPN** (`outlinevpn`) | `28442/tcp`, `28442/udp` (or configured `AF_OUTLINEVPN_KEYS_PORT` / retained `portForNewAccessKeys`) | `28441/tcp` (management API) stays closed by default; opt in with `AF_OUTLINEVPN_EXPOSE_API=1`. |
+| **WireGuard** (`wireguard`) | `51820/udp` (or configured `AF_APP_PORT` / retained `ListenPort` in `/etc/wireguard/wg0.conf`) | Synced on port change; tagged rule removed by `removepackage-wireguard`. |
+| **Quassel Core** (`quassel`) | `4242/tcp` (or configured `AF_APP_PORT` / `AF_QUASSEL_PORT`) | Managed in both the Bash installer/remover and the opt-in Rust declarative recipe. |
+
+Packages that bind loopback behind Apache (`znc`, VNC gateways, media servers, `*arr` apps), operate over SSH (`x2go`), use outbound NAT traversal (`tailscale`), restrict DNS to local/VPN/LAN addresses (`adguardhome`, `pihole`), or explicitly require operator-restricted access (`xrdp` on `3389/tcp`) do not open public firewall ports automatically.
 
 ### AdGuard Home
 

@@ -111,6 +111,11 @@ pub(super) fn step_progress_meta(step: &DeclarativeStep) -> (u8, &str) {
             progress_pct,
             description,
             ..
+        }
+        | DeclarativeStep::SyncFirewallPorts {
+            progress_pct,
+            description,
+            ..
         } => (*progress_pct, description.as_str()),
     }
 }

@@ -36,6 +36,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 20 "Stopping and disabling wg-quick@wg0 service..."
 
 purge_systemd_unit "wg-quick@wg0"
+af_firewall_close_package "${PACKAGE_NAME}"
 
 report_progress 50 "Purging WireGuard APT packages..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq wireguard wireguard-tools

@@ -213,6 +213,12 @@ pub(in crate::package_executor) fn build_quassel_recipe() -> DeclarativePackageR
             progress_pct: 96,
             description: "Restarting quasselcore.service with active configuration...".to_string(),
         },
+        DeclarativeStep::SyncFirewallPorts {
+            ports: vec!["{{LISTEN_PORT}}/tcp".to_string()],
+            progress_pct: 98,
+            description: "Syncing host firewall rule for Quassel Core ({{LISTEN_PORT}}/tcp)..."
+                .to_string(),
+        },
     ];
     DeclarativePackageRecipe {
         package_id: "quassel".to_string(),
@@ -235,6 +241,12 @@ pub(in crate::package_executor) fn build_quassel_recipe() -> DeclarativePackageR
                 unit_name: "quasselcore.service".to_string(),
                 progress_pct: 55,
                 description: "Stopping and disabling quasselcore.service...".to_string(),
+            },
+            DeclarativeStep::SyncFirewallPorts {
+                ports: vec![],
+                progress_pct: 60,
+                description: "Removing AetherFlow-managed firewall rules for Quassel Core..."
+                    .to_string(),
             },
             DeclarativeStep::RemovePaths {
                 paths: vec![

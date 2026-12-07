@@ -762,6 +762,11 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                 .await
             }
 
+            DeclarativeStep::SyncFirewallPorts { ports, .. } => {
+                self.execute_sync_firewall_ports(recipe, ports, vars, cancel)
+                    .await
+            }
+
             other => {
                 self.execute_files_and_services_step(recipe, other, vars, journal, cancel)
                     .await
