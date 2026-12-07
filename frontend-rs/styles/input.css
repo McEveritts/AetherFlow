@@ -5646,7 +5646,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
   /* Share spare width across fact columns without truncating short labels;
      flex-shrink keeps unusually long values inside the callout via ellipsis. */
-  [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts {
+  [data-ui="v2"] .af-v2-callout-facts {
     display: flex;
     gap: 0;
     margin: 10px 0 0 48px;
@@ -6384,8 +6384,8 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
       margin-top: 0;
     }
 
-    [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts,
-    [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts[data-count="3"] {
+    [data-ui="v2"] .af-v2-callout-facts,
+    [data-ui="v2"] .af-v2-callout-facts[data-count="3"] {
       display: grid;
       grid-auto-flow: row;
       justify-content: stretch;
@@ -6393,7 +6393,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
       margin-left: 0;
     }
 
-    [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts[data-count="1"] {
+    [data-ui="v2"] .af-v2-callout-facts[data-count="1"] {
       grid-template-columns: minmax(0, 1fr);
     }
 
@@ -6404,11 +6404,11 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
     /* Two rows meet at one hairline with no gap, so both vertical rules
        reach the horizontal divider; the spacing lives inside the cells. */
-    [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts {
+    [data-ui="v2"] .af-v2-callout-facts {
       row-gap: 0;
     }
 
-    [data-ui="v2"] .af-v2-facts:is([data-count="3"], [data-count="4"]) .af-v2-fact:nth-child(-n + 2) {
+    [data-ui="v2"] .af-v2-callout-facts:is([data-count="3"], [data-count="4"]) .af-v2-fact:nth-child(-n + 2) {
       padding-bottom: 10px;
     }
 
@@ -6980,20 +6980,20 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
   [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-swatch[data-tone="muted"] { background-color: var(--af-v2-fg-faint); }
 
   /* Definition list facts (2-col grid default, flex row --inline). */
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px 16px;
     margin: 0;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dt {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts dt:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     font-size: 12px;
     color: var(--af-v2-fg-faint);
     margin-bottom: 4px;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts dd {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts dd:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     margin: 0;
     font-size: 13px;
     color: var(--af-fg-secondary);
@@ -7001,22 +7001,22 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
     word-break: break-word;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--wide {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--wide:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     grid-column: 1 / -1;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--inline {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--inline:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     display: flex;
     flex-wrap: wrap;
     gap: 12px 32px;
     margin: 0;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--inline dt {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--inline dt:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     margin-bottom: 2px;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts--inline dd {
+  [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--inline dd:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
     color: var(--af-fg-primary);
   }
 
@@ -7792,7 +7792,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-send {
       font-size: 20px;
     }
 
-    [data-ui="v2"]:where(:not(.af-streaming)):where(.af-overview) .af-v2-facts {
+    [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts:where(:not(.af-services *, .af-marketplace *, .af-svc-logs-host *, .af-svc-outline *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) {
       grid-template-columns: minmax(0, 1fr);
     }
 
@@ -9278,10 +9278,6 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-ov-mini-disc {
     transition: background-color 140ms ease, color 140ms ease;
   }
 
-  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-row + .af-topo-list-row {
-    border-top: 1px solid var(--af-v2-border-subtle);
-  }
-
   [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-status-dot {
     display: none;
   }
@@ -9436,6 +9432,11 @@ html[data-theme="light"] [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af
     scrollbar-color: color-mix(in srgb, var(--af-v2-fg-faint) 70%, var(--af-v2-map-canvas))
       var(--af-v2-map-canvas);
   }
+
+  html[data-theme="light"] [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topology-canvas-wrap {
+    scrollbar-color: color-mix(in srgb, var(--af-v2-fg-faint) 76%, var(--af-v2-map-canvas))
+      var(--af-v2-map-canvas);
+  }
 }
 
 [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list {
@@ -9446,7 +9447,9 @@ html[data-theme="light"] [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af
 }
 
 [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-tier-title {
-  margin: 0 0 6px;
+  margin: 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--af-v2-border-subtle);
   font-family: var(--af-font-ui);
   font-size: 12px;
   font-weight: 500;
@@ -9461,9 +9464,9 @@ html[data-theme="light"] [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af
   gap: 0;
 }
 
-/* Every row carries the divider, so rows of a multi-column grid line up in every column. */
+/* Every row carries a bottom divider, matching the full-width tier divider above. */
 [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-grid > .af-topo-list-row {
-  border-top: 1px solid var(--af-v2-border-subtle);
+  border-bottom: 1px solid var(--af-v2-border-subtle);
 }
 
 /* Wide containers lay each tier group out in columns (the 16-service List at 1024, ~709px,
@@ -9482,14 +9485,26 @@ html[data-theme="light"] [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af
   justify-content: flex-start;
 }
 
-@media (max-width: 640px) {
-  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-meta {
-    min-width: 0;
-    justify-content: flex-end;
-  }
+[data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 @media (max-width: 640px) {
+  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-meta {
+    min-width: 5.5rem;
+    justify-content: flex-start;
+  }
+
+  [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topo-list-subtitle {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
   [data-ui="v2"]:where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-topology-toolbar-main {
     display: contents;
   }
@@ -9630,6 +9645,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
     display: flex;
     flex-direction: column;
     align-self: stretch;
+  }
+
+  [data-ui="v2"] .af-ov-processes:has(> .af-empty) {
+    align-self: start;
   }
 
   /* Alone in the row (Data usage hidden): the panel hugs its capped body and sits at the inline
@@ -9923,7 +9942,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
   }
 
   [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td) {
-    padding-inline: 6px;
+    padding-inline: 5px;
   }
 
   [data-ui="v2"] .af-ov-processes .af-grid th:not([aria-sort="ascending"], [aria-sort="descending"]) .af-grid-sort {
@@ -9951,11 +9970,15 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):not(:nth-child(2)) {
+  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):first-child {
+    width: 3rem;
+  }
+
+  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):nth-child(3) {
     width: 3.5rem;
   }
 
-  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):nth-child(n + 3) {
+  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):nth-child(4) {
     width: 4.75rem;
   }
 
@@ -9972,11 +9995,17 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
   /* Short headers sit on the baseline of a wrapped neighbour. */
   [data-ui="v2"] .af-ov-processes .af-grid th {
     vertical-align: bottom;
+    padding-block: 6px 8px;
   }
 
   /* The 44px touch buttons would centre a one-line label; keep every label on the bottom line. */
   [data-ui="v2"] .af-ov-processes .af-grid th button {
     align-items: flex-end;
+    padding-block: 0;
+  }
+
+  [data-ui="v2"] .af-ov-processes .af-grid th button > span:first-child {
+    line-height: 1.25;
   }
 
   [data-ui="v2"] .af-ov-processes .af-grid th:nth-child(n + 3) button > span:first-child {
@@ -9985,7 +10014,6 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
     overflow: visible;
     text-overflow: clip;
     text-align: end;
-    line-height: 1.25;
     hyphens: auto;
     -webkit-hyphens: auto;
     overflow-wrap: break-word;
@@ -9994,18 +10022,26 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
 
 /* Narrow phones (320): slimmer fixed columns keep Process at about 80px. */
 @media (max-width: 359px) {
-  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):not(:nth-child(2)) {
-    width: 3rem;
+  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):first-child {
+    width: 2.75rem;
   }
 
-  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):nth-child(n + 3) {
-    width: 4rem;
+  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):nth-child(3) {
+    width: 3.25rem;
+  }
+
+  [data-ui="v2"] .af-ov-processes .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):nth-child(4) {
+    width: 4.5rem;
   }
 }
 
 @media (pointer: coarse), (hover: none) {
   html:not([data-touch-mode="false"]) [data-ui="v2"] .af-ov-processes .af-grid th {
     padding-block: 0;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"] .af-ov-processes .af-grid th button {
+    padding-block: 6px 8px;
   }
 
   html:not([data-touch-mode="false"]) [data-ui="v2"] .af-ov-processes .af-grid tbody tr:not([data-grid-spacer]),
@@ -10022,6 +10058,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
 
 html[data-touch-mode="true"] [data-ui="v2"] .af-ov-processes .af-grid th {
   padding-block: 0;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"] .af-ov-processes .af-grid th button {
+  padding-block: 6px 8px;
 }
 
 html[data-touch-mode="true"] [data-ui="v2"] .af-ov-processes .af-grid tbody tr:not([data-grid-spacer]),

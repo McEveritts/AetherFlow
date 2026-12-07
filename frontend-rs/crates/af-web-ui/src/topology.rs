@@ -2,9 +2,10 @@ use crate::{ui_t, ui_t_with};
 use af_web_core::{
     markdown::render_qr_svg,
     topology::{
-        compact_edge_pill_width, compute_tiered_topology_layout,
+        adjacent_edge_y_at_x, compact_edge_pill_width, compute_tiered_topology_layout,
         compute_tiered_topology_layout_with, matches_topology_query, ServiceGroup,
-        TopologyCardNode, TopologyEdgeKind, TopologyIconKind, TopologyLayoutOptions, TopologyTier,
+        TopologyCardNode, TopologyEdgeKind, TopologyEdgeRoute, TopologyIconKind,
+        TopologyLayoutOptions, TopologyTier,
     },
 };
 use gloo_events::{EventListener, EventListenerOptions};
@@ -123,7 +124,7 @@ pub fn AppTopologyMap(
     let canvas_width = RwSignal::new(None::<f64>);
     let compact_spacing = RwSignal::new(None::<bool>);
     let roomy_floor = Memo::new(move |_| {
-        if !fit_content {
+        if !fit_content || mode.get() != "graph" {
             return None;
         }
         services
@@ -138,7 +139,7 @@ pub fn AppTopologyMap(
             .and_then(topology_fit_floor_width)
     });
     Effect::new(move |_| {
-        if !fit_content {
+        if !fit_content || mode.get() != "graph" {
             return;
         }
         let next = fit_layout_uses_compact(
@@ -622,53 +623,63 @@ pub fn AppTopologyMap(
                                                                                                 />
                                                                                             </svg>
                                                                                         </div>
-                                                                                        <div class="min-w-0">
-                                                                                            <p class="text-sm font-semibold truncate">
-                                                                                                {label}
-                                                                                            </p>
-                                                                                            <p class="text-xs text-[var(--af-topo-subtitle-fg)] truncate">
-                                                                                                {subtitle}
-                                                                                            </p>
-                                                                                        </div>
+                                                                                        {if fit_content {
+                                                                                            view! {
+                                                                                                <div class="min-w-0">
+                                                                                                    <div class="af-topo-list-title-row">
+                                                                                                        <p class="text-sm font-semibold truncate">
+                                                                                                            {label}
+                                                                                                        </p>
+                                                                                                        {(group == ServiceGroup::Core).then(|| view! {
+                                                                                                            <crate::Badge
+                                                                                                                label=group_key(ServiceGroup::Core)
+                                                                                                                tone=group_badge_tone(ServiceGroup::Core)
+                                                                                                            />
+                                                                                                        })}
+                                                                                                    </div>
+                                                                                                    <p class="text-xs text-[var(--af-topo-subtitle-fg)] truncate af-topo-list-subtitle">
+                                                                                                        {subtitle}
+                                                                                                    </p>
+                                                                                                </div>
+                                                                                            }
+                                                                                            .into_any()
+                                                                                        } else {
+                                                                                            view! {
+                                                                                                <div class="min-w-0">
+                                                                                                    <p class="text-sm font-semibold truncate">
+                                                                                                        {label}
+                                                                                                    </p>
+                                                                                                    <p class="text-xs text-[var(--af-topo-subtitle-fg)] truncate">
+                                                                                                        {subtitle}
+                                                                                                    </p>
+                                                                                                </div>
+                                                                                            }
+                                                                                            .into_any()
+                                                                                        }}
                                                                                     </div>
                                                                                     {if fit_content {
-                                                                                        // One status treatment (dot + text) in a fixed
-                                                                                        // track; the link count lives in the subtitle only.
+                                                                                        // One dot + text status treatment in a fixed track;
+                                                                                        // Core rows keep their badge beside the title and show
+                                                                                        // their health status here too.
+                                                                                        let (status_label, tone) = row_status;
                                                                                         view! {
                                                                                             <div class="flex items-center gap-2 shrink-0 af-topo-list-meta">
-                                                                                                {match row_status {
-                                                                                                    None => {
-                                                                                                        view! {
-                                                                                                            <crate::Badge
-                                                                                                                label=group_key(group)
-                                                                                                                tone=group_badge_tone(group)
-                                                                                                            />
-                                                                                                        }
-                                                                                                            .into_any()
-                                                                                                    }
-                                                                                                    Some((key, tone)) => {
-                                                                                                        view! {
-                                                                                                            <span
-                                                                                                                class="af-topo-list-status"
-                                                                                                                data-tone=tone
-                                                                                                            >
-                                                                                                                <span
-                                                                                                                    aria-hidden="true"
-                                                                                                                    class="af-v2-dot"
-                                                                                                                    data-tone=tone
-                                                                                                                ></span>
-                                                                                                                <span>
-                                                                                                                    {move || {
-                                                                                                                        af_web_core::format::humanize_identifier(
-                                                                                                                            &ui_t(key),
-                                                                                                                        )
-                                                                                                                    }}
-                                                                                                                </span>
-                                                                                                            </span>
-                                                                                                        }
-                                                                                                            .into_any()
-                                                                                                    }
-                                                                                                }}
+                                                                                                <span
+                                                                                                    class="af-topo-list-status"
+                                                                                                    data-tone=tone
+                                                                                                >
+                                                                                                    <span
+                                                                                                        aria-hidden="true"
+                                                                                                        class="af-v2-dot"
+                                                                                                        data-tone=tone
+                                                                                                    ></span>
+                                                                                                    <span>
+                                                                                                        {move || match &status_label {
+                                                                                                            ListStatusLabel::Key(key) => ui_t(key),
+                                                                                                            ListStatusLabel::Raw(text) => text.clone(),
+                                                                                                        }}
+                                                                                                    </span>
+                                                                                                </span>
                                                                                             </div>
                                                                                         }
                                                                                             .into_any()
@@ -816,7 +827,7 @@ pub fn AppTopologyMap(
                                         .then(|| {
                                             layout.with(|l| {
                                                 topology_fit_floor_width(l.width)
-                                                    .and_then(topology_fit_natural_width)
+                                                    .and_then(format_css_px)
                                             })
                                         })
                                         .flatten()
@@ -1111,46 +1122,49 @@ pub fn AppTopologyMap(
                                         let hovered = hovered_node.get();
                                         let current = layout.get();
                                         let anchored = layout_is_compact() && current.dense;
-                                        current
-                                            .edges
-                                            .into_iter()
+                                        let is_dense = current.dense;
+                                        let edges_snapshot = current.edges;
+                                        edges_snapshot
+                                            .iter()
                                             .filter(|edge| edge.show_pill && !edge.label.is_empty())
-                                            .map(|edge| {
+                                            .filter_map(|edge| {
                                                 let display_label = ui_t(&edge.label);
-                                                let pill_width = if fit_content {
-                                                    compact_edge_pill_width(&display_label)
-                                                } else {
-                                                    ((display_label.chars().count() as f64) * 7.2
-                                                        + 22.0)
-                                                        .max(54.0)
-                                                };
-                                                let label_x = if anchored {
-                                                    anchored_chip_center_x(
-                                                        edge.label_x,
-                                                        compact_edge_pill_width(&edge.label),
-                                                        pill_width,
-                                                        edge.x1,
-                                                    )
-                                                } else {
-                                                    edge.label_x
-                                                };
+                                                let pill_width = fit_pill_width(&display_label, fit_content);
+                                                let (label_x, label_y) = fit_pill_placement(
+                                                    edge,
+                                                    pill_width,
+                                                    fit_content,
+                                                    is_dense,
+                                                    anchored,
+                                                )?;
                                                 let pill_border = edge_stroke_color(edge.kind);
-                                                let is_incident = hovered.as_deref().is_some_and(
-                                                    |hid| hid == edge.source || hid == edge.target,
-                                                );
+                                                let is_incident = hovered.as_deref().is_some_and(|hid| {
+                                                    hid == edge.source
+                                                        || hid == edge.target
+                                                        || (fit_content
+                                                            && is_dense
+                                                            && edges_snapshot.iter().any(|other| {
+                                                                !other.show_pill
+                                                                    && other.target == edge.target
+                                                                    && other.label == edge.label
+                                                                    && other.kind == edge.kind
+                                                                    && (other.source == hid
+                                                                        || other.target == hid)
+                                                            }))
+                                                });
                                                 let dimmed = (hovered.is_some() && !is_incident)
                                                     || matches.as_ref().is_some_and(|set| {
                                                         !set.contains(&edge.source)
                                                             && !set.contains(&edge.target)
                                                     });
 
-                                                view! {
+                                                Some(view! {
                                                     <g
                                                         class="af-topo-edge-pill"
                                                         class:af-topo-edge-pill-dimmed=dimmed
                                                         transform=format!(
                                                             "translate({},{})",
-                                                            label_x, edge.label_y
+                                                            label_x, label_y
                                                         )
                                                     >
                                                         <rect
@@ -1176,7 +1190,7 @@ pub fn AppTopologyMap(
                                                             {display_label}
                                                         </text>
                                                     </g>
-                                                }
+                                                })
                                             })
                                             .collect_view()
                                     }}
@@ -1256,27 +1270,74 @@ pub fn AppTopologyMap(
                                             .collect_view()
                                     }}
 
-                                    // Layer 5: Hover-revealed edge pills for dense bus links (rendered on top of cards)
+                                    // Layer 5: Hover-revealed edge pills for dense bus links and compact chips that
+                                    // could not fit statically without touching a card (rendered on top of cards)
                                     {move || {
                                         hovered_node.get().map(|hid| {
-                                            layout
-                                                .get()
+                                            let current = layout.get();
+                                            let anchored = layout_is_compact() && current.dense;
+                                            let is_dense = current.dense;
+                                            let mut shown_edges: HashSet<(String, String)> =
+                                                HashSet::new();
+                                            let mut shown_bundles: HashSet<(String, String)> =
+                                                HashSet::new();
+                                            for edge in current
+                                                .edges
+                                                .iter()
+                                                .filter(|e| e.show_pill && !e.label.is_empty())
+                                            {
+                                                let display_label = ui_t(&edge.label);
+                                                let pill_width =
+                                                    fit_pill_width(&display_label, fit_content);
+                                                if fit_pill_placement(
+                                                    edge,
+                                                    pill_width,
+                                                    fit_content,
+                                                    is_dense,
+                                                    anchored,
+                                                )
+                                                .is_some()
+                                                {
+                                                    shown_edges.insert((
+                                                        edge.source.clone(),
+                                                        edge.target.clone(),
+                                                    ));
+                                                    shown_bundles.insert((
+                                                        edge.target.clone(),
+                                                        edge.label.clone(),
+                                                    ));
+                                                }
+                                            }
+                                            current
                                                 .edges
                                                 .into_iter()
                                                 .filter(|edge| {
-                                                    !edge.show_pill
-                                                        && !edge.label.is_empty()
+                                                    !edge.label.is_empty()
                                                         && (edge.source == hid
                                                             || edge.target == hid)
+                                                        && !shown_edges.contains(&(
+                                                            edge.source.clone(),
+                                                            edge.target.clone(),
+                                                        ))
+                                                        && !(fit_content
+                                                            && is_dense
+                                                            && !edge.show_pill
+                                                            && shown_bundles.contains(&(
+                                                                edge.target.clone(),
+                                                                edge.label.clone(),
+                                                            )))
                                                 })
                                                 .take(6)
                                                 .map(|edge| {
                                                     let display_label = ui_t(&edge.label);
-                                                    let pill_width =
+                                                    let pill_width = if fit_content {
+                                                        compact_edge_pill_width(&display_label)
+                                                    } else {
                                                         ((display_label.chars().count() as f64)
                                                             * 7.0
                                                             + 20.0)
-                                                            .max(52.0);
+                                                            .max(52.0)
+                                                    };
                                                     let pill_border = edge_stroke_color(edge.kind);
                                                     view! {
                                                         <g
@@ -1685,16 +1746,17 @@ fn render_node_card(node: &TopologyCardNode, dense: bool, fit_content: bool) -> 
     match node.tier {
         TopologyTier::Gateway => {
             let icon_x = if fit_content {
-                -half_w + 14.0
+                -half_w + 12.0
             } else {
                 -half_w + 18.0
             };
             let text_x = if fit_content {
-                -half_w + 38.0
+                -half_w + 34.0
             } else {
                 -half_w + 44.0
             };
-            let max_text_px = (node.width - (text_x + half_w) - 10.0).max(40.0);
+            let right_pad = if fit_content { 8.0 } else { 10.0 };
+            let max_text_px = (node.width - (text_x + half_w) - right_pad).max(40.0);
             let title =
                 format_node_card_text(&node.label, fit_content, 20, max_text_px, 13.0, true);
             let icon = node.icon;
@@ -2314,7 +2376,8 @@ fn topology_fit_floor_width(natural_width: f64) -> Option<f64> {
 }
 
 /// Canvas width a `fit_content` [`AppTopologyMap`] needs to show these services whole at the
-/// legibility floor, using the same compact layout the map renders. `None` without services.
+/// compact legibility floor (used for the Map/List default; the map chooses roomy spacing when the
+/// measured canvas allows it). `None` without services.
 pub fn topology_fit_min_canvas_width(
     services: &[(String, Value)],
     links: &[(String, String)],
@@ -2355,29 +2418,63 @@ fn is_orthogonal_bus_path(path_d: &str) -> bool {
     path_d.contains(" L ")
 }
 
-/// UI v2 List status: `(label key, af-v2-dot tone)` for a dot-plus-text status, or `None` for
-/// the "Core platform" chip, which stays. The exception state reads in the singular, from the
-/// row's own status ("Failed" or "Degraded").
-fn list_row_status(node: &TopologyCardNode) -> Option<(&'static str, &'static str)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListStatusLabel {
+    Key(&'static str),
+    Raw(String),
+}
+
+fn status_label_from_raw(status: &str) -> ListStatusLabel {
+    let trimmed = status.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        ListStatusLabel::Key("Unknown")
+    } else {
+        ListStatusLabel::Raw(af_web_core::format::humanize_identifier(trimmed))
+    }
+}
+
+/// UI v2 List status: `(label, af-v2-dot tone)` for a dot-plus-text status on every row.
+/// Core rows show their own running/stopped/transitional health in the status track while their
+/// "Core platform" badge sits beside the service title; Other rows render their own humanized
+/// status (or "Unknown") rather than the plural group label; Exceptions read in the singular
+/// ("Degraded" when running/active/degraded, "Failed" otherwise).
+fn list_row_status(node: &TopologyCardNode) -> (ListStatusLabel, &'static str) {
     match node.group {
-        ServiceGroup::Core => None,
-        ServiceGroup::Active => Some((group_key(node.group), "ok")),
-        ServiceGroup::Stopped | ServiceGroup::Other => Some((group_key(node.group), "muted")),
+        ServiceGroup::Active => (ListStatusLabel::Key(group_key(node.group)), "ok"),
+        ServiceGroup::Stopped => (ListStatusLabel::Key(group_key(node.group)), "muted"),
         ServiceGroup::Exception => {
             let status = node.status.to_ascii_lowercase();
-            let key = if matches!(status.as_str(), "failed" | "error" | "dead") {
-                "Failed"
-            } else {
+            let key = if matches!(status.as_str(), "running" | "active" | "degraded") {
                 "Degraded"
+            } else {
+                "Failed"
             };
-            Some((key, "bad"))
+            (ListStatusLabel::Key(key), "bad")
         }
+        ServiceGroup::Core => {
+            let status = node.status.to_ascii_lowercase();
+            if matches!(
+                status.as_str(),
+                "running" | "active" | "healthy" | "ok" | "online"
+            ) {
+                (ListStatusLabel::Key("Overview.runningCount"), "ok")
+            } else if matches!(
+                status.as_str(),
+                "stopped" | "inactive" | "disabled" | "offline"
+            ) {
+                (ListStatusLabel::Key("Overview.stoppedCount"), "muted")
+            } else {
+                (status_label_from_raw(&node.status), "muted")
+            }
+        }
+        ServiceGroup::Other => (status_label_from_raw(&node.status), "muted"),
     }
 }
 
 /// Default tier spacing below this many px over the roomy floor stays compact once compact,
-/// so a resize (or a classic scrollbar appearing) near the threshold cannot flip the layout.
-const FIT_SPACING_HYSTERESIS_PX: f64 = 16.0;
+/// so a classic scrollbar toggling near the threshold cannot flip the layout while still letting a
+/// 1280 -> 1440 resize (1093.9px canvas against the 1083.0px roomy floor) return to roomy.
+const FIT_SPACING_HYSTERESIS_PX: f64 = 8.0;
 
 /// `fit_content` layout options: snapped bus runs always; compact gutters when asked.
 fn fit_layout_options(compact: bool) -> TopologyLayoutOptions {
@@ -2412,13 +2509,82 @@ fn fit_view_is_default(zoom: f64, pan: (f64, f64)) -> bool {
     (zoom - 1.0).abs() < 1e-6 && pan.0.abs() < 1e-6 && pan.1.abs() < 1e-6
 }
 
-/// Centre x of a compact chip anchored before its target card: the layout places the English
-/// chip so its right edge ends `COMPACT_PILL_TARGET_GAP` before the target; a localized chip
-/// keeps that right edge, and never starts closer than 6px after the source "+" connector.
-fn anchored_chip_center_x(layout_center: f64, layout_width: f64, width: f64, x1: f64) -> f64 {
+fn fit_pill_width(display_label: &str, fit_content: bool) -> f64 {
+    if fit_content {
+        compact_edge_pill_width(display_label)
+    } else {
+        ((display_label.chars().count() as f64) * 7.2 + 22.0).max(54.0)
+    }
+}
+
+/// Placement of a localized fit-content chip anchored before its target card, keeping `>= 6px`
+/// after the source "+" connector (`x1 + 16.25`) and `>= 6px` before the target card (`x2 - 6`),
+/// preferring `8px` before the target. Returns `None` when the localized chip cannot fit without
+/// touching a card (in which case Layer 5 reveals it on hover).
+fn anchored_chip_placement(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    layout_label_x: f64,
+    layout_label_y: f64,
+    width: f64,
+) -> Option<(f64, f64)> {
     const CONNECTOR_CLEARANCE: f64 = 9.5 + 0.75 + 6.0;
-    let right = layout_center + layout_width / 2.0;
-    (right - width / 2.0).max(x1 + CONNECTOR_CLEARANCE + width / 2.0)
+    const PREFERRED_TARGET_GAP: f64 = 8.0;
+    const MIN_TARGET_GAP: f64 = 6.0;
+    let min_left = x1 + CONNECTOR_CLEARANCE;
+    let max_right = x2 - MIN_TARGET_GAP;
+    if min_left + width > max_right {
+        return None;
+    }
+    let right = (x2 - PREFERRED_TARGET_GAP).max(min_left + width);
+    let center_x = ((right - width / 2.0) * 10.0).round() / 10.0;
+    let center_y = if (center_x - layout_label_x).abs() < 0.2 {
+        layout_label_y
+    } else {
+        adjacent_edge_y_at_x(x1, y1, x2, y2, center_x)
+    };
+    Some((center_x, center_y))
+}
+
+fn fit_pill_placement(
+    edge: &TopologyEdgeRoute,
+    pill_width: f64,
+    fit_content: bool,
+    dense: bool,
+    anchored: bool,
+) -> Option<(f64, f64)> {
+    if anchored {
+        anchored_chip_placement(
+            edge.x1,
+            edge.y1,
+            edge.x2,
+            edge.y2,
+            edge.label_x,
+            edge.label_y,
+            pill_width,
+        )
+    } else if fit_content && dense {
+        const CONNECTOR_CLEARANCE: f64 = 9.5 + 0.75 + 6.0;
+        if edge.label_x - pill_width / 2.0 < edge.x1 + CONNECTOR_CLEARANCE
+            || edge.label_x + pill_width / 2.0 > edge.x2 - 6.0
+        {
+            anchored_chip_placement(
+                edge.x1,
+                edge.y1,
+                edge.x2,
+                edge.y2,
+                edge.label_x,
+                edge.label_y,
+                pill_width,
+            )
+        } else {
+            Some((edge.label_x, edge.label_y))
+        }
+    } else {
+        Some((edge.label_x, edge.label_y))
+    }
 }
 
 fn topology_fit_aspect(width: f64, height: f64) -> Option<String> {
@@ -2437,7 +2603,7 @@ fn topology_fit_max_height(height: f64) -> Option<String> {
     }
 }
 
-fn topology_fit_natural_width(width: f64) -> Option<String> {
+fn format_css_px(width: f64) -> Option<String> {
     if width.is_finite() && width > 0.0 {
         Some(format!("{width}px"))
     } else {
@@ -2456,18 +2622,15 @@ mod tests {
             Some("1172 / 542")
         );
         assert_eq!(topology_fit_max_height(542.0).as_deref(), Some("542px"));
-        assert_eq!(
-            topology_fit_natural_width(1172.0).as_deref(),
-            Some("1172px")
-        );
+        assert_eq!(format_css_px(1172.0).as_deref(), Some("1172px"));
         assert_eq!(topology_fit_aspect(0.0, 542.0), None);
         assert_eq!(topology_fit_aspect(1172.0, -10.0), None);
         assert_eq!(topology_fit_aspect(f64::NAN, 542.0), None);
         assert_eq!(topology_fit_max_height(0.0), None);
         assert_eq!(topology_fit_max_height(f64::INFINITY), None);
-        assert_eq!(topology_fit_natural_width(0.0), None);
-        assert_eq!(topology_fit_natural_width(-50.0), None);
-        assert_eq!(topology_fit_natural_width(f64::NAN), None);
+        assert_eq!(format_css_px(0.0), None);
+        assert_eq!(format_css_px(-50.0), None);
+        assert_eq!(format_css_px(f64::NAN), None);
     }
 
     #[test]
@@ -2498,6 +2661,10 @@ mod tests {
         // Opt-in fit_content = true uses measured width so narrow-glyph subtitles & gateways fit in full.
         assert_eq!(
             format_node_card_text("Apache2 Web Server", true, 20, 148.0, 13.0, true),
+            "Apache2 Web Server"
+        );
+        assert_eq!(
+            format_node_card_text("Apache2 Web Server", true, 20, 138.0, 13.0, true),
             "Apache2 Web Server"
         );
         assert_eq!(
@@ -2619,9 +2786,9 @@ mod tests {
 
     #[test]
     fn fit_floor_width_matches_the_twelve_pixel_title_floor() {
-        assert_eq!(topology_fit_floor_width(1028.0), Some(949.9));
-        // The 1280px canvas (952px) shows the standard compact map whole.
-        assert!(topology_fit_floor_width(1028.0).unwrap() <= 952.0);
+        assert_eq!(topology_fit_floor_width(1010.0), Some(933.3));
+        // The 1280px classic-scrollbar canvas (941.9px) shows the standard compact map whole.
+        assert!(topology_fit_floor_width(1010.0).unwrap() <= 941.9);
         // Titles (13px) and sublabels (12px) stay at or above the 12px / 11px floor.
         for (svg_px, floor_px) in [(13.0, 12.0), (12.0, 11.0)] {
             assert!(svg_px * TOPOLOGY_FIT_MIN_SCALE >= floor_px);
@@ -2662,21 +2829,26 @@ mod tests {
             fit_layout_uses_compact(Some(941.9), floor, None),
             Some(true)
         );
-        // Roomy stays roomy down to the floor; compact needs the hysteresis band to go back.
+        // Roomy stays roomy down to the floor; compact needs the hysteresis band to go back,
+        // while a 1280 -> 1440 classic-scrollbar resize (1093.9px) cleanly returns to roomy.
         assert_eq!(
             fit_layout_uses_compact(Some(1083.0), floor, Some(false)),
             Some(false)
         );
         assert_eq!(
-            fit_layout_uses_compact(Some(1090.0), floor, Some(true)),
+            fit_layout_uses_compact(Some(1088.0), floor, Some(true)),
             Some(true)
         );
         assert_eq!(
-            fit_layout_uses_compact(Some(1098.9), floor, Some(true)),
+            fit_layout_uses_compact(Some(1090.9), floor, Some(true)),
             Some(true)
         );
         assert_eq!(
-            fit_layout_uses_compact(Some(1099.0), floor, Some(true)),
+            fit_layout_uses_compact(Some(1091.0), floor, Some(true)),
+            Some(false)
+        );
+        assert_eq!(
+            fit_layout_uses_compact(Some(1093.9), floor, Some(true)),
             Some(false)
         );
         // A 10px classic scrollbar toggling near the threshold cannot flip it back and forth.
@@ -2763,18 +2935,44 @@ mod tests {
 
     #[test]
     fn anchored_chips_keep_their_right_edge_and_clear_the_connector() {
-        // English chip from the layout: right edge 8px before the target at x2 = 806.
+        // English chip from the layout: right edge 8px before the target at x2 = 806 in a 90px gutter.
         let layout_w = compact_edge_pill_width("Socket");
-        let center = 806.0 - 8.0 - layout_w / 2.0;
         let x1 = 716.0;
+        let x2 = 806.0;
+        let y1 = 102.0;
+        let y2 = 194.0;
+        let center_x = ((x2 - 8.0 - layout_w / 2.0) * 10.0).round() / 10.0;
+        let center_y = adjacent_edge_y_at_x(x1, y1, x2, y2, center_x);
         // Same width: unchanged.
-        assert!((anchored_chip_center_x(center, layout_w, layout_w, x1) - center).abs() < 1e-9);
-        // A narrower translation keeps the right edge.
-        let narrow = anchored_chip_center_x(center, layout_w, 40.0, x1);
-        assert!((narrow + 20.0 - (806.0 - 8.0)).abs() < 1e-9);
-        // A very long translation never covers the "+" connector.
-        let wide = anchored_chip_center_x(center, layout_w, 120.0, x1);
-        assert!(wide - 60.0 >= x1 + 16.25 - 1e-9);
+        assert_eq!(
+            anchored_chip_placement(x1, y1, x2, y2, center_x, center_y, layout_w),
+            Some((center_x, center_y))
+        );
+        // Spanish "Enlace": keeps 8px right gap and moves Y onto its own curve.
+        let es_w = compact_edge_pill_width("Enlace");
+        let (es_x, es_y) =
+            anchored_chip_placement(x1, y1, x2, y2, center_x, center_y, es_w).unwrap();
+        assert!((es_x + es_w / 2.0 - (x2 - 8.0)).abs() < 0.11);
+        assert!(es_x - es_w / 2.0 >= x1 + 16.25 - 1e-9);
+        assert!((es_y - adjacent_edge_y_at_x(x1, y1, x2, y2, es_x)).abs() < 0.2);
+        // German "Verknüpfung" (~81-86px) cannot fit in a 90px gutter without touching a card,
+        // so it drops from static placement (revealed on hover instead).
+        assert_eq!(
+            anchored_chip_placement(x1, y1, x2, y2, center_x, center_y, 81.0),
+            None
+        );
+        assert_eq!(
+            anchored_chip_placement(
+                x1,
+                y1,
+                x2,
+                y2,
+                center_x,
+                center_y,
+                compact_edge_pill_width("Verknüpfung"),
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2800,20 +2998,61 @@ mod tests {
         };
         assert_eq!(
             list_row_status(&node),
-            Some(("Overview.runningCount", "ok"))
+            (ListStatusLabel::Key("Overview.runningCount"), "ok")
         );
         node.group = ServiceGroup::Stopped;
         node.status = "stopped".into();
         assert_eq!(
             list_row_status(&node),
-            Some(("Overview.stoppedCount", "muted"))
+            (ListStatusLabel::Key("Overview.stoppedCount"), "muted")
         );
         node.group = ServiceGroup::Exception;
         node.status = "failed".into();
-        assert_eq!(list_row_status(&node), Some(("Failed", "bad")));
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Failed"), "bad")
+        );
+        node.status = "stopped".into();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Failed"), "bad")
+        );
         node.status = "running".into();
-        assert_eq!(list_row_status(&node), Some(("Degraded", "bad")));
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Degraded"), "bad")
+        );
         node.group = ServiceGroup::Core;
-        assert_eq!(list_row_status(&node), None);
+        node.status = "running".into();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Overview.runningCount"), "ok")
+        );
+        node.status = "stopped".into();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Overview.stoppedCount"), "muted")
+        );
+        node.status = "starting".into();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Raw("Starting".into()), "muted")
+        );
+        node.group = ServiceGroup::Other;
+        node.status = "starting".into();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Raw("Starting".into()), "muted")
+        );
+        node.status = "unknown".into();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Unknown"), "muted")
+        );
+        node.status = String::new();
+        assert_eq!(
+            list_row_status(&node),
+            (ListStatusLabel::Key("Unknown"), "muted")
+        );
     }
 }

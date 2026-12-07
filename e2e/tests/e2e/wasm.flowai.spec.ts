@@ -620,7 +620,7 @@ test('approval card displays facts, expands proposal JSON, and navigates to Appr
   await expect(approvalCard).not.toHaveAttribute('role', 'status');
   await expect(approvalCard.getByRole('heading', { name: 'Human approval required', exact: true, level: 3 })).toBeVisible();
 
-  const facts = approvalCard.locator('.af-v2-facts');
+  const facts = approvalCard.locator('.af-v2-callout-facts');
   await expect(facts).toContainText('Prune transcode cache');
   await expect(facts).toContainText('atlas.example.com');
   await expect(facts).toContainText('Low');
@@ -1959,7 +1959,7 @@ for (const touchMode of [false, true] as const) {
         const chipLabel = document.querySelector('#flowai-model-chip .af-v2-flowai-chip-label') as HTMLElement | null;
         const approvalIco = document.querySelector('.af-v2-approval-ico') as HTMLElement | null;
         const approvalCopyP = document.querySelector('.af-v2-approval-copy p') as HTMLElement | null;
-        const facts = document.querySelector('.af-v2-approval .af-v2-facts') as HTMLElement | null;
+        const facts = document.querySelector('.af-v2-approval .af-v2-callout-facts') as HTMLElement | null;
         const actions = document.querySelector('.af-v2-approval-actions') as HTMLElement | null;
         const scroller = document.querySelector('.af-v2-chat-scroll') as HTMLElement | null;
         const dock = document.querySelector('.af-v2-chat-dock') as HTMLElement | null;

@@ -2128,6 +2128,7 @@ test.describe('one-surface layout', () => {
       // Also audit the open model picker popover overlay.
       await page.locator('#flowai-model-chip').click();
       await expect(page.locator('#flowai-model-popover')).toBeVisible();
+      await expect(page.locator('#flowai-model-popover .af-v2-picker-select-wrap .af-v2-select-chev')).toHaveCount(0);
       await audit('model-picker-open');
       await page.keyboard.press('Escape');
       await expect(page.locator('#flowai-model-popover')).toBeHidden();
@@ -3729,7 +3730,7 @@ test.describe('one-surface layout', () => {
       await page.mouse.move(1, 1);
 
       const measured: Record<string, unknown> = {};
-      measured.approvalFacts = await approval.locator('dl.af-v2-facts').evaluate((dl) => {
+      measured.approvalFacts = await approval.locator('dl.af-v2-callout-facts').evaluate((dl) => {
         const cs = getComputedStyle(dl);
         const dt = getComputedStyle(dl.querySelector('dt') as Element);
         const dd = getComputedStyle(dl.querySelector('dd') as Element);
@@ -3795,6 +3796,7 @@ test.describe('one-surface layout', () => {
 
       await page.locator('#flowai-model-chip').click();
       await expect(page.locator('#flowai-model-popover')).toBeVisible();
+      await expect(page.locator('#flowai-model-popover .af-v2-picker-select-wrap .af-v2-select-chev')).toHaveCount(0);
       measured.modelSelect = await page.locator('#flowai-model-popover select.af-v2-picker-select').first().evaluate((el) => {
         const cs = getComputedStyle(el);
         return {

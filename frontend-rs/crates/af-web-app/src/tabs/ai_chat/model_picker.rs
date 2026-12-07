@@ -516,7 +516,6 @@ pub(crate) fn ProviderPicker(state: ChatState) -> impl IntoView {
                                         {move || tt(context, "FlowAISettings.customModelOption")}
                                     </option>
                                 </select>
-                                <Icon name=IconName::ChevronDown class="af-v2-select-chev" />
                             </span>
                         </div>
                         <Show when=move || show_custom_model.get()>

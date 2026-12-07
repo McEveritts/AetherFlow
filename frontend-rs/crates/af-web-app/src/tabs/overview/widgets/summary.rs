@@ -201,13 +201,21 @@ fn pair_footer_segments(segments: Vec<(bool, String)>) -> Vec<FooterPiece> {
         }
         let label = match pieces.pop() {
             Some(FooterPiece::Text(prev)) => {
-                let split = prev
+                let mut split = prev
                     .trim_end()
                     .char_indices()
                     .rev()
                     .find(|(_, c)| c.is_whitespace())
                     .map(|(i, c)| i + c.len_utf8())
                     .unwrap_or(0);
+                // Keep a preceding "/" separator (" / TX ") attached to the right pair so a wrap
+                // moves "/ TX ..." cleanly onto the next line instead of leaving a dangling "/".
+                let before_trimmed = prev[..split].trim_end();
+                if let Some(prefix) = before_trimmed.strip_suffix('/') {
+                    if prefix.is_empty() || prefix.chars().last().is_some_and(char::is_whitespace) {
+                        split = prefix.len();
+                    }
+                }
                 if split > 0 {
                     pieces.push(FooterPiece::Text(prev[..split].to_string()));
                 }
@@ -946,8 +954,8 @@ mod tests {
                 "Unavailable",
                 "Since boot · ",
                 "RX ",
-                " / ",
-                "TX ",
+                " ",
+                "/ TX ",
             ),
             (
                 "Seit Systemstart · RX {rx} / TX {tx}",
@@ -955,8 +963,8 @@ mod tests {
                 "9,2 TiB",
                 "Seit Systemstart · ",
                 "RX ",
-                " / ",
-                "TX ",
+                " ",
+                "/ TX ",
             ),
             (
                 "自启动以来 · 接收 {rx} / 发送 {tx}",
@@ -964,8 +972,8 @@ mod tests {
                 "9.2 TiB",
                 "自启动以来 · ",
                 "接收 ",
-                " / ",
-                "发送 ",
+                " ",
+                "/ 发送 ",
             ),
         ] {
             let segments = since_boot_footer_segments(template, rx, tx);

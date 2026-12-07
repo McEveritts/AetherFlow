@@ -1857,6 +1857,7 @@
     "percentUtilization": "Porcentaje de uso",
     "runningCount": "En ejecución",
     "serviceHealth": "Resumen del estado de servicios",
+    "servicesTier": "Servicios",
     "sinceBootIo": "Desde el arranque · RX {rx} / TX {tx}",
     "stoppedCount": "Detenido",
     "storagePartitions": "Particiones de almacenamiento",

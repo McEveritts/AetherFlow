@@ -1857,6 +1857,7 @@
     "percentUtilization": "使用率（百分比）",
     "runningCount": "运行中",
     "serviceHealth": "服务健康摘要",
+    "servicesTier": "服务",
     "sinceBootIo": "自启动以来 · 接收 {rx} / 发送 {tx}",
     "stoppedCount": "已停止",
     "storagePartitions": "存储分区",

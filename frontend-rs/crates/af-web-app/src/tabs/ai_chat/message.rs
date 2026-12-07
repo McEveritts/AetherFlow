@@ -753,7 +753,7 @@ fn ApprovalCard(state: ChatState, proposal: Value, pending: Value) -> impl IntoV
             {(!facts.is_empty()).then(|| {
                 let count = facts.len().to_string();
                 view! {
-                    <dl class="af-v2-facts" data-count=count>
+                    <dl class="af-v2-callout-facts" data-count=count>
                         {facts
                             .into_iter()
                             .map(|fact| {

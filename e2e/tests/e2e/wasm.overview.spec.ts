@@ -910,11 +910,20 @@ test.describe('Overview UI v2 contract', () => {
       const ths = Array.from(grid.querySelectorAll('thead th'));
       const headers = ths.map((th) => {
         const label = th.querySelector('button > span:first-child') || th;
+        const thRect = th.getBoundingClientRect();
+        const labelRect = label.getBoundingClientRect();
+        const cs = getComputedStyle(label);
+        const fontSize = parseFloat(cs.fontSize) || 12;
+        const rawLh = parseFloat(cs.lineHeight);
+        const lineHeight = Number.isFinite(rawLh) && rawLh > 0 ? rawLh : fontSize * 1.25;
         return {
           text: (label.textContent || '').trim(),
-          thWidth: th.getBoundingClientRect().width,
+          thWidth: thRect.width,
           scrollW: label.scrollWidth,
           clientW: label.clientWidth,
+          lines: labelRect.height / lineHeight,
+          bottomGap: thRect.bottom - labelRect.bottom,
+          labelBottom: labelRect.bottom,
         };
       });
       const main = document.querySelector('main[data-dashboard-main]') || document.querySelector('main');
@@ -933,7 +942,7 @@ test.describe('Overview UI v2 contract', () => {
 
     for (const [locale, processHeader, cpuHeader] of [
       ['en', 'Process', 'CPU %'],
-      ['dk', 'Proces', 'CPU-belastning (%)'],
+      ['dk', 'Proces', 'CPU %'],
       ['de', 'Prozess', 'CPU %'],
       ['es', 'Proceso', 'CPU %'],
       ['fr', 'Processus', 'CPU %'],
@@ -946,7 +955,7 @@ test.describe('Overview UI v2 contract', () => {
       await chooseDeviceLanguage(page, locale);
       // Exact header (plus the sort glyph), so the English "Process" can never satisfy "Proces".
       await expect(processGrid.locator('thead th').nth(1)).toHaveText(new RegExp(`^${processHeader}[^\\p{L}]*$`, 'u'));
-      // INT r5 catalog pin: "CPU %" in de/es/fr/zh (ASCII %), dk unchanged.
+      // Catalog pin: "CPU %" across all non-English locales including dk (#17 N1).
       const cpuPattern = cpuHeader.replace(/[()]/g, (c) => `\\${c}`);
       await expect(processGrid.locator('thead th').nth(2)).toHaveText(new RegExp(`^${cpuPattern}[^\\p{L}%]*$`, 'u'));
       await expect(processGrid.locator('thead th[aria-sort="ascending"], thead th[aria-sort="descending"]')).toHaveCount(0);
@@ -957,10 +966,14 @@ test.describe('Overview UI v2 contract', () => {
         }
         const m = await measure();
         expect(m.headers).toHaveLength(4);
-        expect(m.headers[1].thWidth, `${locale} sorted=${sorted} Process width`).toBeGreaterThanOrEqual(96);
+        expect(m.headers[1].thWidth, `${locale} sorted=${sorted} Process width`).toBeGreaterThanOrEqual(locale === 'en' ? 140 : 96);
         for (const h of m.headers) {
           expect(h.scrollW, `${locale} sorted=${sorted} header ${h.text}`).toBeLessThanOrEqual(h.clientW + 1);
+          expect(h.lines, `${locale} sorted=${sorted} header lines ${h.text}`).toBeLessThanOrEqual(2.2);
+          expect(h.bottomGap, `${locale} sorted=${sorted} bottom gap ${h.text}`).toBeGreaterThanOrEqual(6);
         }
+        const bottoms = m.headers.map((h) => h.labelBottom);
+        expect(Math.max(...bottoms) - Math.min(...bottoms), `${locale} sorted=${sorted} header baseline spread`).toBeLessThanOrEqual(1.5);
         expect(m.gridScrollW, `${locale} sorted=${sorted} all four columns visible`).toBeLessThanOrEqual(m.gridClientW);
         expect(m.pageOverflow, `${locale} sorted=${sorted} page overflow`).toBeLessThanOrEqual(1);
       }
@@ -1052,11 +1065,18 @@ test.describe('Overview r4 service map fit and layout', () => {
     await openStandardMap(page, { width: 1024, height: 768 });
     await expectDefaultMode(page, 'list');
     await expect(page.locator('.af-overview .af-topo-list-row')).toHaveCount(16);
-    // B3-2 r5: one link count per row (the subtitle); no trailing count. Statuses are dot + text.
-    await expect(page.locator('.af-overview .af-topo-list-links')).toHaveCount(0);
-    const statuses = await page.locator('.af-overview .af-topo-list-status').allTextContents();
-    expect(statuses.length).toBeGreaterThan(0);
-    for (const label of statuses) expect(label.trim()).not.toMatch(/\blinks?\b|^\d+$/i);
+    // B3-2 r5 / #17 N9: every row's meta track renders only one child (.af-topo-list-status), never a trailing link count.
+    const metaCheck = await page.locator('.af-overview .af-topo-list-row .af-topo-list-meta').evaluateAll((metas) =>
+      metas.map((meta) => ({
+        isStatusOnly: meta.children.length === 1 && meta.children[0].classList.contains('af-topo-list-status'),
+        text: (meta.textContent || '').trim(),
+      })),
+    );
+    expect(metaCheck).toHaveLength(16);
+    for (const item of metaCheck) {
+      expect(item.isStatusOnly, `meta child check: ${item.text}`).toBe(true);
+      expect(item.text).not.toMatch(/\blinks?\b|\d/i);
+    }
 
     for (const width of [1280, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
@@ -1290,7 +1310,9 @@ test.describe('Overview r4 service map fit and layout', () => {
         rows: rows.length,
         columns: new Set(rows.map((r) => Math.round(r.getBoundingClientRect().left))).size,
         statusSpread: Array.from(byCol.values()).map((xs) => Math.max(...xs) - Math.min(...xs)),
-        trailingCounts: document.querySelectorAll('.af-overview .af-topo-list-links').length,
+        trailingCounts: Array.from(document.querySelectorAll('.af-overview .af-topo-list-row .af-topo-list-meta'))
+          .filter((meta) => meta.children.length !== 1 || !meta.children[0].classList.contains('af-topo-list-status') || /\d/.test(meta.textContent || ''))
+          .length,
       };
     });
 
@@ -1356,6 +1378,22 @@ test.describe('Overview r4 service map fit and layout', () => {
         expectLegible(m, '1280 classic scrollbars');
         expect(m.scrollW, '1280 classic scrollbars: no sideways scroll').toBeLessThanOrEqual(m.clientW + 1);
         await expect(page.locator('.af-overview .af-topo-scroll-cue')).toHaveCount(0);
+        // Issue #17 M2: widening to 1440 with classic 10px scrollbars must leave the hysteresis band and restore roomy gutters.
+        await page.setViewportSize({ width: 1440, height: 800 });
+        await expect.poll(async () => page.evaluate(() => {
+          const svg = document.querySelector('.af-overview .af-topology-map');
+          return svg ? parseFloat(getComputedStyle(svg).getPropertyValue('--af-topo-min-w')) : 0;
+        }), { message: '1440 classic scrollbars leaves compact hysteresis' }).toBeCloseTo(1083, 1);
+        const wideGutter = await page.evaluate(() => {
+          const svg = document.querySelector('.af-overview .af-topology-map');
+          if (!svg) return 0;
+          const rects = (tier: string) => Array.from(svg.querySelectorAll(`.af-topo-node[data-tier="${tier}"] .af-topo-card-rect`))
+            .map((r) => r.getBoundingClientRect());
+          const svc = rects('service');
+          const dep = rects('dependency');
+          return Math.min(...dep.map((r) => r.left)) - Math.max(...svc.map((r) => r.right));
+        });
+        expect(wideGutter, '1440 classic scrollbars restores roomy Services -> Dependencies gutter').toBeGreaterThanOrEqual(110);
         await ctx.close();
       } finally {
         await visible.close();
@@ -1513,7 +1551,24 @@ test.describe('Overview r4 service map fit and layout', () => {
             }
           }
           const split = words.filter((w, i) => /^(RX|TX)$/.test(w.w) && words[i + 1] && words[i + 1].top !== w.top).map((w) => w.w);
-          return { panels, split, pairs: foot ? foot.querySelectorAll('.af-ov-kpi-foot-pair').length : 0, words: words.length };
+          const lineMap = new Map<number, string[]>();
+          for (const w of words) lineMap.set(w.top, [...(lineMap.get(w.top) || []), w.w]);
+          const danglingSlash = Array.from(lineMap.values()).map((ws) => ws.join(' ')).filter((line) => /\/\s*$/.test(line));
+          const usage = document.querySelector('.af-overview .af-ov-usage');
+          const procs = document.querySelector('.af-overview .af-ov-processes');
+          const usageRect = usage ? usage.getBoundingClientRect() : null;
+          const procRect = procs ? procs.getBoundingClientRect() : null;
+          return {
+            panels,
+            split,
+            danglingSlash,
+            pairs: foot ? foot.querySelectorAll('.af-ov-kpi-foot-pair').length : 0,
+            words: words.length,
+            usageTop: usageRect ? usageRect.top : null,
+            procTop: procRect ? procRect.top : null,
+            usageHeight: usageRect ? usageRect.height : null,
+            procHeight: procRect ? procRect.height : null,
+          };
         });
         for (const p of m.panels) {
           expect(p.title, `${width} ${p.sel} title`).not.toBeNull();
@@ -1529,6 +1584,10 @@ test.describe('Overview r4 service map fit and layout', () => {
         expect(m.words, `${width} Network footer words`).toBeGreaterThan(0);
         expect(m.pairs, `${width} Network footer pair spans`).toBe(2);
         expect(m.split, `${width} RX/TX split from its value`).toEqual([]);
+        expect(m.danglingSlash, `${width} dangling trailing slash in Network footer`).toEqual([]);
+        if (width === 1440 && m.usageTop !== null && m.procTop !== null && Math.abs(m.usageTop - m.procTop) < 1) {
+          expect(m.procHeight!, '1440 empty Top processes shrinks to content instead of stretching').toBeLessThan(m.usageHeight! - 10);
+        }
       }
     });
 
@@ -1557,6 +1616,164 @@ test.describe('Overview r4 service map fit and layout', () => {
       await page.setViewportSize({ width: 1920, height: 1080 });
       await expect.poll(async () => Math.abs((await measureColumn()).slackLeft), { message: '1920 column starts at the content edge' }).toBeLessThanOrEqual(1);
       expect(Math.abs((await measureColumn()).slackRight), '1920 column ends at the content edge').toBeLessThanOrEqual(1);
+    });
+
+    test('1280 compact map chips avoid cards, track curves, collapse converging sockets, and keep outer inset (#17)', async ({ page }) => {
+      await openPinnedStandardMap(page, { width: 1280, height: 900 });
+      await expectDefaultMode(page, 'graph');
+
+      const insetDiff = await page.evaluate(() => {
+        const search = document.querySelector('.af-overview .af-topology-search') as HTMLElement;
+        const cardLefts = Array.from(document.querySelectorAll('.af-overview .af-topo-card-rect'))
+          .map((r) => r.getBoundingClientRect().left);
+        return Math.abs(Math.min(...cardLefts) - search.getBoundingClientRect().left);
+      });
+      expect(insetDiff, '1280 leftmost compact card aligns with toolbar search inset').toBeLessThanOrEqual(3);
+
+      const measureCompactChips = () => page.evaluate(() => {
+        const svg = document.querySelector('.af-overview .af-topology-map')!;
+        const cards = Array.from(svg.querySelectorAll('.af-topo-card-rect')).map((el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        });
+        const curvePaths = Array.from(svg.querySelectorAll('path.af-topo-edge'))
+          .filter((p) => !(p.getAttribute('d') || '').includes(' L '))
+          .map((p) => p as SVGPathElement);
+
+        const curveYAtX = (path: SVGPathElement, x: number): number | null => {
+          const total = path.getTotalLength();
+          if (total <= 0) return null;
+          const p0 = path.getPointAtLength(0);
+          const p1 = path.getPointAtLength(total);
+          const minX = Math.min(p0.x, p1.x);
+          const maxX = Math.max(p0.x, p1.x);
+          if (x < minX - 1 || x > maxX + 1) return null;
+          let lo = 0;
+          let hi = total;
+          const increasing = p1.x >= p0.x;
+          for (let i = 0; i < 24; i += 1) {
+            const mid = (lo + hi) / 2;
+            const pt = path.getPointAtLength(mid);
+            if ((pt.x < x) === increasing) lo = mid;
+            else hi = mid;
+          }
+          return path.getPointAtLength((lo + hi) / 2).y;
+        };
+
+        const pills = Array.from(svg.querySelectorAll('g.af-topo-edge-pill')).map((g) => {
+          const rect = g.querySelector('.af-topo-edge-pill-rect')?.getBoundingClientRect() || g.getBoundingClientRect();
+          const tr = (g.getAttribute('transform') || '').match(/translate\(([-\d.]+),([-\d.]+)\)/);
+          const px = tr ? Number(tr[1]) : 0;
+          const py = tr ? Number(tr[2]) : 0;
+          let minCurveDy = Number.POSITIVE_INFINITY;
+          for (const p of curvePaths) {
+            const cy = curveYAtX(p, px);
+            if (cy !== null) minCurveDy = Math.min(minCurveDy, Math.abs(py - cy));
+          }
+          const overlaps = cards.filter((c) => rect.left < c.right && rect.right > c.left && rect.top < c.bottom && rect.bottom > c.top).length;
+          return {
+            text: (g.textContent || '').trim(),
+            overlaps,
+            minCurveDy,
+          };
+        });
+        return { pills };
+      });
+
+      for (const locale of ['en', 'de', 'es'] as const) {
+        await chooseDeviceLanguage(page, locale);
+        if (locale === 'de') {
+          await expect(page.locator('.af-overview .af-topo-legend')).toContainText('Aktiv');
+        } else if (locale === 'es') {
+          await expect(page.locator('.af-overview .af-topo-legend')).toContainText('Activo');
+        }
+        const m = await measureCompactChips();
+        for (const pill of m.pills) {
+          expect(pill.overlaps, `${locale} compact pill "${pill.text}" overlaps a card`).toBe(0);
+        }
+        if (locale === 'en') {
+          expect(m.pills, '1280 en renders 3 static pills (collapsed converging Socket bundle)').toHaveLength(3);
+        }
+        if (locale === 'es') {
+          const enlaces = m.pills.filter((p) => p.text === 'Enlace');
+          expect(enlaces.length).toBeGreaterThan(0);
+          for (const e of enlaces) {
+            expect(e.minCurveDy, 'es Enlace pill sits on its SVG curve').toBeLessThanOrEqual(2);
+          }
+        }
+        if (locale === 'de') {
+          const before = m.pills.length;
+          const graph = page.locator('.af-overview .af-topology-map');
+          await graph.getByRole('button', { name: 'Plex', exact: true }).hover();
+          await expect.poll(async () => (await measureCompactChips()).pills.length, { message: 'de hovering Plex reveals deferred Verknüpfung chip' })
+            .toBeGreaterThan(before);
+          const after = await measureCompactChips();
+          expect(after.pills.some((p) => p.text === 'Verknüpfung')).toBe(true);
+        }
+      }
+    });
+
+    test('List shows status beside Core badge, humanizes transitional states, and keeps phone List aligned (#17)', async ({ page }) => {
+      const customServices = {
+        ...STANDARD_SERVICES,
+        'aetherflow-api': { ...STANDARD_SERVICES['aetherflow-api'], status: 'stopped', health: 'unknown' },
+        jellyfin: { ...STANDARD_SERVICES.jellyfin, status: 'starting', health: 'unknown' },
+      };
+      const customTopology = {
+        ...STANDARD_TOPOLOGY,
+        nodes: STANDARD_TOPOLOGY.nodes.map((n) => {
+          if (n.id === 'aetherflow-api') return { ...n, status: 'stopped' };
+          if (n.id === 'jellyfin') return { ...n, status: 'starting' };
+          return n;
+        }),
+      };
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+      await pinSidebar(page);
+      await page.route(/\/api(\/v1)?(\/auth)?\/services(?:\?.*)?$/, (route) => route.fulfill({ json: customServices }));
+      await page.route(/\/api(\/v1)?(\/auth)?\/system\/topology(?:\?.*)?$/, (route) => route.fulfill({ json: customTopology }));
+      await page.goto('/?tab=overview');
+      await expect(page.locator('.af-overview[data-ui="v2"] .af-topology-root')).toBeVisible({ timeout: 15_000 });
+      await page.locator('#topology-tab-list').click();
+      await expect(page.locator('.af-overview .af-topo-list-row')).toHaveCount(16);
+
+      const coreRow = page.locator('.af-overview .af-topo-list-row--core').filter({ hasText: 'AetherFlow API' });
+      await expect(coreRow.locator('.af-topo-list-title-row')).toContainText('Core platform');
+      await expect(coreRow.locator('.af-topo-list-meta .af-topo-list-status')).toHaveText('Stopped');
+
+      const jellyfinRow = page.locator('.af-overview .af-topo-list-row').filter({ hasText: 'Jellyfin' });
+      await expect(jellyfinRow.locator('.af-topo-list-meta .af-topo-list-status')).toHaveText('Starting');
+      await expect(jellyfinRow.locator('.af-topo-list-meta .af-topo-list-status')).not.toHaveText('Other services');
+
+      for (const [locale, expectedStopped] of [['fr', 'Arrêté'], ['es', 'Detenido']] as const) {
+        await chooseDeviceLanguage(page, locale);
+        await expect(coreRow.locator('.af-topo-list-meta .af-topo-list-status')).toHaveText(expectedStopped);
+        await expect.poll(async () => {
+          const spreads = (await measureList(page)).statusSpread;
+          return Math.max(...spreads);
+        }, { message: `${locale} desktop List status columns stay aligned` }).toBeLessThanOrEqual(1);
+      }
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await chooseDeviceLanguage(page, 'de');
+      await expect(page.locator('.af-overview .af-topo-list-tier-title').first()).toHaveText('Eingang');
+      const phoneDe = await page.evaluate(() => {
+        const titles = Array.from(document.querySelectorAll('.af-overview .af-topo-list-tier-title')).map((el) => (el.textContent || '').trim());
+        const apiRow = Array.from(document.querySelectorAll('.af-overview .af-topo-list-row')).find((r) => r.textContent?.includes('AetherFlow API'));
+        const subtitle = apiRow?.querySelector('.af-topo-list-subtitle') as HTMLElement | null;
+        const statuses = Array.from(document.querySelectorAll('.af-overview .af-topo-list-row .af-topo-list-meta .af-topo-list-status'))
+          .map((s) => s.getBoundingClientRect().left);
+        return {
+          titles,
+          subtitleScrollW: subtitle ? subtitle.scrollWidth : 0,
+          subtitleClientW: subtitle ? subtitle.clientWidth : 0,
+          statusSpread: statuses.length ? Math.max(...statuses) - Math.min(...statuses) : 0,
+        };
+      });
+      expect(phoneDe.titles).toEqual(['Eingang', 'Dienste', 'Abhängigkeiten']);
+      expect(phoneDe.subtitleScrollW, 'de 390 AetherFlow API subtitle wraps cleanly without truncation').toBeLessThanOrEqual(phoneDe.subtitleClientW + 1);
+      expect(phoneDe.statusSpread, 'de 390 phone List status tracks align').toBeLessThanOrEqual(1);
     });
   });
 });

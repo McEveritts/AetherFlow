@@ -22,7 +22,7 @@ impl TopologyTier {
     pub fn label_key(self) -> &'static str {
         match self {
             Self::Gateway => "Gateway",
-            Self::Service => "Services",
+            Self::Service => "Overview.servicesTier",
             Self::Dependency => "Dependencies",
         }
     }
@@ -201,17 +201,20 @@ const COMPACT_PAD_X: f64 = 24.0;
 const COMPACT_GAP_GATEWAY_TO_SERVICE: f64 = 136.0;
 const COMPACT_GAP_SERVICE_TO_DEPENDENCY: f64 = 112.0;
 const COMPACT_GAP_GATEWAY_TO_DEPENDENCY: f64 = 136.0;
-// Dense: the side padding and the label-free Gateway→Services bus gutter give up width; the
-// labelled gutters keep room for a chip with 6px clear of the "+" connector and the target.
-const COMPACT_DENSE_PAD_X: f64 = 4.0;
+// Dense: the outer inset matches the toolbar's 12px horizontal alignment; Gateway cards slim
+// slightly (196 -> 180) under compact dense layouts so total width stays 1010 (floor 933.3).
+const COMPACT_DENSE_PAD_X: f64 = 12.0;
+const COMPACT_DENSE_GATEWAY_WIDTH: f64 = 180.0;
 const COMPACT_DENSE_GAP_GATEWAY_TO_SERVICE: f64 = 48.0;
 const COMPACT_DENSE_GAP_SERVICE_TO_DEPENDENCY: f64 = 90.0;
 const COMPACT_DENSE_GAP_GATEWAY_TO_DEPENDENCY: f64 = 90.0;
 /// Compact dense chips end this far before the target card edge, so the arrowhead (≈7.5px)
 /// stays visible and the chip keeps >= 6px clear of the card.
 const COMPACT_PILL_TARGET_GAP: f64 = 8.0;
-/// Bus lane offset of standby/two-way/exception rails from the active rail under `compact`
-/// (v1: 3.5), so two 2px rails sharing a lane keep a >= 4px gap.
+/// Connector badge clearance (9.5px radius + 0.75px half stroke + 6px gap).
+const DENSE_CONNECTOR_CLEARANCE: f64 = 9.5 + 0.75 + 6.0;
+/// Bus lane offset of standby/two-way/exception rails from the active rail under `fit_content`
+/// (`compact || snap_runs`, v1: 3.5), so two 2px rails sharing a lane keep a >= 4px gap.
 const COMPACT_BUS_LANE_OFFSET: f64 = 6.0;
 
 /// Opt-in layout options for [`compute_tiered_topology_layout_with`].
@@ -763,10 +766,17 @@ fn derive_edge_label(
     "Direct".into()
 }
 
-fn card_dimensions(tier: TopologyTier, dense: bool) -> (f64, f64) {
+fn card_dimensions(tier: TopologyTier, dense: bool, compact: bool) -> (f64, f64) {
     if dense {
         match tier {
-            TopologyTier::Gateway => (GATEWAY_WIDTH, GATEWAY_HEIGHT),
+            TopologyTier::Gateway => (
+                if compact {
+                    COMPACT_DENSE_GATEWAY_WIDTH
+                } else {
+                    GATEWAY_WIDTH
+                },
+                GATEWAY_HEIGHT,
+            ),
             TopologyTier::Service => (DENSE_SERVICE_WIDTH, DENSE_SERVICE_HEIGHT),
             TopologyTier::Dependency => (DENSE_DEPENDENCY_WIDTH, DENSE_DEPENDENCY_HEIGHT),
         }
@@ -913,10 +923,10 @@ fn edge_draw_priority(kind: TopologyEdgeKind) -> u8 {
     }
 }
 
-fn bus_lane_offsets(kind: TopologyEdgeKind, compact: bool) -> (f64, f64) {
+fn bus_lane_offsets(kind: TopologyEdgeKind, wide_lanes: bool) -> (f64, f64) {
     // Separate exception and standby rails slightly from the primary active bus so
     // broken (red dashed) or standby paths are never occluded beneath green active rails.
-    let lane = if compact {
+    let lane = if wide_lanes {
         COMPACT_BUS_LANE_OFFSET
     } else {
         3.5
@@ -970,6 +980,16 @@ fn cubic_bezier_t_at_x(x0: f64, x1: f64, x2: f64, x3: f64, x: f64) -> f64 {
 fn cubic_bezier_point(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     let u = 1.0 - t;
     u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+/// Y coordinate on an adjacent S-curve Bézier (`cx1 = x1 + 0.42*dx`,
+/// `cx2 = x1 + 0.48*dx`) at horizontal coordinate `x`.
+pub fn adjacent_edge_y_at_x(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    let dx = x2 - x1;
+    let cx1 = round1(x1 + dx * 0.42);
+    let cx2 = round1(x1 + dx * 0.48);
+    let t = cubic_bezier_t_at_x(x1, cx1, cx2, x2, x);
+    round1(cubic_bezier_point(y1, y1, y2, y2, t))
 }
 
 fn estimate_pill_width(label: &str) -> f64 {
@@ -1142,7 +1162,7 @@ pub fn compute_tiered_topology_layout_with(
                 || group == ServiceGroup::Other
                 || !is_healthy_status(&status));
         let subtitle = format_card_subtitle(tier, &details, &status, group, outgoing_count);
-        let (width, height) = card_dimensions(tier, dense);
+        let (width, height) = card_dimensions(tier, dense, options.compact);
 
         cards.insert(
             id.clone(),
@@ -1259,7 +1279,7 @@ pub fn compute_tiered_topology_layout_with(
             tier_subcols.insert(*tier, 1);
             continue;
         }
-        let (card_w, card_h) = card_dimensions(*tier, true);
+        let (card_w, card_h) = card_dimensions(*tier, true, false);
         let pitch = tier_pitch(*tier, true);
         let fixed_other_width = match tier {
             TopologyTier::Service => {
@@ -1336,7 +1356,7 @@ pub fn compute_tiered_topology_layout_with(
         if let Some(prev) = prev_tier {
             cursor_x += spacing.gap(prev, *tier);
         }
-        let (card_w, _) = card_dimensions(*tier, dense);
+        let (card_w, _) = card_dimensions(*tier, dense, options.compact);
         let subcols = tier_subcols[tier];
         let span_w = if subcols <= 1 {
             card_w
@@ -1354,7 +1374,7 @@ pub fn compute_tiered_topology_layout_with(
     // Compute vertical spans per active tier and tallest span.
     let mut max_span: f64 = 0.0;
     for (tier, ids) in &active_tiers {
-        let (_, card_h) = card_dimensions(*tier, dense);
+        let (_, card_h) = card_dimensions(*tier, dense, options.compact);
         let pitch = tier_pitch(*tier, dense);
         let subcols = tier_subcols[tier].max(1);
         let rows = ids.len().div_ceil(subcols);
@@ -1374,7 +1394,7 @@ pub fn compute_tiered_topology_layout_with(
         .iter_mut()
         .find(|(tier, _)| *tier == TopologyTier::Service)
     {
-        let (card_w, card_h) = card_dimensions(TopologyTier::Service, dense);
+        let (card_w, card_h) = card_dimensions(TopologyTier::Service, dense, options.compact);
         let pitch = tier_pitch(TopologyTier::Service, dense);
         let subcols = tier_subcols[&TopologyTier::Service];
         let rows = ids.len().div_ceil(subcols).max(1);
@@ -1481,7 +1501,7 @@ pub fn compute_tiered_topology_layout_with(
         .iter()
         .find(|(tier, _)| *tier == TopologyTier::Gateway)
     {
-        let (card_w, card_h) = card_dimensions(TopologyTier::Gateway, dense);
+        let (card_w, card_h) = card_dimensions(TopologyTier::Gateway, dense, options.compact);
         let pitch = tier_pitch(TopologyTier::Gateway, dense);
         let subcols = tier_subcols[&TopologyTier::Gateway];
         let rows = ids.len().div_ceil(subcols).max(1);
@@ -1525,7 +1545,7 @@ pub fn compute_tiered_topology_layout_with(
         .iter()
         .find(|(tier, _)| *tier == TopologyTier::Dependency)
     {
-        let (card_w, card_h) = card_dimensions(TopologyTier::Dependency, dense);
+        let (card_w, card_h) = card_dimensions(TopologyTier::Dependency, dense, options.compact);
         let pitch = tier_pitch(TopologyTier::Dependency, dense);
         let subcols = tier_subcols[&TopologyTier::Dependency];
         let rows = ids.len().div_ceil(subcols).max(1);
@@ -1931,11 +1951,10 @@ pub fn compute_tiered_topology_layout_with(
                     // Compact gutters are barely wider than a chip: end the chip a fixed gap
                     // before the target card and centre it on this edge's own curve, so it
                     // clears the source "+" and reads as belonging to its own edge after the
-                    // fan-out (crossing edges get distinct chips).
+                    // fan-out.
                     let chip_w = compact_edge_pill_width(&label);
                     let label_x = round1(x2 - COMPACT_PILL_TARGET_GAP - chip_w / 2.0);
-                    let t = cubic_bezier_t_at_x(x1, cx1, cx2, x2, label_x);
-                    (label_x, round1(cubic_bezier_point(y1, y1, y2, y2, t)))
+                    (label_x, adjacent_edge_y_at_x(x1, y1, x2, y2, label_x))
                 } else {
                     let t_label = 0.54;
                     (
@@ -1977,7 +1996,8 @@ pub fn compute_tiered_topology_layout_with(
                 } else {
                     0.0
                 };
-                let (spine_dx, rail_dy) = bus_lane_offsets(kind, options.compact);
+                let (spine_dx, rail_dy) =
+                    bus_lane_offsets(kind, options.compact || options.snap_runs);
                 let spine_x =
                     round1(gw_right + (svc_left - gw_right) * 0.48 + gw_offset + spine_dx);
                 let dst_top = round1(dst.y - dst.height / 2.0);
@@ -2040,7 +2060,8 @@ pub fn compute_tiered_topology_layout_with(
             } else {
                 // Multi-column fallback (inner Service -> Dependency, Gateway -> Dependency over Services,
                 // or reverse cross-tier edges): route through horizontal row corridors and tier gap spines.
-                let (spine_dx, rail_dy) = bus_lane_offsets(kind, options.compact);
+                let (spine_dx, rail_dy) =
+                    bus_lane_offsets(kind, options.compact || options.snap_runs);
                 let dst_left = shifted_left(dst.tier);
                 let src_right = shifted_right(src.tier);
                 let spine_x = if src.x < dst.x {
@@ -2127,7 +2148,11 @@ pub fn compute_tiered_topology_layout_with(
     }
 
     // Guarantee non-overlapping visible edge pill positions even on multi-source graphs.
-    deoverlap_edge_pills(&mut routes, height);
+    if dense && options.snap_runs {
+        resolve_fit_edge_pills(&mut routes, options.compact);
+    } else {
+        deoverlap_edge_pills(&mut routes, height);
+    }
 
     // Paint standby/active rails first and exceptions/two-way on top so errors stay unmistakable.
     routes.sort_by_key(|route| edge_draw_priority(route.kind));
@@ -2177,6 +2202,225 @@ fn port_offset(port_list: &[usize], edge_idx: usize, max_half_band: f64) -> f64 
     let band = max_half_band.min((count - 1) as f64 * 4.5);
     let t = (pos as f64) / ((count - 1) as f64) - 0.5;
     t * 2.0 * band
+}
+
+fn resolve_fit_edge_pills(routes: &mut [TopologyEdgeRoute], compact: bool) {
+    const PILL_HALF_H: f64 = 9.5;
+    const CURVE_MARGIN_X: f64 = 3.0;
+    const CURVE_MARGIN_Y: f64 = 3.0;
+
+    fn bezier_intersects_box(
+        edge: &TopologyEdgeRoute,
+        cx: f64,
+        cy: f64,
+        half_w: f64,
+        half_h: f64,
+    ) -> bool {
+        let dx = edge.x2 - edge.x1;
+        let cx1 = round1(edge.x1 + dx * 0.42);
+        let cx2 = round1(edge.x1 + dx * 0.48);
+        for step in 0..=28 {
+            let t = step as f64 / 28.0;
+            let px = cubic_bezier_point(edge.x1, cx1, cx2, edge.x2, t);
+            let py = cubic_bezier_point(edge.y1, edge.y1, edge.y2, edge.y2, t);
+            if (px - cx).abs() <= half_w + CURVE_MARGIN_X
+                && (py - cy).abs() <= half_h + CURVE_MARGIN_Y
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut gutters: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, route) in routes.iter().enumerate() {
+        if !route.path_d.contains(" L ") && route.x2 > route.x1 {
+            let key = (
+                (route.x1 * 10.0).round() as i64,
+                (route.x2 * 10.0).round() as i64,
+            );
+            gutters.entry(key).or_default().push(idx);
+        }
+    }
+
+    for gutter_indices in gutters.into_values() {
+        let visible: Vec<usize> = gutter_indices
+            .iter()
+            .copied()
+            .filter(|&i| routes[i].show_pill && !routes[i].label.is_empty())
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+
+        let mut bundles: BTreeMap<(String, String, &'static str), Vec<usize>> = BTreeMap::new();
+        for &idx in &visible {
+            bundles
+                .entry((
+                    routes[idx].target.clone(),
+                    routes[idx].label.clone(),
+                    routes[idx].kind.as_str(),
+                ))
+                .or_default()
+                .push(idx);
+        }
+
+        let mut placed: Vec<(f64, f64, f64)> = Vec::new();
+        let mut handled: BTreeSet<usize> = BTreeSet::new();
+
+        for ((_target, label, _kind), mut members) in bundles {
+            if members.len() < 2 {
+                continue;
+            }
+            let half_w = compact_edge_pill_width(&label) / 2.0;
+            let crosses_sibling = members.iter().any(|&i| {
+                let cx = if compact {
+                    routes[i].label_x
+                } else {
+                    let min_cx = routes[i].x1 + DENSE_CONNECTOR_CLEARANCE + half_w;
+                    let max_cx = routes[i].x2 - 6.0 - half_w;
+                    routes[i].label_x.clamp(min_cx, max_cx.max(min_cx))
+                };
+                let cy = adjacent_edge_y_at_x(
+                    routes[i].x1,
+                    routes[i].y1,
+                    routes[i].x2,
+                    routes[i].y2,
+                    cx,
+                );
+                members.iter().any(|&j| {
+                    j != i && bezier_intersects_box(&routes[j], cx, cy, half_w, PILL_HALF_H)
+                })
+            });
+            if !crosses_sibling {
+                continue;
+            }
+
+            // Collapse converging duplicate edges into one shared target-side chip so stacked
+            // identical chips do not straddle both curves.
+            members.sort_by(|&a, &b| {
+                (routes[a].y2 - routes[a].y1)
+                    .abs()
+                    .total_cmp(&(routes[b].y2 - routes[b].y1).abs())
+                    .then_with(|| routes[a].source.cmp(&routes[b].source))
+            });
+            let rep = members[0];
+            let min_cx = round1(routes[rep].x1 + DENSE_CONNECTOR_CLEARANCE + half_w);
+            let max_cx = round1(routes[rep].x2 - 6.0 - half_w);
+            if min_cx > max_cx {
+                for &idx in &members {
+                    routes[idx].show_pill = false;
+                    handled.insert(idx);
+                }
+                continue;
+            }
+            let cx =
+                round1((routes[rep].x2 - COMPACT_PILL_TARGET_GAP - half_w).clamp(min_cx, max_cx));
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &idx in &members {
+                let ey = adjacent_edge_y_at_x(
+                    routes[idx].x1,
+                    routes[idx].y1,
+                    routes[idx].x2,
+                    routes[idx].y2,
+                    cx,
+                );
+                min_y = min_y.min(ey);
+                max_y = max_y.max(ey);
+                if idx != rep {
+                    routes[idx].show_pill = false;
+                }
+                handled.insert(idx);
+            }
+            let cy = round1((min_y + max_y) / 2.0);
+            routes[rep].label_x = cx;
+            routes[rep].label_y = cy;
+            routes[rep].show_pill = true;
+            placed.push((cx, cy, half_w));
+        }
+
+        for &idx in &visible {
+            if handled.contains(&idx) {
+                continue;
+            }
+            let half_w = compact_edge_pill_width(&routes[idx].label) / 2.0;
+            let x1 = routes[idx].x1;
+            let y1 = routes[idx].y1;
+            let x2 = routes[idx].x2;
+            let y2 = routes[idx].y2;
+            let min_cx = round1(x1 + DENSE_CONNECTOR_CLEARANCE + half_w);
+            let max_cx = round1(x2 - 6.0 - half_w);
+            if min_cx > max_cx {
+                routes[idx].show_pill = false;
+                continue;
+            }
+
+            let mut candidates: Vec<f64> = Vec::new();
+            if compact {
+                let pref = round1((x2 - COMPACT_PILL_TARGET_GAP - half_w).clamp(min_cx, max_cx));
+                candidates.push(pref);
+                candidates.push(max_cx);
+                let mut x = pref - 4.0;
+                while x >= min_cx - 0.1 {
+                    candidates.push(round1(x.max(min_cx)));
+                    x -= 4.0;
+                }
+                let mut x = pref + 4.0;
+                while x <= max_cx + 0.1 {
+                    candidates.push(round1(x.min(max_cx)));
+                    x += 4.0;
+                }
+            } else {
+                if routes[idx].label_x >= min_cx - 0.1 && routes[idx].label_x <= max_cx + 0.1 {
+                    candidates.push(round1(routes[idx].label_x.clamp(min_cx, max_cx)));
+                }
+                let dx = x2 - x1;
+                let cx1 = round1(x1 + dx * 0.42);
+                let cx2 = round1(x1 + dx * 0.48);
+                for t in [
+                    0.62, 0.65, 0.58, 0.68, 0.54, 0.72, 0.50, 0.75, 0.46, 0.42, 0.38,
+                ] {
+                    let px = round1(cubic_bezier_point(x1, cx1, cx2, x2, t).clamp(min_cx, max_cx));
+                    candidates.push(px);
+                }
+            }
+
+            let mut chosen: Option<(f64, f64)> = None;
+            for cx in candidates {
+                let cy = if !compact && (cx - routes[idx].label_x).abs() < 0.1 {
+                    routes[idx].label_y
+                } else {
+                    adjacent_edge_y_at_x(x1, y1, x2, y2, cx)
+                };
+                let hits_placed = placed.iter().any(|&(px, py, phw)| {
+                    (cx - px).abs() < half_w + phw + 4.0 && (cy - py).abs() < 22.0
+                });
+                if hits_placed {
+                    continue;
+                }
+                let hits_other_curve = gutter_indices
+                    .iter()
+                    .copied()
+                    .filter(|&other| other != idx)
+                    .any(|other| {
+                        bezier_intersects_box(&routes[other], cx, cy, half_w, PILL_HALF_H)
+                    });
+                if !hits_other_curve {
+                    chosen = Some((cx, cy));
+                    break;
+                }
+            }
+
+            if let Some((cx, cy)) = chosen {
+                routes[idx].label_x = cx;
+                routes[idx].label_y = cy;
+                placed.push((cx, cy, half_w));
+            } else {
+                routes[idx].show_pill = false;
+            }
+        }
+    }
 }
 
 fn deoverlap_edge_pills(routes: &mut [TopologyEdgeRoute], canvas_height: f64) {
@@ -3035,18 +3279,26 @@ mod tests {
             for pair in tiers.windows(2) {
                 saved += v1_spacing.gap(pair[0], pair[1]) - spacing.gap(pair[0], pair[1]);
             }
+            if v1.dense && tiers.contains(&TopologyTier::Gateway) {
+                saved += GATEWAY_WIDTH - COMPACT_DENSE_GATEWAY_WIDTH;
+            }
             if v1.width > MIN_CANVAS_WIDTH {
                 assert!(
                     (v1.width - compact.width - saved).abs() < 0.11,
                     "saved {saved}"
                 );
             }
-            // Same nodes, same tiers, same rows; only x shifts.
+            // Same nodes, same tiers, same rows; only x shifts (and dense compact Gateway slims to 180px).
             for (a, b) in v1.nodes.iter().zip(&compact.nodes) {
                 assert_eq!(a.id, b.id);
                 assert_eq!(a.tier, b.tier);
                 assert_eq!(a.y, b.y);
-                assert_eq!((a.width, a.height), (b.width, b.height));
+                let expected_w = if v1.dense && a.tier == TopologyTier::Gateway {
+                    COMPACT_DENSE_GATEWAY_WIDTH
+                } else {
+                    a.width
+                };
+                assert_eq!((expected_w, a.height), (b.width, b.height));
             }
             // No two cards overlap, and every card stays inside the canvas.
             for (i, a) in compact.nodes.iter().enumerate() {
@@ -3094,76 +3346,121 @@ mod tests {
 
     #[test]
     fn compact_chips_clear_the_connector_and_target_and_sit_on_their_own_edge() {
-        for (services, links) in [dashboard_fixture(), dense_forty_fixture()] {
-            let layout = compute_tiered_topology_layout_with(
-                &services,
-                &links,
-                TopologyLayoutOptions {
-                    compact: true,
-                    snap_runs: true,
-                },
-            );
-            assert!(layout.dense);
-            let pills: Vec<&TopologyEdgeRoute> =
-                layout.edges.iter().filter(|e| e.show_pill).collect();
-            for edge in &pills {
-                let half = compact_edge_pill_width(&edge.label) / 2.0;
-                let left = edge.label_x - half;
-                let right = edge.label_x + half;
-                assert!(
-                    left >= edge.x1 + DENSE_PLUS_EXTENT + 6.0,
-                    "{}→{} chip starts {:.1}px after the connector",
-                    edge.source,
-                    edge.target,
-                    left - edge.x1 - DENSE_PLUS_EXTENT
+        for compact in [true, false] {
+            for (services, links) in [dashboard_fixture(), dense_forty_fixture()] {
+                let layout = compute_tiered_topology_layout_with(
+                    &services,
+                    &links,
+                    TopologyLayoutOptions {
+                        compact,
+                        snap_runs: true,
+                    },
                 );
-                assert!(
-                    right <= edge.x2 - 6.0,
-                    "{}→{} chip ends {:.1}px before the target",
-                    edge.source,
-                    edge.target,
-                    edge.x2 - right
-                );
-                // Centred on its own S-curve (chips 22px tall), so crossing edges keep distinct
-                // chips: the curve passes through the chip's middle band.
-                let (x1, x2) = (edge.x1, edge.x2);
-                let dx = x2 - x1;
-                let t = cubic_bezier_t_at_x(x1, x1 + dx * 0.42, x1 + dx * 0.48, x2, edge.label_x);
-                let on_curve = cubic_bezier_point(edge.y1, edge.y1, edge.y2, edge.y2, t);
-                assert!(
-                    (on_curve - edge.label_y).abs() <= 4.0,
-                    "{}→{} chip is {:.1}px off its edge",
-                    edge.source,
-                    edge.target,
-                    on_curve - edge.label_y
-                );
-            }
-            // Two chips never overlap.
-            for (i, a) in pills.iter().enumerate() {
-                for b in pills.iter().skip(i + 1) {
-                    let overlap_x = (a.label_x - b.label_x).abs()
-                        < (compact_edge_pill_width(&a.label) + compact_edge_pill_width(&b.label))
-                            / 2.0;
-                    let overlap_y = (a.label_y - b.label_y).abs() < 22.0;
+                assert!(layout.dense);
+                let pills: Vec<&TopologyEdgeRoute> =
+                    layout.edges.iter().filter(|e| e.show_pill).collect();
+                for edge in &pills {
+                    let half = compact_edge_pill_width(&edge.label) / 2.0;
+                    let left = edge.label_x - half;
+                    let right = edge.label_x + half;
                     assert!(
-                        !(overlap_x && overlap_y),
-                        "{} and {} chips overlap",
-                        a.target,
-                        b.target
+                        left >= edge.x1 + DENSE_PLUS_EXTENT + 6.0,
+                        "compact={compact} {}→{} chip starts {:.1}px after the connector",
+                        edge.source,
+                        edge.target,
+                        left - edge.x1 - DENSE_PLUS_EXTENT
                     );
+                    assert!(
+                        right <= edge.x2 - 6.0,
+                        "compact={compact} {}→{} chip ends {:.1}px before the target",
+                        edge.source,
+                        edge.target,
+                        edge.x2 - right
+                    );
+                    let bundle_members: Vec<&TopologyEdgeRoute> = layout
+                        .edges
+                        .iter()
+                        .filter(|other| {
+                            !other.path_d.contains(" L ")
+                                && other.target == edge.target
+                                && other.label == edge.label
+                                && other.kind == edge.kind
+                        })
+                        .collect();
+                    let ys: Vec<f64> = bundle_members
+                        .iter()
+                        .map(|m| adjacent_edge_y_at_x(m.x1, m.y1, m.x2, m.y2, edge.label_x))
+                        .collect();
+                    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    assert!(
+                        edge.label_y >= min_y - 4.0 && edge.label_y <= max_y + 4.0,
+                        "compact={compact} {}→{} chip y={} outside bundle [{min_y}, {max_y}]",
+                        edge.source,
+                        edge.target,
+                        edge.label_y
+                    );
+                    // No visible chip crosses any unrelated edge's curve in the same gutter.
+                    for other in layout.edges.iter().filter(|o| {
+                        !o.path_d.contains(" L ")
+                            && (o.x1 - edge.x1).abs() < 0.5
+                            && (o.x2 - edge.x2).abs() < 0.5
+                            && !(o.target == edge.target
+                                && o.label == edge.label
+                                && o.kind == edge.kind)
+                    }) {
+                        let dx = other.x2 - other.x1;
+                        let cx1 = round1(other.x1 + dx * 0.42);
+                        let cx2 = round1(other.x1 + dx * 0.48);
+                        for step in 0..=28 {
+                            let t = step as f64 / 28.0;
+                            let px = cubic_bezier_point(other.x1, cx1, cx2, other.x2, t);
+                            let py = cubic_bezier_point(other.y1, other.y1, other.y2, other.y2, t);
+                            let hit_x = (px - edge.label_x).abs() <= half + 2.0;
+                            let hit_y = (py - edge.label_y).abs() <= 9.5 + 2.0;
+                            assert!(
+                                !(hit_x && hit_y),
+                                "compact={compact} chip {}→{} crosses unrelated {}→{} at ({px:.1},{py:.1})",
+                                edge.source,
+                                edge.target,
+                                other.source,
+                                other.target
+                            );
+                        }
+                    }
+                }
+                // Two chips never overlap.
+                for (i, a) in pills.iter().enumerate() {
+                    for b in pills.iter().skip(i + 1) {
+                        let overlap_x = (a.label_x - b.label_x).abs()
+                            < (compact_edge_pill_width(&a.label)
+                                + compact_edge_pill_width(&b.label))
+                                / 2.0;
+                        let overlap_y = (a.label_y - b.label_y).abs() < 22.0;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "compact={compact} {} and {} chips overlap",
+                            a.target,
+                            b.target
+                        );
+                    }
                 }
             }
         }
         let (services, links) = dashboard_fixture();
-        let layout = compute_tiered_topology_layout_with(
-            &services,
-            &links,
-            TopologyLayoutOptions {
-                compact: true,
-                snap_runs: true,
-            },
-        );
-        assert_eq!(layout.edges.iter().filter(|e| e.show_pill).count(), 4);
+        for compact in [true, false] {
+            let layout = compute_tiered_topology_layout_with(
+                &services,
+                &links,
+                TopologyLayoutOptions {
+                    compact,
+                    snap_runs: true,
+                },
+            );
+            // Converging duplicate Socket edges into af-transcode-worker share one chip:
+            // 3 clean static chips (Socket -> runner, Link -> plex, Socket -> transcode).
+            assert_eq!(layout.edges.iter().filter(|e| e.show_pill).count(), 3);
+        }
     }
 
     #[test]
@@ -3229,5 +3526,18 @@ mod tests {
         );
         assert!(bus_lane_offsets(TopologyEdgeKind::Exception, true).0 >= 6.0);
         assert!(bus_lane_offsets(TopologyEdgeKind::TwoWay, true).0 <= -6.0);
+        // Roomy fit layouts (snap_runs: true, compact: false) also widen bus lanes so
+        // parallel active and exception/standby rails never sit 3.5 units apart.
+        let roomy_exc = roomy
+            .edges
+            .iter()
+            .find(|e| e.kind == TopologyEdgeKind::Exception && e.path_d.contains(" L "))
+            .expect("roomy dense exception bus");
+        let v1_exc = v1
+            .edges
+            .iter()
+            .find(|e| e.source == roomy_exc.source && e.target == roomy_exc.target)
+            .unwrap();
+        assert_ne!(roomy_exc.path_d, v1_exc.path_d);
     }
 }
