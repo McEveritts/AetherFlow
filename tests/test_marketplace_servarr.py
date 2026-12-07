@@ -89,6 +89,13 @@ elif command == 'tar':
     sys.exit(subprocess.run(['/usr/bin/tar', *arguments]).returncode)
 elif command == 'runuser':
     assert arguments[:3] == ['-u', 'adguardhome', '--']
+    if '--check-config' in arguments:
+        assert arguments[3:5] == [os.environ['TEST_EXECUTABLE_PATH'], '--check-config']
+        if os.environ.get('MOCK_ADGUARD_CHECK_EXIT', '0') != '0':
+            print('[error] failed to parse configuration file err="fixture"', file=sys.stderr)
+            sys.exit(int(os.environ['MOCK_ADGUARD_CHECK_EXIT']))
+        print('[info] configuration file is ok')
+        sys.exit(0)
     assert arguments[3:] == [os.environ['TEST_EXECUTABLE_PATH'], '--version']
     print('AdGuard Home, version v' + os.environ.get('MOCK_ADGUARD_VERSION', os.environ['TEST_RELEASE_VERSION']))
 elif command == 'htpasswd':
@@ -762,6 +769,8 @@ print(os.environ['MOCK_RELEASE_JSON'])
         self.assertEqual(cfg['dns']['upstream_dns'], ['127.0.0.1:53'])
         self.assertEqual(cfg['dns']['bootstrap_dns'], ['1.1.1.1', '9.9.9.9'])
         self.assertEqual(cfg['dns']['fallback_dns'], ['1.1.1.1', '9.9.9.9'])
+        # Without schema_version AdGuard Home replays migration 2->3 and rejects list-form bootstrap_dns.
+        self.assertEqual(cfg['schema_version'], 29)
 
         self.assertEqual((self.root / 'dns-probe-port').read_text(), '53')
         self.assertEqual((self.root / 'dns-probe-host').read_text(), '127.0.0.2')
@@ -811,8 +820,47 @@ print(os.environ['MOCK_RELEASE_JSON'])
         self.assertNotIn('0.0.0.0', cfg['dns']['bind_hosts'])
         self.assertEqual(cfg['dns']['upstream_dns'], ['9.9.9.9'])
         self.assertEqual(cfg['http']['address'], '127.0.0.1:18380')
+        self.assertNotIn('schema_version', cfg)
         install_log = Path(self.rebase('/var/log/aetherflow/install-adguardhome.log')).read_text()
         self.assertIn('Migrated insecure retained AdGuard Home dns.bind_hosts', install_log)
+
+    def test_adguardhome_stamps_schema_version_on_retained_broken_template_config(self):
+        import yaml
+
+        self.prepare('adguardhome', existing=True)
+        cfg_path = self.file(
+            'opt/AdGuardHome/AdGuardHome.yaml',
+            'bind_host: 127.0.0.1\nbind_port: 3080\nhttp:\n  address: 127.0.0.1:3080\n'
+            'dns:\n  bind_hosts:\n    - 127.0.0.2\n  port: 53\n  upstream_dns:\n    - 127.0.0.1:53\n'
+            '  bootstrap_dns:\n    - 1.1.1.1\n    - 9.9.9.9\n',
+        )
+        self.assert_success(self.run_script('adguardhome', AF_PACKAGE_ACTION='reinstall', AF_APP_PORT='18382'))
+        cfg = yaml.safe_load(cfg_path.read_text())
+        self.assertEqual(cfg['schema_version'], 29)
+        self.assertEqual(cfg['dns']['bootstrap_dns'], ['1.1.1.1', '9.9.9.9'])
+        self.assertEqual(cfg['http']['address'], '127.0.0.1:18382')
+
+    def test_adguardhome_keeps_retained_schema_version(self):
+        import yaml
+
+        self.prepare('adguardhome', existing=True)
+        cfg_path = self.file(
+            'opt/AdGuardHome/AdGuardHome.yaml',
+            'schema_version: 35\nhttp:\n  address: 127.0.0.1:3080\ndns:\n  bind_hosts:\n    - 127.0.0.2\n  port: 53\n',
+        )
+        self.assert_success(self.run_script('adguardhome', AF_PACKAGE_ACTION='reinstall', AF_APP_PORT='18381'))
+        cfg = yaml.safe_load(cfg_path.read_text())
+        self.assertEqual(cfg['schema_version'], 35)
+        self.assertEqual(cfg['http']['address'], '127.0.0.1:18381')
+
+    def test_adguardhome_rejected_config_fails_before_service_start(self):
+        self.prepare('adguardhome')
+        failed = self.run_script('adguardhome', MOCK_ADGUARD_CHECK_EXIT='1')
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn('AdGuard Home rejected', failed.stderr)
+        self.assertIn('failed to parse configuration file', failed.stderr)
+        self.assertFalse((self.root / 'etc/systemd/system/adguardhome.service').exists())
+        self.assertFalse((self.root / 'install/.adguardhome.lock').exists())
 
     def test_adguardhome_switches_wireguard_client_dns_and_restores_on_removal(self):
         self.prepare('adguardhome')

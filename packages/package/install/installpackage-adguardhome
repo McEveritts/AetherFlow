@@ -110,6 +110,11 @@ PLAIN_DNS=true
 MIGRATE_BIND_HOSTS=false
 AGH_USE_LOCAL_UPSTREAM=false
 AGH_HAS_127_0_0_2=false
+# Config layout version of the generated AdGuardHome.yaml: schema 29 is the layout of the
+# v0.107.56 fallback release, and newer releases migrate it forward. Without it AdGuard Home
+# treats the file as schema 0: migration 2->3 wraps the list-form bootstrap_dns into a nested
+# list ("cannot construct !!seq into string") and 22->25 rewrite the http block.
+AGH_CONFIG_SCHEMA_VERSION=29
 
 if [[ -f /opt/AdGuardHome/AdGuardHome.yaml ]]; then
     # Retain the operator's DNS settings, migrating only the insecure 0.0.0.0/:: wildcard default.
@@ -347,6 +352,7 @@ if [[ ! -f /opt/AdGuardHome/AdGuardHome.yaml ]]; then
         AGH_UPSTREAM_YAML=$'  upstream_dns:\n    - 1.1.1.1\n    - 8.8.8.8'
     fi
     write_config_file /opt/AdGuardHome/AdGuardHome.yaml 0600 <<EOF
+schema_version: ${AGH_CONFIG_SCHEMA_VERSION}
 bind_host: 127.0.0.1
 bind_port: ${APP_PORT}
 auth_attempts: 5
@@ -367,6 +373,20 @@ ${AGH_BIND_HOSTS_YAML}
 ${AGH_UPSTREAM_YAML}
 EOF
 else
+    # Earlier AetherFlow templates omitted schema_version while writing a list-form
+    # dns.bootstrap_dns. AdGuard Home can never start from that file (migration 2->3
+    # nests the list), so stamp only that exact signature and leave other configs alone.
+    safe_config_python /opt/AdGuardHome/AdGuardHome.yaml "$AGH_CONFIG_SCHEMA_VERSION" <<'PYEOF'
+import sys, yaml
+schema = int(sys.argv[2])
+with ManagedConfig(sys.argv[1], create_parents=False) as config:
+    text = config.read_text()
+    data = yaml.safe_load(text) or {}
+    dns = data.get('dns') if isinstance(data, dict) else None
+    if (isinstance(data, dict) and 'schema_version' not in data
+            and isinstance(dns, dict) and isinstance(dns.get('bootstrap_dns'), list)):
+        config.write_text(f'schema_version: {schema}\n' + text, 0o600)
+PYEOF
     safe_config_python /opt/AdGuardHome/AdGuardHome.yaml "$APP_PORT" <<'PYEOF'
 import re, sys
 port = sys.argv[2]
@@ -436,6 +456,13 @@ if ! AGH_VERSION_OUTPUT="$(timeout --kill-after=1s 10s runuser -u adguardhome --
     print_error "AdGuard Home executable did not report the selected version ${AGH_VERSION}."
     exit 1
 fi
+# Fail with AdGuard Home's own parser error instead of a DNS probe timeout after start.
+if ! AGH_CHECK_OUTPUT="$(timeout --kill-after=1s 30s runuser -u adguardhome -- /opt/AdGuardHome/AdGuardHome --check-config --no-check-update -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome 2>&1)"; then
+    printf '%s\n' "$AGH_CHECK_OUTPUT" >>"$LOGFILE" 2>/dev/null || true
+    print_error "AdGuard Home rejected /opt/AdGuardHome/AdGuardHome.yaml: $(printf '%s\n' "$AGH_CHECK_OUTPUT" | grep -E 'error|fatal' | tail -n 1)"
+    exit 1
+fi
+set_config_file_mode 0600 /opt/AdGuardHome/AdGuardHome.yaml
 queue_app_version /opt/AdGuardHome/.af-version "$AGH_VERSION"
 af_logged setcap 'cap_net_bind_service=+ep' /opt/AdGuardHome/AdGuardHome || true
 
