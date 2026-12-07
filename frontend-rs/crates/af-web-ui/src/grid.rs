@@ -756,6 +756,21 @@ pub fn grid_footer_visible(has_rows: bool, matching: usize, no_match_opt_in: boo
     has_rows && !(no_match_opt_in && matching == 0)
 }
 
+/// Class list for the persistent `role="status"` region when `no_match` is enabled.
+/// Keeps the live region mounted when zero rows match (visually hidden as `sr-only`),
+/// and restores the footer class once rows match again.
+pub fn grid_no_match_status_class(
+    hide_footer: bool,
+    has_rows: bool,
+    matching: usize,
+) -> &'static str {
+    if grid_footer_visible(has_rows, matching, true) {
+        grid_footer_class(hide_footer)
+    } else {
+        "sr-only"
+    }
+}
+
 fn sort_number(row: &Value, key: &str, column_numeric: bool) -> Option<f64> {
     match row.get(key) {
         Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
@@ -2877,6 +2892,13 @@ mod tests {
         );
         assert_eq!(grid_footer_class(false), "text-xs text-slate-400");
         assert_eq!(grid_footer_class(true), "sr-only");
+        assert_eq!(grid_no_match_status_class(false, true, 0), "sr-only");
+        assert_eq!(grid_no_match_status_class(false, false, 0), "sr-only");
+        assert_eq!(
+            grid_no_match_status_class(false, true, 3),
+            "text-xs text-slate-400"
+        );
+        assert_eq!(grid_no_match_status_class(true, true, 3), "sr-only");
     }
 }
 /// Splits a grid footer summary ("{count} rows · Use ↑ ↓ to navigate") at its first
@@ -2887,6 +2909,30 @@ fn split_footer_summary(split: bool, summary: &str) -> Option<(String, String)> 
     }
     let at = summary.find(" · ")?;
     Some((summary[..at].to_owned(), summary[at..].to_owned()))
+}
+
+fn render_grid_footer_summary(
+    selectable: bool,
+    count: usize,
+    split_footer_hint: bool,
+) -> AnyView {
+    let summary = ui_t_with(
+        match (selectable, count) {
+            (true, 1) => "Grid.footerSummaryOne",
+            (true, _) => "Grid.footerSummary",
+            (false, 1) => "Grid.readOnlyOne",
+            (false, _) => "Grid.readOnly",
+        },
+        &[("count", &count.to_string())],
+    );
+    match split_footer_summary(split_footer_hint, &summary) {
+        Some((count, hint)) => view! {
+            <span class="af-grid-foot-count">{count}</span>
+            <span class="af-grid-foot-hint">{hint}</span>
+        }
+        .into_any(),
+        None => summary.into_any(),
+    }
 }
 
 #[component]
@@ -3063,7 +3109,7 @@ pub fn DataGrid(
             let top = scroll.get_untracked();
             if top > 0.0 {
                 let restore = move || {
-                    if let Some(node) = viewport.get_untracked() {
+                    if let Some(node) = viewport.try_get_untracked().flatten() {
                         if (node.scroll_top() as f64 - top).abs() >= 1.0 {
                             node.set_scroll_top(top as i32);
                         }
@@ -3770,33 +3816,60 @@ pub fn DataGrid(
                     }}
                 </Show>
             </div>
-            <Show when=move || grid_footer_visible(has_rows.get(), sorted.with(Vec::len), has_no_match)>
-                <p
-                    id=hide_footer.then(|| format!("af-grid-{grid_id}-footer"))
-                    class=grid_footer_class(hide_footer)
-                >
-                    {move || {
-                        let count = sorted.with(Vec::len);
-                        let summary = ui_t_with(
-                            match (on_select.is_some(), count) {
-                                (true, 1) => "Grid.footerSummaryOne",
-                                (true, _) => "Grid.footerSummary",
-                                (false, 1) => "Grid.readOnlyOne",
-                                (false, _) => "Grid.readOnly",
-                            },
-                            &[("count", &count.to_string())],
-                        );
-                        match split_footer_summary(split_footer_hint, &summary) {
-                            Some((count, hint)) => view! {
-                                <span class="af-grid-foot-count">{count}</span>
-                                <span class="af-grid-foot-hint">{hint}</span>
-                            }
-                            .into_any(),
-                            None => summary.into_any(),
+            {if has_no_match {
+                let selectable = on_select.is_some();
+                view! {
+                    <p
+                        id=move || {
+                            (hide_footer
+                                && grid_footer_visible(
+                                    has_rows.get(),
+                                    sorted.with(Vec::len),
+                                    true,
+                                ))
+                            .then(|| format!("af-grid-{grid_id}-footer"))
                         }
-                    }}
-                </p>
-            </Show>
+                        role="status"
+                        class=move || {
+                            grid_no_match_status_class(
+                                hide_footer,
+                                has_rows.get(),
+                                sorted.with(Vec::len),
+                            )
+                        }
+                    >
+                        {move || {
+                            if !has_rows.get() {
+                                return String::new().into_any();
+                            }
+                            let count = sorted.with(Vec::len);
+                            if count == 0 {
+                                ui_t_with(
+                                    "{count} matching records",
+                                    &[("count", "0")],
+                                )
+                                .into_any()
+                            } else {
+                                render_grid_footer_summary(selectable, count, split_footer_hint)
+                            }
+                        }}
+                    </p>
+                }
+                .into_any()
+            } else {
+                let selectable = on_select.is_some();
+                view! {
+                    <Show when=move || grid_footer_visible(has_rows.get(), sorted.with(Vec::len), false)>
+                        <p
+                            id=hide_footer.then(|| format!("af-grid-{grid_id}-footer"))
+                            class=grid_footer_class(hide_footer)
+                        >
+                            {move || render_grid_footer_summary(selectable, sorted.with(Vec::len), split_footer_hint)}
+                        </p>
+                    </Show>
+                }
+                .into_any()
+            }}
             <Show when=move || on_select.is_none() && columns.with(|cols| cols.iter().any(|column| column.width == GridWidth::Wide))>
                 <crate::Modal open=cell_open title=Signal::derive(move || cell_detail.with(|(label, _)| label.clone()))>
                     <p class="whitespace-pre-wrap break-words">{move || cell_detail.with(|(_, text)| text.clone())}</p>

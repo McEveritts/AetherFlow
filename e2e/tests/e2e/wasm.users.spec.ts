@@ -762,3 +762,151 @@ for (const lang of ['en', 'de', 'fr', 'es', 'dk', 'zh'] as const) {
     test.info().annotations.push({ type: 'B123.3', description: summary.join(' | ') });
   });
 }
+
+test('Users keeps a persistent role="status" region across no-match searches and clears', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  await page.route('**/api/v1/admin/users', route => route.fulfill({
+    json: {
+      users: [
+        { id: 1, username: 'admin', email: 'admin@example.com', role: 'admin', totp_enabled: true, is_oauth: false },
+        { id: 2, username: 'sam', email: 'sam@example.com', role: 'user', totp_enabled: false, is_oauth: false },
+      ],
+    },
+  }));
+
+  await page.goto('/?tab=users');
+  const grid = page.getByRole('grid', { name: 'User directory', exact: true });
+  await expect(grid).toBeVisible();
+
+  const status = page.locator('.af-users .af-v2-panel p[role="status"]');
+  await expect(status).toHaveCount(1);
+  await expect(status).toBeVisible();
+  await expect(status).toContainText('2 rows');
+  const statusHandle = await status.elementHandle();
+
+  const search = page.locator('.af-users input[type="search"]').first();
+  await search.fill('zzzz-no-match');
+  await expect(page.locator('.af-users .af-empty').filter({ visible: true })).toContainText('No matching accounts');
+  await expect(status).toHaveCount(1);
+  await expect(status).toHaveText('0 matching records');
+  await expect(status).toHaveClass(/sr-only/);
+  expect(await status.evaluate((el, h) => el === h && el.isConnected, statusHandle), 'same status node stays mounted in no-match').toBe(true);
+
+  await search.fill('');
+  await expect(grid.getByRole('row').filter({ hasText: 'sam' }).first()).toBeVisible();
+  await expect(status).toBeVisible();
+  await expect(status).toContainText('2 rows');
+  await expect(status).not.toHaveClass(/sr-only/);
+  expect(await status.evaluate((el, h) => el === h && el.isConnected, statusHandle), 'same status node stays mounted when search is cleared').toBe(true);
+});
+
+test('Users empty state (0 accounts) displays the sign-in provisioning note', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  await page.route('**/api/v1/admin/users', route => route.fulfill({ json: { users: [] } }));
+
+  await page.goto('/?tab=users');
+  await expect(page.locator('.af-users .af-empty').filter({ visible: true })).toBeVisible();
+  const note = page.locator('.af-users .af-v2-note');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText('New users are provisioned through the configured sign-in provider.');
+});
+
+test('Users drawer displays "Role" visually once while keeping the select accessible name', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  await page.route('**/api/v1/admin/users', route => route.fulfill({
+    json: {
+      users: [
+        { id: 1, username: 'admin', email: 'admin@example.com', role: 'admin', totp_enabled: true, is_oauth: false },
+        { id: 2, username: 'sam', email: 'sam@example.com', role: 'user', totp_enabled: false, is_oauth: false },
+      ],
+    },
+  }));
+
+  await page.goto('/?tab=users');
+  const grid = page.getByRole('grid', { name: 'User directory', exact: true });
+  await grid.getByRole('button', { name: 'Details · sam', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Manage user', exact: true });
+  await expect(dialog).toBeVisible();
+
+  const roleSelect = dialog.getByRole('combobox', { name: 'Role', exact: true });
+  await expect(roleSelect).toBeVisible();
+  const roleLabelSpan = roleSelect.locator('xpath=preceding-sibling::span[1]');
+  await expect(roleLabelSpan).toHaveClass(/sr-only/);
+
+  const visibleRoleTexts = await dialog.evaluate(el => {
+    const out: string[] = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest('.sr-only, [aria-hidden="true"]') || getComputedStyle(parent).visibility !== 'visible') continue;
+      if ((node.textContent || '').trim() === 'Role') out.push(parent.tagName.toLowerCase());
+    }
+    return out;
+  });
+  expect(visibleRoleTexts, 'Role appears visually only once as the section heading').toEqual(['h4']);
+});
+
+for (const lang of ['en', 'de', 'fr', 'es', 'dk', 'zh'] as const) {
+  test(`Users Sign-in tile sub-line stays on 1 line with no ellipsis at 1280x800 in ${lang} (both sidebar states)`, async ({ page }) => {
+    const catalog = JSON.parse(readFileSync(resolve(USERS_CATALOG_DIR, `${lang}.json`), 'utf8')) as Record<string, Record<string, unknown>>;
+    const signInLabel = String(catalog.Users.signIn);
+    const signInSub = String(catalog.Users.signInSub);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await page.addInitScript((value) => {
+      window.localStorage.setItem('aetherflow-language', value);
+      window.localStorage.setItem('aetherflow-sidebar-pinned', 'true');
+    }, lang);
+    await page.route('**/api/v1/admin/users', route => route.fulfill({ json: { users: B1233_USERS } }));
+
+    await page.goto('/?tab=users');
+    await expect(page.locator('.af-users [role="grid"] tbody tr:not([data-grid-spacer="true"])').first()).toBeVisible();
+    const toggle = page.locator('aside.af-sidebar button.af-logo-button');
+
+    for (const expanded of [true, false]) {
+      if ((await toggle.getAttribute('aria-expanded')) !== String(expanded)) await toggle.click();
+      await page.waitForTimeout(350);
+      const signInTile = page.locator('.af-users .af-v2-stats > .af-v2-stat').filter({
+        has: page.locator('.af-v2-stat-label', { hasText: signInLabel }),
+      });
+      await expect(signInTile).toHaveCount(1);
+      const sub = signInTile.locator('.af-v2-stat-sub:not(.af-v2-stat-reserve)');
+      await expect(sub).toHaveText(signInSub);
+      const metrics = await sub.evaluate(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const rects = Array.from(range.getClientRects()).filter(r => r.width > 0.5 && r.height > 0.5);
+        const lines = new Set(rects.map(r => Math.round(r.top + r.height / 2))).size;
+        return {
+          lines,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        };
+      });
+      const at = `${lang} sidebar ${expanded ? 'expanded' : 'collapsed'}`;
+      expect(metrics.lines, `Sign-in sub "${signInSub}" stays on 1 line at ${at}`).toBe(1);
+      expect(metrics.scrollWidth, `Sign-in sub has no overflow/ellipsis at ${at}`).toBeLessThanOrEqual(metrics.clientWidth + 1);
+    }
+  });
+}
+
+for (const lang of ['de', 'fr'] as const) {
+  test(`Users ID column header renders as "ID" without truncation in ${lang} at 1024px`, async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await page.addInitScript((value) => window.localStorage.setItem('aetherflow-language', value), lang);
+    await page.route('**/api/v1/admin/users', route => route.fulfill({ json: { users: B1233_USERS } }));
+
+    await page.goto('/?tab=users');
+    const grid = page.locator('.af-users [role="grid"]').first();
+    await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])').first()).toBeVisible();
+    const lastHeader = grid.locator('thead th').last();
+    const text = (await lastHeader.innerText()).replace(/[↕↑↓▲▼\s]+/g, ' ').trim();
+    expect(text, `${lang} ID column header`).toBe('ID');
+    const overflow = await lastHeader.evaluate(th => {
+      const els = [th, ...Array.from(th.querySelectorAll<HTMLElement>('*'))].filter(el => !el.closest('.sr-only') && el.clientWidth > 0);
+      return els.reduce((worst, el) => Math.max(worst, el.scrollWidth - el.clientWidth), 0);
+    });
+    expect(overflow, `${lang} ID column header does not overflow`).toBeLessThanOrEqual(0);
+  });
+}

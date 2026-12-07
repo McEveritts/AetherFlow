@@ -230,12 +230,14 @@ pub fn DraftSelect(
     #[prop(into)] label: TextProp,
     options: Vec<(&'static str, &'static str)>,
     #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(optional)] hide_label: bool,
 ) -> impl IntoView {
     let context = app();
     let (field_class, label_class) = field_classes(in_settings_v2());
+    let span_class = if hide_label { "sr-only" } else { label_class };
     view! {
         <label class=field_class>
-            <span class=label_class>
+            <span class=span_class>
                 {move || tt(context, &label.get())}
             </span>
             <select

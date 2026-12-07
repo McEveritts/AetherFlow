@@ -8,6 +8,13 @@ pub use crate::charts::format_bytes_localized as format_bytes;
 /// Shown where a value is absent, instead of an empty gap.
 pub const EMPTY_VALUE: &str = "—";
 
+/// ECMAScript `Date` time value limit (`±8.64e15` ms around the Unix epoch).
+const MAX_JS_DATE_MS: f64 = 8_640_000_000_000_000.0;
+
+fn is_supported_date_ms(timestamp_ms: f64) -> bool {
+    timestamp_ms.is_finite() && timestamp_ms.abs() <= MAX_JS_DATE_MS
+}
+
 /// Decimal storage capacities, as labelled on disks (1 TB = 1,000 GB).
 pub fn format_decimal_bytes(bytes: f64, locale: &str) -> String {
     if !bytes.is_finite() || bytes < 0.0 {
@@ -90,14 +97,14 @@ pub fn format_timestamp_smart_ms(timestamp_ms: f64, locale: &str) -> String {
 /// day in the viewer's time zone (UTC off the browser), and as a full
 /// [`format_timestamp_ms`] otherwise.
 pub fn format_timestamp_smart_relative_ms(timestamp_ms: f64, now_ms: f64, locale: &str) -> String {
-    if !timestamp_ms.is_finite() {
+    if !is_supported_date_ms(timestamp_ms) {
         return EMPTY_VALUE.into();
     }
     #[cfg(target_arch = "wasm32")]
     {
         let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
         let now = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now_ms));
-        let same_day = now_ms.is_finite()
+        let same_day = is_supported_date_ms(now_ms)
             && date.get_full_year() == now.get_full_year()
             && date.get_month() == now.get_month()
             && date.get_date() == now.get_date();
@@ -137,7 +144,7 @@ pub fn format_date_ms(timestamp_ms: f64, locale: &str) -> String {
 /// the day, the year only outside the current year, and the hour and minute when `with_time`.
 /// Outside the browser (host tests) it falls back to ISO-like UTC text.
 fn format_ms(timestamp_ms: f64, locale: &str, with_time: bool) -> String {
-    if !timestamp_ms.is_finite() {
+    if !is_supported_date_ms(timestamp_ms) {
         return EMPTY_VALUE.into();
     }
     #[cfg(target_arch = "wasm32")]
@@ -166,7 +173,7 @@ fn format_ms(timestamp_ms: f64, locale: &str, with_time: bool) -> String {
 /// (UTC off the browser): the same year [`format_timestamp_ms`] compares when it
 /// decides whether to print one.
 pub fn local_year_ms(timestamp_ms: f64) -> Option<i64> {
-    if !timestamp_ms.is_finite() {
+    if !is_supported_date_ms(timestamp_ms) {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
@@ -244,6 +251,9 @@ thread_local! {
 /// the current year. `None` when the engine gives no text.
 #[cfg(target_arch = "wasm32")]
 fn localized_stamp(date: &js_sys::Date, locale: &str, part: StampPart) -> Option<String> {
+    if !date.get_time().is_finite() {
+        return None;
+    }
     let tag = crate::i18n::bcp47_tag(locale);
     let now = js_sys::Date::new_0();
     let with_year = part != StampPart::Time && date.get_full_year() != now.get_full_year();
@@ -367,7 +377,7 @@ fn split_timestamp(full: &str, date: &str, time: &str) -> Option<TimestampParts>
 /// The date half and the time half of [`format_timestamp_ms`], each formatted
 /// alone with the same options (and the same current-year rule).
 fn timestamp_date_and_time_ms(timestamp_ms: f64, locale: &str) -> Option<(String, String)> {
-    if !timestamp_ms.is_finite() {
+    if !is_supported_date_ms(timestamp_ms) {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
@@ -593,6 +603,19 @@ mod tests {
         assert_eq!(format_date_ms(0.0, "de"), "1970-01-01");
         assert_eq!(format_date_ms(f64::NAN, "en"), EMPTY_VALUE);
         assert_eq!(format_date_ms(f64::INFINITY, "en"), EMPTY_VALUE);
+        assert_eq!(format_date_ms(MAX_JS_DATE_MS + 1.0, "en"), EMPTY_VALUE);
+        assert_eq!(format_date_ms(-(MAX_JS_DATE_MS + 1.0), "en"), EMPTY_VALUE);
+        assert_eq!(format_date_ms(1e20, "en"), EMPTY_VALUE);
+        assert_eq!(
+            format_timestamp_ms(MAX_JS_DATE_MS + 1.0, "en"),
+            EMPTY_VALUE
+        );
+        assert_eq!(
+            format_timestamp_ms(-(MAX_JS_DATE_MS + 1.0), "en"),
+            EMPTY_VALUE
+        );
+        assert_eq!(format_timestamp_ms(1e20, "en"), EMPTY_VALUE);
+        assert_eq!(local_year_ms(MAX_JS_DATE_MS + 1.0), None);
         // One helper behind both: the timestamp is the date plus the time of day.
         let ms = 1_753_987_101_316.0;
         assert_eq!(format_timestamp_ms(ms, "en"), "2025-07-31 18:38 UTC");
@@ -677,6 +700,18 @@ mod tests {
         assert_eq!(
             format_timestamp_smart_relative_ms(f64::NAN, now_ms, "en"),
             EMPTY_VALUE
+        );
+        assert_eq!(
+            format_timestamp_smart_relative_ms(MAX_JS_DATE_MS + 1.0, now_ms, "en"),
+            EMPTY_VALUE
+        );
+        assert_eq!(
+            format_timestamp_smart_relative_ms(-(MAX_JS_DATE_MS + 1.0), now_ms, "en"),
+            EMPTY_VALUE
+        );
+        assert_eq!(
+            format_timestamp_smart_relative_ms(same_day, MAX_JS_DATE_MS + 1.0, "en"),
+            "2026-12-04 15:25 UTC"
         );
         assert_eq!(format_timestamp_smart("not-a-timestamp", "en"), None);
     }

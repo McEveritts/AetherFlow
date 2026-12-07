@@ -267,7 +267,7 @@ async function listedTargets(page: Page) {
     .map(row => (row.textContent || '').match(/(service|quota|auth|user)-target-\d+/)?.[0] ?? '?'));
 }
 
-async function downloadText(page: Page, name: 'Export CSV' | 'Export JSON') {
+async function downloadText(page: Page, name: string) {
   const downloaded = page.waitForEvent('download');
   await page.getByRole('button', { name, exact: true }).click();
   const stream = await (await downloaded).createReadStream();
@@ -529,7 +529,7 @@ for (const scenario of [
     await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, async route => {
       const url = new URL(route.request().url());
       if (url.searchParams.get('username') === 'alex') {
-        await route.fulfill({ json: { total: alexRows.length, entries: alexRows } });
+        await route.fulfill({ json: { total: 250, entries: alexRows } });
         return;
       }
       if (url.searchParams.get('username') || url.searchParams.get('action')) {
@@ -548,19 +548,25 @@ for (const scenario of [
     // WO-r8 B123.3: tile heights (shown tiles), to check the dashed D39 tiles keep the loaded height.
     const tileHeights = () => page.locator('.af-audit .af-v2-stats .af-v2-stat').evaluateAll(tiles => tiles
       .map(tile => (tile.getClientRects().length ? Math.round(tile.getBoundingClientRect().height * 10) / 10 : null)));
+    const exportCsv = page.getByRole('button', { name: 'Export CSV', exact: true });
+    const exportJson = page.getByRole('button', { name: 'Export JSON', exact: true });
+    const nextBtn = page.locator('.af-audit .af-v2-pager').getByRole('button', { name: 'Next', exact: true });
     await page.goto('/?tab=audit');
     await expect(page.getByRole('grid').first().getByRole('row').filter({ hasText: 'all-target-900' })).toBeVisible();
     const loadedTileHeights = await tileHeights();
     expect(loadedTileHeights.every(h => h !== null && h > 0), `the loaded tiles show (${loadedTileHeights.join(', ')})`).toBe(true);
 
-    // Actor "alex" (three rows, its own count) or "zz" (no match) is on screen.
+    // Actor "alex" (three rows on page 1 of 250, Next enabled) or "zz" (no match) is on screen.
     await page.getByRole('button', { name: /^More filters/ }).click();
     const actor = page.locator('#af-audit-actor');
     await actor.fill(scenario.actorValue);
     if (scenario.actorValue === 'alex') {
       await expect.poll(async () => (await claims()).rows).toEqual(['alex-target-800', 'alex-target-801', 'alex-target-802']);
       // WO-r10 D52 (changed outcome; was /^3 events?$/): the head count reads "<count> total".
-      expect((await claims()).head, 'the head counts alex\'s events').toMatch(/^3 total$/);
+      expect((await claims()).head, 'the head counts alex\'s events').toMatch(/^250 total$/);
+      await expect(nextBtn, 'Next is enabled before failure when alex has multiple pages').toBeEnabled();
+      await expect(exportCsv).toBeEnabled();
+      await expect(exportJson).toBeEnabled();
     } else {
       await expect.poll(async () => (await claims()).empty).toContain('No matching events');
     }
@@ -570,24 +576,29 @@ for (const scenario of [
     await actor.fill('');
     await expect.poll(async () => {
       const c = await claims();
-      return /Couldn't load events/.test(c.empty) || /Audit log unavailable/.test(c.alert);
+      return /Couldn't load events/.test(c.empty) && /Audit log unavailable/.test(c.alert);
     }, { message: 'the failed reload is reported' }).toBe(true);
     await page.waitForTimeout(300);
     const failed = await claims();
     const expectNoOlderCounts = (c: AuditClaims, when: string) => {
+      expect(c.rows, `no stale rows on screen ${when}`).toEqual([]);
       expect(c.head, `the head claims no count ${when} ("${c.head}")`).not.toMatch(/\d/);
       expect(c.pager, `the pager status claims nothing ${when} ("${c.pager}")`).not.toMatch(/\d/);
       c.tiles.forEach((tile, index) => {
         expect(tile, `stat tile ${index + 1} is hidden or dashed, not the older request's totals, ${when} ("${tile}")`).not.toMatch(/\d/);
       });
       expect(c.empty, `never "No matching events" for a request that failed ${when}`).not.toContain('No matching events');
+      expect(c.empty, `empty state reports load failure ${when}`).toContain("Couldn't load events");
     };
     expectNoOlderCounts(failed, 'after the failed reload');
+    await expect(exportCsv, 'Export CSV is disabled after a failed reload').toBeDisabled();
+    await expect(exportJson, 'Export JSON is disabled after a failed reload').toBeDisabled();
+    await expect(nextBtn, 'Next is disabled after a failed reload').toBeDisabled();
+    await expect(page.locator('.af-audit .af-au-footer-hint').filter({ visible: true }), 'keyboard hint is hidden after a failed reload').toHaveCount(0);
     const failedTileHeights = await tileHeights();
     failedTileHeights.forEach((h, i) => {
       if (h !== null) expect(Math.abs(h - loadedTileHeights[i]!), `B123.3: Audit tile ${i + 1} is ${h}px dashed and ${loadedTileHeights[i]}px loaded`).toBeLessThanOrEqual(0.5);
     });
-    if (scenario.actorValue === 'zz') expect(failed.empty, 'nothing else on screen: the panel says the load failed').toContain("Couldn't load events");
 
     // Record every change of what the panel claims from here on: a retry poll must not flip it back and forth.
     // A string expression runs through the debugger protocol, outside the page CSP (no eval in the page).
@@ -635,6 +646,8 @@ for (const scenario of [
     // WO-r10 D52 (changed outcome; was /^8 events?$/).
     expect(recovered.head, 'recovered: the head counts the unfiltered events').toMatch(/^8 total$/);
     expect(recovered.tiles[0], 'recovered: the Server events tile counts again').toMatch(/^8$/);
+    await expect(exportCsv, 'Export CSV re-enables after recovery').toBeEnabled();
+    await expect(exportJson, 'Export JSON re-enables after recovery').toBeEnabled();
   });
 }
 
@@ -804,3 +817,136 @@ for (const lang of ['en', 'de', 'fr', 'es', 'dk', 'zh'] as const) {
     if (lang === 'en') expect(countText, 'D52: English reads "1,284 total"').toBe('1,284 total');
   });
 }
+
+test('Audit page search updates the three page-scoped stat tiles and swaps their sub-line to "Matching on this page"', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  const rows: AuditRow[] = [
+    { ...categoryRow(1, 'pending_action', 59), username: 'alice', action: 'action_approved', target_id: 'approval-1', detail: 'Event 1 zebra-filter-9' },
+    { ...categoryRow(2, 'pending_action', 58), username: 'bob', action: 'action_approved', target_id: 'approval-2' },
+    { ...categoryRow(3, 'pending_action', 57), username: 'bob', action: 'ai_action_proposed', target_id: 'proposal-1' },
+    { ...categoryRow(4, 'service', 56), username: 'alice', action: 'service_restarted', target_id: 'service-1', detail: 'Event 4 zebra-filter-9' },
+    { ...categoryRow(5, 'service', 55), username: 'carol', action: 'service_restarted', target_id: 'service-2' },
+    { ...categoryRow(6, 'auth', 54), username: 'dave', action: 'user_login', target_id: 'auth-1' },
+  ];
+  const routes = await installSwappableAudit(page, rows);
+  routes.total = 250;
+
+  await page.goto('/?tab=audit');
+  await expect(page.getByRole('grid').first().getByRole('row').filter({ hasText: 'approval-1' })).toBeVisible();
+
+  const readTiles = () => page.locator('.af-audit .af-v2-stats > .af-v2-stat').evaluateAll(tiles => tiles.map(tile => ({
+    value: (tile.querySelector('.af-v2-stat-value')?.textContent || '').trim(),
+    sub: (tile.querySelector('.af-v2-stat-sub:not(.af-v2-stat-reserve)')?.textContent || '').trim(),
+  })));
+
+  expect(await readTiles()).toEqual([
+    { value: '250', sub: 'Across all matching pages' },
+    { value: '2', sub: 'On this page' },
+    { value: '1', sub: 'On this page' },
+    { value: '3', sub: 'On this page' },
+  ]);
+
+  const search = page.locator('.af-audit input[type="search"]').first();
+  await search.fill('zebra-filter-9');
+  await expect.poll(readTiles).toEqual([
+    { value: '250', sub: 'Across all matching pages' },
+    { value: '1', sub: 'Matching on this page' },
+    { value: '0', sub: 'Matching on this page' },
+    { value: '1', sub: 'Matching on this page' },
+  ]);
+
+  await search.fill('zzzz-no-match');
+  await expect(page.locator('.af-audit .af-empty').filter({ visible: true })).toContainText('No matching events');
+  await expect.poll(readTiles).toEqual([
+    { value: '250', sub: 'Across all matching pages' },
+    { value: '0', sub: 'Matching on this page' },
+    { value: '0', sub: 'Matching on this page' },
+    { value: '0', sub: 'Matching on this page' },
+  ]);
+
+  await search.fill('');
+  await expect.poll(readTiles).toEqual([
+    { value: '250', sub: 'Across all matching pages' },
+    { value: '2', sub: 'On this page' },
+    { value: '1', sub: 'On this page' },
+    { value: '3', sub: 'On this page' },
+  ]);
+});
+
+test('Audit Category filter sorts options by displayed label per locale while keeping internal keys as option values', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const rows: AuditRow[] = [
+    categoryRow(10, 'service', 59),
+    categoryRow(11, 'streaming_server', 58),
+    categoryRow(12, 'auth', 57),
+    categoryRow(13, 'pending_action', 56),
+  ];
+
+  for (const run of [
+    { lang: 'en', expectedValues: ['pending_action', 'auth', 'streaming_server', 'service'], expectedLabels: ['AI proposal', 'Auth', 'Media server', 'Service'] },
+    { lang: 'de', expectedValues: ['auth', 'streaming_server', 'service', 'pending_action'], expectedLabels: ['Auth', 'Medienserver', 'Service', 'Vorschlag'] },
+  ] as const) {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await page.addInitScript((value) => window.localStorage.setItem('aetherflow-language', value), run.lang);
+    await installSwappableAudit(page, rows);
+    await page.goto('/?tab=audit');
+    const grid = page.getByRole('grid').first();
+    await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])')).toHaveCount(rows.length);
+
+    const options = await page.locator('#af-audit-category option').evaluateAll(els =>
+      els.slice(1).map(el => ({
+        value: (el as HTMLOptionElement).value,
+        label: (el.textContent || '').trim(),
+      })),
+    );
+    expect(options.map(o => o.value), `${run.lang}: option values sorted by localized display label`).toEqual(run.expectedValues);
+    expect(options.map(o => o.label), `${run.lang}: option labels in alphabetical order`).toEqual(run.expectedLabels);
+
+    await page.locator('#af-audit-category').selectOption('streaming_server');
+    await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])')).toHaveCount(1);
+    await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])').first()).toContainText('streaming_server-target-11');
+  }
+});
+
+test('Audit search matches localized Action and Category labels and omits synthetic search fields from exports', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const rows: AuditRow[] = [
+    { ...categoryRow(21, 'streaming_server', 59), action: 'account_storage_cleanup_mount_skipped', target_id: 'media-target-21' },
+    { ...categoryRow(22, 'service', 58), action: 'service_restarted', target_id: 'svc-target-22' },
+  ];
+
+  for (const run of [
+    { lang: 'en', queries: ['Media server', 'Cleanup skipped a mount'] },
+    { lang: 'de', queries: ['Medienserver', 'Mount übersprungen'] },
+  ] as const) {
+    const catalog = JSON.parse(readFileSync(resolve(AUDIT_CATALOG_DIR, `${run.lang}.json`), 'utf8')) as Record<string, unknown>;
+    const exportJsonName = String(catalog['Export JSON']);
+    const exportCsvName = String(catalog['Export CSV']);
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await page.addInitScript((value) => window.localStorage.setItem('aetherflow-language', value), run.lang);
+    await installSwappableAudit(page, rows);
+    await page.goto('/?tab=audit');
+    const grid = page.getByRole('grid').first();
+    await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])')).toHaveCount(2);
+
+    const search = page.locator('.af-audit input[type="search"]').first();
+    for (const q of run.queries) {
+      await search.fill(q);
+      await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])'), `${run.lang} search "${q}"`).toHaveCount(1);
+      await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])').first()).toContainText('media-target-21');
+    }
+
+    const exported = JSON.parse(await downloadText(page, exportJsonName)) as Array<Record<string, unknown>>;
+    expect(exported).toHaveLength(1);
+    expect(exported[0]).not.toHaveProperty('action_search_label');
+    expect(exported[0]).not.toHaveProperty('target_type_search_label');
+
+    const csv = await downloadText(page, exportCsvName);
+    expect(csv).not.toContain('action_search_label');
+    expect(csv).not.toContain('target_type_search_label');
+
+    await search.fill('');
+    await expect(grid.locator('tbody tr:not([data-grid-spacer="true"])')).toHaveCount(2);
+  }
+});

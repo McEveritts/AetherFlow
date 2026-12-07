@@ -251,6 +251,74 @@ pub(crate) fn audit_category_options(page_categories: &[String], applied: &str) 
     options
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static AUDIT_COLLATORS: std::cell::RefCell<Vec<(&'static str, js_sys::Function)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compare_localized_labels(a: &str, b: &str, locale: &str) -> Option<std::cmp::Ordering> {
+    let tag = af_web_core::i18n::bcp47_tag(locale);
+    let compare = AUDIT_COLLATORS.with(|cache| {
+        if let Some((_, compare)) = cache.borrow().iter().find(|(cached, _)| *cached == tag) {
+            return Some(compare.clone());
+        }
+        let global = js_sys::global();
+        let intl = js_sys::Reflect::get(&global, &"Intl".into()).ok()?;
+        let ctor: js_sys::Function = js_sys::Reflect::get(&intl, &"Collator".into())
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        let collator = js_sys::Reflect::construct(&ctor, &js_sys::Array::of1(&tag.into())).ok()?;
+        let compare: js_sys::Function = js_sys::Reflect::get(&collator, &"compare".into())
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        cache.borrow_mut().push((tag, compare.clone()));
+        Some(compare)
+    })?;
+    let cmp = compare
+        .call2(&wasm_bindgen::JsValue::UNDEFINED, &a.into(), &b.into())
+        .ok()?
+        .as_f64()?;
+    if cmp < 0.0 {
+        Some(std::cmp::Ordering::Less)
+    } else if cmp > 0.0 {
+        Some(std::cmp::Ordering::Greater)
+    } else {
+        Some(std::cmp::Ordering::Equal)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compare_localized_labels(_a: &str, _b: &str, _locale: &str) -> Option<std::cmp::Ordering> {
+    None
+}
+
+/// D31 / #23: the Category select's options sorted by displayed label per locale while keeping
+/// the internal key as the option value.
+pub(crate) fn audit_category_options_sorted(
+    page_categories: &[String],
+    applied: &str,
+    locale: &str,
+    label_for: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let mut entries = audit_category_options(page_categories, applied)
+        .into_iter()
+        .map(|key| {
+            let label = label_for(&key);
+            (key, label)
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|(key_a, label_a), (key_b, label_b)| {
+        let ord = compare_localized_labels(label_a, label_b, locale)
+            .unwrap_or_else(|| label_a.to_lowercase().cmp(&label_b.to_lowercase()));
+        ord.then_with(|| key_a.cmp(key_b))
+    });
+    entries.into_iter().map(|(key, _)| key).collect()
+}
+
 /// D31: a row passes the applied Category and Severity selects. The rows, the exports and the selects' visible
 /// values all follow the same two signals.
 pub(crate) fn audit_row_matches_selects(row: &Value, category: &str, severity: &str) -> bool {
@@ -418,13 +486,33 @@ pub(crate) fn audit_initial_loading(loading: bool, data_is_null: bool, has_error
     loading && data_is_null && !has_error
 }
 
-/// Disables audit exports while an export is running, the initial load failed, or no rows match (D18 / B4.4).
+/// Disables audit exports while an export is running, a load or reload failed, or no rows match.
 pub(crate) fn audit_exports_disabled(
     export_busy: bool,
     load_failed_empty: bool,
+    reload_failed: bool,
     filtered_empty: bool,
 ) -> bool {
-    export_busy || load_failed_empty || filtered_empty
+    export_busy || load_failed_empty || reload_failed || filtered_empty
+}
+
+/// Disables the Audit Next pager button while loading, after a failed reload, or on the last page.
+pub(crate) fn audit_next_disabled(
+    loading: bool,
+    reload_failed: bool,
+    page: usize,
+    total: usize,
+) -> bool {
+    loading || reload_failed || ((page + 1) * AUDIT_PAGE_SIZE) >= total
+}
+
+/// Catalog key for the sub-line of the three page-scoped Audit stat tiles.
+pub(crate) fn audit_page_tile_sub_key(searching: bool) -> &'static str {
+    if searching {
+        "Audit.matchingOnPage"
+    } else {
+        "Audit.onPage"
+    }
 }
 
 /// Row key holding the Timestamp cell text (D19 round 4b): the full timestamp in
@@ -435,6 +523,9 @@ pub(crate) const AUDIT_TIME_TITLE_KEY: &str = "created_at_title";
 /// D46: row key holding the Action cell tooltip, the label exactly as the cell shows it (a known label too long
 /// for its language's Action track ellipsises, and an unknown one may; the tooltip has the full text).
 pub(crate) const AUDIT_ACTION_TITLE_KEY: &str = "action_title";
+/// Synthetic search-only keys holding localized Action and Category labels for page search.
+const AUDIT_ACTION_SEARCH_KEY: &str = "action_search_label";
+const AUDIT_CATEGORY_SEARCH_KEY: &str = "target_type_search_label";
 
 /// Timestamp cell `(display, title)` for a raw `created_at` (D19 round 4b).
 ///
@@ -547,6 +638,8 @@ pub(crate) fn strip_synthetic_fields(row: &mut Value) {
             AUDIT_TIME_DISPLAY_KEY,
             AUDIT_TIME_TITLE_KEY,
             AUDIT_ACTION_TITLE_KEY,
+            AUDIT_ACTION_SEARCH_KEY,
+            AUDIT_CATEGORY_SEARCH_KEY,
         ] {
             fields.remove(key);
         }
@@ -757,14 +850,18 @@ fn AuditAdminContent(
     let page_rows = Memo::new(move |_| {
         super::contracts::grid_rows::<super::contracts::AuditLog>(&audit.data.get())
     });
-    let kpis = Memo::new(move |_| {
-        let total = audit.data.with(|v| v["total"].as_u64().unwrap_or(0));
-        page_rows.with(|rows| audit_kpi_counts(total, rows))
-    });
     let categories = Memo::new(move |_| page_rows.with(|rows| sorted_categories(rows)));
-    // D31: the applied category always stays in the list, so the select shows the filter the rows use.
+    // D31: the applied category always stays in the list, ordered by its displayed label in the active locale.
     let category_options = Memo::new(move |_| {
-        category.with(|applied| categories.with(|page| audit_category_options(page, applied)))
+        let locale = context.locale.get();
+        context.catalog_revision.get();
+        category.with(|applied| {
+            categories.with(|page| {
+                audit_category_options_sorted(page, applied, &locale, |raw| {
+                    localized_identifier(context, raw)
+                })
+            })
+        })
     });
     let initial_loading = Signal::derive(move || {
         audit_initial_loading(
@@ -786,12 +883,13 @@ fn AuditAdminContent(
             .data
             .with(|data| (!data.is_null()).then(|| current_request.get_untracked()))
     });
+    let searching = Memo::new(move |_| !query.with(|q| q.trim().is_empty()));
     let client_filters = Memo::new(move |_| {
         !category.with(String::is_empty)
             || !severity.with(String::is_empty)
             || !start.with(|value| value.trim().is_empty())
             || !end.with(|value| value.trim().is_empty())
-            || !query.with(|q| q.trim().is_empty())
+            || searching.get()
     });
     // D39: the request whose load failed last. Recorded when an error lands (the resource only lets the
     // response of the request now in flight land) and cleared when a load succeeds.
@@ -814,7 +912,7 @@ fn AuditAdminContent(
         current: current_request.get(),
         failed: failed_request.get(),
         client_filters: client_filters.get(),
-        searching: !query.with(|q| q.trim().is_empty()),
+        searching: searching.get(),
         shown_total: audit.data.with(|v| v["total"].as_u64().unwrap_or(0)),
         shown_page_rows: page_rows.with(Vec::len),
     });
@@ -893,8 +991,24 @@ fn AuditAdminContent(
                 .collect::<Vec<_>>()
         })
     });
-    let filtered = use_worker_rows(
-        candidates.into(),
+    let searchable_candidates = Memo::new(move |_| {
+        context.locale.get();
+        context.catalog_revision.get();
+        candidates.with(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let mut enriched = row.clone();
+                    enriched[AUDIT_ACTION_SEARCH_KEY] =
+                        json!(localized_identifier(context, &text(row, "action")));
+                    enriched[AUDIT_CATEGORY_SEARCH_KEY] =
+                        json!(localized_identifier(context, &text(row, "target_type")));
+                    enriched
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let filtered_raw = use_worker_rows(
+        searchable_candidates.into(),
         query.into(),
         vec![
             "username".into(),
@@ -904,8 +1018,29 @@ fn AuditAdminContent(
             "detail".into(),
             "ip_address".into(),
             "created_at".into(),
+            AUDIT_ACTION_SEARCH_KEY.into(),
+            AUDIT_CATEGORY_SEARCH_KEY.into(),
         ],
     );
+    let filtered = Memo::new(move |_| {
+        filtered_raw.with(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let mut clean = row.clone();
+                    strip_synthetic_fields(&mut clean);
+                    clean
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let kpis = Memo::new(move |_| {
+        let total = audit.data.with(|v| v["total"].as_u64().unwrap_or(0));
+        if searching.get() {
+            filtered.with(|rows| audit_kpi_counts(total, rows))
+        } else {
+            page_rows.with(|rows| audit_kpi_counts(total, rows))
+        }
+    });
     let display_rows = Memo::new(move |_| {
         let locale = context.locale.get();
         context.catalog_revision.get();
@@ -931,7 +1066,9 @@ fn AuditAdminContent(
             })
             .collect::<Vec<_>>()
     });
-    let grid_hidden = Memo::new(move |_| load_failed_empty.get() || filtered.with(Vec::is_empty));
+    let grid_hidden = Memo::new(move |_| {
+        load_failed_empty.get() || reload_failed.get() || filtered.with(Vec::is_empty)
+    });
     let grid_rows = Memo::new(move |previous: Option<&Vec<Value>>| {
         let response_on_screen = shown_request.with(Option::is_some);
         audit_grid_rows(previous, display_rows.get(), response_on_screen)
@@ -979,23 +1116,24 @@ fn AuditAdminContent(
             }
         });
         let target = wrap.clone();
+        let set_if_changed = |sig: RwSignal<String>, next: String| {
+            if let Some(current) = sig.try_get_untracked() {
+                if current != next {
+                    sig.set(next);
+                }
+            }
+        };
         let measure = move || {
             // D44: measured at every width (phones have no cap but still draw the header rule).
             let head = measure_audit_grid_head(&target);
-            let head_px = format!("{}px", audit_grid_head_px(head));
-            if grid_head.try_get_untracked().as_deref() != Some(head_px.as_str()) {
-                grid_head.set(head_px);
-            }
+            set_if_changed(grid_head, format!("{}px", audit_grid_head_px(head)));
             if let Some(room) = measure_audit_grid_room(&target) {
-                let next = format!("{}px", audit_grid_fill_max(room, head));
-                if fill_max.try_get_untracked().as_deref() != Some(next.as_str()) {
-                    fill_max.set(next);
-                }
+                set_if_changed(fill_max, format!("{}px", audit_grid_fill_max(room, head)));
             }
-            let gutter = format!("{}px", measure_audit_grid_gutter(&target));
-            if grid_gutter.try_get_untracked().as_deref() != Some(gutter.as_str()) {
-                grid_gutter.set(gutter);
-            }
+            set_if_changed(
+                grid_gutter,
+                format!("{}px", measure_audit_grid_gutter(&target)),
+            );
         };
         let on_resize = {
             let measure = measure.clone();
@@ -1067,10 +1205,12 @@ fn AuditAdminContent(
     let selected_id =
         Signal::derive(move || selected.with(|value| selected_event_id(drawer.get(), value)));
     let export = move |format: &'static str| {
-        if export_busy.get_untracked()
-            || load_failed_empty.get_untracked()
-            || filtered.with_untracked(Vec::is_empty)
-        {
+        if audit_exports_disabled(
+            export_busy.get_untracked(),
+            load_failed_empty.get_untracked(),
+            reload_failed.get_untracked(),
+            filtered.with_untracked(Vec::is_empty),
+        ) {
             return;
         }
         let session_epoch = context.session_epoch.get_untracked();
@@ -1276,7 +1416,7 @@ fn AuditAdminContent(
                                             </span>
                                             <span class="af-v2-stat-reserve-stack" aria-hidden="true">
                                                 <span class="af-v2-stat-sub af-v2-stat-reserve">
-                                                    {move || tt(context, "Audit.onPage")}
+                                                    {move || tt(context, audit_page_tile_sub_key(searching.get()))}
                                                 </span>
                                             </span>
                                         </dd>
@@ -1284,7 +1424,7 @@ fn AuditAdminContent(
                                 }
                             >
                                 <dd class="af-v2-stat-sub">
-                                    {move || tt(context, "Audit.onPage")}
+                                    {move || tt(context, audit_page_tile_sub_key(searching.get()))}
                                 </dd>
                             </Show>
                         </div>
@@ -1319,7 +1459,7 @@ fn AuditAdminContent(
                                             </span>
                                             <span class="af-v2-stat-reserve-stack" aria-hidden="true">
                                                 <span class="af-v2-stat-sub af-v2-stat-reserve">
-                                                    {move || tt(context, "Audit.onPage")}
+                                                    {move || tt(context, audit_page_tile_sub_key(searching.get()))}
                                                 </span>
                                             </span>
                                         </dd>
@@ -1327,7 +1467,7 @@ fn AuditAdminContent(
                                 }
                             >
                                 <dd class="af-v2-stat-sub">
-                                    {move || tt(context, "Audit.onPage")}
+                                    {move || tt(context, audit_page_tile_sub_key(searching.get()))}
                                 </dd>
                             </Show>
                         </div>
@@ -1362,7 +1502,7 @@ fn AuditAdminContent(
                                             </span>
                                             <span class="af-v2-stat-reserve-stack" aria-hidden="true">
                                                 <span class="af-v2-stat-sub af-v2-stat-reserve">
-                                                    {move || tt(context, "Audit.onPage")}
+                                                    {move || tt(context, audit_page_tile_sub_key(searching.get()))}
                                                 </span>
                                             </span>
                                         </dd>
@@ -1370,7 +1510,7 @@ fn AuditAdminContent(
                                 }
                             >
                                 <dd class="af-v2-stat-sub">
-                                    {move || tt(context, "Audit.onPage")}
+                                    {move || tt(context, audit_page_tile_sub_key(searching.get()))}
                                 </dd>
                             </Show>
                         </div>
@@ -1509,6 +1649,7 @@ fn AuditAdminContent(
                                     audit_exports_disabled(
                                         export_busy.get(),
                                         load_failed_empty.get(),
+                                        reload_failed.get(),
                                         filtered.with(Vec::is_empty),
                                     )
                                 }
@@ -1532,6 +1673,7 @@ fn AuditAdminContent(
                                     audit_exports_disabled(
                                         export_busy.get(),
                                         load_failed_empty.get(),
+                                        reload_failed.get(),
                                         filtered.with(Vec::is_empty),
                                     )
                                 }
@@ -1706,7 +1848,7 @@ fn AuditAdminContent(
 
                 <Show when=move || show_controls.get()>
                     <div class="af-v2-pager af-v2-panel-foot af-au-footer">
-                        <Show when=move || !filtered.with(Vec::is_empty)>
+                        <Show when=move || !grid_hidden.get()>
                             <span class="af-au-footer-hint" aria-hidden="true">
                                 {move || tt(context, "Audit.keyboardHint")}
                             </span>
@@ -1743,11 +1885,15 @@ fn AuditAdminContent(
                                     class="af-v2-btn af-v2-btn--sm"
                                     data-variant="ghost"
                                     disabled=move || {
-                                        audit.loading.get()
-                                            || ((page.get() + 1) * AUDIT_PAGE_SIZE)
-                                                >= audit
-                                                    .data
-                                                    .with(|v| v["total"].as_u64().unwrap_or(0) as usize)
+                                        audit_next_disabled(
+                                            audit.loading.get(),
+                                            reload_failed.get(),
+                                            page.get(),
+                                            audit.data.with(|v| {
+                                                usize::try_from(v["total"].as_u64().unwrap_or(0))
+                                                    .unwrap_or(usize::MAX)
+                                            }),
+                                        )
                                     }
                                     on:click=move |_| page.update(|p| *p += 1)
                                 >
@@ -2215,7 +2361,9 @@ mod tests {
             "severity_tone": "",
             "severity_tone_label": "",
             "created_at_display": "Dec 28, 2025",
-            "created_at_title": "Dec 28, 2025, 10:47 PM"
+            "created_at_title": "Dec 28, 2025, 10:47 PM",
+            "action_search_label": "Service restarted",
+            "target_type_search_label": "Service"
         });
         assert_eq!(selected_event_id(false, &row), None);
         assert_eq!(selected_event_id(true, &row), Some("1280".to_string()));
@@ -2542,6 +2690,38 @@ mod tests {
         // Exactly one option per value, so the keyed list never holds a duplicate key.
         let options = audit_category_options(&categories(&["service"]), "service");
         assert_eq!(options, categories(&["service"]));
+    }
+
+    /// #23: Category options sort by displayed label per locale while keeping internal keys as option values.
+    #[test]
+    fn category_options_sort_by_localized_display_label() {
+        let label_for = |locale: &str| {
+            let locale = locale.to_owned();
+            move |raw: &str| {
+                af_web_core::format::humanize_identifier(&af_web_core::i18n::translate(
+                    &locale, raw,
+                ))
+            }
+        };
+        let input = categories(&["auth", "pending_action", "service", "streaming_server"]);
+        assert_eq!(
+            audit_category_options_sorted(&input, "", "en", label_for("en")),
+            categories(&["pending_action", "auth", "streaming_server", "service"])
+        );
+        assert_eq!(
+            audit_category_options_sorted(&input, "", "de", label_for("de")),
+            categories(&["auth", "streaming_server", "service", "pending_action"])
+        );
+        // Applied category absent from the page still lands in its displayed-label position.
+        assert_eq!(
+            audit_category_options_sorted(
+                &categories(&["auth", "service"]),
+                "streaming_server",
+                "en",
+                label_for("en"),
+            ),
+            categories(&["auth", "streaming_server", "service"])
+        );
     }
 
     /// D31: the rows (and so both exports) follow the same Category and Severity the selects show.
@@ -2878,9 +3058,8 @@ mod tests {
     const AUDIT_SPEC_ACTIONS: [&str; 1] = ["Disk usage reconciled"];
 
     /// D46 / D50: rendered text width (px, 13px Inter, the wider of Chromium and Firefox) of every label the
-    /// known actions render in any of the six locales (D48 / D50 short catalog labels included). Measured on the
-    /// round-10 bundle with `target-b4/harness10/d46probe.mjs` (one warning-toned row per action, per locale and
-    /// engine); D56's labels (round 11) with `target-b4/harness11/d46probe.mjs`, re-measured on the round-11 bundle.
+    /// known actions render in any of the six locales (D48 / D50 short catalog labels included), measured across
+    /// all locales and engines on a warning-toned row per action.
     const AUDIT_ACTION_TEXT_PX: [(&str, u32); 155] = [
         ("Festplattennutzung abgeglichen", 199),
         ("Transcode-Mounts abgeglichen", 198),
@@ -3040,7 +3219,7 @@ mod tests {
     ];
 
     /// D48 / D50: the known actions with a short catalog label (in all six locales), the English one, and the
-    /// measured text width of the humanized key it replaces (round-9 bundle, `logs/d46probe-r10-base.json`).
+    /// measured text width of the humanized key it replaces.
     const AUDIT_SHORT_ACTION_LABELS: [(&str, &str, u32); 8] = [
         (
             "account_storage_cleanup_mount_skipped",
@@ -3155,7 +3334,7 @@ mod tests {
             for action in AUDIT_KNOWN_ACTIONS.iter().chain(AUDIT_SPEC_ACTIONS.iter()) {
                 let label = rendered_action_label(locale, action);
                 let Some(text) = widths.get(label.as_str()) else {
-                    panic!("{locale}: \"{label}\" ({action}) has no measured width; measure it with harness10/d46probe.mjs");
+                    panic!("{locale}: \"{label}\" ({action}) has no measured width; measure it at 13px Inter in Chromium and Firefox and add it to AUDIT_ACTION_TEXT_PX");
                 };
                 let need = text + AUDIT_ACTION_DOT_AND_GAP_PX + AUDIT_ACTION_SLACK_PX;
                 assert!(
@@ -4291,8 +4470,8 @@ mod tests {
     ];
 
     /// B4.9 (r11): rendered text width (px, 13px Inter, the wider of Chromium and Firefox, next whole px) of every label
-    /// the known categories render in any of the six locales, and of the humanized keys the short labels replace.
-    /// Measured with `target-b4/harness11/catprobe.mjs` (one row per category, per locale and engine).
+    /// the known categories render in any of the six locales, and of the humanized keys the short labels replace,
+    /// measured across all locales and engines.
     const AUDIT_CATEGORY_TEXT_PX: [(&str, u32); 113] = [
         ("Streaming import checkpoints", 185),
         ("Streaming tracking policies", 167),
@@ -4638,6 +4817,9 @@ fn late() { af_db::record_audit(1, "u", "kept_late", "t", "i", "d", "", ""); }
     /// `#[cfg(test)]` items. It fails on a new or renamed literal action, on a record call whose action is not a
     /// literal and is not a pinned dynamic site (file + function), and when a pinned site's validating code
     /// changes. `AUDIT_KNOWN_ACTIONS` is exactly the literals plus the pinned sites' values.
+    ///
+    /// Does not catch: an existing local action variable mutated in place between validation and the record call
+    /// (for example via `push_str` or another `&mut` method call without re-binding or assigning the variable).
     #[test]
     fn known_actions_match_the_backend() {
         let backend =
@@ -4807,10 +4989,20 @@ fn late() { af_db::record_audit(1, "u", "kept_late", "t", "i", "d", "", ""); }
                            af-v2-stat-reserve\">";
         assert_eq!(collapsed.matches(unavailable).count(), 4);
         assert_eq!(production.matches("Common.statUnavailable").count(), 4);
-        for (key, count) in [("Audit.acrossMatchingPages", 2), ("Audit.onPage", 6)] {
-            let used = format!("tt(context, \"{key}\")");
-            assert_eq!(production.matches(used.as_str()).count(), count, "{key}");
-        }
+        assert_eq!(
+            production
+                .matches("tt(context, \"Audit.acrossMatchingPages\")")
+                .count(),
+            2
+        );
+        assert_eq!(
+            production
+                .matches("tt(context, audit_page_tile_sub_key(searching.get()))")
+                .count(),
+            6
+        );
+        assert_eq!(audit_page_tile_sub_key(false), "Audit.onPage");
+        assert_eq!(audit_page_tile_sub_key(true), "Audit.matchingOnPage");
     }
 
     /// B4.3 (r9) / B4.8 (r11): no scrollbar lane under an empty list; the measured lane otherwise.
@@ -4939,11 +5131,18 @@ fn late() { af_db::record_audit(1, "u", "kept_late", "t", "i", "d", "", ""); }
     }
 
     #[test]
-    fn exports_are_disabled_when_busy_failed_or_empty() {
-        assert!(!audit_exports_disabled(false, false, false));
-        assert!(audit_exports_disabled(true, false, false));
-        assert!(audit_exports_disabled(false, true, false));
-        assert!(audit_exports_disabled(false, false, true));
+    fn exports_and_next_are_disabled_when_busy_failed_or_empty() {
+        assert!(!audit_exports_disabled(false, false, false, false));
+        assert!(audit_exports_disabled(true, false, false, false));
+        assert!(audit_exports_disabled(false, true, false, false));
+        assert!(audit_exports_disabled(false, false, true, false));
+        assert!(audit_exports_disabled(false, false, false, true));
+
+        assert!(!audit_next_disabled(false, false, 0, 250));
+        assert!(audit_next_disabled(true, false, 0, 250));
+        assert!(audit_next_disabled(false, true, 0, 250));
+        assert!(audit_next_disabled(false, false, 0, 200));
+        assert!(audit_next_disabled(false, false, 1, 250));
     }
 
     #[test]

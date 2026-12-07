@@ -1082,3 +1082,59 @@ for (const lang of ['en', 'de'] as const) {
     test.info().annotations.push({ type: 'B123.4', description: `${summary.join(' | ')} | wrapped cases ${wrapped}` });
   });
 }
+
+test('Quotas keeps a persistent role="status" live region across no-match searches and clears', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  await page.route('**/api/v1/admin/quotas', route => route.fulfill({ json: { quotas: quotaRows(3) } }));
+
+  await page.goto('/?tab=quotas');
+  await expect(page.locator('[data-quota-row="true"]')).toHaveCount(3);
+  const pagerNav = page.getByRole('navigation', { name: 'Storage quotas', exact: true });
+  await expect(pagerNav).toHaveCount(1);
+
+  const status = page.locator('.af-quotas .af-v2-pager-status[role="status"]');
+  await expect(status).toHaveCount(1);
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText('Page 1 of 1 · 3 matching records');
+  const statusHandle = await status.elementHandle();
+
+  const search = page.getByPlaceholder('Search tenants, IDs or quota status', { exact: true });
+  await search.fill('zzzz-no-match');
+  await expect(page.locator('.af-quotas .af-empty').filter({ visible: true })).toBeVisible();
+  await expect(pagerNav, 'navigation landmark is removed while hidden in no-match').toHaveCount(0);
+  await expect(status).toHaveCount(1);
+  await expect(status).toHaveText('0 matching records');
+  await expect(status.locator('xpath=ancestor::*[contains(@class, "sr-only")]')).toHaveCount(1);
+  expect(await status.evaluate((el, h) => el === h && el.isConnected, statusHandle), 'same status node stays mounted in no-match').toBe(true);
+
+  await search.fill('');
+  await expect(page.locator('[data-quota-row="true"]')).toHaveCount(3);
+  await expect(pagerNav).toHaveCount(1);
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText('Page 1 of 1 · 3 matching records');
+  expect(await status.evaluate((el, h) => el === h && el.isConnected, statusHandle), 'same status node stays mounted on clear').toBe(true);
+});
+
+test('Quotas hides the generic units hint while an invalid limit error is shown', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  await page.route('**/api/v1/admin/quotas', route => route.fulfill({ json: { quotas: quotaRows(2) } }));
+
+  await page.goto('/?tab=quotas');
+  const first = page.locator('[data-quota-row="true"]').first();
+  await openQuotaEditor(first);
+
+  const hint = first.locator('.af-qt-draft-state');
+  const error = first.locator('.af-qt-field-error[role="alert"]');
+  const input = first.getByLabel('Allocated disk space', { exact: true });
+  await expect(hint).toBeVisible();
+  await expect(error).toHaveCount(0);
+
+  await input.fill('500 bananas');
+  await input.blur();
+  await expect(error).toBeVisible();
+  await expect(hint, 'generic units hint hides when the validation error is shown').toHaveCount(0);
+
+  await input.fill('2 TiB');
+  await expect(error).toHaveCount(0);
+  await expect(hint, 'hint returns once the value is edited cleanly').toBeVisible();
+});

@@ -502,6 +502,11 @@ fn users_no_match() -> GridNoMatch {
     GridNoMatch::new("Users.noMatchTitle", "Users.noMatchHint").icon(IconName::Users)
 }
 
+fn users_note_text(first: &str, second: &str) -> String {
+    let sep = super::audit::audit_sentence_separator(first);
+    format!("{first}{sep}{second}")
+}
+
 fn last_administrator(selected: &Value, users: &[Value]) -> bool {
     let selected = super::contracts::decode::<super::contracts::UserRecord>(selected);
     selected.role == "admin"
@@ -1268,19 +1273,18 @@ fn UsersAdminContent() -> impl IntoView {
         </Show>
 
         <Show when=move || {
-            can_read_users.get() && !initial_loading.get() && !rows.with(Vec::is_empty)
+            can_read_users.get() && !initial_loading.get() && !load_failed_empty.get()
         }>
             <p class="af-v2-note">
                 <Icon name=IconName::Info />
                 <span>
                     {move || {
-                        format!(
-                            "{} {}",
-                            tt(
+                        users_note_text(
+                            &tt(
                                 context,
                                 "New users are provisioned through the configured sign-in provider. This server has no local account creation, password reset, or account locking API.",
                             ),
-                            tt(context, "Users.rolesNote"),
+                            &tt(context, "Users.rolesNote"),
                         )
                     }}
                 </span>
@@ -1403,6 +1407,7 @@ fn UsersAdminContent() -> impl IntoView {
                                 label="Role"
                                 options=vec![("admin", "Administrator"), ("user", "User")]
                                 disabled=Signal::derive(move || !can_write_users.get())
+                                hide_label=true
                             />
                             <p class="af-v2-hint">{move || tt(context, "Users.roleHint")}</p>
                         </div>
@@ -2001,5 +2006,21 @@ mod tests {
             "2026-08-05 18:28 UTC"
         );
         assert_eq!(drawer.built, 2);
+    }
+
+    #[test]
+    fn users_note_joins_sentences_without_stray_space_after_cjk_stop() {
+        let provision_key = "New users are provisioned through the configured sign-in provider. This server has no local account creation, password reset, or account locking API.";
+        for locale in ["en", "de", "dk", "es", "fr", "zh"] {
+            let first = af_web_core::i18n::translate(locale, provision_key);
+            let second = af_web_core::i18n::translate(locale, "Users.rolesNote");
+            let joined = users_note_text(&first, &second);
+            if locale == "zh" {
+                assert!(!joined.contains("。 "), "zh note has stray space: {joined}");
+                assert_eq!(joined, format!("{first}{second}"));
+            } else {
+                assert_eq!(joined, format!("{first} {second}"));
+            }
+        }
     }
 }

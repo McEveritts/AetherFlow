@@ -183,6 +183,7 @@
   "Audit": {
     "action": "Acción",
     "onPage": "En esta página",
+    "matchingOnPage": "Coincidentes en esta página",
     "lede": "Cada acción de operador, FlowAI y del sistema, de solo lectura.",
     "serverEvents": "Eventos del servidor",
     "acrossMatchingPages": "En todas las páginas coincidentes",
@@ -2706,7 +2707,7 @@
     "withoutTwoFactor": "{count} cuentas sin dos factores",
     "allTwoFactor": "Todas las cuentas protegidas",
     "signInLocalUnit": "locales",
-    "signInSub": "Desde el proveedor de inicio de sesión configurado",
+    "signInSub": "Del proveedor de acceso",
     "accountCountOne": "1 cuenta",
     "accountCount": "{count} cuentas",
     "twoFactorOn": "Dos factores activos",

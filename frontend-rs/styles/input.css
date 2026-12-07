@@ -36283,6 +36283,8 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-transfers-host .af-draw
     background-color: var(--af-status-ok);
   }
 
+  /* B11 (#23): light dot amber (#d97706) has 2.62:1 contrast against the light #e5e9f1 meter track
+     (below 3:1), so warn meters keep --af-v2-warn-rule (#b45309, 4.13:1 on #e5e9f1) as in the shared foundation. */
   [data-ui="v2"]:where(:not(.af-streaming)):where(.af-users, .af-quotas, .af-audit) .af-v2-meter[data-tone="warn"] .af-v2-meter-fill,
   [data-ui="v2"]:where(:not(.af-streaming)):where(.af-users, .af-quotas, .af-audit) .af-v2-meter-fill[data-tone="warn"] {
     background-color: var(--af-v2-warn-rule);
@@ -37012,7 +37014,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)):where(.af
   /* B1.3: Desktop drawers keep the top bar and sheet head sticky together above scrolled sections. */
   [data-ui="v2"]:where(:not(.af-streaming)):is(.af-users, .af-quotas, .af-audit) .af-drawer dialog.af-modal .af-v2-sheet-head {
     position: sticky;
-    top: calc(var(--af-drawer-bar-h, 48px) - 1px);
+    top: var(--af-drawer-bar-h, 48px);
     z-index: 19;
   }
 
@@ -37980,7 +37982,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)):is(.af-us
   border-top: 0;
 }
 
-[data-ui="v2"]:where(:not(.af-streaming)):is(.af-users, .af-quotas, .af-audit) .af-grid:has(+ p.text-xs) {
+[data-ui="v2"]:where(:not(.af-streaming)):is(.af-users, .af-quotas, .af-audit) .af-grid:has(+ p:is(.text-xs, .sr-only)) {
   margin-block-end: 0;
 }
 
@@ -38594,10 +38596,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)):is(.af-us
     color: var(--af-fg-muted);
   }
 
-  /* B123.1 (r11): the hovered item steps one above the dark surface-3 menu fill; light keeps surface-3 on white. */
+  /* B123.1 (r11) / #23: the hovered item steps to the control-hover fill token above dark surface-3; light keeps surface-3 on white. */
   @media (hover: hover) and (pointer: fine) {
     [data-ui="v2"].af-quotas .af-qt-menu-item:not(:disabled):hover {
-      background-color: var(--af-v2-border-default);
+      background-color: var(--af-control-bg-hover);
     }
 
     html[data-theme="light"] [data-ui="v2"].af-quotas .af-qt-menu-item:not(:disabled):hover {
@@ -39151,7 +39153,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-quotas .af-qt-search > input {
 }
 
 /* Override Tailwind @layer utilities on shared DraftSelect inside Users v2 drawer. */
-[data-ui="v2"].af-users .af-v2-field label > span {
+[data-ui="v2"].af-users .af-v2-field label > span:not(.sr-only) {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--af-fg-secondary);
@@ -39417,13 +39419,12 @@ html[data-touch-mode="true"] [data-ui="v2"].af-quotas .af-qt-search > input {
   /* D46: Action is sized for the page's language where it has a fixed width (tiers 7, 6a, 6b and 5: 1280-1440 and
      up). --af-au-action-label is the longest known action label in that language (toned dot + 7px gap + text,
      the wider of Chromium and Firefox) plus 3px; the track adds the tier's cell padding. "Known" = every action
-     the backend records (backend-rs `record_audit` / `record_admin_audit` / `record_outline_audit` / OIDC
-     `record` call sites, 66 keys), through the catalogs, plus the catalog-key action the specs use ("Disk usage
-     reconciled"). Most backend actions have no catalog entry and render as their humanized English key in every
-     language. Every known label fits: D48 gives the one that didn't, `account_storage_cleanup_mount_skipped`,
-     a short catalog label in each language, within that language's budget below. audit.rs's
-     `known_action_labels_fit_the_action_column` keeps this list, these values and the measured widths in step.
-     Any other language keeps round 6's widths (the fallbacks). */
+     the backend records (109 actions across 72 literals and 13 pinned dynamic sites in audit.rs), through the
+     catalogs, plus the catalog-key action the specs use ("Disk usage reconciled"). Most backend actions have no
+     catalog entry and render as their humanized English key in every language. Every known label fits: labels
+     wider than a language's budget (D48/D50/D56) use a short catalog label within that language's budget below.
+     audit.rs's `known_action_labels_fit_the_action_column` keeps this list, these values and the measured widths
+     in step. Any other language keeps round 6's widths (the fallbacks). */
   [data-ui="v2"].af-audit:is(:lang(en), :lang(es), :lang(da), :lang(zh)) {
     --af-au-action-label: 204px;
   }
@@ -39540,6 +39541,11 @@ html[data-touch-mode="true"] [data-ui="v2"].af-quotas .af-qt-search > input {
     min-width: 0;
   }
 
+  [data-ui="v2"].af-audit .af-grid td.af-grid-has-sub .af-grid-sub {
+    font-size: 13px;
+    line-height: 17px;
+  }
+
   [data-ui="v2"].af-audit .af-grid td.af-grid-has-sub .af-grid-sub,
   [data-ui="v2"].af-audit .af-grid td.af-grid-has-sub > button + .sr-only {
     display: none;
@@ -39604,12 +39610,6 @@ html[data-touch-mode="true"] [data-ui="v2"].af-quotas .af-qt-search > input {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: normal;
-  }
-
-  /* B4.7 (r11) [F3]: the drawer's sticky head sticks where it sits at rest, right under the 48px bar (B1's
-     `- 1px` lifted it 1px as soon as the body scrolled). The bar's fill is opaque, so nothing shows between them. */
-  [data-ui="v2"].af-audit .af-drawer dialog.af-modal .af-au-drawer > .af-v2-sheet-head {
-    top: var(--af-drawer-bar-h, 48px);
   }
 
   /* B4.8 (r11) [F4]: the focused row's 2px ring (B1's inset row outline) keeps a 2px gap from a classic in-panel

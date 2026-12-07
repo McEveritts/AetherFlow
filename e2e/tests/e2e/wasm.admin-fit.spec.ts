@@ -490,8 +490,8 @@ test('D29: the Audit toolbar is one row from 1024 up, with the search between 20
     const at = `${step.width}x${step.height}`;
     await page.setViewportSize({ width: step.width, height: step.height });
     await setSidebar(page, step.expanded);
-    // Measure the settled layout: right after a resize / sidebar toggle the toolbar can still be mid-relayout (it
-    // failed ~1 in 2 in Chromium on dist-sync2b and dist11 alike, B5 r11). Poll until two reads 100ms apart agree.
+    // Measure the settled layout: right after a resize / sidebar toggle the toolbar can still be mid-relayout;
+    // poll until two reads 100ms apart agree.
     const measureToolbar = () => page.evaluate(() => {
       const toolbar = document.querySelector('.af-audit .af-v2-toolbar') as HTMLElement;
       const items = Array.from(toolbar.querySelectorAll<HTMLElement>('input, select, button'))
@@ -1238,6 +1238,12 @@ function readAuditLines(page: Page) {
           line: subBoxes.map(b => b.text).join('').replace(/\s+/g, ' ').trim(),
           lineShown: Boolean(subRect && subRect.height > 0 && subBoxes.length > 0),
           lineLeft: subBoxes.length ? Math.min(...subBoxes.map(b => b.left)) : null,
+          lineFontSize: sub ? parseFloat(getComputedStyle(sub).fontSize) : null,
+          lineHeightPx: subRect ? Math.round(subRect.height * 10) / 10 : null,
+          lineCount: (() => {
+            const mids = subBoxes.map(b => (b.top + b.bottom) / 2).sort((a, b) => a - b);
+            return mids.reduce((acc, m, idx) => (idx === 0 || m - mids[idx - 1] >= 3 ? acc + 1 : acc), 0);
+          })(),
           labelLeft: label.length ? Math.min(...label.map(b => b.left)) : null,
           toned: Boolean(cell.querySelector('.af-v2-dot')),
           height: row.getBoundingClientRect().height,
@@ -1287,6 +1293,9 @@ test('D37: the Audit line under Action shows only what is hidden: Target alone a
       }
       expect(row.lineShown, `the line shows at ${where}`).toBe(true);
       expect(row.line, `the line reads "${want}" at ${where}`).toBe(want);
+      expect(Math.abs((row.lineFontSize ?? 0) - 13), `Audit .af-grid-sub font-size is 13px (got ${row.lineFontSize}) at ${where}`).toBeLessThanOrEqual(0.1);
+      expect(row.lineCount, `Audit .af-grid-sub stays on 1 line at ${where}`).toBe(1);
+      expect(row.lineHeightPx, `Audit .af-grid-sub box height (${row.lineHeightPx}px) stays single-line at ${where}`).toBeLessThanOrEqual(19);
       if (!step.detailHidden && entry.detail) {
         expect(row.line, `the line repeats none of the Detail shown in its column at ${where}`).not.toContain(entry.detail.slice(0, 10));
       }
@@ -2777,7 +2786,7 @@ test('D54: the Users, Quotas and Audit footers have the same padding, at 1920, 1
 
 // WO-r11 D55 [F5][SA3]: in the error state every stat tile keeps its "—" and shows a muted, real-text sub-line
 // ("Unavailable", the shared key `Common.statUnavailable`) in place of the invisible reserve copy; tile heights stay
-// exactly as they were (pinned below, measured on the SYNC2 bundle `dist-sync2b`, en, error state).
+// as pinned below (measured across desktop and phone widths in English, error state).
 const D55_KEY = 'Common.statUnavailable';
 function nestedCatalogValue(lang: string, dotted: string): string | undefined {
   flatCatalogValue(lang, '__load__');
@@ -2791,9 +2800,8 @@ const D55_SIZES = [
   { width: 1024, height: 768, touch: false },
   { width: 390, height: 844, touch: true },
 ];
-/** Error-state tile heights on `dist-sync2b` (before D55), per page and width, en; D55 must not change them. */
+/** Pinned error-state tile heights per page and width, en (verified in Chromium and Firefox). */
 const D55_PINNED_HEIGHTS: Record<string, Record<number, number[]>> = {
-  // Chromium and Firefox measured the same (logs/b5-r11-dry2.json).
   users: { 1920: [117.7, 117.7, 117.7, 117.7], 1280: [109.7, 109.7, 109.7, 109.7], 1024: [126.6, 126.6, 126.6, 126.6], 390: [86.1, 86.1, 115, 115] },
   quotas: { 1920: [117.7, 117.7, 117.7, 117.7], 1280: [109.7, 109.7, 109.7, 109.7], 1024: [112.6, 112.6, 112.6, 112.6], 390: [98.1, 98.1, 103, 103] },
   audit: { 1920: [103.7, 103.7, 103.7, 103.7], 1280: [95.7, 95.7, 95.7, 95.7], 1024: [95.7, 95.7, 95.7, 95.7], 390: [103, 103, 86.1, 86.1] },
@@ -3109,6 +3117,37 @@ for (const size of [{ width: 1920, height: 1080, touch: false }, { width: 390, h
     test.info().annotations.push({ type: 'B4.7', description: summary.join(' | ') });
   });
 }
+
+test('B4.7 / #23: the Users drawer\'s sticky head stays put while the drawer body scrolls (1280x500)', async ({ page }) => {
+  await installConnectedMocks(page);
+  await page.route('**/api/v1/admin/users', route => route.fulfill({ json: { users: D47_USERS } }));
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await page.goto('/?tab=users');
+  const grid = page.getByRole('grid', { name: 'User directory', exact: true });
+  await expect(grid.getByRole('button', { name: 'Details · sam', exact: true })).toBeVisible();
+  await grid.getByRole('button', { name: 'Details · sam', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Manage user', exact: true })).toBeVisible();
+  await page.waitForTimeout(400);
+  const rest = await drawerHeadRects(page);
+  expect(rest.scroller, 'the Users drawer body scrolls').not.toBeNull();
+  expect(rest.scroller!.max, 'the Users drawer body has scrollable room').toBeGreaterThan(40);
+  expect(rest.sticky, 'Users drawer keeps its sticky sheet head on desktop').toBeGreaterThan(0);
+  const summary = [`rest ${JSON.stringify(rest.rects)}`];
+  for (const to of [Math.min(240, Math.floor(rest.scroller!.max / 2)), 'end'] as const) {
+    await scrollDrawer(page, to);
+    const now = await drawerHeadRects(page);
+    expect(now.scroller!.scrollTop, `the Users drawer body scrolled (${to})`).toBeGreaterThan(0);
+    summary.push(`${to}: ${JSON.stringify(now.rects)}`);
+    for (const [name, [top, bottom]] of Object.entries(rest.rects)) {
+      const moved = now.rects[name];
+      expect.soft(moved, `Users ${name} still shown after scrolling ${to}`).toBeTruthy();
+      if (!moved) continue;
+      expect.soft(Math.abs(moved[0] - top), `Users B4.7: ${name} top moves ${(moved[0] - top).toFixed(2)}px when the body scrolls ${to}`).toBeLessThanOrEqual(0.25);
+      expect.soft(Math.abs(moved[1] - bottom), `Users B4.7: ${name} bottom moves ${(moved[1] - bottom).toFixed(2)}px when the body scrolls ${to}`).toBeLessThanOrEqual(0.25);
+    }
+  }
+  test.info().annotations.push({ type: 'B4.7 Users', description: summary.join(' | ') });
+});
 
 // WO-r11 B4.8 [F4]: the focused Audit row's 2px ring keeps a 2px gap from the in-panel scrollbar (round 10: it ended at
 // x 1864 and the thumb began at 1865). The gap is measured to the scroll port's right edge (where the scrollbar gutter

@@ -383,6 +383,21 @@ fn should_show_quotas_pager(show_controls: bool, matching_count: usize) -> bool 
     show_controls && matching_count > 0
 }
 
+fn quotas_live_status_text(
+    show_controls: bool,
+    matching_count: usize,
+    page_label: Option<&str>,
+    records_label: &str,
+) -> String {
+    if !show_controls {
+        return String::new();
+    }
+    match (matching_count, page_label) {
+        (0, _) | (_, None) => records_label.to_owned(),
+        (_, Some(page)) => format!("{page} · {records_label}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct QuotaSummary {
     total_tenants: usize,
@@ -1320,69 +1335,96 @@ fn QuotasAdminContent() -> impl IntoView {
                         />
                     </Show>
 
-                    <Show when=move || {
-                        should_show_quotas_pager(show_controls.get(), matching.with(Vec::len))
-                    }>
-                        <nav
-                            class="af-v2-pager af-v2-panel-foot"
-                            aria-label=move || tt(context, "Tabs.quotasHeading")
-                        >
-                            <p role="status" class="af-v2-pager-status">
-                                // `current_page` derives from `page_count`: read the count first, or a
-                                // change that leaves the page number alone never re-renders this.
-                                {move || {
-                                    let pages = format_count(page_count.get() as u64);
-                                    let page_num = format_count((current_page.get() + 1) as u64);
-                                    tt_with(
-                                        context,
-                                        "Page {page} of {pages}",
-                                        &[("page", &page_num), ("pages", &pages)],
-                                    )
-                                }}
-                                " · "
-                                {move || {
-                                    let count = format_count(matching.with(Vec::len) as u64);
-                                    tt_with(
-                                        context,
-                                        "{count} matching records",
-                                        &[("count", &count)],
-                                    )
-                                }}
-                            </p>
-                            <div class="af-v2-pager-actions">
-                                <button
-                                    type="button"
-                                    class="af-v2-btn af-v2-btn--sm"
-                                    data-variant="ghost"
-                                    disabled=move || current_page.get() == 0
-                                    on:click=move |_| {
-                                        page.set(current_page.get_untracked().saturating_sub(1))
+                    {
+                        let show_pager = Memo::new(move |_| {
+                            should_show_quotas_pager(show_controls.get(), matching.with(Vec::len))
+                        });
+                        view! {
+                            <div
+                                role=move || show_pager.get().then_some("navigation")
+                                aria-label=move || {
+                                    show_pager.get().then(|| tt(context, "Tabs.quotasHeading"))
+                                }
+                                class=move || {
+                                    if show_pager.get() {
+                                        "af-v2-pager af-v2-panel-foot"
+                                    } else {
+                                        "sr-only"
                                     }
-                                >
-                                    <Icon name=IconName::ChevronLeft />
-                                    <span>{move || tt(context, "Previous")}</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    class="af-v2-btn af-v2-btn--sm"
-                                    data-variant="ghost"
-                                    disabled=move || {
-                                        let pages = page_count.get();
-                                        current_page.get() + 1 >= pages
-                                    }
-                                    on:click=move |_| {
-                                        page.set(
-                                            (current_page.get_untracked() + 1)
-                                                .min(page_count.get_untracked() - 1),
+                                }
+                            >
+                                <p role="status" class="af-v2-pager-status">
+                                    // `current_page` derives from `page_count`: read the count first, or a
+                                    // change that leaves the page number alone never re-renders this.
+                                    {move || {
+                                        let visible_controls = show_controls.get();
+                                        if !visible_controls {
+                                            return String::new();
+                                        }
+                                        let count = matching.with(Vec::len);
+                                        let count_str = format_count(count as u64);
+                                        let records = tt_with(
+                                            context,
+                                            "{count} matching records",
+                                            &[("count", &count_str)],
+                                        );
+                                        let page_label = (count > 0).then(|| {
+                                            let pages = format_count(page_count.get() as u64);
+                                            let page_num =
+                                                format_count((current_page.get() + 1) as u64);
+                                            tt_with(
+                                                context,
+                                                "Page {page} of {pages}",
+                                                &[("page", &page_num), ("pages", &pages)],
+                                            )
+                                        });
+                                        quotas_live_status_text(
+                                            visible_controls,
+                                            count,
+                                            page_label.as_deref(),
+                                            &records,
                                         )
-                                    }
-                                >
-                                    <span>{move || tt(context, "Next")}</span>
-                                    <Icon name=IconName::ChevronRight />
-                                </button>
+                                    }}
+                                </p>
+                                <Show when=move || show_pager.get()>
+                                    <div class="af-v2-pager-actions">
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            disabled=move || current_page.get() == 0
+                                            on:click=move |_| {
+                                                page.set(
+                                                    current_page.get_untracked().saturating_sub(1),
+                                                )
+                                            }
+                                        >
+                                            <Icon name=IconName::ChevronLeft />
+                                            <span>{move || tt(context, "Previous")}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            disabled=move || {
+                                                let pages = page_count.get();
+                                                current_page.get() + 1 >= pages
+                                            }
+                                            on:click=move |_| {
+                                                page.set(
+                                                    (current_page.get_untracked() + 1)
+                                                        .min(page_count.get_untracked() - 1),
+                                                )
+                                            }
+                                        >
+                                            <span>{move || tt(context, "Next")}</span>
+                                            <Icon name=IconName::ChevronRight />
+                                        </button>
+                                    </div>
+                                </Show>
                             </div>
-                        </nav>
-                    </Show>
+                        }
+                    }
                 </section>
             </Show>
     }
@@ -2104,19 +2146,23 @@ fn QuotaRow(
                             >
                                 {move || tt(context, "Common.discardChanges")}
                             </button>
-                            <span
-                                role="status"
-                                class="af-qt-draft-state"
-                                data-dirty=move || draft.with(FormDraft::is_dirty).then_some("true")
-                            >
-                                {move || {
-                                    if draft.with(FormDraft::is_dirty) {
-                                        tt(context, "Quotas.unsavedHint")
-                                    } else {
-                                        tt(context, "Quotas.unitsHint")
+                            <Show when=move || !show_error.get()>
+                                <span
+                                    role="status"
+                                    class="af-qt-draft-state"
+                                    data-dirty=move || {
+                                        draft.with(FormDraft::is_dirty).then_some("true")
                                     }
-                                }}
-                            </span>
+                                >
+                                    {move || {
+                                        if draft.with(FormDraft::is_dirty) {
+                                            tt(context, "Quotas.unsavedHint")
+                                        } else {
+                                            tt(context, "Quotas.unitsHint")
+                                        }
+                                    }}
+                                </span>
+                            </Show>
                         </div>
 
                         <Show when=move || show_error.get()>
@@ -2575,6 +2621,19 @@ mod tests {
         assert!(should_show_quotas_pager(true, 1));
         assert!(should_show_quotas_pager(true, 60));
         assert!(!should_show_quotas_pager(false, 8));
+
+        assert_eq!(
+            quotas_live_status_text(false, 0, None, "0 matching records"),
+            ""
+        );
+        assert_eq!(
+            quotas_live_status_text(true, 0, Some("Page 1 of 1"), "0 matching records"),
+            "0 matching records"
+        );
+        assert_eq!(
+            quotas_live_status_text(true, 5, Some("Page 1 of 1"), "5 matching records"),
+            "Page 1 of 1 · 5 matching records"
+        );
     }
 
     #[test]

@@ -183,6 +183,7 @@
   "Audit": {
     "action": "Handling",
     "onPage": "På denne side",
+    "matchingOnPage": "Matchende på denne side",
     "lede": "Hver operatør-, FlowAI- og systemhandling, skrivebeskyttet.",
     "serverEvents": "Serverhændelser",
     "acrossMatchingPages": "På tværs af alle matchende sider",
@@ -2706,7 +2707,7 @@
     "withoutTwoFactor": "{count} konti uden tofaktor",
     "allTwoFactor": "Alle konti beskyttet",
     "signInLocalUnit": "lokale",
-    "signInSub": "Fra den konfigurerede loginudbyder",
+    "signInSub": "Fra loginudbyder",
     "accountCountOne": "1 konto",
     "accountCount": "{count} konti",
     "twoFactorOn": "Tofaktor til",
