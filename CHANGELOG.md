@@ -1,3 +1,24 @@
+## Nightly Patch Notes — December 7, 2026 — v4.0.6
+
+**Before you upgrade:** restart `aetherflow-runner` together with `aetherflow-api`. Outline access-key management and reading version receipts from private app folders both need the new runner; an older runner leaves Outline keys unavailable and the update checker without a version for those apps. If you use AdGuard Home with Tailscale, set the Tailscale IP that the installer logs as a nameserver in the Tailscale admin console.
+
+- **A new look for most of the app:** FlowAI, the Dashboard, Services, Marketplace, Streaming, Network, Cluster, Settings, Users, Quotas, Audit Trail, McBrowser and File Share move to a flatter, calmer layout with one main button per view, clearer status colours and layouts that hold up on phones. Every new label is translated into all six languages. Links, IDs and API calls are unchanged, so scripts and bookmarks keep working.
+- **Outline VPN access keys:** **Network → Outline** lets local administrators create access keys (with a one-time access URL and QR code), rename them, set data limits, reveal a key's URL and revoke it. Every change is recorded in the audit log, and linked servers can't use these routes.
+- **Network page:** a summary strip sits over WireGuard, Tailscale, Outline, External access and Diagnostics tabs. Tailscale offers one connection action at a time and an exit-node picker that also accepts an IP address. When the runner is down, the page shows a single notice instead of a wall of errors.
+- **Streaming:** the Live view shows Jellyfin and Emby library counts and scheduled tasks with live progress, and you can start tasks such as Scan Media Library or Generate Trickplay Images from the page.
+- **Silo Server in the Marketplace:** the catalog grows to 80 apps with Silo Server, a pre-release media server. It needs `libvips` 8.13 or newer (Debian 12/13, Ubuntu 24.04 and later), uses its own PostgreSQL database and Redis DB 2, and runs on ports that stay clear of Jellyfin, Emby and Audiobookshelf. Keep a separate backup of `/etc/silo/silo.env`; stored credentials can't be decrypted without it.
+- **AdGuard Home:** it now listens only on local, VPN and LAN addresses, never on a public IP. If another resolver already answers on `127.0.0.1:53`, AdGuard forwards to it, and WireGuard clients get `10.66.66.1` as their DNS server. Fresh installs on a host that already uses port 53 pick a free port in 5354–5399 instead of failing.
+- **Outline VPN and n8n:** each runs on its own private Node.js (Outline on Node 22, n8n on Node 24), so installing n8n no longer breaks Outline and neither one changes the system Node.
+- **Recyclarr:** syncs work with Recyclarr 9. Existing configs are converted, and the original is kept as `recyclarr.yml.af-pre-migration`.
+- **Rclone:** the `rclone-vfs` mount is enabled only once `rclone.conf` has a `[remote]` section, which ends the restart loop on hosts without a remote.
+- **Update checks:** Duplicati stable releases are found again, GitHub release checks use far fewer API calls, pyLoad and *arr version probes are more reliable, and failed or rolled-back installs are no longer probed. The API stops logging "Permission denied" every six hours for apps whose version files sit in private folders.
+- **Piped:** a failed proxy build now says why instead of ending the install with no message.
+- **FlowAI:** the cloud model lists are current for December 2026, and each provider has a model picker with a "Custom model ID…" option.
+- **API reference:** `config/openapi-v1.yaml` now lists the Outline access-key routes and the streaming scheduled-task command.
+- Version files move to `4.0.6` for the nightly channel.
+
+---
+
 ## Nightly Patch Notes — December 2, 2026 — v4.0.5
 
 - **Streaming intelligence, live sessions:** each live session card now shows its full media pipeline: video (resolution, SDR/HDR range, codec and frame rate, source → target), audio (codec, channel layout, language), subtitles, container and transcode details. A buffer-ahead meter shows how far each stream is buffered past the playhead, with a separate, calmer paused state. Audio-only sessions omit the Video row and label their container in the Audio row.

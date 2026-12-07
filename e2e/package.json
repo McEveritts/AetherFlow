@@ -1,6 +1,6 @@
 {
   "name": "@aetherflow/e2e",
-  "version": "4.0.5",
+  "version": "4.0.6",
   "private": true,
   "engines": {
     "node": ">=22.19.0"
