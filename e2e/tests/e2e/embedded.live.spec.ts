@@ -580,7 +580,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const initialHistory = await initialHistoryPromise;
     expect((await initialHistory.json()).length).toBeGreaterThan(1);
     expect(await (await initialSettingsPromise).json()).toBeTruthy();
-    await expect(page.getByText('Live telemetry')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Live telemetry' })).toBeVisible();
 
     const onboardingHeading = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
     if (await onboardingHeading.isVisible()) {
@@ -1006,14 +1006,14 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const reconnectedFrame = await reconnectedSocket.waitForEvent('framereceived');
     expect(reconnectedFrame.payload).toBeTruthy();
     expect((await (await reconnectedHistoryPromise).json()).length).toBeGreaterThan(1);
-    await expect(page.getByText('Live telemetry')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Live telemetry' })).toBeVisible();
 
     const reloadedHistoryPromise = completedTelemetryHistory(page);
     await page.reload();
     await expect(page).not.toHaveURL(/\/login/);
     expect((await (await reloadedHistoryPromise).json()).length).toBeGreaterThan(1);
     await expect(windowSelector).toBeVisible();
-    await expect(page.getByText('Live telemetry')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Live telemetry' })).toBeVisible();
     await expect(page.locator('path.recharts-area-curve').first()).toHaveAttribute('d', /\S+/);
 
     // Use an isolated real file so font/focus coverage never changes an existing README.
