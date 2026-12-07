@@ -315,14 +315,12 @@ fn keep_meridiem_together(text: &str) -> String {
 #[cfg(any(target_arch = "wasm32", test))]
 fn matches_meridiem_prefix(tail: &str) -> bool {
     for token in ["a.m.", "p.m.", "am", "pm"] {
-        if tail.len() >= token.len() && tail[..token.len()].eq_ignore_ascii_case(token) {
-            let after = &tail[token.len()..];
-            if after
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_alphanumeric())
-            {
-                return true;
+        if let Some(prefix) = tail.get(..token.len()) {
+            if prefix.eq_ignore_ascii_case(token) {
+                let after = &tail[token.len()..];
+                if after.chars().next().is_none_or(|c| !c.is_alphanumeric()) {
+                    return true;
+                }
             }
         }
     }
@@ -683,10 +681,28 @@ mod tests {
 
     #[test]
     fn meridiem_stays_attached_to_preceding_digit() {
-        assert_eq!(keep_meridiem_together("Dec 7, 9:30 AM"), "Dec 7, 9:30\u{00A0}AM");
+        assert_eq!(
+            keep_meridiem_together("Dec 7, 9:30 AM"),
+            "Dec 7, 9:30\u{00A0}AM"
+        );
         assert_eq!(keep_meridiem_together("2:05 PM"), "2:05\u{00A0}PM");
-        assert_eq!(keep_meridiem_together("11:45 a.m. UTC"), "11:45\u{00A0}a.m. UTC");
-        assert_eq!(keep_meridiem_together("12 apples at 3 pm"), "12 apples at 3\u{00A0}pm");
+        assert_eq!(
+            keep_meridiem_together("11:45 a.m. UTC"),
+            "11:45\u{00A0}a.m. UTC"
+        );
+        assert_eq!(
+            keep_meridiem_together("12 apples at 3 pm"),
+            "12 apples at 3\u{00A0}pm"
+        );
         assert_eq!(keep_meridiem_together("18:30 UTC"), "18:30 UTC");
+        assert_eq!(
+            keep_meridiem_together("3 déc. 2026, 10:00"),
+            "3 déc. 2026, 10:00"
+        );
+        assert_eq!(
+            keep_meridiem_together("3 févr. 2026, 10:00"),
+            "3 févr. 2026, 10:00"
+        );
+        assert_eq!(keep_meridiem_together("2026 à 10:00"), "2026 à 10:00");
     }
 }
