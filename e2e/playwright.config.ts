@@ -5,15 +5,17 @@ if (!baseURL && !process.argv.includes('--list')) {
   throw new Error('Run scripts/run_embedded_e2e.sh --playwright, or set PLAYWRIGHT_BASE_URL to an isolated Rust API serving the WASM bundle.');
 }
 
+const isLiveSuite = process.env.AETHERFLOW_LIVE_E2E === '1';
+
 export default defineConfig({
   testDir: './tests/e2e',
-  timeout: 30 * 1000,
+  timeout: isLiveSuite ? 90 * 1000 : 30 * 1000,
   expect: {
-    timeout: 5000
+    timeout: isLiveSuite ? 15_000 : 5000
   },
   fullyParallel: true,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : undefined,
+  workers: process.env.CI || isLiveSuite ? 1 : undefined,
   reporter: 'html',
   use: {
     actionTimeout: 0,

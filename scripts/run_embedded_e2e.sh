@@ -1027,6 +1027,7 @@ PY
         E2E_EXTERNAL_PLUGIN_TOKEN_FILE="${EXT_PLUGIN_TOKEN_FILE}" \
         PLAYWRIGHT_BASE_URL="${BASE_URL}" \
         PLAYWRIGHT_SKIP_WEBSERVER="1" \
+        AETHERFLOW_LIVE_E2E="1" \
         npx playwright test ${PLAYWRIGHT_SPECS}
     )
 fi

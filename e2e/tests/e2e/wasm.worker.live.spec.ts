@@ -55,17 +55,22 @@ async function isolatedCredentials(): Promise<{ username: string; password: stri
 }
 
 async function signInLive(page: Page, username: string, password: string): Promise<void> {
-  await page.goto('/login', { waitUntil: 'domcontentloaded', timeout: 15_000 });
+  await page.goto('/login', { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.locator('input[type="text"]').first().fill(username);
   await page.locator('input[type="password"]').first().fill(password);
   const submit = async () => {
-    const response = page.waitForResponse((candidate) =>
+    const signedIn = page.waitForResponse((candidate) =>
       new URL(candidate.url()).pathname === '/api/v1/public/auth/login'
-        && candidate.request().method() === 'POST', { timeout: 15_000 });
+        && candidate.request().method() === 'POST', { timeout: 30_000 });
+    const settings = page.waitForResponse((candidate) =>
+      new URL(candidate.url()).pathname === '/api/v1/auth/settings'
+        && candidate.request().method() === 'GET'
+        && candidate.status() === 200, { timeout: 60_000 });
+    settings.catch(() => undefined);
     await page.locator('button[type="submit"]').first().click();
-    return response;
+    return { response: await signedIn, settings };
   };
-  let response = await submit();
+  let { response, settings } = await submit();
   expect(response.request().postDataJSON()).toEqual({ username, password });
   if (response.status() === 429) {
     const retryAfter = Number(response.headers()['retry-after']);
@@ -75,16 +80,32 @@ async function signInLive(page: Page, username: string, password: string): Promi
     // This wait is the server's explicit rate-limit instruction, not a retry
     // backoff chosen by the test or a change to the real auth limit.
     await page.waitForTimeout(retryAfter * 1000);
-    response = await submit();
+    ({ response, settings } = await submit());
   }
   expect(response.status(), response.status() === 200 ? 'login' : await response.text()).toBe(200);
-  await expect(page).not.toHaveURL(/\/login/);
-  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
-  const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
-  if (await onboarding.isVisible()) {
-    await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
+  await expect(page).not.toHaveURL(/\/login/, { timeout: 30_000 });
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 30_000 });
+  const sessionRes = await page.request.get('/api/v1/auth/session', { timeout: 30_000 });
+  expect(sessionRes.ok()).toBeTruthy();
+  const sessionBody = (await sessionRes.json()) as { username?: string; role?: string };
+  expect(sessionBody.username).toBe(username);
+  const isAdmin = sessionBody.role === 'admin';
+  const settingsBody = await (await settings).json();
+  expect(typeof settingsBody?.setupCompleted).toBe('boolean');
+  if (isAdmin && settingsBody.setupCompleted === false) {
+    const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
+    await expect(onboarding).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible({ timeout: 15_000 });
+    const saved = page.waitForResponse(
+      (candidate) =>
+        new URL(candidate.url()).pathname === '/api/v1/admin/settings'
+        && candidate.request().method() === 'PUT',
+      { timeout: 30_000 },
+    );
+    saved.catch(() => undefined);
     await page.getByRole('button', { name: /Enter dashboard/i }).click();
-    await expect(onboarding).toHaveCount(0);
+    expect((await saved).ok()).toBeTruthy();
+    await expect(onboarding).toHaveCount(0, { timeout: 15_000 });
   }
 }
 

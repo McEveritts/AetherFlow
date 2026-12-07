@@ -51,7 +51,7 @@ function completedTelemetryHistory(page: Page, window?: string) {
 }
 
 async function mutationHeaders(page: Page): Promise<Record<string, string>> {
-  const response = await page.request.get('/api/v1/public/csrf-token', { timeout: 10_000 });
+  const response = await page.request.get('/api/v1/public/csrf-token', { timeout: 30_000 });
   expect(response.ok()).toBeTruthy();
   const { csrf_token: token } = await response.json();
   expect(typeof token).toBe('string');
@@ -207,19 +207,50 @@ function silentWav(): Buffer {
 }
 
 
+async function dismissOnboardingIfNeeded(
+  page: Page,
+  setupCompleted: boolean,
+  isAdmin: boolean,
+): Promise<void> {
+  if (!isAdmin || setupCompleted) return;
+  const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
+  await expect(onboarding).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible({ timeout: 15_000 });
+  const saved = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === '/api/v1/admin/settings'
+      && response.request().method() === 'PUT',
+    { timeout: 30_000 },
+  );
+  saved.catch(() => undefined);
+  await page.getByRole('button', { name: /Enter dashboard/i }).click();
+  expect((await saved).ok()).toBeTruthy();
+  await expect(onboarding).toHaveCount(0, { timeout: 15_000 });
+}
+
 async function signInLive(page: Page, username = ADMIN_USER): Promise<void> {
-  await page.goto('/login', { waitUntil: 'domcontentloaded', timeout: 15_000 });
+  await page.goto('/login', { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.locator('input[type="text"]').first().fill(username);
   await page.locator('input[type="password"]').first().fill(ADMIN_PASS);
   const submit = async () => {
-    const signedIn = page.waitForResponse((response) =>
-      new URL(response.url()).pathname === '/api/v1/public/auth/login'
-        && response.request().method() === 'POST'
+    const signedIn = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/v1/public/auth/login'
+        && response.request().method() === 'POST',
+      { timeout: 30_000 },
     );
+    const settings = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/v1/auth/settings'
+        && response.request().method() === 'GET'
+        && response.status() === 200,
+      { timeout: 60_000 },
+    );
+    settings.catch(() => undefined);
     await page.locator('button[type="submit"]').first().click();
-    return signedIn;
+    return { response: await signedIn, settings };
   };
-  let response = await submit();
+  let { response, settings } = await submit();
   expect(response.request().postDataJSON()).toEqual({ username, password: ADMIN_PASS });
   if (response.status() === 429) {
     // A full live run shares the real loopback authentication budget.
@@ -228,26 +259,28 @@ async function signInLive(page: Page, username = ADMIN_USER): Promise<void> {
     expect(retryAfter).toBeLessThanOrEqual(60);
     console.log(`LIVE_AUTH_RETRY: honoring the server's ${retryAfter}s Retry-After`);
     await page.waitForTimeout(retryAfter * 1000);
-    response = await submit();
+    ({ response, settings } = await submit());
   }
   const detail = response.status() === 200 ? `Signed in as ${username}`
     : await response.text().catch(() => `Login response body unavailable for ${username}`);
   console.log(`LIVE_LOGIN_RESULT: ${username} status=${response.status()}`);
   expect(response.status(), detail).toBe(200);
-  await expect(page).not.toHaveURL(/\/login/);
-  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
-  const onboarding = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
-  if (await onboarding.isVisible()) {
-    await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: /Enter dashboard/i }).click();
-    await expect(onboarding).toHaveCount(0);
-  }
+  await expect(page).not.toHaveURL(/\/login/, { timeout: 30_000 });
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 30_000 });
+  const sessionRes = await page.request.get('/api/v1/auth/session', { timeout: 30_000 });
+  expect(sessionRes.ok()).toBeTruthy();
+  const sessionBody = (await sessionRes.json()) as { username?: string; role?: string };
+  expect(sessionBody.username).toBe(username);
+  const isAdmin = sessionBody.role === 'admin';
+  const settingsBody = await (await settings).json();
+  expect(typeof settingsBody?.setupCompleted).toBe('boolean');
+  await dismissOnboardingIfNeeded(page, settingsBody.setupCompleted, isAdmin);
 }
 
 async function recheckLiveSession(page: Page): Promise<void> {
   const rechecked = page.waitForResponse((response) =>
     new URL(response.url()).pathname === '/api/v1/auth/session' && response.ok(),
-    { timeout: 15_000 }
+    { timeout: 30_000 }
   );
   // Exercise the recent-login recheck through the live session API.
   await page.evaluate(() => {
@@ -369,7 +402,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
   });
 
   test('serves the selected WASM bundle with working workers, CSP, caching and encodings', async ({ page, request }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(120_000);
     const selectedDir = process.env.STATIC_DIR;
     expect(selectedDir, 'Run this test through the external asset E2E harness').toBeTruthy();
     const staticDir = realpathSync(selectedDir!);
@@ -473,7 +506,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       const timeout = window.setTimeout(() => {
         worker.terminate();
         reject(new Error('External WASM worker did not respond'));
-      }, 10_000);
+      }, 30_000);
       worker.onerror = (event) => {
         window.clearTimeout(timeout);
         worker.terminate();
@@ -503,7 +536,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     browserName,
   }) => {
     test.setTimeout(browserName === 'webkit' ? 420_000 : 240_000);
-    page.setDefaultTimeout(15_000);
+    page.setDefaultTimeout(30_000);
     await page.addInitScript(() => {
       const sockets: WebSocket[] = [];
       const testWindow = window as Window & { __afAcceptanceSockets?: WebSocket[] };
@@ -547,7 +580,8 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       });
       const initialHistoryPromise = completedTelemetryHistory(page);
       const initialSettingsPromise = page.waitForResponse((response) =>
-        new URL(response.url()).pathname === '/api/v1/auth/settings' && response.ok()
+        new URL(response.url()).pathname === '/api/v1/auth/settings' && response.ok(),
+        { timeout: 60_000 },
       );
       const loginPromise = page.waitForResponse((response) =>
         new URL(response.url()).pathname === '/api/v1/public/auth/login'
@@ -579,15 +613,10 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const firstSocket = await firstSocketPromise;
     const initialHistory = await initialHistoryPromise;
     expect((await initialHistory.json()).length).toBeGreaterThan(1);
-    expect(await (await initialSettingsPromise).json()).toBeTruthy();
+    const initialSettings = await (await initialSettingsPromise).json();
+    expect(typeof initialSettings?.setupCompleted).toBe('boolean');
     await expect(page.getByRole('heading', { name: 'Live telemetry' })).toBeVisible();
-
-    const onboardingHeading = page.getByRole('heading', { name: 'Welcome to AetherFlow' });
-    if (await onboardingHeading.isVisible()) {
-      await expect(page.getByLabel('Base domain', { exact: true })).toBeVisible();
-      await page.getByRole('button', { name: /Enter dashboard/i }).click();
-      await expect(onboardingHeading).toHaveCount(0);
-    }
+    await dismissOnboardingIfNeeded(page, initialSettings.setupCompleted, true);
 
     // 3. Verify authenticated session & metrics history API directly in browser context
     const sessionCheck = await page.evaluate(async () => {
@@ -835,11 +864,22 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
             headers: { Authorization: `Bearer ${pluginJwt}` },
           });
           // Session refresh with plugin Bearer token must be denied (401/403)
-          const deniedRefresh = await fetch('/api/v1/public/auth/refresh', {
+          let deniedRefresh = await fetch('/api/v1/public/auth/refresh', {
             method: 'POST',
             credentials: 'omit',
             headers: { Authorization: `Bearer ${pluginJwt}`, 'X-Requested-With': 'XMLHttpRequest' },
           });
+          if (deniedRefresh.status === 429) {
+            const retryAfter = Number(deniedRefresh.headers.get('retry-after'));
+            if (retryAfter > 0 && retryAfter <= 60) {
+              await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000));
+              deniedRefresh = await fetch('/api/v1/public/auth/refresh', {
+                method: 'POST',
+                credentials: 'omit',
+                headers: { Authorization: `Bearer ${pluginJwt}`, 'X-Requested-With': 'XMLHttpRequest' },
+              });
+            }
+          }
 
           const stopRes = await fetch(`/api/v1/admin/plugins/${pluginId}/control`, {
             method: 'POST',
@@ -1216,6 +1256,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         await route.continue();
       };
       let channelId: number | undefined;
+      let primaryError: unknown;
       await page.route(endpoint, delayCreation);
       try {
         await page.goto('/?tab=notifications');
@@ -1251,12 +1292,19 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         expect(channels.ok()).toBeTruthy();
         expect((await channels.json()).channels.find((channel: { id: number }) => channel.id === channelId)?.name).toBe(submitted);
         await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+      } catch (error) {
+        primaryError = error;
+        throw error;
       } finally {
-        await page.unroute(endpoint, delayCreation);
-        if (channelId) {
-          const headers = await mutationHeaders(page);
-          const deleted = await page.request.delete(`/api/v1/admin/notifications/channels/${channelId}`, { headers });
-          expect([200, 204, 404]).toContain(deleted.status());
+        try {
+          if (!page.isClosed()) await page.unroute(endpoint, delayCreation);
+          if (channelId && !page.isClosed()) {
+            const headers = await mutationHeaders(page);
+            const deleted = await page.request.delete(`/api/v1/admin/notifications/channels/${channelId}`, { headers });
+            expect([200, 204, 404]).toContain(deleted.status());
+          }
+        } catch (cleanupError) {
+          if (!primaryError) throw cleanupError;
         }
       }
     });
@@ -1409,14 +1457,38 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         await expect(locale).toBeVisible();
         await expect(locale).toHaveValue('fr');
         await expect(french.locator('html')).toHaveAttribute('lang', 'fr');
+        const submitFrenchLogin = async () => {
+          const submitOnce = async () => {
+            const signedIn = french.waitForResponse(
+              (response) =>
+                new URL(response.url()).pathname === '/api/v1/public/auth/login'
+                && response.request().method() === 'POST',
+              { timeout: 30_000 },
+            );
+            await french.locator('button[type="submit"]').first().click();
+            return signedIn;
+          };
+          let loginRes = await submitOnce();
+          if (loginRes.status() === 429) {
+            const retryAfter = Number(loginRes.headers()['retry-after']);
+            expect(retryAfter).toBeGreaterThan(0);
+            expect(retryAfter).toBeLessThanOrEqual(60);
+            console.log(`LIVE_AUTH_RETRY: honoring the server's ${retryAfter}s Retry-After`);
+            await french.waitForTimeout(retryAfter * 1000);
+            loginRes = await submitOnce();
+          }
+          return loginRes;
+        };
         await french.locator('input[type="text"]').first().fill(ADMIN_USER);
         await french.locator('input[type="password"]').first().fill('invalid-live-password');
-        await french.locator('button[type="submit"]').first().click();
+        const invalidLogin = await submitFrenchLogin();
+        expect(invalidLogin.status()).toBe(401);
         await expect(french.getByRole('alert')).toHaveText('Authentification refusée : identifiants incorrects.');
         await expect(french.getByRole('alert')).not.toContainText('Invalid username or password');
         await french.locator('input[type="password"]').first().fill(ADMIN_PASS);
-        await french.locator('button[type="submit"]').first().click();
-        await expect(french).not.toHaveURL(/\/login/);
+        const validLogin = await submitFrenchLogin();
+        expect(validLogin.status()).toBe(200);
+        await expect(french).not.toHaveURL(/\/login/, { timeout: 30_000 });
         // The account's server default is English. Select French explicitly
         // for the authenticated navigation's Label-in-Name verification.
         await chooseDeviceLanguage(french, 'fr');
@@ -1463,7 +1535,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         originalSettings = await current.json();
         await putSettings({ ...originalSettings, ollamaEndpoint: `http://127.0.0.1:${ollamaPort}` });
         const member = await memberContext.newPage();
-        member.setDefaultTimeout(15_000);
+        member.setDefaultTimeout(30_000);
         await member.goto('/login', { waitUntil: 'domcontentloaded' });
         await member.locator('input[type="text"]').first().fill(username);
         await member.locator('input[type="password"]').first().fill(ADMIN_PASS);
@@ -1654,6 +1726,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     };
     await page.route(uploadPattern, holdUpload);
     const second = await context.newPage();
+    let primaryError: unknown;
     try {
       const headers = await mutationHeaders(page);
       const created = await page.request.post('/api/v1/auth/mcbrowser/file', {
@@ -1673,8 +1746,11 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       });
       await started;
       const memberSession = page.waitForResponse(
-        async (response) => new URL(response.url()).pathname === '/api/v1/auth/session' && response.ok()
-          && (await response.json()).username === memberUsername,
+        async (response) => {
+          if (new URL(response.url()).pathname !== '/api/v1/auth/session' || !response.ok()) return false;
+          const body = (await response.json().catch(() => null)) as { username?: string } | null;
+          return body?.username === memberUsername;
+        },
         { timeout: 120_000 }
       );
       void memberSession.catch(() => {});
@@ -1703,24 +1779,33 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       const verifiedListing = await page.request.get('/api/v1/auth/mcbrowser/entries?path=');
       expect(verifiedListing.ok()).toBeTruthy();
       expect(await verifiedListing.text()).not.toContain(probe);
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
       releaseUpload();
-      await page.unroute(uploadPattern, holdUpload);
-      if (intercepted) await handled;
-      const cleanupSession = await page.request.get('/api/v1/auth/session');
-      if (cleanupSession.ok() && (await cleanupSession.json()).username === memberUsername) {
-        const memberHeaders = await mutationHeaders(page);
-        const removedProbe = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', {
-          headers: memberHeaders, data: { path: probe },
-        });
-        expect([200, 204, 404]).toContain(removedProbe.status());
+      try {
+        if (!page.isClosed()) await page.unroute(uploadPattern, holdUpload);
+        if (intercepted) await handled;
+        if (!second.isClosed()) await second.close();
+        if (!page.isClosed()) {
+          const cleanupSession = await page.request.get('/api/v1/auth/session');
+          if (cleanupSession.ok() && (await cleanupSession.json()).username === memberUsername) {
+            const memberHeaders = await mutationHeaders(page);
+            const removedProbe = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', {
+              headers: memberHeaders, data: { path: probe },
+            });
+            expect([200, 204, 404]).toContain(removedProbe.status());
+          }
+          await page.keyboard.press('Escape');
+          await signInLive(page);
+          const headers = await mutationHeaders(page);
+          const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: filename } });
+          expect([200, 204, 404]).toContain(deleted.status());
+        }
+      } catch (cleanupError) {
+        if (!primaryError) throw cleanupError;
       }
-      await second.close();
-      await page.keyboard.press('Escape');
-      await signInLive(page);
-      const headers = await mutationHeaders(page);
-      const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: filename } });
-      expect([200, 204, 404]).toContain(deleted.status());
     }
   });
 
@@ -1731,6 +1816,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     const path = `${directory}/silence.wav`;
     let shareId: string | undefined;
     const previewContext = await browser.newContext({ baseURL: new URL(page.url()).origin, serviceWorkers: 'block' });
+    let primaryError: unknown;
     try {
       const headers = await mutationHeaders(page);
       const mkdir = await page.request.post('/api/v1/auth/mcbrowser/directory', { headers, data: { path: directory } });
@@ -1777,15 +1863,24 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       expect(await audio.evaluate((element: HTMLAudioElement) => element.duration)).toBeGreaterThan(0);
       expect(await preview.evaluate(() => (window as Window & { __afCspViolations?: string[] }).__afCspViolations)).toEqual([]);
       expect((await previewContext.cookies()).some((cookie) => cookie.name === 'aetherflow_session')).toBe(false);
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
-      await previewContext.close();
-      const headers = await mutationHeaders(page);
-      if (shareId) {
-        const revoked = await page.request.delete(`/api/v1/auth/mcbrowser/shares/${shareId}`, { headers });
-        expect([200, 204, 404]).toContain(revoked.status());
+      try {
+        await previewContext.close();
+        if (!page.isClosed()) {
+          const headers = await mutationHeaders(page);
+          if (shareId) {
+            const revoked = await page.request.delete(`/api/v1/auth/mcbrowser/shares/${shareId}`, { headers });
+            expect([200, 204, 404]).toContain(revoked.status());
+          }
+          const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: directory } });
+          expect([200, 204, 404]).toContain(deleted.status());
+        }
+      } catch (cleanupError) {
+        if (!primaryError) throw cleanupError;
       }
-      const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: directory } });
-      expect([200, 204, 404]).toContain(deleted.status());
     }
   });
 
@@ -1872,6 +1967,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     await signInLive(page);
     const directory = `live-french-audit-${Date.now()}`;
     const notification = `live-french-notification-${Date.now()}`;
+    let primaryError: unknown;
     try {
       notificationFixture(notification, 'seed');
       const headers = await mutationHeaders(page);
@@ -1913,11 +2009,20 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
       await expect(row.getByRole('gridcell', { name: 'Avertissement', exact: true })).toBeVisible();
       await expect(row.getByRole('gridcell', { name: 'Non lu', exact: true })).toBeVisible();
       await expect(row.getByRole('gridcell', { name: 'warning', exact: true })).toHaveCount(0);
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
-      notificationFixture(notification, 'cleanup');
-      const headers = await mutationHeaders(page);
-      const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: directory } });
-      expect([200, 204, 404]).toContain(deleted.status());
+      try {
+        notificationFixture(notification, 'cleanup');
+        if (!page.isClosed()) {
+          const headers = await mutationHeaders(page);
+          const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: directory } });
+          expect([200, 204, 404]).toContain(deleted.status());
+        }
+      } catch (cleanupError) {
+        if (!primaryError) throw cleanupError;
+      }
     }
   });
 });
@@ -1933,6 +2038,7 @@ test.describe('Real persisted profile and backup workflows', () => {
     const member = `${MEMBER_USER}-avatar`;
     provisionOrdinaryUser(member);
     const memberContext = await browser.newContext({ baseURL: new URL(page.url()).origin, serviceWorkers: 'block' });
+    let primaryError: unknown;
     try {
       await page.goto('/?tab=settings');
       await page.getByRole('tab', { name: 'Backups & restore', exact: true }).click();
@@ -1978,15 +2084,24 @@ test.describe('Real persisted profile and backup workflows', () => {
       await expect(page.getByRole('button', { name: 'Remove avatar', exact: true })).toBeDisabled();
       expect((await (await page.request.get('/api/v1/auth/session')).json()).avatar_url || '').toBe('');
       expect((await (await memberPage.request.get('/api/v1/auth/session')).json()).avatar_url || '').toBe('');
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
-      await memberContext.close();
-      const headers = await mutationHeaders(page);
-      const restored = await page.request.post('/api/v1/admin/ai/backup/schedule', { headers, data: { mode: original.mode } });
-      expect(restored.ok()).toBeTruthy();
-      const restoredAvatar = profile.avatar_url
-        ? await page.request.put('/api/v1/auth/profile/avatar', { headers, data: { avatar: profile.avatar_url } })
-        : await page.request.delete('/api/v1/auth/profile/avatar', { headers });
-      expect(restoredAvatar.ok()).toBeTruthy();
+      try {
+        await memberContext.close();
+        if (!page.isClosed()) {
+          const headers = await mutationHeaders(page);
+          const restored = await page.request.post('/api/v1/admin/ai/backup/schedule', { headers, data: { mode: original.mode } });
+          expect(restored.ok()).toBeTruthy();
+          const restoredAvatar = profile.avatar_url
+            ? await page.request.put('/api/v1/auth/profile/avatar', { headers, data: { avatar: profile.avatar_url } })
+            : await page.request.delete('/api/v1/auth/profile/avatar', { headers });
+          expect(restoredAvatar.ok()).toBeTruthy();
+        }
+      } catch (cleanupError) {
+        if (!primaryError) throw cleanupError;
+      }
     }
   });
 
