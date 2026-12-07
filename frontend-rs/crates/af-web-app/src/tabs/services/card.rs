@@ -34,6 +34,15 @@ fn busy_action_label(busy: &str, translate: impl Fn(&str) -> String) -> String {
     }
 }
 
+fn should_probe_failed_logo(
+    img_failed: bool,
+    has_src: bool,
+    prev_epoch: u64,
+    next_epoch: u64,
+) -> bool {
+    img_failed && has_src && next_epoch != prev_epoch
+}
+
 fn component_dot_tone(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
         "running" | "active" | "installed" | "healthy" => "",
@@ -105,6 +114,7 @@ pub(super) fn ServiceCard(
     id: String,
     rows: Signal<Vec<Value>>,
     refresh: Callback<()>,
+    inventory_loaded_epoch: Signal<u64>,
     selected: RwSignal<Option<Value>>,
     logs_open: RwSignal<bool>,
     restarts: CoreRestartTracker,
@@ -129,6 +139,16 @@ pub(super) fn ServiceCard(
     let busy = RwSignal::new(String::new());
     let action_ticket = RwSignal::new(0u64);
     let img_failed = RwSignal::new(false);
+    let probe_ticket = RwSignal::new(0u64);
+    let logo_probe = StoredValue::new_local(
+        None::<(
+            web_sys::Element,
+            gloo_events::EventListener,
+            gloo_events::EventListener,
+        )>,
+    );
+    let last_loaded_epoch = std::cell::Cell::new(inventory_loaded_epoch.get_untracked());
+    on_cleanup(move || logo_probe.set_value(None));
     let icon_src = Memo::new(move |_| info.with(safe_service_icon));
     let service_name = Memo::new(move |_| info.with(|v| field(v, &["name", "slug", "id"])));
     let subtitle = Memo::new(move |_| {
@@ -208,7 +228,49 @@ pub(super) fn ServiceCard(
     });
     Effect::new(move |_| {
         icon_src.track();
+        probe_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
+        logo_probe.set_value(None);
         img_failed.set(false);
+    });
+    // Retry a previously failed logo silently off-DOM when an inventory refresh succeeds so
+    // transient fetch blips recover without flickering the live card back and forth.
+    Effect::new(move |_| {
+        let next_epoch = inventory_loaded_epoch.get();
+        let prev_epoch = last_loaded_epoch.replace(next_epoch);
+        let url = icon_src.get_untracked();
+        if !should_probe_failed_logo(
+            img_failed.get_untracked(),
+            url.is_some(),
+            prev_epoch,
+            next_epoch,
+        ) {
+            return;
+        }
+        let Some(url) = url else {
+            return;
+        };
+        let Some(probe) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.create_element("img").ok())
+        else {
+            return;
+        };
+        probe_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
+        let ticket = probe_ticket.get_untracked();
+        let on_load = gloo_events::EventListener::once(&probe, "load", move |_| {
+            if probe_ticket.try_get_untracked() == Some(ticket) {
+                let _ = img_failed.try_set(false);
+                let _ = logo_probe.try_update_value(Option::take);
+            }
+        });
+        let on_error = gloo_events::EventListener::once(&probe, "error", move |_| {
+            if probe_ticket.try_get_untracked() == Some(ticket) {
+                let _ = logo_probe.try_update_value(Option::take);
+            }
+        });
+        let probe_el = probe.clone();
+        logo_probe.set_value(Some((probe, on_load, on_error)));
+        let _ = probe_el.set_attribute("src", &url);
     });
     let operation_pending = Signal::derive(move || {
         !busy.with(String::is_empty)
@@ -693,9 +755,8 @@ pub(super) fn ServiceCard(
                                     None
                                 };
                                 let is_port = label == "Port";
-                                let has_default_badge = default_badge.is_some();
                                 view! {
-                                    <div class:af-svc-port-reassigned=has_default_badge>
+                                    <div>
                                         <dt>{move || tt(context, label)}</dt>
                                         <dd class:af-svc-port-dd=is_port>
                                             <span class="af-svc-fact-value">{move || tt(context, &value)}</span>
@@ -716,7 +777,7 @@ pub(super) fn ServiceCard(
                 }}
             </dl>
             <Show when=move || info.with(|v| !core_service(v) && !field(v, &["update_error"]).is_empty())>
-                <p role="note" class="af-svc-note-bad">
+                <p role="note" class="af-svc-note-warn">
                     {move || info.with(|v| {
                         tt_with(
                             context,
@@ -1175,5 +1236,14 @@ mod tests {
             assert_eq!(observed.get(), None);
             assert_eq!(reads.load(Ordering::Relaxed), 3);
         });
+    }
+
+    #[test]
+    fn should_probe_failed_logo_retries_only_after_failure_on_new_refresh() {
+        assert!(!should_probe_failed_logo(false, true, 0, 1));
+        assert!(!should_probe_failed_logo(true, false, 0, 1));
+        assert!(!should_probe_failed_logo(true, true, 1, 1));
+        assert!(should_probe_failed_logo(true, true, 0, 1));
+        assert!(should_probe_failed_logo(true, true, u64::MAX, 0));
     }
 }

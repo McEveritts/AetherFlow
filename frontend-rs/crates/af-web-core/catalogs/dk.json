@@ -116,6 +116,7 @@
   "Administrative imports preserve provenance and stable server/user identities. Review every mutation before applying it.": "Administrativ import bevarer herkomst og stabile server-/brugeridentiteter. Gennemgå hver mutation, før du anvender den.",
   "Administrator": "Administrator",
   "Administrator audit events": "Administrator revisionsbegivenheder",
+  "Administrator required": "Administrator påkrævet",
   "Advanced archive filters": "Avancerede arkivfiltre",
   "Advertise this host as an exit node": "Annoncer denne vært som en udgangsnode",
   "Advertised routes saved; approve them in the tailnet console": "Annoncerede ruter gemt; godkend dem i tailnet-konsollen",

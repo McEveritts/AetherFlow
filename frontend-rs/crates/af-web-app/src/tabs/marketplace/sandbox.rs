@@ -375,23 +375,14 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                                 .flatten()
                                                 .map(|scope| {
                                                     let method = field(scope, &["method"]);
-                                                    // A break opportunity after each "/" lets a long route
-                                                    // wrap between path segments; <wbr> adds no text, so the
-                                                    // text content and accessible name stay the route itself.
-                                                    let route = field(scope, &["route"])
-                                                        .split_inclusive('/')
-                                                        .map(|segment| {
-                                                            let slash = segment.ends_with('/');
-                                                            view! {
-                                                                {segment.to_string()}
-                                                                {slash.then(|| view! { <wbr /> })}
-                                                            }
-                                                        })
-                                                        .collect_view();
+                                                    let route = field(scope, &["route"]);
+                                                    let title = if method.is_empty() {
+                                                        route.clone()
+                                                    } else {
+                                                        format!("{method} {route}")
+                                                    };
                                                     view! {
-                                                        // One inline-block box per scope: a long route wraps
-                                                        // inside its own fill instead of painting a second chip.
-                                                        <span class="af-mkt-scope">
+                                                        <span class="af-mkt-scope" title=title>
                                                             <b class="af-mkt-scope-method">{method}</b>
                                                             {" "}
                                                             {route}

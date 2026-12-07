@@ -123,7 +123,7 @@ fn split_receipt_line(formatted: &str, job_unit: &str) -> (String, String, Strin
     }
 }
 
-fn use_services_inventory() -> ApiResource {
+fn use_services_inventory() -> (ApiResource, RwSignal<u64>) {
     let context = app();
     let resource = ApiResource {
         data: RwSignal::new(Value::Null),
@@ -131,6 +131,7 @@ fn use_services_inventory() -> ApiResource {
         error: RwSignal::new(None),
         revision: RwSignal::new(0),
     };
+    let loaded_epoch = RwSignal::new(0u64);
     let generation = RwSignal::new(0u64);
     let reads = StoredValue::new_local(ResourceReads::default());
     on_cleanup(move || reads.update_value(|reads| reads.cancel()));
@@ -184,6 +185,7 @@ fn use_services_inventory() -> ApiResource {
                 Ok(value) => {
                     if context.finish_services_request(request, value.clone()) {
                         resource.data.set(value);
+                        loaded_epoch.update(|n| *n = n.wrapping_add(1));
                     }
                     resource.error.set(None);
                 }
@@ -196,13 +198,14 @@ fn use_services_inventory() -> ApiResource {
             resource.loading.set(false);
         });
     });
-    resource
+    (resource, loaded_epoch)
 }
 
 #[component]
 pub fn ServicesTab() -> impl IntoView {
     let context = app();
-    let inventory = use_services_inventory();
+    let (inventory, inventory_loaded_epoch) = use_services_inventory();
+    let inventory_loaded_epoch: Signal<u64> = inventory_loaded_epoch.into();
     let query = RwSignal::new(String::new());
     let status = RwSignal::new(
         context
@@ -657,6 +660,7 @@ pub fn ServicesTab() -> impl IntoView {
                                                             id
                                                             rows
                                                             refresh
+                                                            inventory_loaded_epoch
                                                             selected
                                                             logs_open
                                                             restarts

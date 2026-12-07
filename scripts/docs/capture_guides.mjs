@@ -44,6 +44,26 @@ const SECTION_ANCESTOR = `xpath=ancestor-or-self::*[${hasClass('af-section')} or
 const ROW_ANCESTOR = `xpath=ancestor::*[${hasClass('af-row')} or ${hasClass('af-v2-row')}][1]`;
 const SURFACE_ANCESTOR = `xpath=ancestor::*[${hasClass('af-section')} or ${hasClass('af-v2-section')} or ${hasClass('af-tile')} or ${hasClass('af-v2-tile')} or ${hasClass('af-row')} or ${hasClass('af-v2-row')} or ${hasClass('af-v2-callout')} or ${hasClass('af-svc-card')} or ${hasClass('af-mkt-card')} or ${hasClass('af-v2-panel')}][1]`;
 
+// Group Marketplace cards into visual grid rows so crops frame an entire row cleanly.
+async function gridRowCards(page, rowIndex = 0) {
+  const cards = page.locator('#main-content article.af-mkt-card');
+  const count = await cards.count();
+  const rows = [];
+  for (let i = 0; i < count; i += 1) {
+    const box = await cards.nth(i).boundingBox().catch(() => null);
+    if (!box) continue;
+    const rowY = Math.round(box.y / 8) * 8;
+    let row = rows.find((entry) => entry.y === rowY);
+    if (!row) {
+      row = { y: rowY, items: [] };
+      rows.push(row);
+    }
+    row.items.push(cards.nth(i));
+  }
+  rows.sort((a, b) => a.y - b.y);
+  return rows[rowIndex]?.items ?? [];
+}
+
 // Rows and tiles show one action; the rest are in the "More actions" menu.
 // Opens that menu so a guide step can point at an item inside it.
 async function openActionMenu(container) {
@@ -215,9 +235,14 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
     dimOpacity = 0.45,
     clipOverride = null,
     keepPointer = false,
-    // Optional: the crop never starts above this element's top edge (keeps a partial
-    // header line from peeking into the frame).
+    // Optional: the crop never starts above this element's top edge - cropTopPad
+    // (keeps a partial header line from peeking into the frame).
     cropTopLocator = null,
+    cropTopPad = 0,
+    // Optional: the crop never extends below this element's bottom edge + cropBottomPad
+    // (keeps a partial lower card row from peeking into the frame).
+    cropBottomLocator = null,
+    cropBottomPad = 0,
     // Optional: the page content's left edge (the sidebar's right border). A crop whose
     // left edge would fall inside the sidebar cuts its labels mid-word, so it snaps to the
     // content edge when nothing annotated lies left of it, or else takes the whole sidebar.
@@ -423,8 +448,27 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
 
     if (cropTopLocator) {
       const topBox = await cropTopLocator.boundingBox().catch(() => null);
-      if (topBox && topBox.y > y1) {
-        y1 = Math.min(topBox.y, y2 - 200);
+      if (topBox) {
+        const minAnnotatedTop = Math.min(
+          ...resolved.flatMap((r) => [r.rect.y, r.by - badgeRadius - 6]),
+        );
+        const topTarget = Math.max(0, topBox.y - cropTopPad);
+        if (topTarget > y1 && (cropTopPad === 0 || topTarget <= minAnnotatedTop)) {
+          y1 = Math.min(topTarget, y2 - 200);
+        }
+      }
+    }
+
+    if (cropBottomLocator) {
+      const bottomBox = await cropBottomLocator.boundingBox().catch(() => null);
+      if (bottomBox) {
+        const maxAnnotatedBottom = Math.max(
+          ...resolved.flatMap((r) => [r.rect.y + r.rect.height, r.by + badgeRadius + 6]),
+        );
+        const bottomTarget = Math.min(vp.height, bottomBox.y + bottomBox.height + cropBottomPad);
+        if (bottomTarget < y2 && bottomTarget >= maxAnnotatedBottom && bottomTarget >= y1 + 200) {
+          y2 = bottomTarget;
+        }
       }
     }
 
@@ -794,6 +838,7 @@ const GUIDE_STEPS = [
         const categoryWrap = page.locator('#main-content label.af-v2-select--inline').filter({ has: category }).first();
         const autobrrCard = page.locator('#main-content article', { hasText: 'Autobrr' }).first();
         const installBtn = autobrrCard.getByRole('button', { name: 'Install', exact: true });
+        const row1 = await gridRowCards(page, 0);
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
@@ -806,12 +851,13 @@ const GUIDE_STEPS = [
           contextLocators: [
             searchInput,
             categoryWrap,
-            autobrrCard,
-            page.locator('#main-content article', { hasText: 'AdGuard Home' }).first(),
+            ...(row1.length > 0 ? row1 : [autobrrCard, page.locator('#main-content article', { hasText: 'AdGuard Home' }).first()]),
             page.locator('#main-content .af-mkt-intro-actions').first(),
             page.locator('#main-content .af-mkt-summary').first(),
           ],
           contentEdgeLocator: page.locator('#main-content'),
+          cropBottomLocator: row1[0] || autobrrCard,
+          cropBottomPad: 10,
           minWidth: 1860,
           padX: 60,
           padY: 70,
@@ -840,6 +886,9 @@ const GUIDE_STEPS = [
         const searchInput = page.locator('#main-content input[type="search"], #main-content input[placeholder*="Search" i]').first();
         const categoryWrap = page.locator('#main-content label.af-v2-select--inline').filter({ has: category }).first();
         const firstCard = page.locator('#main-content article').first();
+        const row1 = await gridRowCards(page, 0);
+        const row2 = await gridRowCards(page, 1);
+        const bottomRow = row2.length > 0 ? row2 : row1;
 
         // Badge 2 sits in the free space right of the sub-tab strip, level with it, so it
         // never covers a tab label; its connector runs down to the Category control.
@@ -863,11 +912,13 @@ const GUIDE_STEPS = [
           contextLocators: [
             searchInput,
             categoryWrap,
-            firstCard,
+            ...(row1.length > 0 ? [...row1, ...row2] : [firstCard]),
             page.locator('#main-content .af-mkt-intro-actions').first(),
             page.locator('#main-content .af-mkt-summary').first(),
           ],
           contentEdgeLocator: page.locator('#main-content'),
+          cropBottomLocator: bottomRow[0] || firstCard,
+          cropBottomPad: 10,
           minWidth: 1860,
           minHeight: 740,
           padX: 60,
@@ -890,16 +941,21 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const installBtn = autobrrCard.getByRole('button', { name: 'Install', exact: true });
-        const neighbors = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
+        const row1 = await gridRowCards(page, 0);
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: installBtn, placement: 'right' },
           ],
-          contextLocators: [autobrrCard, neighbors],
-          minWidth: 1320,
-          minHeight: 540,
-          padX: 64,
+          contextLocators: row1.length > 0 ? row1 : [autobrrCard],
+          contentEdgeLocator: page.locator('#main-content'),
+          cropTopLocator: row1[0] || autobrrCard,
+          cropTopPad: 20,
+          cropBottomLocator: row1[0] || autobrrCard,
+          cropBottomPad: 10,
+          minWidth: 1600,
+          minHeight: 320,
+          padX: 60,
           padY: 64,
         }, optimize);
       } finally {
@@ -960,16 +1016,21 @@ const GUIDE_STEPS = [
         await busyBlock.waitFor({ state: 'visible', timeout: 10_000 });
         const progressTarget = busyBlock;
         const logBtn = autobrrCard.getByRole('button', { name: 'Deployment logs' });
-        const neighbor = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
+        const row1 = await gridRowCards(page, 0);
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locators: [progressTarget, logBtn], placement: 'top-right' },
           ],
-          contextLocators: [autobrrCard, neighbor],
-          minWidth: 1360,
-          minHeight: 560,
-          padX: 64,
+          contextLocators: row1.length > 0 ? row1 : [autobrrCard],
+          contentEdgeLocator: page.locator('#main-content'),
+          cropTopLocator: row1[0] || autobrrCard,
+          cropTopPad: 20,
+          cropBottomLocator: row1[0] || autobrrCard,
+          cropBottomPad: 10,
+          minWidth: 1600,
+          minHeight: 320,
+          padX: 60,
           padY: 64,
         }, optimize);
       } finally {
@@ -990,18 +1051,21 @@ const GUIDE_STEPS = [
 
         const releaseNotes = absCard.getByRole('link', { name: 'Release notes for v2.20.0' });
         const updateBtn = absCard.getByRole('button', { name: 'Update Audiobookshelf', exact: true });
-        const leftNeighbor = page.locator('#main-content article', { hasText: 'AdGuard Home' }).first();
-        const rightNeighbor = page.locator('#main-content article', { hasText: 'Autobrr' }).first();
+        const row1 = await gridRowCards(page, 0);
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: releaseNotes, placement: 'right' },
-            { num: 2, locator: updateBtn, placement: 'bottom-left' },
+            { num: 2, locator: updateBtn, placement: 'right', dx: 48 },
           ],
-          contextLocators: [leftNeighbor, absCard, rightNeighbor],
+          contextLocators: row1.length > 0 ? row1 : [absCard],
           contentEdgeLocator: page.locator('#main-content'),
+          cropTopLocator: row1[0] || absCard,
+          cropTopPad: 20,
+          cropBottomLocator: row1[0] || absCard,
+          cropBottomPad: 10,
           minWidth: 1600,
-          minHeight: 540,
+          minHeight: 320,
           padX: 60,
           padY: 64,
         }, optimize);
@@ -1023,16 +1087,22 @@ const GUIDE_STEPS = [
 
         const extMenu = await openActionMenu(adguardCard);
         const extBtn = extMenu.getByRole('button', { name: 'External access', exact: true });
-        const neighbor = page.locator('#main-content article', { hasText: 'Audiobookshelf' }).first();
+        const row1 = await gridRowCards(page, 0);
+        const row2 = await gridRowCards(page, 1);
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
             { num: 1, locator: extBtn, placement: 'right' },
           ],
-          contextLocators: [adguardCard, neighbor],
-          minWidth: 1360,
+          contextLocators: [...row1, ...row2, extMenu],
+          contentEdgeLocator: page.locator('#main-content'),
+          cropTopLocator: row1[0] || adguardCard,
+          cropTopPad: 20,
+          cropBottomLocator: row2[0] || row1[0] || adguardCard,
+          cropBottomPad: 10,
+          minWidth: 1600,
           minHeight: 540,
-          padX: 64,
+          padX: 60,
           padY: 64,
         }, optimize);
       } finally {

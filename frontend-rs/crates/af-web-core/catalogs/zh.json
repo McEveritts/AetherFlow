@@ -116,6 +116,7 @@
   "Administrative imports preserve provenance and stable server/user identities. Review every mutation before applying it.": "管理导入保留来源和稳定的服务器/用户身份。在应用之前检查每个突变。",
   "Administrator": "行政人员",
   "Administrator audit events": "管理员审核事件",
+  "Administrator required": "需要管理员权限",
   "Advanced archive filters": "高级存档过滤器",
   "Advertise this host as an exit node": "将此主机通告为退出节点",
   "Advertised routes saved; approve them in the tailnet console": "已保存广告路线；在 tailnet 控制台中批准它们",

@@ -4839,10 +4839,10 @@ const SVCMKT_V2_HEAVY_CUSTOM_PROPERTY_ALLOW_LIST: &[(&str, &str, &str, &str)] = 
         "hover fill (background-color, not a border) one step above --af-svc-outline-ctrl-bg on the dark v1 Network host; v2 dialog and light hosts reset it to surface-3",
     ),
     (
-        r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit))"#,
+        r#"[data-ui="v2"]:where(.af-overview)"#,
         "--af-chart-hover-stroke",
         "var(--af-v2-border-strong)",
-        "Dashboard chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
+        "Overview chart token bridge: the dashed SVG hover crosshair of AreaChart / TimeSparkline (an SVG `stroke`, not a box border)",
     ),
     (
         r#"[data-ui="v2"]:where(.af-streaming) .af-chart"#,
@@ -4926,7 +4926,7 @@ fn svcmkt_v2_heavy_custom_properties_are_allow_listed() {
   --af-svc-outline-divider: var(--af-v2-border-default);
 }
 [data-ui="v2"] .af-mkt-card { --af-mkt-edge: var(--af-v2-border-strong); }
-[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
+[data-ui="v2"]:where(.af-overview) { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 [data-ui="v2"]:where(.af-streaming) .af-chart { --af-chart-hover-stroke: var(--af-v2-border-strong); }
 :root { --af-v2-border-default: #1f2937; }
 "#;
@@ -5428,8 +5428,7 @@ fn check_confirm_cancel_single_skin(css: &str, confirm_src: &str) -> Vec<String>
                 ));
             }
             if css_selector_interaction_state(sel) == "rest"
-                && selector_subject(sel).replace(SVCMKT_V2_FLOWAI_GUARD, "")
-                    == r#".af-btn[data-variant="ghost"]"#
+                && selector_subject(sel) == r#".af-btn[data-variant="ghost"]"#
             {
                 ghost_skin = true;
             }
@@ -5558,16 +5557,25 @@ fn streaming_confirm_dialog_cancel_keeps_exemption() {
     );
 }
 
-// --- FlowAI guard: generic skins in the shared section never reach FlowAI ---
+// --- Positive scoping: shared sections declare the exact roots they style ---
 
-/// The zero-specificity guard every rule in the Svc/Mkt shared section carries on its subject
-/// compound. `:where` keeps cascade outcomes against the page sections unchanged, and a complex
-/// `:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)` on the subject cannot be
-/// satisfied by some other `[data-ui="v2"]` ancestor. It keeps the generic skins off the signed-off
-/// v2 pages: FlowAI, the Dashboard (Overview), Network, Cluster, Settings, Files (McBrowser and File Share),
-/// Users, Quotas and Audit.
-const SVCMKT_V2_FLOWAI_GUARD: &str =
-    ":where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))";
+/// The zero-specificity positive scope every rule in `UI v2 shared additions (Svc/Mkt B1)` carries
+/// on its `[data-ui="v2"]` compound. `.af-svc-outline` is intentionally omitted so Network's
+/// `OutlineManagerAccess` keeps Network's own `NC-B1` + `Services v2: dialogs (B3)` styling.
+const SVCMKT_V2_POSITIVE_SCOPE: &str =
+    ":where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox)";
+const SVCMKT_V2_ALLOWED_ROOTS: [&str; 7] = [
+    "af-services",
+    "af-marketplace",
+    "af-svc-logs-host",
+    "af-svc-logs",
+    "af-svc-remediation",
+    "af-svc-creds",
+    "af-inbox",
+];
+const DASHBOARD_V2_OVERVIEW_SCOPE: &str = ":where(.af-overview)";
+const DASHBOARD_V2_SHARED_SCOPE: &str = ":where(.af-overview, .af-flowai, .af-inbox)";
+const DASHBOARD_V2_ALLOWED_ROOTS: [&str; 3] = ["af-overview", "af-flowai", "af-inbox"];
 const FLOWAI_PAGE_CSS_END_MARKER: &str = "/* === end FlowAI v2 (B3) === */";
 
 fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
@@ -5577,10 +5585,19 @@ fn css_marker_line(raw_css: &str, marker: &str) -> Option<usize> {
         .find_map(|(idx, line)| (line.trim() == marker).then_some(idx + 1))
 }
 
-/// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must carry `SVCMKT_V2_FLOWAI_GUARD` on its
-/// subject compound (before any pseudo-element), may not mention `.af-flowai`, `.af-overview`,
-/// `.af-network`, `.af-cluster`, `.af-settings`, `.af-files`, `.af-users`, `.af-quotas` or `.af-audit` any other way, and the section must stay after FlowAI's page CSS: both define `[data-ui="v2"] .af-v2-facts` at equal
-/// specificity, and Services' fact grid relies on ours coming later.
+fn svcmkt_scope_after_pseudo_element(sel: &str) -> bool {
+    selector_compounds(sel).into_iter().any(|compound| {
+        compound.find("::").is_some_and(|pe| {
+            compound
+                .find(SVCMKT_V2_POSITIVE_SCOPE)
+                .is_some_and(|at| at > pe)
+        })
+    })
+}
+
+/// Every selector in "UI v2 shared additions (Svc/Mkt B1)" must be positively scoped with
+/// `SVCMKT_V2_POSITIVE_SCOPE` on its `[data-ui="v2"]` compound (never naming foreign pages or
+/// `.af-svc-outline`), and the section must stay after FlowAI's page CSS until #17 lands.
 fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let (name, start_marker, end_marker) = SVCMKT_V2_SECTION_MARKERS[0];
@@ -5616,38 +5633,41 @@ fn check_svcmkt_shared_section_flowai_guard(raw_css: &str) -> Vec<String> {
         {
             checked += 1;
             let line = rule.selector_line;
-            let unguarded = sel.replace(SVCMKT_V2_FLOWAI_GUARD, "");
             if [
                 "af-flowai",
                 "af-overview",
                 "af-network",
                 "af-cluster",
+                "af-streaming",
                 "af-settings",
                 "af-files",
                 "af-users",
                 "af-quotas",
                 "af-audit",
+                "af-svc-outline",
             ]
             .iter()
-            .any(|page| unguarded.contains(page))
+            .any(|page| sel.contains(page))
             {
                 violations.push(format!(
-                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-files`, `.af-users`, `.af-quotas` or `.af-audit` outside the zero-specificity guard `{SVCMKT_V2_FLOWAI_GUARD}` (a bare `:not(…)` changes specificity; an ancestor `[data-ui=\"v2\"]:not(.af-flowai)` is satisfied by any other v2 ancestor)"
+                    "[v2-flowai-guard-form] frontend-rs/styles/input.css:{line} `{sel}` names a foreign page root or `.af-svc-outline`; positively scope with `{SVCMKT_V2_POSITIVE_SCOPE}` instead"
                 ));
                 continue;
             }
-            let subject = selector_subject(sel);
-            match subject.find(SVCMKT_V2_FLOWAI_GUARD) {
-                None => violations.push(format!(
-                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-flowai`, `.af-overview`, `.af-network`, `.af-cluster`, `.af-settings`, `.af-files`, `.af-users`, `.af-quotas` or `.af-audit`: add `{SVCMKT_V2_FLOWAI_GUARD}` to its subject compound"
-                )),
-                Some(at) => {
-                    if subject.find("::").is_some_and(|pe| pe < at) {
-                        violations.push(format!(
-                            "[v2-flowai-guard-after-pseudo-element] frontend-rs/styles/input.css:{line} `{sel}` puts the guard after a pseudo-element, which invalidates the rule"
-                        ));
-                    }
-                }
+            if svcmkt_scope_after_pseudo_element(sel) {
+                violations.push(format!(
+                    "[v2-flowai-guard-after-pseudo-element] frontend-rs/styles/input.css:{line} `{sel}` puts `{SVCMKT_V2_POSITIVE_SCOPE}` after a pseudo-element, which invalidates the rule"
+                ));
+                continue;
+            }
+            let positively_scoped = css_v2_compound_has(sel, SVCMKT_V2_POSITIVE_SCOPE)
+                && css_selector_requires_class(sel, &|class| {
+                    SVCMKT_V2_ALLOWED_ROOTS.contains(&class)
+                });
+            if !positively_scoped {
+                violations.push(format!(
+                    "[v2-flowai-guard-missing] frontend-rs/styles/input.css:{line} `{sel}` is not positively scoped to Services, Marketplace, and their standalone dialog hosts: put `{SVCMKT_V2_POSITIVE_SCOPE}` on its `[data-ui=\"v2\"]` compound"
+                ));
             }
         }
     }
@@ -5664,7 +5684,7 @@ fn svcmkt_shared_section_skins_never_reach_flowai() {
     let violations = check_svcmkt_shared_section_flowai_guard(&read_input_css());
     assert!(
         violations.is_empty(),
-        "FlowAI guard violations in the Svc/Mkt shared section ({}):\n{}",
+        "Positive scoping violations in the Svc/Mkt shared section ({}):\n{}",
         violations.len(),
         violations.join("\n")
     );
@@ -5678,18 +5698,18 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
         )
     };
     let good = wrap(
-        r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { gap: 7px; }
-  [data-ui="v2"] .af-v2-seg:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *))::-webkit-scrollbar { display: none; }
-  html[data-touch-mode="true"] [data-ui="v2"] :is(
+        r#"  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) .af-btn { gap: 7px; }
+  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) .af-v2-seg::-webkit-scrollbar { display: none; }
+  html[data-touch-mode="true"] [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) :is(
     .af-btn,
     .af-menu > button
-  ):where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { min-height: 44px; }
+  ) { min-height: 44px; }
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-menu > .af-btn:not(:disabled):hover:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { color: red; }
+    [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) .af-menu > .af-btn:not(:disabled):hover { color: red; }
   }"#,
     );
     let ok = check_svcmkt_shared_section_flowai_guard(&good);
-    assert!(ok.is_empty(), "guarded fixture must pass: {ok:?}");
+    assert!(ok.is_empty(), "positively scoped fixture must pass: {ok:?}");
 
     let cases = [
         (
@@ -5697,63 +5717,36 @@ fn svcmkt_flowai_guard_check_rejects_unguarded_and_misplaced_guards() {
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)), [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
+            r#"  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) .af-btn, [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"]:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) .af-v2-facts { display: grid; }"#,
+            r#"  [data-ui="v2"] :is(.af-services, .af-marketplace) .af-v2-facts { display: grid; }"#,
             "[v2-flowai-guard-missing]",
         ),
         (
-            r#"  [data-ui="v2"]:not(.af-flowai) .af-empty { padding: 48px 16px; }"#,
+            r#"  [data-ui="v2"]:where(.af-services, .af-marketplace) .af-btn { gap: 7px; }"#,
+            "[v2-flowai-guard-missing]",
+        ),
+        (
+            r#"  [data-ui="v2"] .af-btn:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) { gap: 7px; }"#,
+            "[v2-flowai-guard-missing]",
+        ),
+        (
+            r#"  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-flowai) .af-btn { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:not(.af-flowai *) { gap: 7px; }"#,
+            r#"  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox, .af-svc-outline) .af-btn { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
-        (
-            r#"  [data-ui="v2"] .af-v2-seg::-webkit-scrollbar:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { display: none; }"#,
-            "[v2-flowai-guard-after-pseudo-element]",
-        ),
-        // The FlowAI-only guard no longer suffices: the skin would still reach the Overview.
-        (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *)) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
-        ),
-        (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *)):not(.af-overview *) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
-        ),
-        (
-            r#"  [data-ui="v2"]:not(.af-overview) .af-v2-facts:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *, .af-audit *)) { display: grid; }"#,
-            "[v2-flowai-guard-form]",
-        ),
-        // The two-page guard no longer suffices either: the skin would still reach Network and Cluster.
         (
             r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *)) { gap: 7px; }"#,
             "[v2-flowai-guard-form]",
         ),
         (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *)) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
-        ),
-        (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *)) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
-        ), // The five-page guard no longer suffices: the skin would still reach Files.
-        (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *)) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
-        ),
-        // Files' six-page guard no longer suffices: the skin would still reach Users, Quotas and Audit.
-        (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *)) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
-        ),
-        (
-            r#"  [data-ui="v2"] .af-btn:where(:not(.af-flowai *, .af-overview *, .af-network *, .af-cluster *, .af-settings *, .af-files *, .af-users *, .af-quotas *)) { gap: 7px; }"#,
-            "[v2-flowai-guard-form]",
+            r#"  [data-ui="v2"]::before:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) { content: ""; }"#,
+            "[v2-flowai-guard-after-pseudo-element]",
         ),
     ];
     for (body, tag) in cases {
@@ -6005,7 +5998,7 @@ fn nc_page_section_ranges_cover_the_network_and_cluster_sections() {
         .iter()
         .position(|line| {
             line.trim()
-                == r#"[data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-settings)):where(:not(.af-files)):where(:not(.af-users, .af-quotas, .af-audit)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
+                == r#"[data-ui="v2"]:where(.af-overview, .af-flowai, .af-inbox) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {"#
         })
         .map(|idx| idx + 1)
         .expect("the Dashboard selected-row left rule is present");
@@ -6809,364 +6802,25 @@ fn v2_nc_facts_reset_the_flowai_approval_fact_styles() {
 
 // --- Other pages' shared skins never reach Network or Cluster ---
 
-const NC_PAGE_ROOT_EXCLUSIONS: [&str; 2] = [".af-network *", ".af-cluster *"];
 const NC_DASHBOARD_SHARED_MARKERS: (&str, &str) = (
     "/* === UI v2 shared additions (Dashboard B1) === */",
     "/* === end UI v2 shared additions (Dashboard B1) === */",
 );
-/// The Dashboard shared-section selectors that carry a page exclusion, by identity: each is listed
-/// without its `:where(:not(…))`, sorted, once per occurrence in `input.css`. Dropping a guard,
-/// moving one or adding a rule changes this list or the next one.
-const NC_DASHBOARD_EXCLUDED_SELECTORS: &[&str] = &[
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary:not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"]):disabled"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="danger"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-drawer dialog.af-modal"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-empty"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-empty h3"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-empty p"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input::placeholder"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input:focus"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-input:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-modal-head .af-btn:not([role="switch"])"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-modal-head .af-btn:not([role="switch"])"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-modal-head .af-btn:not([role="switch"]):not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-tag"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-tag-accent"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-btn[data-tone="accent"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-btn[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-title"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-title > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="accent"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="bad"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="bad"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="warn"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="warn"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="warn"] > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-code"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts dd"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts dt"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--inline"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--inline dd"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--inline dt"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-facts--wide"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-field"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-field > label"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meta"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-row"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-row + .af-v2-row"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-rows"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-section-head"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-section-head .af-v2-tools"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-section-head > :is(h2, h3)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"])"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:not([aria-pressed="true"]):not([aria-selected="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg::-webkit-scrollbar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline > select"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline > select:focus"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline:focus-within"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-toolbar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-tools"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, .af-input) option"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline):not(:disabled):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) dialog.af-modal"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) dialog.af-modal .af-modal-head"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress::-moz-progress-bar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress::-webkit-progress-bar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress::-webkit-progress-value"#,
-    r#"html:not([data-touch-mode="false"]) [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-segmented > .af-tab, .af-modal-head .af-btn:not([role="switch"]) )"#,
-    r#"html:not([data-touch-mode="false"]) [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-v2-disclosure > summary, .af-v2-select, select.af-v2-input, .af-v2-select--inline, .af-v2-select--inline > select, .af-btn, .af-btn-primary, .af-segmented > .af-tab )"#,
-    r#"html:not([data-touch-mode="false"]) [data-ui="v2"]:where(:not(.af-streaming)) :is(.af-input, .af-v2-select--inline > select)"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-code"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-seg button:is([aria-pressed="true"], [aria-selected="true"])"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) :is(select.af-v2-input, .af-v2-select, .af-v2-select--inline > select, select.af-input)"#,
-    r#"html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-segmented > .af-tab, .af-modal-head .af-btn:not([role="switch"]) )"#,
-    r#"html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-streaming)) :is( .af-v2-seg button, .af-v2-disclosure > summary, .af-v2-select, select.af-v2-input, .af-v2-select--inline, .af-v2-select--inline > select, .af-btn, .af-btn-primary, .af-segmented > .af-tab, .af-input )"#,
-];
-/// The rest of the Dashboard shared section: selectors with no page exclusion, listed the same way.
-/// A new one is a decision to make: give it the page exclusion, or add it here after checking what
-/// it does on Network and Cluster.
-const NC_DASHBOARD_UNEXCLUDED_SELECTORS: &[&str] = &[
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary:disabled"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn-primary[aria-disabled="true"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[aria-disabled="true"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[aria-pressed="true"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="accent"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="accent"]:not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="warn"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[data-tone="warn"]:not(:disabled):not([aria-disabled="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart path.af-wasm-area-curve"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart path.af-wasm-secondary-curve"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart svg text"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-chart-tooltip"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-disclosure"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-disclosure:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid + p"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td):is(:first-child, :last-child)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible tr[aria-selected="true"] > td"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid tbody tr:not([data-grid-spacer]) > td"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid tbody tr:not([data-grid-spacer]):hover > td"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid th"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-grid thead"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-danger"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-info"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-ok"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-notice-warn"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-ov-row:has(> .af-v2-panel:first-child .af-empty):has(> .af-v2-panel:last-child .af-empty)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-head"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-head > :is(h2, h3)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-title"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-section-title"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:is(.af-tab-active, [aria-pressed="true"], [aria-selected="true"])"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:not(.af-tab-active):not([aria-pressed="true"]):not([aria-selected="true"]):hover"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-segmented::-webkit-scrollbar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-skeleton"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-body"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-body--mono"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-content"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-main"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout-main > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="bad"] > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="ok"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="ok"] :is(.af-v2-callout-main, .af-v2-callout-title) > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-callout[data-tone="ok"] > .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary .af-v2-disclosure-chev"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary > .af-icon:first-child"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary::-webkit-details-marker"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary::marker"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure > summary:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure[open] > summary .af-v2-disclosure-chev"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-disclosure[open] > summary > .af-icon:first-child"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-hint"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-legend"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-legend :is(b, strong)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-legend > span"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-buffer"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="bad"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="danger"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="muted"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="ok"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="series-2"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="two"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter-fill[data-tone="warn"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="bad"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="danger"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="muted"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="ok"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="series-2"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="two"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-meter[data-tone="warn"] .af-v2-meter-fill"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel .af-empty"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel .af-grid-empty"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel--pad"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel--pad"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-head"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-head .af-v2-tools"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-head :is(h2, h3)"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-panel-lede"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select--inline > label"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-select:focus-visible"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack--lg"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack--thin"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="bad"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="muted"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="ok"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="series-2"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="two"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stack-seg[data-tone="warn"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-label"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-label .af-icon"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-sub"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-unit"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-value"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stat-value"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stats"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-stats"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch--two"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="bad"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="muted"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="ok"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="series-2"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="two"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-swatch[data-tone="warn"]"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table tbody tr:hover td"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table tbody tr:last-child td"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table td"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table th"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-table-num"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-tile"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-toolbar .af-v2-input-wrap"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) .af-v2-toolbar .af-v2-input-wrap"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="bad"]::-moz-progress-bar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="bad"]::-webkit-progress-value"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="muted"]::-moz-progress-bar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="muted"]::-webkit-progress-value"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="ok"]::-moz-progress-bar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="ok"]::-webkit-progress-value"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="warn"]::-moz-progress-bar"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) progress[data-tone="warn"]::-webkit-progress-value"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) select.af-input"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) select.af-v2-input"#,
-    r#"[data-ui="v2"]:where(:not(.af-streaming)) select.af-v2-input:focus-visible"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-btn:not([role="switch"])[aria-pressed="true"]"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-empty h3:is(.text-slate-100, .text-slate-200, .text-slate-300, .text-white):not(.af-btn-primary):not([data-tone="primary"]):not(.af-skip-link)"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-segmented > .af-tab:is(.af-tab-active, [aria-pressed="true"], [aria-selected="true"])"#,
-    r#"html[data-theme="light"] [data-ui="v2"]:where(:not(.af-streaming)) .af-v2-tile"#,
-];
-/// A shared selector written for another page's root may use `[data-ui="v2"]` as its subject.
-const NC_OTHER_PAGE_ROOTS: [&str; 4] = [
-    ".af-flowai",
-    ".af-overview",
-    ".af-services",
-    ".af-marketplace",
-];
-/// The one selector that cannot be excluded: it matches the page roots themselves, which a
-/// descendant exclusion cannot reach. It is allowed only while it declares nothing but the Dashboard's
-/// chart tokens, which neither page reads.
-const NC_INERT_DASHBOARD_SELECTOR: &str = STREAMING_EXCLUSION;
-const NC_INERT_PROPERTY_PREFIX: &str = "--af-chart-";
 
-/// Index of the `)` that closes a group whose `(` has just been consumed.
-fn css_group_end(rest: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (idx, c) in rest.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Some(idx),
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// A selector without its `:where(:not(… *))` page exclusions: the identity the inventories list.
-/// An exclusion of a page root itself, such as `STREAMING_EXCLUSION`, is part of the identity.
-fn selector_without_page_exclusions(sel: &str) -> String {
-    let sel = normalize_selector_whitespace(sel);
-    let mut out = String::new();
-    let mut rest = sel.as_str();
-    while let Some(at) = rest.find(":where(:not(") {
-        let body = &rest[at + ":where(".len()..];
-        let Some(close) = css_group_end(body) else {
-            break;
-        };
-        let excludes_descendants = body[..close].contains(" *");
-        let keep = if excludes_descendants {
-            at
-        } else {
-            at + ":where(".len() + close + 1
-        };
-        out.push_str(&rest[..keep]);
-        rest = &body[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Whether the selector's subject is a v2 page root itself, which no descendant exclusion can keep
-/// it off.
-fn selector_matches_a_page_root(sel: &str) -> bool {
-    let subject = css_split_not_groups(selector_subject(sel)).1;
-    subject.contains("[data-ui=")
-        && !NC_OTHER_PAGE_ROOTS
-            .iter()
-            .any(|page| line_has_token_boundary(&subject, page))
-}
-
-/// `- ` lines for pinned selectors that are gone, `+ ` lines for selectors that are new.
-fn nc_inventory_diff(pinned: &[&str], found: &[String]) -> String {
-    let mut unmatched: Vec<&str> = found.iter().map(String::as_str).collect();
-    let mut lines = Vec::new();
-    for wanted in pinned {
-        match unmatched.iter().position(|sel| sel == wanted) {
-            Some(at) => {
-                unmatched.remove(at);
-            }
-            None => lines.push(format!("  - {wanted}")),
-        }
-    }
-    unmatched.sort_unstable();
-    lines.extend(unmatched.iter().map(|sel| format!("  + {sel}")));
-    lines.join("\n")
-}
-
-/// Whether the subject compound carries one `:where(:not(…))` that lists both page exclusions
-/// before any pseudo-element. The `:where(` must hold that `:not(…)` and nothing else.
-fn selector_excludes_network_and_cluster(sel: &str) -> bool {
-    let subject = selector_subject(sel);
-    let end = subject.find("::").unwrap_or(subject.len());
-    let head = &subject[..end];
-    head.match_indices(":where(:not(").any(|(at, open)| {
-        let rest = &head[at + open.len()..];
-        let Some(close) = css_group_end(rest) else {
-            return false;
-        };
-        // `:where(:not(…), *)` would exclude nothing.
-        if !rest[close + 1..].starts_with(')') {
-            return false;
-        }
-        let listed: Vec<&str> = split_top_level_commas(&rest[..close])
-            .into_iter()
-            .map(str::trim)
-            .collect();
-        NC_PAGE_ROOT_EXCLUSIONS
-            .iter()
-            .all(|root| listed.contains(root))
-    })
-}
-
-/// The Dashboard's excluded selectors and every selector of the Svc/Mkt shared section must keep
-/// off `.af-network` and `.af-cluster`.
-fn check_other_pages_shared_skins_exclude_nc(
-    raw_css: &str,
-    pinned_excluded: &[&str],
-    pinned_unexcluded: &[&str],
-) -> Vec<String> {
+/// Both shared-additions blocks (`Dashboard B1` and `Svc/Mkt B1`) are positively scoped to their
+/// own roots, and `--af-chart-*` tokens stay on `[data-ui="v2"]:where(.af-overview)` only so they
+/// never reach Network, Cluster, or any sibling v2 root.
+fn check_other_pages_shared_skins_exclude_nc(raw_css: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let svcmkt = SVCMKT_V2_SECTION_MARKERS[0];
     let sections = [
-        (NC_DASHBOARD_SHARED_MARKERS, true),
-        ((svcmkt.1, svcmkt.2), false),
+        (NC_DASHBOARD_SHARED_MARKERS, true, "Dashboard B1"),
+        ((svcmkt.1, svcmkt.2), false, "Svc/Mkt B1"),
     ];
     let stripped = strip_css_comments(raw_css);
     let rules = parse_css_rules(&stripped);
 
-    for ((start_marker, end_marker), is_dashboard) in sections {
+    for ((start_marker, end_marker), is_dashboard, label) in sections {
         let (Some(start), Some(end)) = (
             css_marker_line(raw_css, start_marker),
             css_marker_line(raw_css, end_marker),
@@ -7177,8 +6831,6 @@ fn check_other_pages_shared_skins_exclude_nc(
             continue;
         };
         let mut checked = 0usize;
-        let mut excluded_found = Vec::new();
-        let mut unexcluded_found = Vec::new();
         for rule in &rules {
             if rule.selector_line < start
                 || rule.selector_line > end
@@ -7187,90 +6839,63 @@ fn check_other_pages_shared_skins_exclude_nc(
                 continue;
             }
             let line = rule.selector_line;
+            let declares_chart = rule
+                .declarations
+                .iter()
+                .any(|(_, prop, _)| prop.starts_with("--af-chart-"));
             for sel in split_top_level_commas(&rule.selector)
                 .into_iter()
                 .map(str::trim)
-                // A rule on `:root` itself declares tokens; `:root … .x` is checked like any other.
                 .filter(|s| !s.is_empty() && !selector_subject(s).starts_with(":root"))
             {
-                // Settings', Files' and the admin pages' root exclusions are their own guards' to
-                // check (`settings_v2_css_is_scoped_and_other_pages_exclude_it`,
-                // `files_v2_css_is_scoped_and_other_pages_exclude_it`,
-                // `admin_v2_exclusions_keep_shared_skins_off_users_quotas_and_audit`); they do not
-                // change which selector this is.
-                let identity = sel
-                    .replace(SETTINGS_V2_ROOT_GUARD, "")
-                    .replace(FILES_V2_ROOT_GUARD, "")
-                    .replace(ADMIN_V2_ROOT_GUARD, "");
-                if is_dashboard && identity == NC_INERT_DASHBOARD_SELECTOR {
-                    if rule
-                        .declarations
-                        .iter()
-                        .any(|(_, prop, _)| !prop.starts_with(NC_INERT_PROPERTY_PREFIX))
-                    {
+                checked += 1;
+                let names_nc = sel.contains("af-network") || sel.contains("af-cluster");
+                if is_dashboard {
+                    let subject_is_root = selector_subject(sel).contains("[data-ui=");
+                    if names_nc {
                         violations.push(format!(
-                            "[v2-nc-exclusion-inert-rule] frontend-rs/styles/input.css:{line} `{sel}` matches the Network and Cluster roots and may declare only `{NC_INERT_PROPERTY_PREFIX}*` tokens"
+                            "[v2-nc-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` in {label} names `.af-network` or `.af-cluster`"
+                        ));
+                    } else if declares_chart || subject_is_root {
+                        let overview_only = css_v2_compound_has(sel, DASHBOARD_V2_OVERVIEW_SCOPE)
+                            && css_selector_requires_class(sel, &|class| class == "af-overview");
+                        if !overview_only {
+                            violations.push(format!(
+                                "[v2-nc-overview-scope-missing] frontend-rs/styles/input.css:{line} `{sel}` in {label} declares `--af-chart-*` or targets `[data-ui=\"v2\"]` directly and must carry `{DASHBOARD_V2_OVERVIEW_SCOPE}` (Overview only)"
+                            ));
+                        }
+                    } else {
+                        let positively_scoped =
+                            (css_v2_compound_has(sel, DASHBOARD_V2_OVERVIEW_SCOPE)
+                                || css_v2_compound_has(sel, DASHBOARD_V2_SHARED_SCOPE))
+                                && css_selector_requires_class(sel, &|class| {
+                                    DASHBOARD_V2_ALLOWED_ROOTS.contains(&class)
+                                });
+                        if !positively_scoped {
+                            violations.push(format!(
+                                "[v2-nc-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` in {label} can reach Network or Cluster: scope it to `{DASHBOARD_V2_OVERVIEW_SCOPE}` or `{DASHBOARD_V2_SHARED_SCOPE}`"
+                            ));
+                        }
+                    }
+                } else {
+                    let positively_scoped = !names_nc
+                        && !sel.contains("af-svc-outline")
+                        && css_v2_compound_has(sel, SVCMKT_V2_POSITIVE_SCOPE)
+                        && css_selector_requires_class(sel, &|class| {
+                            SVCMKT_V2_ALLOWED_ROOTS.contains(&class)
+                        });
+                    if !positively_scoped {
+                        violations.push(format!(
+                            "[v2-nc-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` in {label} can reach Network or Cluster (or names `.af-svc-outline`): scope it to `{SVCMKT_V2_POSITIVE_SCOPE}`"
                         ));
                     }
-                    continue;
-                }
-                // Selectors written for the roots themselves: a descendant exclusion cannot help.
-                if selector_matches_a_page_root(sel) {
-                    violations.push(format!(
-                        "[v2-nc-exclusion-root-selector] frontend-rs/styles/input.css:{line} `{sel}` matches the page roots; only the Dashboard section's `{NC_INERT_DASHBOARD_SELECTOR}` token rule is allowed to"
-                    ));
-                }
-                if is_dashboard {
-                    // The excluded set: selectors that carry a `:where(:not(…))` naming a page root.
-                    let carries_page_exclusion = sel.contains(":where(:not(")
-                        && [
-                            "af-services",
-                            "af-marketplace",
-                            "af-svc-",
-                            "af-network",
-                            "af-cluster",
-                        ]
-                        .iter()
-                        .any(|page| sel.contains(page));
-                    if !carries_page_exclusion {
-                        unexcluded_found.push(normalize_selector_whitespace(&identity));
-                        continue;
-                    }
-                    excluded_found.push(selector_without_page_exclusions(&identity));
-                }
-                checked += 1;
-                if !selector_excludes_network_and_cluster(sel) {
-                    violations.push(format!(
-                        "[v2-nc-exclusion-missing] frontend-rs/styles/input.css:{line} `{sel}` can match inside `.af-network` or `.af-cluster`: exclude both in a `:where(:not(…))` on its subject compound, before any pseudo-element"
-                    ));
                 }
             }
         }
-        if is_dashboard {
-            for (name, pinned, found) in [
-                (
-                    "NC_DASHBOARD_EXCLUDED_SELECTORS",
-                    pinned_excluded,
-                    &excluded_found,
-                ),
-                (
-                    "NC_DASHBOARD_UNEXCLUDED_SELECTORS",
-                    pinned_unexcluded,
-                    &unexcluded_found,
-                ),
-            ] {
-                let diff = nc_inventory_diff(pinned, found);
-                if !diff.is_empty() {
-                    violations.push(format!(
-                        "[v2-nc-exclusion-inventory] the Dashboard shared section differs from {name} (- gone, + new):\n{diff}"
-                    ));
-                }
-            }
-        }
-        if !is_dashboard && checked == 0 {
-            violations.push(
-                "[v2-nc-exclusion-section-empty] no Svc/Mkt shared selectors found".to_string(),
-            );
+        if checked == 0 {
+            violations.push(format!(
+                "[v2-nc-exclusion-section-empty] no selectors found in `{label}`"
+            ));
         }
     }
     violations
@@ -7278,17 +6903,7 @@ fn check_other_pages_shared_skins_exclude_nc(
 
 #[test]
 fn v2_other_pages_shared_skin_exclusions_cover_network_and_cluster() {
-    for pinned in [
-        NC_DASHBOARD_EXCLUDED_SELECTORS,
-        NC_DASHBOARD_UNEXCLUDED_SELECTORS,
-    ] {
-        assert!(pinned.is_sorted(), "keep the pinned selectors sorted");
-    }
-    let violations = check_other_pages_shared_skins_exclude_nc(
-        &read_input_css(),
-        NC_DASHBOARD_EXCLUDED_SELECTORS,
-        NC_DASHBOARD_UNEXCLUDED_SELECTORS,
-    );
+    let violations = check_other_pages_shared_skins_exclude_nc(&read_input_css());
     assert!(
         violations.is_empty(),
         "shared skins that can reach Network or Cluster ({}):\n{}",
@@ -7304,154 +6919,67 @@ fn v2_other_pages_shared_skin_check_rejects_missing_and_misplaced_exclusions() {
             "/* === UI v2 shared additions (Dashboard B1) === */\n@layer components {{\n{dashboard}\n}}\n/* === end UI v2 shared additions (Dashboard B1) === */\n/* === UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {{\n{svcmkt}\n}}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n"
         )
     };
-    let dashboard = r#"  [data-ui="v2"]:where(:not(.af-streaming)) { --af-chart-grid: var(--af-v2-chart-grid); }
-  [data-ui="v2"] .af-btn:where(:not(.af-services *, .af-network *, .af-cluster *)) { gap: 7px; }
-  [data-ui="v2"] progress:where(:not(.af-services *, .af-network *, .af-cluster *))::-webkit-progress-bar { height: 4px; }
-  [data-ui="v2"] .af-ov-only { gap: 7px; }
+    let dashboard = r#"  [data-ui="v2"]:where(.af-overview) { --af-chart-grid: var(--af-v2-chart-grid); }
+  [data-ui="v2"]:where(.af-overview) .af-v2-facts dt { font-size: 12px; }
+  [data-ui="v2"]:where(.af-overview, .af-flowai, .af-inbox) .af-btn { gap: 7px; }
+  [data-ui="v2"]:where(.af-overview, .af-flowai, .af-inbox) progress::-webkit-progress-bar { height: 4px; }
   :root[data-theme="light"] { --af-v2-ov: 0; }"#;
-    let excluded = [
-        r#"[data-ui="v2"] .af-btn"#,
-        r#"[data-ui="v2"] progress::-webkit-progress-bar"#,
-    ];
-    let unexcluded = [r#"[data-ui="v2"] .af-ov-only"#];
-    let svcmkt = r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-network *, .af-cluster *)) { min-width: 224px; }"#;
+    let svcmkt = r#"  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox) .af-menu { min-width: 224px; }"#;
     let check = |dashboard: &str, svcmkt: &str| {
-        check_other_pages_shared_skins_exclude_nc(&wrap(dashboard, svcmkt), &excluded, &unexcluded)
+        check_other_pages_shared_skins_exclude_nc(&wrap(dashboard, svcmkt))
     };
     let ok = check(dashboard, svcmkt);
-    assert!(ok.is_empty(), "guarded fixture must pass: {ok:?}");
+    assert!(ok.is_empty(), "positively scoped fixture must pass: {ok:?}");
 
-    // A new rule carrying a page exclusion, or none, also changes an inventory, so each case
-    // lists the tags it must raise.
     let missing = "[v2-nc-exclusion-missing]";
-    let root = "[v2-nc-exclusion-root-selector]";
-    let inventory = "[v2-nc-exclusion-inventory]";
-    let dashboard_cases: [(&str, &[&str]); 11] = [
-        // A missing root, either one.
+    let overview_missing = "[v2-nc-overview-scope-missing]";
+    let dashboard_cases = [
         (
-            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-network *)) { gap: 7px; }"#,
-            &[missing, inventory],
+            r#"  [data-ui="v2"]:where(:not(.af-streaming)) { --af-chart-grid: red; }"#,
+            overview_missing,
         ),
         (
-            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-cluster *)) { gap: 7px; }"#,
-            &[missing, inventory],
-        ),
-        // The two roots split over two exclusions of which one is on an ancestor.
-        (
-            r#"  [data-ui="v2"]:where(:not(.af-network *, .af-cluster *)) .af-tag:where(:not(.af-services *)) { gap: 7px; }"#,
-            &[missing, inventory],
-        ),
-        // After a pseudo-element.
-        (
-            r#"  [data-ui="v2"] progress::-webkit-progress-value:where(:not(.af-services *, .af-network *, .af-cluster *)) { height: 4px; }"#,
-            &[missing, inventory],
-        ),
-        // A `:where` that holds more than the `:not(…)` excludes nothing.
-        (
-            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-network *, .af-cluster *), *) { gap: 7px; }"#,
-            &[missing, inventory],
-        ),
-        // Any other rule on the roots themselves.
-        (
-            r#"  html[data-theme="light"] [data-ui="v2"] { color: red; }"#,
-            &[root, inventory],
+            r#"  [data-ui="v2"]:where(.af-overview, .af-flowai, .af-inbox) { --af-chart-grid: red; }"#,
+            overview_missing,
         ),
         (
             r#"  [data-ui="v2"].af-page { color: red; }"#,
-            &[root, inventory],
+            overview_missing,
+        ),
+        (r#"  [data-ui="v2"] .af-btn { gap: 7px; }"#, missing),
+        (
+            r#"  [data-ui="v2"]:where(.af-overview, .af-network) .af-tag { gap: 7px; }"#,
+            missing,
         ),
         (
-            r#"  [data-ui="v2"]:where(:not(.af-streaming)) { color: red; }"#,
-            &["[v2-nc-exclusion-inert-rule]"],
-        ),
-        // The same without the Streaming exclusion is not the token rule.
-        (r#"  [data-ui="v2"] { color: red; }"#, &[root, inventory]),
-        // A new rule without an exclusion, including one led by `:root`.
-        (
-            r#"  [data-ui="v2"] .af-btn-primary { gap: 7px; }"#,
-            &[inventory],
+            r#"  [data-ui="v2"] .af-tag:where(:not(.af-services *, .af-network *, .af-cluster *)) { gap: 7px; }"#,
+            missing,
         ),
         (
             r#"  :root[data-theme="light"] [data-ui="v2"] .af-tag { gap: 7px; }"#,
-            &[inventory],
+            missing,
         ),
     ];
-    for (body, tags) in dashboard_cases {
+    for (body, tag) in dashboard_cases {
         let caught = check(&format!("{dashboard}\n{body}"), svcmkt);
-        for tag in tags {
-            assert!(
-                caught.iter().any(|v| v.contains(tag)),
-                "{tag} expected for `{body}`: {caught:?}"
-            );
-        }
-        assert!(
-            caught
-                .iter()
-                .all(|v| tags.iter().any(|tag| v.contains(tag))),
-            "only {tags:?} expected for `{body}`: {caught:?}"
-        );
-    }
-
-    // A dropped guard, and a guard moved to another selector: the diff names both sides.
-    let guard = ":where(:not(.af-services *, .af-network *, .af-cluster *))";
-    let guarded = format!(".af-btn{guard}");
-    let dropped = dashboard.replace(&guarded, ".af-btn");
-    let moved = dropped.replace(".af-ov-only", &format!(".af-ov-only{guard}"));
-    for (css, gone, new) in [
-        (
-            dropped,
-            r#"  - [data-ui="v2"] .af-btn"#,
-            r#"  + [data-ui="v2"] .af-btn"#,
-        ),
-        (
-            moved,
-            r#"  - [data-ui="v2"] .af-btn"#,
-            r#"  + [data-ui="v2"] .af-ov-only"#,
-        ),
-    ] {
-        let caught = check(&css, svcmkt);
-        assert!(
-            !caught.is_empty() && caught.iter().all(|v| v.contains(inventory)),
-            "{caught:?}"
-        );
-        let report = caught.join("\n");
-        assert!(report.contains(gone) && report.contains(new), "{report}");
-    }
-
-    for (body, tag) in [
-        (
-            r#"  [data-ui="v2"] .af-menu { min-width: 224px; }"#,
-            missing,
-        ),
-        (
-            r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *)) { min-width: 224px; }"#,
-            missing,
-        ),
-        (
-            r#"  [data-ui="v2"] .af-menu:not(.af-network *, .af-cluster *) { min-width: 224px; }"#,
-            missing,
-        ),
-        (
-            r#"  [data-ui="v2"] .af-menu::before:where(:not(.af-network *, .af-cluster *)) { content: ""; }"#,
-            missing,
-        ),
-        (
-            r#"  [data-ui="v2"] .af-menu:where(:not(.af-network *, .af-cluster *), *) { min-width: 224px; }"#,
-            missing,
-        ),
-        (
-            r#"  :root[data-theme="light"] [data-ui="v2"] .af-menu { min-width: 224px; }"#,
-            missing,
-        ),
-        (
-            r#"  [data-ui="v2"].af-page:where(:not(.af-network *, .af-cluster *)) { min-width: 0; }"#,
-            root,
-        ),
-    ] {
-        let caught = check(dashboard, &format!("{svcmkt}\n{body}"));
         assert!(
             caught.len() == 1 && caught[0].contains(tag),
             "{tag} expected for `{body}`: {caught:?}"
+        );
+    }
+
+    let svcmkt_cases = [
+        r#"  [data-ui="v2"] .af-menu { min-width: 224px; }"#,
+        r#"  [data-ui="v2"] .af-menu:where(:not(.af-flowai *, .af-overview *)) { min-width: 224px; }"#,
+        r#"  [data-ui="v2"]:where(.af-services, .af-marketplace, .af-svc-logs-host, .af-svc-logs, .af-svc-remediation, .af-svc-creds, .af-inbox, .af-svc-outline) .af-menu { min-width: 224px; }"#,
+        r#"  [data-ui="v2"]:where(.af-services, .af-network) .af-menu { min-width: 224px; }"#,
+        r#"  [data-ui="v2"].af-page { min-width: 0; }"#,
+    ];
+    for body in svcmkt_cases {
+        let caught = check(dashboard, &format!("{svcmkt}\n{body}"));
+        assert!(
+            caught.len() == 1 && caught[0].contains(missing),
+            "{missing} expected for `{body}`: {caught:?}"
         );
     }
 }
@@ -7648,12 +7176,22 @@ const SETTINGS_V2_LATER_PAGE_ROOTS: &[&str] = &[
     "af-inbox",
 ];
 
-/// The one Dashboard shared form that needs no exclusion: it is positively scoped to the Overview
-/// root, so it cannot match Settings, Notifications or `af-web-ui` markup mounted there.
-const SETTINGS_V2_OVERVIEW_SCOPE: &str = ":where(.af-overview)";
 const SETTINGS_V2_ROOT_GUARD: &str = ":where(:not(.af-settings))";
 const SETTINGS_V2_ROOT: &str = r#"[data-ui="v2"]"#;
 const SETTINGS_V2_DESCENDANT_ARM: &str = ".af-settings *";
+
+fn shared_block_positively_scoped(block_name: &str, sel: &str) -> bool {
+    if block_name.contains("Dashboard") {
+        (css_v2_compound_has(sel, DASHBOARD_V2_OVERVIEW_SCOPE)
+            || css_v2_compound_has(sel, DASHBOARD_V2_SHARED_SCOPE))
+            && css_selector_requires_class(sel, &|class| {
+                DASHBOARD_V2_ALLOWED_ROOTS.contains(&class)
+            })
+    } else {
+        css_v2_compound_has(sel, SVCMKT_V2_POSITIVE_SCOPE)
+            && css_selector_requires_class(sel, &|class| SVCMKT_V2_ALLOWED_ROOTS.contains(&class))
+    }
+}
 
 /// The simple selectors of a compound, split at top level: `a.b:where(.c)::before` gives
 /// `a`, `.b`, `:where(.c)`, `::before`.
@@ -7837,7 +7375,7 @@ fn check_settings_v2_css_scope(raw_css: &str) -> Vec<String> {
                     ));
                 }
             } else if let Some((name, _)) = shared.iter().find(|(_, lines)| inside(line, *lines)) {
-                if !excluded() && !css_v2_compound_has(sel, SETTINGS_V2_OVERVIEW_SCOPE) {
+                if !excluded() && !shared_block_positively_scoped(name, sel) {
                     violations.push(format!(
                         "[settings-v2-shared-reach] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` can reach Settings: exclude it"
                     ));
@@ -8011,6 +7549,13 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-name, .af-fs-links-bar .a
         (
             insert_after(own, r#".af-settings ~ .af-btn"#),
             "[settings-v2-unscoped]",
+        ),
+        (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:where(.af-overview, .af-settings) .af-btn"#,
+            ),
+            "[settings-v2-shared-reach]",
         ),
         (
             after_last(r#"[data-ui="v2"] .af-btn"#),
@@ -8213,7 +7758,7 @@ fn check_files_v2_css_scope(raw_css: &str, templates_render_data_layout: bool) -
                     ));
                 }
             } else if let Some((name, _)) = shared.iter().find(|(_, lines)| inside(line, *lines)) {
-                if !excluded() && !css_v2_compound_has(sel, SETTINGS_V2_OVERVIEW_SCOPE) {
+                if !excluded() && !shared_block_positively_scoped(name, sel) {
                     violations.push(format!(
                         "[files-v2-shared-reach] frontend-rs/styles/input.css:{line} `{sel}` in `{name}` can reach Files: exclude it"
                     ));
@@ -8399,6 +7944,13 @@ fn files_v2_scope_guard_rejects_leaks() {
             "[files-v2-unscoped]",
         ),
         (
+            insert_after(
+                shared_dashboard,
+                r#"[data-ui="v2"]:where(.af-overview, .af-files) .af-btn"#,
+            ),
+            "[files-v2-shared-reach]",
+        ),
+        (
             after_last(r#"[data-ui="v2"] .af-btn"#),
             "[files-v2-after-last-section]",
         ),
@@ -8502,9 +8054,9 @@ enum AdminV2Partner {
     Streaming,
 }
 
-/// The blocks that carry the admin exclusion, with the pinned number of selectors per form:
+/// The blocks that still carry the admin exclusion, with the pinned number of selectors per form:
 /// (start marker, end marker, partner, root form, list form).
-const ADMIN_V2_EXCLUDED_BLOCKS: [(&str, &str, AdminV2Partner, usize, usize); 6] = [
+const ADMIN_V2_EXCLUDED_BLOCKS: [(&str, &str, AdminV2Partner, usize, usize); 2] = [
     (
         "/* === FlowAI v2: transcript, composer, welcome (B3) === */",
         "/* === end FlowAI v2 (B3) === */",
@@ -8513,41 +8065,111 @@ const ADMIN_V2_EXCLUDED_BLOCKS: [(&str, &str, AdminV2Partner, usize, usize); 6] 
         0,
     ),
     (
-        "/* === UI v2 shared additions (Dashboard B1) === */",
-        "/* === end UI v2 shared additions (Dashboard B1) === */",
-        AdminV2Partner::SettingsFiles,
-        142,
-        82,
-    ),
-    (
         "/* === Dashboard v2: resources and services (B3) === */",
         "/* === end Dashboard v2: resources and services (B3) === */",
         AdminV2Partner::SettingsFiles,
         119,
         0,
     ),
+];
+
+/// Positively scoped non-admin blocks: every non-`:root` / non-`@keyframes` selector must require
+/// at least one of these non-admin roots/prefixes (entries ending in `-` match by prefix).
+const ADMIN_V2_POSITIVELY_SCOPED_BLOCKS: [(&str, &str, &[&str]); 4] = [
+    (
+        "/* === UI v2 shared additions (Dashboard B1) === */",
+        "/* === end UI v2 shared additions (Dashboard B1) === */",
+        &["af-overview", "af-flowai", "af-inbox"],
+    ),
     (
         "/* === UI v2 shared additions (Svc/Mkt B1) === */",
         "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
-        AdminV2Partner::SettingsFiles,
-        0,
-        313,
+        &[
+            "af-services",
+            "af-marketplace",
+            "af-svc-logs-host",
+            "af-svc-logs",
+            "af-svc-remediation",
+            "af-svc-creds",
+            "af-inbox",
+        ],
     ),
     (
         "/* === Services v2: dialogs (B3) === */",
         "/* === end Services v2: dialogs (B3) === */",
-        AdminV2Partner::SettingsFiles,
-        3,
-        0,
+        &["af-services", "af-svc-"],
     ),
     (
         "/* === Marketplace v2 (B4) === */",
         "/* === end Marketplace v2 (B4) === */",
-        AdminV2Partner::SettingsFiles,
-        3,
-        0,
+        &["af-marketplace", "af-mkt-"],
     ),
 ];
+
+fn check_admin_v2_positive_blocks(raw_css: &str, blocks: &[(&str, &str, &[&str])]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = strip_css_comments(raw_css);
+    let rules = parse_css_rules(&stripped);
+    let admin_class = |text: &str| {
+        [".af-users", ".af-quotas", ".af-audit"]
+            .iter()
+            .any(|class| line_has_token_boundary(text, class))
+    };
+    for &(start_marker, end_marker, allowed_prefixes) in blocks {
+        let (Some(start), Some(end)) = (
+            css_marker_line(raw_css, start_marker),
+            css_marker_line(raw_css, end_marker),
+        ) else {
+            violations.push(format!(
+                "[admin-v2-positive-section-missing] frontend-rs/styles/input.css has no marker pair `{start_marker}` .. `{end_marker}`"
+            ));
+            continue;
+        };
+        let mut checked = 0usize;
+        let matches_allowed = |class: &str| {
+            allowed_prefixes.iter().any(|prefix| {
+                if prefix.ends_with('-') {
+                    class.starts_with(prefix)
+                } else {
+                    class == *prefix
+                }
+            })
+        };
+        for rule in &rules {
+            if rule.selector_line <= start
+                || rule.selector_line >= end
+                || rule.at_rules.iter().any(|at| at.contains("keyframes"))
+            {
+                continue;
+            }
+            let line = rule.selector_line;
+            for sel in split_top_level_commas(&rule.selector)
+                .into_iter()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !selector_subject(s).starts_with(":root"))
+            {
+                checked += 1;
+                if admin_class(sel) {
+                    violations.push(format!(
+                        "[admin-v2-positive-block-stray-admin] frontend-rs/styles/input.css:{line} `{sel}` in positively scoped block `{start_marker}` names an admin root"
+                    ));
+                }
+                if !css_selector_requires_class(sel, &matches_allowed) {
+                    violations.push(format!(
+                        "[admin-v2-positive-scope-missing] frontend-rs/styles/input.css:{line} `{sel}` in `{start_marker}` is not positively scoped to {:?}",
+                        allowed_prefixes
+                    ));
+                }
+            }
+        }
+        if checked == 0 {
+            violations.push(format!(
+                "[admin-v2-positive-section-empty] no selectors found in `{start_marker}`"
+            ));
+        }
+    }
+    violations
+}
 
 /// True when a subject `:where(:not(…))` list, before any pseudo-element, holds `arm`.
 fn css_subject_list_has_arm(sel: &str, arm: &str) -> bool {
@@ -8712,7 +8334,12 @@ fn check_admin_v2_exclusions(
 
 #[test]
 fn admin_v2_exclusions_keep_shared_skins_off_users_quotas_and_audit() {
-    let violations = check_admin_v2_exclusions(&read_input_css(), &ADMIN_V2_EXCLUDED_BLOCKS);
+    let raw_css = read_input_css();
+    let mut violations = check_admin_v2_exclusions(&raw_css, &ADMIN_V2_EXCLUDED_BLOCKS);
+    violations.extend(check_admin_v2_positive_blocks(
+        &raw_css,
+        &ADMIN_V2_POSITIVELY_SCOPED_BLOCKS,
+    ));
     assert!(
         violations.is_empty(),
         "admin v2 exclusion violations ({}):\n{}",
@@ -8886,6 +8513,30 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
             "only {tags:?} expected for `{to}`: {caught:?}"
         );
     }
+
+    let pos_blocks = [(
+        "/* === UI v2 shared additions (Svc/Mkt B1) === */",
+        "/* === end UI v2 shared additions (Svc/Mkt B1) === */",
+        &["af-services", "af-marketplace"][..],
+    )];
+    let pos_ok = check_admin_v2_positive_blocks(
+        "/* === UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {\n  [data-ui=\"v2\"]:where(.af-services, .af-marketplace) .af-btn { gap: 8px; }\n}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n",
+        &pos_blocks,
+    );
+    assert!(pos_ok.is_empty(), "{pos_ok:?}");
+    let pos_bad = check_admin_v2_positive_blocks(
+        "/* === UI v2 shared additions (Svc/Mkt B1) === */\n@layer components {\n  [data-ui=\"v2\"]:where(.af-services, .af-users) .af-btn { gap: 8px; }\n}\n/* === end UI v2 shared additions (Svc/Mkt B1) === */\n",
+        &pos_blocks,
+    );
+    assert!(
+        pos_bad
+            .iter()
+            .any(|v| v.contains("[admin-v2-positive-block-stray-admin]"))
+            && pos_bad
+                .iter()
+                .any(|v| v.contains("[admin-v2-positive-scope-missing]")),
+        "{pos_bad:?}"
+    );
 }
 
 // === Files v2 menus: disabled items, danger items, open trigger (WO-LF LF-A) ===

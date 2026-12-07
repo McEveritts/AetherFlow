@@ -91,11 +91,7 @@ pub fn MarketplaceTab() -> impl IntoView {
             .get()
             .into_iter()
             .filter(|v| category == "All" || domain(v) == category)
-            .filter(|v| match active.as_str() {
-                "installed" => installed(v),
-                "updates" => v["update_available"] == true,
-                _ => true,
-            })
+            .filter(|v| catalog_tab_matches(&active, v))
             .collect::<Vec<_>>()
     });
     let pending = RwSignal::new(None::<(Value, String)>);
@@ -808,6 +804,16 @@ fn no_match_visible(
     can_read && filtered_empty && (!rows_empty || (!loading && !has_error))
 }
 
+/// Whether `row` belongs under the catalog sub-tab `key`. Shared by both the
+/// filtered grid and the count badge on each tab button; unknown keys match every row.
+fn catalog_tab_matches(key: &str, row: &Value) -> bool {
+    match key {
+        "installed" => installed(row),
+        "updates" => row["update_available"] == true,
+        _ => true,
+    }
+}
+
 fn marketplace_tab_counts(
     rows: &[Value],
     plugins_data: &Value,
@@ -816,10 +822,13 @@ fn marketplace_tab_counts(
 ) -> Vec<(String, String, Option<&'static str>)> {
     let mut counts = Vec::with_capacity(4);
     if include_catalog {
-        let installed_count = rows.iter().filter(|row| installed(row)).count();
+        let installed_count = rows
+            .iter()
+            .filter(|row| catalog_tab_matches("installed", row))
+            .count();
         let updates_count = rows
             .iter()
-            .filter(|row| row["update_available"] == true)
+            .filter(|row| catalog_tab_matches("updates", row))
             .count();
         counts.push(("catalog".into(), rows.len().to_string(), None));
         counts.push(("installed".into(), installed_count.to_string(), None));
@@ -1039,6 +1048,17 @@ mod tests {
             marketplace_tab_counts(&rows, &plugins, false, true),
             vec![("plugins".into(), "1".into(), None)]
         );
+        // The counts and the filtered list share one predicate, for every catalog tab.
+        let counted = marketplace_tab_counts(&rows, &Value::Null, true, false);
+        for (key, count_str, _) in counted {
+            assert_eq!(
+                count_str.parse::<usize>().unwrap(),
+                rows.iter()
+                    .filter(|row| catalog_tab_matches(&key, row))
+                    .count(),
+                "count for {key} must equal the rows its tab filter shows"
+            );
+        }
     }
 
     #[test]

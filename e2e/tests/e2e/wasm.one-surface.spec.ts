@@ -294,7 +294,7 @@ function auditPaintedSurfaces(
           }
         }
       }
-      const isOverlay = el.matches('[popover], dialog, .af-menu, .af-modal, .af-popover, .af-v2-popover, .af-drawer, .af-v2-convos-drawer, .af-topo-help-popover, .af-chart-tooltip');
+      const isOverlay = el.matches('[popover], dialog, .af-menu, .af-modal, .af-v2-popover, .af-v2-convos-drawer, .af-topo-help-popover, .af-chart-tooltip');
       checkV2SurfaceStyle(el, style, isOverlay, '');
       for (const pseudo of ['::before', '::after'] as const) {
         const pStyle = getComputedStyle(el, pseudo);
@@ -699,6 +699,7 @@ async function setupPopulatedServicesV2Audit(
     touchMode?: boolean;
     withNoMetricsService?: boolean;
     withUptimeKuma?: boolean;
+    withUpdateError?: boolean;
     credentialApiKey?: string;
   },
 ) {
@@ -708,6 +709,20 @@ async function setupPopulatedServicesV2Audit(
   const extraServices = {
     ...(options.withNoMetricsService ? { [NO_METRICS_REASSIGNED_SERVICE.id]: NO_METRICS_REASSIGNED_SERVICE } : {}),
     ...(options.withUptimeKuma ? { [UPTIME_KUMA_SERVICE.id]: UPTIME_KUMA_SERVICE } : {}),
+    ...(options.withUpdateError ? {
+      emby: {
+        id: 'emby',
+        name: 'Emby',
+        slug: 'emby',
+        status: 'running',
+        version: '4.8.11',
+        installed_version: '4.8.11',
+        update_error: 'GitHub API rate limit exceeded',
+        managed_by: 'systemd',
+        process: 'emby-server',
+        enabled: true,
+      },
+    } : {}),
   };
   await page.route(/\/api\/v1\/auth\/services(?:\?.*)?$/, route => route.fulfill({
     json: {
@@ -878,7 +893,16 @@ async function setupPopulatedServicesV2Audit(
 
 async function setupPopulatedMarketplaceV2Audit(
   page: Page,
-  options: { theme: 'dark' | 'light'; touchMode?: boolean; withLongCopy?: boolean; member?: boolean; enableWS?: boolean },
+  options: {
+    theme: 'dark' | 'light';
+    touchMode?: boolean;
+    withLongCopy?: boolean;
+    withUpdateError?: boolean;
+    extraApps?: Array<Record<string, unknown>>;
+    pluginScopesOverride?: Array<{ method: string; route: string }>;
+    member?: boolean;
+    enableWS?: boolean;
+  },
 ) {
   await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
   await installAetherFlowMocks(page, {
@@ -889,7 +913,7 @@ async function setupPopulatedMarketplaceV2Audit(
     ...(options.enableWS ? { enableWS: true } : {}),
   });
   await installOutlineMocks(page, { variant: 'running' });
-  const apps = [
+  const apps: Array<Record<string, unknown>> = [
     {
       id: 'sonarr',
       name: 'Sonarr',
@@ -1010,6 +1034,25 @@ async function setupPopulatedMarketplaceV2Audit(
       inventory_authenticated: true,
     });
   }
+  if (options.withUpdateError) {
+    apps.push({
+      id: 'emby',
+      name: 'Emby',
+      desc: 'Personal media server.',
+      hits: 4200,
+      category: 'Media & IPTV',
+      status: 'running',
+      progress: 0,
+      installed_version: '4.8.11',
+      update_error: 'GitHub API rate limit exceeded',
+      update_available: false,
+      inventory_known: true,
+      inventory_authenticated: true,
+    });
+  }
+  if (options.extraApps?.length) {
+    apps.push(...options.extraApps);
+  }
   await page.route(/\/api(\/v1)?(\/(public|auth|admin))?\/marketplace(?:\?.*)?$/, route => route.fulfill({ json: apps }));
   await page.route(/\/api\/v1\/auth\/packages\/[^/]+\/progress(?:\?.*)?$/, route => route.fulfill({
     json: {
@@ -1048,7 +1091,7 @@ async function setupPopulatedMarketplaceV2Audit(
           enabled: true,
           healthy: false,
           status: 'degraded',
-          granted_scopes: [
+          granted_scopes: options.pluginScopesOverride ?? [
             { method: 'GET', route: '/api/v1/auth/notifications' },
             ...(options.withLongCopy ? [LONG_PLUGIN_SCOPE] : []),
           ],
@@ -2978,12 +3021,15 @@ test.describe('one-surface layout', () => {
   // row; a cell narrower than the pair (about 116px) stacks the tag directly under the
   // value, left-aligned and inside the cell. The release link stays inside its Version
   // cell, and the two never intersect.
-  test('Services v2 keeps the port pair on one line and the release link inside its Version cell', async ({ page }) => {
+  // Every reassigned port stacks its "def" tag consistently underneath the port number
+  // at every desktop width and inside every fact grid (3 or 4 columns), and any available
+  // update's release link stays inside its Version cell without colliding with another cell.
+  test('Services v2 stacks the reassigned port tag consistently and keeps the release link inside its Version cell', async ({ page }) => {
     test.setTimeout(90_000);
-    await setupPopulatedServicesV2Audit(page, { theme: 'dark', withNoMetricsService: true });
+    await setupPopulatedServicesV2Audit(page, { theme: 'dark', withNoMetricsService: true, withUptimeKuma: true });
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.goto('/?tab=services');
-    await expect(page.locator('article.af-service-tile')).toHaveCount(7, { timeout: 15_000 });
+    await expect(page.locator('article.af-service-tile')).toHaveCount(8, { timeout: 15_000 });
     const uhd = page.locator('article.af-service-tile').filter({
       has: page.getByRole('heading', { name: 'Sonarr UHD', exact: true }),
     });
@@ -3011,15 +3057,10 @@ test.describe('one-surface layout', () => {
             const v = value.getBoundingClientRect();
             const portCell = tag.closest('.af-svc-facts > div') as HTMLElement;
             const c = portCell.getBoundingClientRect();
-            const grid = portCell.parentElement as HTMLElement;
-            const columnGap = Number.parseFloat(getComputedStyle(grid).columnGap) || 0;
-            const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).map(Number.parseFloat);
-            const singleColumn = c.width < (tracks[0] ?? 0) * 2 + columnGap - 1;
-            const sameLine = Math.abs((t.top + t.bottom) / 2 - (v.top + v.bottom) / 2) <= 4 && t.left >= v.right - 0.5;
-            const stackedUnder = t.top >= v.bottom - 1 && Math.abs(t.left - v.left) <= 0.5
+            const stackedUnder = t.top >= v.bottom - 1 && Math.abs(t.left - v.left) <= 1
               && t.right <= c.right + 0.5 && t.bottom <= c.bottom + 0.5;
-            if (!sameLine && !(singleColumn && stackedUnder)) {
-              failures.push(`${name}: "def" tag (${t.left.toFixed(1)},${t.top.toFixed(1)}) neither on the port value's line (right ${v.right.toFixed(1)}, top ${v.top.toFixed(1)}) nor, in a one-column cell (${c.width.toFixed(1)}px), stacked under it`);
+            if (!stackedUnder) {
+              failures.push(`${name}: "def" tag (${t.left.toFixed(1)},${t.top.toFixed(1)},${t.right.toFixed(1)},${t.bottom.toFixed(1)}) not stacked cleanly under port value (${v.left.toFixed(1)},${v.bottom.toFixed(1)}) inside cell (${c.left.toFixed(1)},${c.right.toFixed(1)},${c.bottom.toFixed(1)})`);
             }
           }
           const link = card.querySelector('.af-svc-version-dd .af-release-link');
@@ -3049,8 +3090,8 @@ test.describe('one-surface layout', () => {
         }
         return { pairs, links, failures };
       });
-      expect(audit.pairs, `port pairs checked at ${width}px`).toBeGreaterThanOrEqual(2);
-      expect(audit.links, `release links checked at ${width}px`).toBeGreaterThanOrEqual(2);
+      expect(audit.pairs, `port pairs checked at ${width}px`).toBeGreaterThanOrEqual(3);
+      expect(audit.links, `release links checked at ${width}px`).toBeGreaterThanOrEqual(3);
       expect(audit.failures, `port pair and release link at ${width}px`).toEqual([]);
     }
   });
@@ -3305,9 +3346,9 @@ test.describe('one-surface layout', () => {
     }
   });
 
-  // A member sees cards without an action. Such a card renders no footer and no divider,
-  // and its state stays in the body under the description, as in the admin catalog.
-  test('Marketplace v2 member cards without an action have no footer', async ({ page }) => {
+  // A member sees cards without an action. Every card keeps the footer band and divider
+  // aligned across its row, showing a muted read-only "Administrator required" line instead of controls.
+  test('Marketplace v2 member cards without an action render a read-only footer aligned with neighbors', async ({ page }) => {
     test.setTimeout(90_000);
     await setupPopulatedMarketplaceV2Audit(page, { theme: 'dark', member: true });
     await page.setViewportSize({ width: 1920, height: 1080 });
@@ -3315,36 +3356,47 @@ test.describe('one-surface layout', () => {
     await expect(page.locator('article[aria-label="File Browser application"]')).toBeVisible({ timeout: 15_000 });
     const audit = await page.evaluate(() => {
       const failures: string[] = [];
-      let bare = 0;
-      let withFooter = 0;
+      let readonlyCount = 0;
+      let withActions = 0;
       const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-ui="v2"] article.af-mkt-card'));
       for (const card of cards) {
         const name = card.querySelector('h3')?.textContent?.trim() ?? '?';
-        if (card.querySelector('button, a[href]')) {
-          withFooter += 1;
-          continue;
-        }
-        bare += 1;
-        if (card.querySelector('.af-actions, .af-mkt-card-foot')) failures.push(`${name}: renders a footer element`);
         const desc = card.querySelector<HTMLElement>('.af-mkt-desc');
         const state = card.querySelector<HTMLElement>('.af-mkt-state');
         if (!desc || !state) {
           failures.push(`${name}: description or state row missing`);
           continue;
         }
-        for (const el of Array.from(card.querySelectorAll<HTMLElement>('*'))) {
-          const cs = getComputedStyle(el);
-          if (Number.parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none') {
-            failures.push(`${name}: ${el.className || el.tagName} draws a top divider (${cs.borderTopWidth} ${cs.borderTopColor})`);
-          }
-        }
         const descBox = desc.getBoundingClientRect();
         const stateBox = state.getBoundingClientRect();
         if (stateBox.top - descBox.bottom > 16) {
           failures.push(`${name}: state row sits ${(stateBox.top - descBox.bottom).toFixed(1)}px below the description (pushed to the card foot)`);
         }
+        const foot = card.querySelector<HTMLElement>('.af-mkt-card-foot');
+        if (!foot) {
+          failures.push(`${name}: missing .af-mkt-card-foot`);
+          continue;
+        }
+        if (card.querySelector('button, a[href]')) {
+          withActions += 1;
+          if (foot.classList.contains('af-mkt-card-foot--readonly')) {
+            failures.push(`${name}: actioned card carries --readonly footer class`);
+          }
+          continue;
+        }
+        readonlyCount += 1;
+        if (!foot.classList.contains('af-mkt-card-foot--readonly')) {
+          failures.push(`${name}: read-only member card lacks .af-mkt-card-foot--readonly`);
+        }
+        if (foot.querySelector('button, a[href]')) {
+          failures.push(`${name}: read-only footer unexpectedly contains interactive button or link`);
+        }
+        const note = foot.querySelector<HTMLElement>('.af-mkt-foot-note');
+        if (!note || note.textContent?.trim() !== 'Administrator required' || !note.querySelector('svg.af-icon')) {
+          failures.push(`${name}: expected .af-mkt-foot-note with lock svg and "Administrator required" (got "${note?.textContent?.trim() ?? 'none'}")`);
+        }
       }
-      // Grid stretch keeps cards in a row equal height, and the actioned cards' footers align.
+      // Grid stretch keeps cards and their footer dividers aligned across every row.
       const rows = new Map<number, HTMLElement[]>();
       for (const card of cards) {
         const top = Math.round(card.getBoundingClientRect().top);
@@ -3352,14 +3404,26 @@ test.describe('one-surface layout', () => {
       }
       for (const [top, row] of rows) {
         const heights = row.map(c => c.getBoundingClientRect().height);
-        if (Math.max(...heights) - Math.min(...heights) > 1) failures.push(`row at ${top}: card heights ${heights.map(h => h.toFixed(1)).join(', ')}`);
-        const feet = row.map(c => c.querySelector('.af-mkt-card-foot')?.getBoundingClientRect().bottom).filter((b): b is number => b !== undefined);
-        if (feet.length > 1 && Math.max(...feet) - Math.min(...feet) > 1) failures.push(`row at ${top}: footer bottoms ${feet.map(b => b.toFixed(1)).join(', ')}`);
+        if (Math.max(...heights) - Math.min(...heights) > 1) {
+          failures.push(`row at ${top}: card heights ${heights.map(h => h.toFixed(1)).join(', ')}`);
+        }
+        const footTops = row.map(c => c.querySelector('.af-mkt-card-foot')?.getBoundingClientRect().top).filter((t): t is number => t !== undefined);
+        const footBottoms = row.map(c => c.querySelector('.af-mkt-card-foot')?.getBoundingClientRect().bottom).filter((b): b is number => b !== undefined);
+        if (footTops.length !== row.length) {
+          failures.push(`row at ${top}: only ${footTops.length}/${row.length} cards rendered a footer`);
+        } else {
+          if (Math.max(...footTops) - Math.min(...footTops) > 1) {
+            failures.push(`row at ${top}: footer tops ${footTops.map(t => t.toFixed(1)).join(', ')}`);
+          }
+          if (Math.max(...footBottoms) - Math.min(...footBottoms) > 1) {
+            failures.push(`row at ${top}: footer bottoms ${footBottoms.map(b => b.toFixed(1)).join(', ')}`);
+          }
+        }
       }
-      return { bare, withFooter, failures };
+      return { readonlyCount, withActions, failures };
     });
-    expect(audit.bare, 'member cards without an action').toBeGreaterThan(0);
-    expect(audit.failures, 'bare member cards').toEqual([]);
+    expect(audit.readonlyCount, 'read-only member cards without an action').toBeGreaterThan(0);
+    expect(audit.failures, 'member cards footer alignment').toEqual([]);
   });
 
   // The no-match panel's "Clear filters" survives a catalog refetch: placement depends
@@ -3442,76 +3506,81 @@ test.describe('one-surface layout', () => {
     }
   });
 
-  // A long scope path wraps only after a "/" (or at the space after the method), keeps its
-  // text, and stays one box.
-  test('Marketplace v2 breaks long scope paths only between segments', async ({ page }) => {
+  // Short scope chips wrap in a flex row with 6px gap, while long routes stay on a single line
+  // with ellipsis truncation and full text preserved in `title`.
+  test('Marketplace v2 wraps short plugin scopes on one row and ellipsizes long paths on a single line', async ({ page }) => {
     test.setTimeout(90_000);
-    await setupPopulatedMarketplaceV2Audit(page, { theme: 'dark', withLongCopy: true });
+    await setupPopulatedMarketplaceV2Audit(page, {
+      theme: 'dark',
+      pluginScopesOverride: [
+        { method: 'GET', route: '/health' },
+        { method: 'POST', route: '/hooks' },
+        LONG_PLUGIN_SCOPE,
+      ],
+    });
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.goto('/?tab=marketplace');
     await page.getByRole('tab', { name: 'Installed plugins', exact: true }).click();
     const card = page.getByTestId('plugin-card-media-notifier');
     await expect(card).toBeVisible({ timeout: 15_000 });
-    let wrapped = 0;
+    let ellipsizedAtNarrow = false;
     for (const width of [1920, 1280, 1024, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
-      const scope = card.locator('.af-mkt-scope').filter({ hasText: LONG_PLUGIN_SCOPE.route });
-      await expect(scope).toHaveCount(1);
-      const probe = await scope.evaluate((el) => {
-        const chars: Array<{ ch: string; top: number }> = [];
-        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-          const text = n.textContent ?? '';
-          for (let i = 0; i < text.length; i += 1) {
-            if (!text[i].trim()) {
-              chars.push({ ch: ' ', top: Number.NaN });
-              continue;
-            }
-            const range = document.createRange();
-            range.setStart(n, i);
-            range.setEnd(n, i + 1);
-            const rects = range.getClientRects();
-            chars.push({ ch: text[i], top: rects.length ? rects[0].top : Number.NaN });
-          }
-        }
-        const badBreaks: string[] = [];
-        let lineBreaks = 0;
-        let prev: { ch: string; top: number } | null = null;
-        let sawSpace = false;
-        chars.forEach((c, index) => {
-          if (Number.isNaN(c.top)) {
-            sawSpace = true;
-            return;
-          }
-          if (prev && c.top > prev.top + 2) {
-            lineBreaks += 1;
-            if (prev.ch !== '/' && !sawSpace) {
-              const text = chars.map(x => x.ch).join('');
-              badBreaks.push(`"${text.slice(Math.max(0, index - 12), index)}|${text.slice(index, index + 12)}"`);
-            }
-          }
-          prev = c;
-          sawSpace = false;
-        });
-        const painted = [el, ...Array.from(el.querySelectorAll<HTMLElement>('*'))].filter((node) => {
-          const bg = getComputedStyle(node).backgroundColor;
-          return bg !== 'transparent' && !/rgba\([^)]*,\s*0\)$/.test(bg);
+      const scopes = card.locator('.af-mkt-scope');
+      await expect(scopes).toHaveCount(3);
+      const audit = await card.evaluate((cardEl) => {
+        const cardRect = cardEl.getBoundingClientRect();
+        const items = Array.from(cardEl.querySelectorAll<HTMLElement>('.af-mkt-scope')).map((el) => {
+          const cs = getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          const painted = [el, ...Array.from(el.querySelectorAll<HTMLElement>('*'))].filter((node) => {
+            const bg = getComputedStyle(node).backgroundColor;
+            return bg !== 'transparent' && !/rgba\([^)]*,\s*0\)$/.test(bg);
+          });
+          return {
+            text: (el.textContent ?? '').replace(/\s+/g, ' ').trim(),
+            title: el.getAttribute('title') ?? '',
+            whiteSpace: cs.whiteSpace,
+            textOverflow: cs.textOverflow,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            top: rect.top,
+            left: rect.left,
+            right: rect.right,
+            height: rect.height,
+            paintedRects: painted.map(node => node.getClientRects().length),
+          };
         });
         return {
-          text: (el.textContent ?? '').replace(/\s+/g, ' ').trim(),
-          lines: lineBreaks + 1,
-          badBreaks,
-          paintedRects: painted.map(node => node.getClientRects().length),
+          cardScrollWidth: cardEl.scrollWidth,
+          cardClientWidth: cardEl.clientWidth,
+          cardRight: cardRect.right,
+          items,
         };
       });
       const label = `${width}px`;
-      expect(probe.text, `${label}: scope text`).toBe(`${LONG_PLUGIN_SCOPE.method} ${LONG_PLUGIN_SCOPE.route}`);
-      expect(probe.badBreaks, `${label}: line breaks inside a path segment`).toEqual([]);
-      expect(probe.paintedRects, `${label}: one painted box with one client rect`).toEqual([1]);
-      if (probe.lines > 1) wrapped += 1;
+      expect(audit.cardScrollWidth, `${label}: no card horizontal overflow`).toBeLessThanOrEqual(audit.cardClientWidth + 1);
+      for (const item of audit.items) {
+        expect(item.whiteSpace, `${label}: single-line nowrap`).toBe('nowrap');
+        expect(item.textOverflow, `${label}: ellipsis overflow`).toBe('ellipsis');
+        expect(item.height, `${label}: single line box height`).toBeLessThanOrEqual(28);
+        expect(item.paintedRects, `${label}: one painted box`).toEqual([1]);
+        expect(item.right, `${label}: scope stays inside card`).toBeLessThanOrEqual(audit.cardRight + 1);
+        expect(item.title, `${label}: title attribute preserves full scope`).toBe(item.text);
+      }
+      if (width >= 1280) {
+        const [first, second] = audit.items;
+        expect(Math.abs(first.top - second.top), `${label}: two short scopes share one row`).toBeLessThanOrEqual(2);
+        expect(second.left - first.right, `${label}: 6px row gap between short scopes`).toBeGreaterThanOrEqual(5);
+      }
+      const longScope = audit.items.find(i => i.text === `${LONG_PLUGIN_SCOPE.method} ${LONG_PLUGIN_SCOPE.route}`);
+      expect(longScope, `${label}: long scope present`).toBeTruthy();
+      if (width === 390 && longScope && longScope.scrollWidth > longScope.clientWidth) {
+        ellipsizedAtNarrow = true;
+      }
     }
-    expect(wrapped, 'the long scope wraps at some width, so the break rule is exercised').toBeGreaterThan(0);
+    expect(ellipsizedAtNarrow, 'long scope route ellipsizes at 390px without overflowing the card').toBe(true);
   });
 
   // The toolbar is a disabled-able fieldset, so it needs a name of its own (as Services'
@@ -3742,6 +3811,354 @@ test.describe('one-surface layout', () => {
       await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
       await expect(dialog).toBeHidden();
     });
+  }
+
+  // At 1024px, Marketplace lets the search input shrink before wrapping the catalog summary.
+  test('Marketplace v2 keeps the toolbar summary on one row at 1024px', async ({ page }) => {
+    test.setTimeout(90_000);
+    const extraApps = Array.from({ length: 73 }, (_, i) => ({
+      id: `extra-app-${i + 1}`,
+      name: `Sample App ${i + 1}`,
+      desc: 'Synthetic catalog item.',
+      hits: 100,
+      category: 'Utilities',
+      status: 'available',
+      progress: 0,
+      update_available: false,
+      inventory_known: true,
+      inventory_authenticated: true,
+    }));
+    await setupPopulatedMarketplaceV2Audit(page, { theme: 'dark', extraApps });
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.goto('/?tab=marketplace');
+    const summary = page.locator('section.af-marketplace[data-ui="v2"] .af-mkt-summary');
+    await expect(summary).toContainText('79 matching · 79 applications in your catalog', { timeout: 15_000 });
+    const metrics = await page.evaluate(() => {
+      const searchWrap = document.querySelector<HTMLElement>('.af-mkt-toolbar > .af-search-input');
+      const sum = document.querySelector<HTMLElement>('.af-mkt-toolbar .af-mkt-summary');
+      const s = searchWrap?.getBoundingClientRect();
+      const r = sum?.getBoundingClientRect();
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        searchWidth: s?.width ?? 0,
+        searchCenterY: s ? s.top + s.height / 2 : 0,
+        summaryCenterY: r ? r.top + r.height / 2 : 0,
+      };
+    });
+    expect(metrics.scrollWidth, 'no horizontal overflow at 1024px').toBeLessThanOrEqual(metrics.innerWidth);
+    expect(metrics.searchWidth, 'search input shrinks below 320px within 180..320px').toBeGreaterThanOrEqual(179);
+    expect(metrics.searchWidth, 'search input capped at 320px').toBeLessThanOrEqual(320.5);
+    expect(Math.abs(metrics.summaryCenterY - metrics.searchCenterY), 'summary stays inline on search row at 1024px').toBeLessThanOrEqual(6);
+  });
+
+  // Services' shared ConfirmDialog and Marketplace's custom confirm share identical body typography
+  // and spacing above the footer divider in both dark and light themes.
+  for (const theme of ['dark', 'light'] as const) {
+    test(`Services and Marketplace confirm dialogs match body colour, line pitch and footer spacing in ${theme} mode`, async ({ page, context }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await setupPopulatedServicesV2Audit(page, { theme });
+      await page.goto('/?tab=services');
+      const sonarr = page.locator('article.af-service-tile').filter({
+        has: page.getByRole('heading', { name: 'Sonarr', exact: true }),
+      });
+      await expect(sonarr).toBeVisible({ timeout: 20_000 });
+      await sonarr.locator('.af-menu-trigger').click();
+      await page.locator('.af-menu:popover-open').first().getByRole('button', { name: 'Stop', exact: true }).click();
+      const svcDialog = page.getByRole('dialog', { name: 'Stop Sonarr?' });
+      await expect(svcDialog).toBeVisible({ timeout: 20_000 });
+      const svcMetrics = await svcDialog.evaluate((dlg) => {
+        const body = dlg.querySelector<HTMLElement>(':scope > p.text-slate-300');
+        const foot = dlg.querySelector<HTMLElement>(':scope > .af-actions-end');
+        if (!body || !foot) return null;
+        const bs = getComputedStyle(body);
+        return {
+          color: bs.color,
+          fontSize: bs.fontSize,
+          lineHeight: bs.lineHeight,
+          gap: foot.getBoundingClientRect().top - body.getBoundingClientRect().bottom,
+        };
+      });
+      expect(svcMetrics).not.toBeNull();
+      await svcDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(svcDialog).toBeHidden();
+
+      const mktPage = await context.newPage();
+      try {
+        await mktPage.setViewportSize({ width: 1280, height: 900 });
+        await setupPopulatedMarketplaceV2Audit(mktPage, { theme });
+        await mktPage.goto('/?tab=marketplace');
+        const fbCard = mktPage.locator('article[aria-label="File Browser application"]');
+        await expect(fbCard).toBeVisible({ timeout: 20_000 });
+        await fbCard.getByRole('button', { name: 'Install', exact: true }).click();
+        const mktDialog = mktPage.locator('dialog[open]').first();
+        await expect(mktDialog).toBeVisible({ timeout: 20_000 });
+        const mktMetrics = await mktDialog.evaluate((dlg) => {
+          const body = dlg.querySelector<HTMLElement>('.af-mkt-confirm-msg');
+          const foot = dlg.querySelector<HTMLElement>('.af-v2-modal-foot');
+          if (!body || !foot) return null;
+          const bs = getComputedStyle(body);
+          return {
+            color: bs.color,
+            fontSize: bs.fontSize,
+            lineHeight: bs.lineHeight,
+            gap: foot.getBoundingClientRect().top - body.getBoundingClientRect().bottom,
+          };
+        });
+        expect(mktMetrics).not.toBeNull();
+        expect(svcMetrics!.color, `${theme}: matching body color`).toBe(mktMetrics!.color);
+        expect(svcMetrics!.fontSize, `${theme}: Services body font-size`).toBe('13.5px');
+        expect(mktMetrics!.fontSize, `${theme}: Marketplace body font-size`).toBe('13.5px');
+        expect(
+          Math.abs(Number.parseFloat(svcMetrics!.lineHeight) - Number.parseFloat(mktMetrics!.lineHeight)),
+          `${theme}: matching line-height`,
+        ).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(svcMetrics!.gap - mktMetrics!.gap), `${theme}: matching body-to-footer gap`).toBeLessThanOrEqual(1);
+        expect(svcMetrics!.gap, `${theme}: ~24px clearance above divider`).toBeGreaterThanOrEqual(22.5);
+        expect(svcMetrics!.gap, `${theme}: ~24px clearance above divider`).toBeLessThanOrEqual(25.5);
+      } finally {
+        await mktPage.close();
+      }
+    });
+  }
+
+  // "Update check failed" uses amber warning text under a healthy green chip, whereas a failed
+  // lifecycle job stays rose.
+  for (const theme of ['dark', 'light'] as const) {
+    test(`Services and Marketplace use amber for update check errors and rose for failed jobs in ${theme} mode`, async ({ page, context }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await setupPopulatedServicesV2Audit(page, { theme, withUpdateError: true });
+      await page.goto('/?tab=services');
+      const svcEmby = page.locator('article.af-service-tile').filter({
+        has: page.getByRole('heading', { name: 'Emby', exact: true }),
+      });
+      await expect(svcEmby).toBeVisible({ timeout: 20_000 });
+      const svcNote = svcEmby.locator('.af-svc-note-warn');
+      await expect(svcNote).toContainText('Update check failed: GitHub API rate limit exceeded');
+      await expect(svcEmby.locator('.af-svc-note-bad')).toHaveCount(0);
+      const svcColors = await svcNote.evaluate((el) => {
+        const probe = document.createElement('span');
+        probe.style.setProperty('color', 'var(--af-v2-warn-fg)');
+        el.after(probe);
+        const warnFg = getComputedStyle(probe).color;
+        probe.remove();
+        return { actual: getComputedStyle(el).color, warnFg };
+      });
+      expect(svcColors.actual, `${theme} Services update error uses --af-v2-warn-fg`).toBe(svcColors.warnFg);
+
+      const mktPage = await context.newPage();
+      try {
+        await mktPage.setViewportSize({ width: 1280, height: 900 });
+        await setupPopulatedMarketplaceV2Audit(mktPage, { theme, withUpdateError: true });
+        await mktPage.goto('/?tab=marketplace');
+        const mktEmby = mktPage.locator('article[aria-label="Emby application"]');
+        const mktLidarr = mktPage.locator('article[aria-label="Lidarr application"]');
+        await expect(mktEmby).toBeVisible({ timeout: 20_000 });
+        const embyWarn = mktEmby.locator('.af-mkt-note-warn');
+        const lidarrBad = mktLidarr.locator('.af-mkt-note-bad');
+        await expect(embyWarn).toContainText('Update check failed: GitHub API rate limit exceeded');
+        await expect(lidarrBad).toContainText('Last install: failed');
+        const mktColors = await mktPage.evaluate(() => {
+          const emby = document.querySelector<HTMLElement>('article[aria-label="Emby application"] .af-mkt-note-warn')!;
+          const lidarr = document.querySelector<HTMLElement>('article[aria-label="Lidarr application"] .af-mkt-note-bad')!;
+          const warnProbe = document.createElement('span');
+          warnProbe.style.setProperty('color', 'var(--af-v2-warn-fg)');
+          emby.after(warnProbe);
+          const warnFg = getComputedStyle(warnProbe).color;
+          warnProbe.remove();
+          const badProbe = document.createElement('span');
+          badProbe.style.setProperty('color', 'var(--af-v2-bad-fg)');
+          lidarr.after(badProbe);
+          const badFg = getComputedStyle(badProbe).color;
+          badProbe.remove();
+          return {
+            embyColor: getComputedStyle(emby).color,
+            lidarrColor: getComputedStyle(lidarr).color,
+            warnFg,
+            badFg,
+          };
+        });
+        expect(mktColors.embyColor, `${theme} Marketplace update error uses amber`).toBe(mktColors.warnFg);
+        expect(mktColors.lidarrColor, `${theme} Marketplace failed job stays rose`).toBe(mktColors.badFg);
+        expect(mktColors.warnFg).not.toBe(mktColors.badFg);
+      } finally {
+        await mktPage.close();
+      }
+    });
+  }
+
+  // A failed service logo stays on its fallback tile without DOM flicker while unavailable on
+  // subsequent refreshes, and recovers automatically once an inventory refresh succeeds with the asset live.
+  test('Services v2 retries failed logos silently off-DOM on inventory refresh without flicker', async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await setupPopulatedServicesV2Audit(page, { theme: 'dark' });
+    let sonarrLogoStatus: 503 | 200 = 503;
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      'base64',
+    );
+    await page.route(/\/img\/sonarr\.png(?:\?.*)?$/, route => {
+      if (sonarrLogoStatus === 503) {
+        return route.fulfill({ status: 503, body: 'Service Unavailable' });
+      }
+      return route.fulfill({ status: 200, contentType: 'image/png', body: png1x1 });
+    });
+
+    await page.goto('/?tab=services');
+    const sonarrCard = page.locator('article.af-service-tile').filter({
+      has: page.getByRole('heading', { name: 'Sonarr', exact: true }),
+    });
+    await expect(sonarrCard).toBeVisible({ timeout: 20_000 });
+    await expect(sonarrCard.locator('.af-v2-logo-fallback')).toBeVisible({ timeout: 10_000 });
+    await expect(sonarrCard.locator('img.af-svc-logo')).toHaveCount(0);
+
+    await sonarrCard.evaluate((card) => {
+      const w = window as unknown as { __sonarrImgAdded?: number; __sonarrObserver?: MutationObserver };
+      w.__sonarrImgAdded = 0;
+      const obs = new MutationObserver((records) => {
+        for (const rec of records) {
+          for (const node of Array.from(rec.addedNodes)) {
+            if (node instanceof HTMLElement && (node.matches('img') || node.querySelector('img'))) {
+              w.__sonarrImgAdded = (w.__sonarrImgAdded ?? 0) + 1;
+            }
+          }
+        }
+      });
+      obs.observe(card, { childList: true, subtree: true });
+      w.__sonarrObserver = obs;
+    });
+
+    const failedRefresh = page.waitForResponse(res => res.url().includes('/api/v1/auth/services') && res.status() === 200);
+    await page.getByRole('button', { name: 'Refresh services', exact: true }).click();
+    await failedRefresh;
+    await page.waitForTimeout(300);
+    const mutationsDuring503 = await page.evaluate(() => (window as unknown as { __sonarrImgAdded: number }).__sonarrImgAdded);
+    expect(mutationsDuring503, 'no live <img> mounts when silent off-DOM retry hits 503').toBe(0);
+    await expect(sonarrCard.locator('.af-v2-logo-fallback')).toBeVisible();
+
+    sonarrLogoStatus = 200;
+    const recoveredRefresh = page.waitForResponse(res => res.url().includes('/api/v1/auth/services') && res.status() === 200);
+    await page.getByRole('button', { name: 'Refresh services', exact: true }).click();
+    await recoveredRefresh;
+    const recoveredImg = sonarrCard.locator('img.af-v2-logo.af-svc-logo');
+    await expect(recoveredImg).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => recoveredImg.evaluate(img => (img as HTMLImageElement).complete && (img as HTMLImageElement).naturalWidth > 0)).toBe(true);
+    await expect(sonarrCard.locator('.af-v2-logo-fallback')).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as { __sonarrObserver?: MutationObserver }).__sonarrObserver?.disconnect());
+  });
+
+  // Standalone dialog hosts keep their intended token scopes when opened from Audit and Network,
+  // across desktop and Touch Mode phones in dark and light themes.
+  for (const theme of ['dark', 'light'] as const) {
+    for (const vp of [
+      { label: 'desktop', width: 1280, height: 900, touchMode: false },
+      { label: 'phone-touch', width: 390, height: 844, touchMode: true },
+    ] as const) {
+      test(`Dialog host pages (Audit Service logs and Network Outline Manager access) pass in ${theme} ${vp.label}`, async ({ page, context }) => {
+        test.setTimeout(90_000);
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await setupPopulatedServicesV2Audit(page, { theme, touchMode: vp.touchMode });
+        await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, route => route.fulfill({
+          json: {
+            total: 1,
+            entries: [
+              {
+                id: 101,
+                username: 'alex',
+                action: 'service_restart',
+                target_type: 'service',
+                target_id: 'sonarr',
+                details: 'Restarted sonarr.service after update',
+                ip_address: '192.0.2.10',
+                created_at: '2026-12-03T11:05:00Z',
+              },
+            ],
+          },
+        }));
+        await page.goto('/?tab=audit');
+        await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+        await page.getByRole('grid').getByRole('row').filter({ hasText: 'sonarr' }).getByRole('button').first().click();
+        await page.getByRole('button', { name: 'Open service logs', exact: true }).click();
+        const logsDialog = page.getByRole('dialog', { name: 'Service logs' });
+        await expect(logsDialog).toBeVisible({ timeout: 20_000 });
+        await expect(logsDialog.getByText(/Database locked during RSS refresh/)).toBeVisible({ timeout: 20_000 });
+        const logsHost = await logsDialog.evaluate(dlg => Boolean(dlg.closest('.af-svc-logs-host[data-ui="v2"]')) && !dlg.closest('.af-audit'));
+        expect(logsHost, `${theme} ${vp.label}: Service logs renders inside standalone .af-svc-logs-host[data-ui="v2"]`).toBe(true);
+        const logsOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+        expect(logsOverflow, `${theme} ${vp.label}: Audit Service logs no horizontal overflow`).toBe(true);
+        const logsSurface = await page.evaluate(auditPaintedSurfaces, {
+          scope: '.af-svc-logs-host',
+          allowed: ALLOWED_BOXES,
+        });
+        expect(logsSurface.v2Radii).toEqual([]);
+        expect(logsSurface.v2Shadows).toEqual([]);
+        expect(logsSurface.v2Effects).toEqual([]);
+        expect(logsSurface.v2Gradients).toEqual([]);
+        if (vp.touchMode) {
+          await expectV2TouchTargets(page, `${theme} Audit Service logs`, { scope: '.af-svc-logs-host', minCount: 2 });
+        }
+        await logsDialog.getByRole('button', { name: 'Close dialog', exact: true }).first().click();
+        await expect(logsDialog).toBeHidden();
+
+        const netPage = await context.newPage();
+        try {
+          await netPage.setViewportSize({ width: vp.width, height: vp.height });
+          await installAetherFlowMocks(netPage, { authenticated: true, setupRequired: false });
+          await installOutlineMocks(netPage, { variant: 'running' });
+          await netPage.route(/\/api\/v1\/admin\/network\/status(?:\?.*)?$/, route =>
+            route.fulfill({ json: { platform: 'linux', runner_available: true } }),
+          );
+          await netPage.addInitScript(({ t, touch }) => {
+            window.localStorage.setItem('aetherflow-theme', t);
+            if (touch) {
+              window.localStorage.setItem('aetherflow-touch-mode', 'on');
+            }
+          }, { t: theme, touch: vp.touchMode });
+          await netPage.goto('/?tab=network');
+          await netPage.getByRole('tab', { name: 'Outline', exact: true }).click();
+          await netPage.getByRole('button', { name: 'Outline Manager access', exact: true }).click();
+          const outlineDialog = netPage.getByRole('dialog', { name: 'Outline Manager access' });
+          await expect(outlineDialog).toBeVisible({ timeout: 20_000 });
+          await outlineDialog.getByRole('button', { name: 'Show config', exact: true }).click();
+          await expect(outlineDialog.locator('#outline-manager-config')).toBeVisible({ timeout: 20_000 });
+          const outlineCheck = await outlineDialog.evaluate((dlg) => {
+            const head = dlg.querySelector<HTMLElement>('.af-modal-head');
+            return {
+              insideNetwork: Boolean(dlg.closest('section.af-network[data-ui="v2"]')),
+              modalPad: getComputedStyle(dlg).getPropertyValue('--af-modal-pad').trim(),
+              headBorderBottom: head ? getComputedStyle(head).borderBottomWidth : '',
+              noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+            };
+          });
+          expect(outlineCheck.insideNetwork, `${theme} ${vp.label}: Outline dialog inside Network v2 root`).toBe(true);
+          expect(outlineCheck.noOverflow, `${theme} ${vp.label}: Network Outline dialog no horizontal overflow`).toBe(true);
+          expect(outlineCheck.modalPad, `${theme} ${vp.label}: Svc/Mkt B1 does not leak onto Network Outline dialog`).toBe('');
+          expect(outlineCheck.headBorderBottom, `${theme} ${vp.label}: Network NC-B1 header border preserved`).toBe('1px');
+          const outlineSurface = await netPage.evaluate(auditPaintedSurfaces, {
+            scope: 'section.af-network[data-ui="v2"] dialog.af-modal[open]',
+            allowed: ALLOWED_BOXES,
+            lineExemptions: NC_TONE_LINE_EXEMPTIONS,
+            allowDashboardLeftRules: false,
+          });
+          expect(outlineSurface.v2Radii).toEqual([]);
+          expect(outlineSurface.v2Shadows).toEqual([]);
+          expect(outlineSurface.v2Effects).toEqual([]);
+          expect(outlineSurface.v2Gradients).toEqual([]);
+          expect(outlineSurface.v2BoxLines).toEqual([]);
+          if (vp.touchMode) {
+            await expectV2TouchTargets(netPage, `${theme} Network Outline dialog`, {
+              scope: 'section.af-network[data-ui="v2"] dialog.af-modal[open]',
+              minCount: 3,
+            });
+          }
+        } finally {
+          await netPage.close();
+        }
+      });
+    }
   }
 
   // FlowAI is a signed-off page: none of the Services and Marketplace shared skins may

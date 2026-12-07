@@ -116,6 +116,7 @@
   "Administrative imports preserve provenance and stable server/user identities. Review every mutation before applying it.": "Les importations administratives préservent la provenance et les identités stables du serveur/utilisateur. Examinez chaque mutation avant de l’appliquer.",
   "Administrator": "Administrateur",
   "Administrator audit events": "Événements d'audit de l'administrateur",
+  "Administrator required": "Administrateur requis",
   "Advanced archive filters": "Filtres d'archives avancés",
   "Advertise this host as an exit node": "Annoncer cet hôte en tant que nœud de sortie",
   "Advertised routes saved; approve them in the tailnet console": "Itinéraires annoncés enregistrés ; approuvez-les dans la console tailnet",

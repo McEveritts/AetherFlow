@@ -227,7 +227,7 @@ fn package_icon_src(package: &Value) -> Option<String> {
     (!icon.is_empty()).then(|| format!("/img/{icon}.png"))
 }
 
-fn package_card_has_footer(
+fn package_card_has_actions(
     lead_available: bool,
     busy: bool,
     admin_inventory: bool,
@@ -482,8 +482,8 @@ pub(super) fn PackageCard(
         "check" | "repair" => admin_inventory() && package.with(installed),
         _ => false,
     };
-    let has_footer = move || {
-        package_card_has_footer(
+    let has_actions = move || {
+        package_card_has_actions(
             action_available(lead.get()),
             busy.get(),
             admin_inventory(),
@@ -572,9 +572,6 @@ pub(super) fn PackageCard(
     view! {
         <article
             class="af-v2-panel af-mkt-card"
-            // A card with no permitted action (member view) renders no footer and no
-            // divider; its state line stays in the body, as in the admin catalog.
-            class=("af-mkt-card--bare", move || !has_footer())
             aria-label=move || {
                 tt_with(context, "{name} application", &[("name", &(package.with(|p| field(p, &["name", "id"]))).to_string())])
             }
@@ -635,7 +632,7 @@ pub(super) fn PackageCard(
                         <crate::tabs::services::ReleaseVersion info=package />
                     </Show>
                     <Show when=move || package.with(|p| !field(p, &["update_error"]).is_empty())>
-                        <span class="af-mkt-note-bad">
+                        <span class="af-mkt-note-warn">
                             {move || package.with(|p| {
                                 tt_with(
                                     context,
@@ -689,8 +686,11 @@ pub(super) fn PackageCard(
                     {move || job.with(|j| j.as_ref().and_then(|j| j.error.as_ref().map(|message| tt(context, message))))}
                 </p>
             </Show>
-            <Show when=has_footer>
-                <div class="af-actions af-mkt-card-foot">
+            <div
+                class="af-actions af-mkt-card-foot"
+                class:af-mkt-card-foot--readonly=move || !has_actions()
+            >
+                <Show when=has_actions>
                     {move || {
                         let key = lead.get();
                         action_available(key).then(|| package_action(key, true))
@@ -812,8 +812,14 @@ pub(super) fn PackageCard(
                             </Show>
                         </ActionMenu>
                     </Show>
-                </div>
-            </Show>
+                </Show>
+                <Show when=move || !has_actions()>
+                    <p class="af-mkt-foot-note">
+                        <Icon name=IconName::Lock />
+                        <span>{move || tt(context, "Administrator required")}</span>
+                    </p>
+                </Show>
+            </div>
         </article>
     }
 }
@@ -1096,56 +1102,56 @@ mod tests {
     }
 
     #[test]
-    fn package_card_has_footer_omits_empty_member_cards() {
-        // Non-admin member on uninstalled app: no lead, no admin install, no menu -> no footer.
-        assert!(!package_card_has_footer(
+    fn package_card_has_actions_identifies_readonly_member_cards() {
+        // Non-admin member on uninstalled app: no lead, no admin install, no menu -> read-only footer.
+        assert!(!package_card_has_actions(
             false,
             false,
             false,
             PackageActionState::Installable,
             false
         ));
-        // Non-admin member on retired app -> no footer.
-        assert!(!package_card_has_footer(
+        // Non-admin member on retired app -> read-only footer.
+        assert!(!package_card_has_actions(
             false,
             false,
             false,
             PackageActionState::RetiredUpstream,
             false
         ));
-        // Non-admin member on installed app with Open app lead -> footer shown.
-        assert!(package_card_has_footer(
+        // Non-admin member on installed app with Open app lead -> actions shown.
+        assert!(package_card_has_actions(
             true,
             false,
             false,
             PackageActionState::ManageInstalled,
             false
         ));
-        // Admin on installable or retired app -> footer shown (Install / disabled Install).
-        assert!(package_card_has_footer(
+        // Admin on installable or retired app -> actions shown (Install / disabled Retired).
+        assert!(package_card_has_actions(
             false,
             false,
             true,
             PackageActionState::Installable,
             false
         ));
-        assert!(package_card_has_footer(
+        assert!(package_card_has_actions(
             false,
             false,
             true,
             PackageActionState::RetiredUpstream,
             false
         ));
-        // Admin on busy installable app with only lead logs -> footer shown via lead.
-        assert!(package_card_has_footer(
+        // Admin on busy installable app with only lead logs -> actions shown via lead.
+        assert!(package_card_has_actions(
             true,
             true,
             true,
             PackageActionState::Installable,
             false
         ));
-        // Menu alone still mounts footer.
-        assert!(package_card_has_footer(
+        // Menu alone still mounts actions.
+        assert!(package_card_has_actions(
             false,
             false,
             false,
