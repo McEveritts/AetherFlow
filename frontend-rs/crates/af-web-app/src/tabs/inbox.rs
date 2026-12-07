@@ -6,7 +6,7 @@ use crate::state::{
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, Modal, TabPanel, TabsBar};
 use af_web_core::{api::ApiClient, draft::FormDraft};
-use af_web_ui::SkeletonBox;
+use af_web_ui::{Icon, IconName, SkeletonBox, TabCountEntry};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -58,7 +58,7 @@ fn risk(value: &Value) -> &'static str {
 /// classes that call for extra care are set in stronger type, never a colour.
 fn risk_tag_class(classification: &str) -> &'static str {
     match classification {
-        "HIGH" | "CRITICAL" => "af-tag font-semibold text-slate-100",
+        "HIGH" | "CRITICAL" => "af-tag af-inbox-risk-elevated",
         _ => "af-tag",
     }
 }
@@ -448,10 +448,15 @@ pub fn InboxTab() -> impl IntoView {
             when=move || context.is_admin()
             fallback=move || {
                 view! {
-                    <EmptyState
-                        title="Common.adminRequired"
-                        description="Only administrators can inspect and resolve infrastructure actions."
-                    />
+                    <section class="af-page af-inbox" data-ui="v2">
+                        <div class="af-v2-panel af-v2-panel--pad">
+                            <EmptyState
+                                icon=IconName::ShieldAlert
+                                title="Common.adminRequired"
+                                description="Only administrators can inspect and resolve infrastructure actions."
+                            />
+                        </div>
+                    </section>
                 }
             }
         >
@@ -704,10 +709,25 @@ fn ApprovalInbox() -> impl IntoView {
             pending.refresh();
         }
     });
+    let tab_counts: Signal<Vec<TabCountEntry>> = Signal::derive(move || {
+        if can_read_services.get() && context.pending.get() > 0 {
+            vec![(
+                "pending".to_string(),
+                crate::tabs::l10n::format_count(context.pending.get() as u64),
+                Some("warn"),
+            )]
+        } else {
+            Vec::new()
+        }
+    });
     view! {
-        <section class="af-page">
-            <header class="af-page-intro">
-                <div>
+        <section
+            class="af-page af-inbox"
+            data-ui="v2"
+            aria-busy=move || resource.loading.get().to_string()
+        >
+            <header class="af-page-intro af-inbox-intro">
+                <div class="min-w-0">
                     <h2 class="af-page-title">
                         {move || tt(context, "Tabs.inboxHeading")}
                     </h2>
@@ -720,8 +740,11 @@ fn ApprovalInbox() -> impl IntoView {
                 </div>
                 <div class="af-actions">
                     <button
+                        type="button"
                         class="af-btn"
+                        data-variant="ghost"
                         disabled=move || resource.loading.get() || !can_read_services.get()
+                        aria-busy=move || resource.loading.get().to_string()
                         title=move || {
                             context
                                 .area_block_reason(PeerArea::Services, false)
@@ -735,64 +758,120 @@ fn ApprovalInbox() -> impl IntoView {
                         }
                         aria-label=move || tt(context, "Refresh")
                     >
-                        {move || tt(context, "Common.refresh")}
+                        <Icon name=IconName::RefreshCw />
+                        <span>{move || tt(context, "Common.refresh")}</span>
                     </button>
                 </div>
             </header>
             <Show when=move || !can_read_services.get()>
-                <p
-                    role="status"
-                    class="af-notice af-notice-warn text-sm"
-                >
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Services, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
+                <div role="status" class="af-v2-callout af-inbox-callout" data-tone="warn">
+                    <Icon name=IconName::ShieldAlert />
+                    <span>
+                        {move || {
+                            context
+                                .area_block_reason(PeerArea::Services, false)
+                                .unwrap_or_default()
+                        }}
+                    </span>
+                </div>
             </Show>
-            <p role="status" class="text-sm text-amber-300">
-                {move || tt_with(context, "Inbox.awaitingApprovalCount", &[("count", &context.pending.get().to_string())])}
-            </p>
-            <Show when=move || { total.get() > 0 }>
-            <div
-                role="region"
-                aria-label=move || tt(context, "Inbox.summaryRegion")
-                class="af-hairline-grid grid grid-cols-2 xl:grid-cols-4 min-w-0"
-            >
-                <div class="af-tile">
-                    <span class="af-caps block break-words">
-                        {move || tt(context, "Inbox.summaryMatching")}
+            <Show when=move || can_read_services.get()>
+                <div
+                    role="status"
+                    class="af-v2-callout af-inbox-callout"
+                    data-tone=move || (context.pending.get() > 0).then_some("warn").unwrap_or("ok")
+                >
+                    <Show
+                        when=move || { context.pending.get() > 0 }
+                        fallback=|| view! { <Icon name=IconName::ShieldCheck /> }
+                    >
+                        <Icon name=IconName::TriangleAlert />
+                    </Show>
+                    <span>
+                        {move || {
+                            tt_with(
+                                context,
+                                "Inbox.awaitingApprovalCount",
+                                &[("count", &context.pending.get().to_string())],
+                            )
+                        }}
                     </span>
-                    <div class="text-2xl font-semibold tabular-nums mt-1">
-                        {move || total.get()}
+                </div>
+            </Show>
+            <Show when=move || {
+                can_read_services.get() && resource.loading.get() && resource.data.with(Value::is_null)
+            }>
+                <div class="af-v2-stats af-inbox-stats" aria-hidden="true">
+                    <div class="af-v2-stat">
+                        <SkeletonBox class="h-3.5 w-28" />
+                        <SkeletonBox class="h-7 w-14" />
+                    </div>
+                    <div class="af-v2-stat">
+                        <SkeletonBox class="h-3.5 w-24" />
+                        <SkeletonBox class="h-7 w-12" />
+                    </div>
+                    <div class="af-v2-stat">
+                        <SkeletonBox class="h-3.5 w-28" />
+                        <SkeletonBox class="h-7 w-12" />
+                    </div>
+                    <div class="af-v2-stat">
+                        <SkeletonBox class="h-3.5 w-20" />
+                        <SkeletonBox class="h-7 w-12" />
                     </div>
                 </div>
-                <div class="af-tile">
-                    <span class="af-caps block break-words">
-                        {move || tt(context, "Inbox.summaryCriticalHigh")}
-                    </span>
-                    <div class="text-2xl font-semibold tabular-nums mt-1">
-                        {move || risk_counts.get().0}
+            </Show>
+            <Show when=move || { can_read_services.get() && total.get() > 0 }>
+                <div
+                    role="region"
+                    aria-label=move || tt(context, "Inbox.summaryRegion")
+                    class="af-v2-stats af-inbox-stats"
+                >
+                    <div class="af-v2-stat">
+                        <span class="af-v2-stat-label">
+                            <Icon name=IconName::ListChecks />
+                            {move || tt(context, "Inbox.summaryMatching")}
+                        </span>
+                        <div class="af-v2-stat-value">
+                            {move || total.get()}
+                        </div>
+                    </div>
+                    <div class="af-v2-stat">
+                        <span class="af-v2-stat-label">
+                            <Icon name=IconName::ShieldAlert />
+                            {move || tt(context, "Inbox.summaryCriticalHigh")}
+                        </span>
+                        <div class="af-v2-stat-value af-inbox-stat-row">
+                            <span>{move || risk_counts.get().0}</span>
+                            <Show when=move || { risk_counts.get().0 > 0 }>
+                                <span class="af-v2-dot" data-tone="bad" aria-hidden="true"></span>
+                            </Show>
+                        </div>
+                    </div>
+                    <div class="af-v2-stat">
+                        <span class="af-v2-stat-label">
+                            <Icon name=IconName::TriangleAlert />
+                            {move || tt(context, "Inbox.summaryMedium")}
+                        </span>
+                        <div class="af-v2-stat-value af-inbox-stat-row">
+                            <span>{move || risk_counts.get().1}</span>
+                            <Show when=move || { risk_counts.get().1 > 0 }>
+                                <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                            </Show>
+                        </div>
+                    </div>
+                    <div class="af-v2-stat">
+                        <span class="af-v2-stat-label">
+                            <Icon name=IconName::ShieldCheck />
+                            {move || tt(context, "Inbox.summaryLow")}
+                        </span>
+                        <div class="af-v2-stat-value af-inbox-stat-row">
+                            <span>{move || risk_counts.get().2}</span>
+                            <Show when=move || { risk_counts.get().2 > 0 }>
+                                <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
+                            </Show>
+                        </div>
                     </div>
                 </div>
-                <div class="af-tile">
-                    <span class="af-caps block break-words">
-                        {move || tt(context, "Inbox.summaryMedium")}
-                    </span>
-                    <div class="text-2xl font-semibold tabular-nums mt-1">
-                        {move || risk_counts.get().1}
-                    </div>
-                </div>
-                <div class="af-tile">
-                    <span class="af-caps block break-words">
-                        {move || tt(context, "Inbox.summaryLow")}
-                    </span>
-                    <div class="text-2xl font-semibold tabular-nums mt-1">
-                        {move || risk_counts.get().2}
-                    </div>
-                </div>
-            </div>
             </Show>
             <TabsBar
                 id_prefix="inbox"
@@ -803,6 +882,7 @@ fn ApprovalInbox() -> impl IntoView {
                     ("all".into(), "All".into()),
                 ]
                 active=filter
+                counts=tab_counts
             />
             <TabPanel id_prefix="inbox" id=Signal::derive(move || filter.get())>
                 {move || {
@@ -811,9 +891,23 @@ fn ApprovalInbox() -> impl IntoView {
                         .get()
                         .map(|error| {
                             view! {
-                                <p role="alert" class="text-rose-300">
-                                    {move || tt(context, &error.message)}
-                                </p>
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>{move || tt(context, &error.message)}</span>
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--sm af-inbox-callout-action"
+                                        data-variant="ghost"
+                                        on:click=move |_| {
+                                            if context.can_read_area_untracked(PeerArea::Services) {
+                                                resource.refresh();
+                                                pending.refresh();
+                                            }
+                                        }
+                                    >
+                                        {move || tt(context, "Common.retry")}
+                                    </button>
+                                </div>
                             }
                         })
                 }}
@@ -823,124 +917,182 @@ fn ApprovalInbox() -> impl IntoView {
                         .get()
                         .map(|error| {
                             view! {
-                                <p role="alert" class="text-rose-300">
-                                    {move || tt_with(context, "Pending count unavailable: {error}", &[("error", &(error.message).to_string())])}
-                                </p>
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>
+                                        {move || tt_with(context, "Pending count unavailable: {error}", &[("error", &(error.message).to_string())])}
+                                    </span>
+                                </div>
                             }
                         })
                 }}
-                <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
-                    <SkeletonBox class="h-48" />
-                </Show>
                 <Show when=move || {
-                    !resource.loading.get() && resource.error.with(Option::is_none)
-                        && rows.with(Vec::is_empty)
+                    (resource.loading.get() && resource.data.with(Value::is_null))
+                        || resource.error.with(Option::is_none)
+                        || !rows.with(Vec::is_empty)
                 }>
-                    <EmptyState
-                        title="No actions in this view"
-                        description="New FlowAI, operator and watchdog proposals appear here."
-                    />
-                </Show>
-                <div>
-                    {move || {
-                        rows.get()
-                            .into_iter()
-                            .map(|action| {
-                                let classification = risk(&action);
-                                let status_str = text(&action, "status");
-                                let exec_log = text(&action, "execution_log");
-                                let job_unit = text(&action, "job_unit");
-                                let title = decision_title(&crate::tabs::l10n::locale(context), &text(&action, "action"));
-                                let target = target_summary(&action);
-                                let review = action.clone();
-                                let source_action = action.clone();
-                                view! {
-                                    <section class="af-row py-4">
-                                        <div class="flex flex-wrap items-start justify-between gap-4">
-                                            <div class="min-w-0 flex-1 space-y-2">
-                                                <h3 class="font-semibold break-words">
-                                                    {title}
-                                                </h3>
-                                                <div class="flex flex-wrap gap-x-3 gap-y-1 items-center text-xs text-slate-400">
-                                                    <span>{tt(context, &target)}</span>
-                                                    <span class=risk_tag_class(classification)>
-                                                        {move || tt(context, classification)}
-                                                    </span>
-                                                    <Badge
-                                                        label=crate::tabs::l10n::fmt_label(&status_str)
-                                                        tone=status_tone(&status_str)
-                                                    />
-                                                    <span>
-                                                        {move || format!(
-                                                            "{} · #{}",
-                                                            tt(context, &text(&source_action, "source")),
-                                                            text(&source_action, "id"),
-                                                        )}
-                                                    </span>
-                                                </div>
-                                                <p class="text-sm text-slate-400 break-words">
-                                                    {text(&action, "reason")}
-                                                </p>
-                                                <p class="text-xs text-slate-400">
-                                                    {move || crate::tabs::l10n::fmt_time(context, &text(&action, "created_at"))}
-                                                </p>
-                                                {(!job_unit.trim().is_empty()).then(|| view! {
-                                                    <p class="text-xs font-mono text-slate-300 break-all">
-                                                        {move || format!("{}: {}", tt(context, "Inbox.receiptLabel"), job_unit)}
-                                                    </p>
-                                                })}
-                                                {(!exec_log.trim().is_empty()).then(|| view! {
-                                                    <div class="space-y-1.5">
-                                                        <p class="af-caps">
-                                                            {move || tt(context, "Inbox.executionLogHeading")}
-                                                        </p>
-                                                        <pre class="af-code p-2.5 text-xs font-mono text-slate-300 whitespace-pre-wrap break-all">
-                                                            {exec_log}
-                                                        </pre>
+                    <div class="af-v2-panel af-inbox-panel">
+                        <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
+                            <div
+                                role="status"
+                                class="af-inbox-skeleton-list"
+                                aria-busy="true"
+                                aria-label=move || tt(context, "Common.loading")
+                            >
+                                <div class="af-inbox-skeleton-row">
+                                    <SkeletonBox class="h-4 w-48" />
+                                    <SkeletonBox class="h-3.5 w-80 max-w-full" />
+                                    <SkeletonBox class="h-3 w-56" />
+                                </div>
+                                <div class="af-inbox-skeleton-row">
+                                    <SkeletonBox class="h-4 w-44" />
+                                    <SkeletonBox class="h-3.5 w-72 max-w-full" />
+                                    <SkeletonBox class="h-3 w-52" />
+                                </div>
+                                <div class="af-inbox-skeleton-row">
+                                    <SkeletonBox class="h-4 w-52" />
+                                    <SkeletonBox class="h-3.5 w-64 max-w-full" />
+                                    <SkeletonBox class="h-3 w-48" />
+                                </div>
+                            </div>
+                        </Show>
+                        <Show when=move || {
+                            !resource.loading.get() && resource.error.with(Option::is_none)
+                                && rows.with(Vec::is_empty)
+                        }>
+                            <EmptyState
+                                icon=IconName::ShieldCheck
+                                title="No actions in this view"
+                                description="New FlowAI, operator and watchdog proposals appear here."
+                            />
+                        </Show>
+                        <Show when=move || !rows.with(Vec::is_empty)>
+                            <div class="af-inbox-list">
+                                {move || {
+                                    rows.get()
+                                        .into_iter()
+                                        .map(|action| {
+                                            let classification = risk(&action);
+                                            let status_str = text(&action, "status");
+                                            let exec_log = text(&action, "execution_log");
+                                            let job_unit = text(&action, "job_unit");
+                                            let reason_str = text(&action, "reason");
+                                            let created_at = text(&action, "created_at");
+                                            let title = decision_title(&crate::tabs::l10n::locale(context), &text(&action, "action"));
+                                            let target = target_summary(&action);
+                                            let review = action.clone();
+                                            let source_action = action.clone();
+                                            view! {
+                                                <section class="af-row af-inbox-row">
+                                                    <div class="af-inbox-row-main">
+                                                        <div class="af-inbox-row-body">
+                                                            <div class="af-inbox-row-head">
+                                                                <h3 class="af-inbox-row-title">
+                                                                    {title}
+                                                                </h3>
+                                                                <Badge
+                                                                    label=crate::tabs::l10n::fmt_label(&status_str)
+                                                                    tone=status_tone(&status_str)
+                                                                />
+                                                                <span class=risk_tag_class(classification)>
+                                                                    {move || tt(context, classification)}
+                                                                </span>
+                                                            </div>
+                                                            {(!reason_str.trim().is_empty()).then(|| view! {
+                                                                <p class="af-inbox-row-reason">
+                                                                    {reason_str}
+                                                                </p>
+                                                            })}
+                                                            <div class="af-inbox-row-meta">
+                                                                <span class="af-inbox-target">{tt(context, &target)}</span>
+                                                                <span class="af-inbox-meta-item">
+                                                                    {move || format!(
+                                                                        "{} · #{}",
+                                                                        tt(context, &text(&source_action, "source")),
+                                                                        text(&source_action, "id"),
+                                                                    )}
+                                                                </span>
+                                                                {(!created_at.trim().is_empty()).then(|| view! {
+                                                                    <span class="af-inbox-meta-item">
+                                                                        <Icon name=IconName::Clock />
+                                                                        <span>{move || crate::tabs::l10n::fmt_time(context, &created_at)}</span>
+                                                                    </span>
+                                                                })}
+                                                            </div>
+                                                            {(!job_unit.trim().is_empty()).then(|| view! {
+                                                                <p class="af-inbox-receipt">
+                                                                    <Icon name=IconName::Terminal />
+                                                                    <span>{move || format!("{}: {}", tt(context, "Inbox.receiptLabel"), job_unit)}</span>
+                                                                </p>
+                                                            })}
+                                                            {(!exec_log.trim().is_empty()).then(|| view! {
+                                                                <div class="af-inbox-log-block">
+                                                                    <p class="af-inbox-section-label">
+                                                                        {move || tt(context, "Inbox.executionLogHeading")}
+                                                                    </p>
+                                                                    <pre class="af-code af-inbox-code af-v2-scroll" tabindex="0">
+                                                                        {exec_log}
+                                                                    </pre>
+                                                                </div>
+                                                            })}
+                                                        </div>
+                                                        <div class="af-inbox-row-actions">
+                                                            <button
+                                                                type="button"
+                                                                class="af-btn af-inbox-inspect-btn"
+                                                                data-tone="accent"
+                                                                on:click=move |_| inspect.run(review.clone())
+                                                            >
+                                                                <span>{move || tt(context, "Inspect action")}</span>
+                                                                <Icon name=IconName::ChevronRight />
+                                                            </button>
+                                                        </div>
                                                     </div>
-                                                })}
-                                            </div>
-                                            <button
-                                                class="af-btn af-flush-start af-flush-end shrink-0"
-                                                data-tone="accent"
-                                                on:click=move |_| inspect.run(review.clone())
-                                            >
-                                                {move || tt(context, "Inspect action")}
-                                            </button>
-                                        </div>
-                                    </section>
-                                }
-                            })
-                            .collect_view()
-                    }}
-                </div>
-                <Show when=move || { total.get() > PAGE_SIZE }>
-                    <nav class="flex flex-wrap items-center justify-between gap-3" aria-label=move || tt(context, "Approval inbox pagination")>
-                        <button
-                            type="button"
-                            class="af-btn af-flush-start"
-                            disabled=move || page.get() == 0 || resource.loading.get()
-                            on:click=move |_| page.update(|page| *page = page.saturating_sub(1))
-                        >
-                            {move || tt(context, "Previous")}
-                        </button>
-                        <span class="text-sm text-slate-400">
-                            {move || tt_with(context, "Page {page} of {pages}", &[("page", &(page.get() + 1).to_string()), ("pages", &total.get().div_ceil(PAGE_SIZE).to_string())])}
-                        </span>
-                        <button
-                            type="button"
-                            class="af-btn af-flush-end"
-                            disabled=move || { (page.get() + 1) * PAGE_SIZE >= total.get() || resource.loading.get() }
-                            on:click=move |_| page.update(|page| *page += 1)
-                        >
-                            {move || tt(context, "Next")}
-                        </button>
-                    </nav>
+                                                </section>
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </div>
+                        </Show>
+                        <Show when=move || { total.get() > PAGE_SIZE }>
+                            <nav class="af-inbox-pager" aria-label=move || tt(context, "Approval inbox pagination")>
+                                <span class="af-inbox-pager-status">
+                                    {move || tt_with(context, "Page {page} of {pages}", &[("page", &(page.get() + 1).to_string()), ("pages", &total.get().div_ceil(PAGE_SIZE).to_string())])}
+                                </span>
+                                <div class="af-inbox-pager-actions">
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        data-variant="ghost"
+                                        disabled=move || page.get() == 0 || resource.loading.get()
+                                        on:click=move |_| page.update(|page| *page = page.saturating_sub(1))
+                                    >
+                                        <Icon name=IconName::ChevronLeft />
+                                        <span>{move || tt(context, "Previous")}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="af-btn"
+                                        data-variant="ghost"
+                                        disabled=move || { (page.get() + 1) * PAGE_SIZE >= total.get() || resource.loading.get() }
+                                        on:click=move |_| page.update(|page| *page += 1)
+                                    >
+                                        <span>{move || tt(context, "Next")}</span>
+                                        <Icon name=IconName::ChevronRight />
+                                    </button>
+                                </div>
+                            </nav>
+                        </Show>
+                    </div>
                 </Show>
-                <p class="text-xs text-slate-400">
-                    {move || {
-                        tt_with(context, "{count} records loaded. Execution results and resolver identity come from the audit record.", &[("count", &super::contracts::grid_rows::<super::contracts::ActionApprovalRequest>(&resource.data.get()).len().to_string())])
-                    }}
+                <p class="af-inbox-footnote">
+                    <Icon name=IconName::Info />
+                    <span>
+                        {move || {
+                            tt_with(context, "{count} records loaded. Execution results and resolver identity come from the audit record.", &[("count", &super::contracts::grid_rows::<super::contracts::ActionApprovalRequest>(&resource.data.get()).len().to_string())])
+                        }}
+                    </span>
                 </p>
             </TabPanel>
             <ActionDetailModal
@@ -1138,50 +1290,39 @@ fn ActionDetailModal(
     });
     view! {
         <Modal open title="Action details">
-            <div class="space-y-4 min-w-0">
+            <div class="af-inbox-detail">
                 <Show when=move || loading.get()>
-                    <p role="status">{move || tt(context, "Verifying current action…")}</p>
+                    <div role="status" class="af-inbox-detail-loading">
+                        <Icon name=IconName::Clock />
+                        <span>{move || tt(context, "Verifying current action…")}</span>
+                    </div>
                 </Show>
                 {move || {
                     error
                         .get()
                         .map(|e| {
                             view! {
-                                <p role="alert" class="text-rose-300">
-                                    {move || tt(context, &e)}
-                                </p>
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>{move || tt(context, &e)}</span>
+                                </div>
                             }
                         })
                 }}
-                <h3 class="text-[15px] font-semibold leading-snug break-words">
-                    {move || decision_title(&crate::tabs::l10n::locale(context), &text(&action.get(), "action"))}
-                </h3>
-                {move || {
-                    let current = action.get();
-                    let breakdown = analyze_action(&current);
-                    let status_str = text(&current, "status");
-                    let action_id = text(&current, "id");
-                    let reason_str = text(&current, "reason");
-                    let exec_log = text(&current, "execution_log");
-                    let job_unit = text(&current, "job_unit");
-                    let resolved_by = text(&current, "resolved_by");
-                    let resolved_at = text(&current, "resolved_at");
-                    let raw_class = breakdown.raw_classification.clone();
-                    let show_raw_class = !raw_class.trim().is_empty()
-                        && !raw_class.eq_ignore_ascii_case(breakdown.risk_level);
-                    let target_for_warn = breakdown.target.clone();
-                    let job_unit_for_banner = job_unit.clone();
-                    let manager_display = breakdown
-                        .manager
-                        .clone()
-                        .unwrap_or_else(|| tt(context, "Inbox.defaultManager"));
-                    let is_queued = status_str.eq_ignore_ascii_case("queued");
-                    let is_unavailable = status_str.eq_ignore_ascii_case("unavailable");
-                    let is_approved_unconfirmed =
-                        status_str.eq_ignore_ascii_case("approved") && breakdown.executable_gate;
-                    view! {
-                        <div class="space-y-4 min-w-0">
-                            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <div class="af-inbox-detail-head">
+                    <h3 class="af-inbox-detail-title">
+                        {move || decision_title(&crate::tabs::l10n::locale(context), &text(&action.get(), "action"))}
+                    </h3>
+                    {move || {
+                        let current = action.get();
+                        let breakdown = analyze_action(&current);
+                        let status_str = text(&current, "status");
+                        let action_id = text(&current, "id");
+                        let raw_class = breakdown.raw_classification.clone();
+                        let show_raw_class = !raw_class.trim().is_empty()
+                            && !raw_class.eq_ignore_ascii_case(breakdown.risk_level);
+                        view! {
+                            <div class="af-inbox-detail-chips">
                                 <span class=risk_tag_class(breakdown.risk_level)>
                                     {tt(context, breakdown.risk_level)}
                                 </span>
@@ -1206,76 +1347,107 @@ fn ActionDetailModal(
                                     tone="muted"
                                 />
                                 {(!action_id.is_empty()).then(|| view! {
-                                    <span class="font-mono text-slate-400">{format!("#{action_id}")}</span>
+                                    <span class="af-inbox-id-mono">{format!("#{action_id}")}</span>
                                 })}
                             </div>
-
+                        }
+                    }}
+                </div>
+                {move || {
+                    let current = action.get();
+                    let breakdown = analyze_action(&current);
+                    let status_str = text(&current, "status");
+                    let reason_str = text(&current, "reason");
+                    let exec_log = text(&current, "execution_log");
+                    let job_unit = text(&current, "job_unit");
+                    let resolved_by = text(&current, "resolved_by");
+                    let resolved_at = text(&current, "resolved_at");
+                    let target_for_warn = breakdown.target.clone();
+                    let job_unit_for_banner = job_unit.clone();
+                    let manager_display = breakdown
+                        .manager
+                        .clone()
+                        .unwrap_or_else(|| tt(context, "Inbox.defaultManager"));
+                    let is_queued = status_str.eq_ignore_ascii_case("queued");
+                    let is_unavailable = status_str.eq_ignore_ascii_case("unavailable");
+                    let is_approved_unconfirmed =
+                        status_str.eq_ignore_ascii_case("approved") && breakdown.executable_gate;
+                    view! {
+                        <div class="af-inbox-detail">
                             {breakdown.core_impact.then(|| view! {
-                                <div role="alert" class="af-notice af-notice-danger text-xs">
-                                    {tt_with(
-                                        context,
-                                        "Inbox.coreImpactWarning",
-                                        &[("target", &target_for_warn)],
-                                    )}
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::TriangleAlert />
+                                    <span>
+                                        {tt_with(
+                                            context,
+                                            "Inbox.coreImpactWarning",
+                                            &[("target", &target_for_warn)],
+                                        )}
+                                    </span>
                                 </div>
                             })}
 
                             {is_queued.then(|| view! {
-                                <p role="status" class="af-notice af-notice-info text-xs break-all">
-                                    {tt_with(context, "Inbox.queuedBanner", &[("receipt", &job_unit_for_banner)])}
-                                </p>
+                                <div role="status" class="af-v2-callout af-inbox-callout" data-tone="accent">
+                                    <Icon name=IconName::Clock />
+                                    <span class="af-inbox-break-all">
+                                        {tt_with(context, "Inbox.queuedBanner", &[("receipt", &job_unit_for_banner)])}
+                                    </span>
+                                </div>
                             })}
 
                             {is_unavailable.then(|| view! {
-                                <div role="alert" class="af-notice af-notice-danger text-xs">
-                                    {tt(context, "Inbox.unavailableBanner")}
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>{tt(context, "Inbox.unavailableBanner")}</span>
                                 </div>
                             })}
 
                             {is_approved_unconfirmed.then(|| view! {
-                                <div role="alert" class="af-notice af-notice-danger text-xs">
-                                    {tt(context, "Inbox.approvedUnconfirmed")}
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>{tt(context, "Inbox.approvedUnconfirmed")}</span>
                                 </div>
                             })}
 
-                            <div class="space-y-3">
-                                <h4 class="af-caps">
+                            <div class="af-inbox-breakdown">
+                                <h4 class="af-inbox-section-label">
                                     {tt(context, "Inbox.commandBreakdownHeading")}
                                 </h4>
-                                <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                                <dl class="af-v2-facts af-inbox-facts">
                                     <div>
-                                        <dt class="text-xs text-slate-400">{tt(context, "Inbox.operationLabel")}</dt>
-                                        <dd class="font-mono text-slate-100 break-words">{breakdown.operation}</dd>
+                                        <dt>{tt(context, "Inbox.operationLabel")}</dt>
+                                        <dd class="af-inbox-mono">{breakdown.operation}</dd>
                                     </div>
                                     <div>
-                                        <dt class="text-xs text-slate-400">{tt(context, "Inbox.targetLabel")}</dt>
-                                        <dd class="font-mono text-slate-100 break-words">{tt(context, &breakdown.target)}</dd>
+                                        <dt>{tt(context, "Inbox.targetLabel")}</dt>
+                                        <dd class="af-inbox-mono">{tt(context, &breakdown.target)}</dd>
                                     </div>
                                     <div>
-                                        <dt class="text-xs text-slate-400">{tt(context, "Inbox.managerLabel")}</dt>
-                                        <dd class="font-mono text-slate-200 break-words">{manager_display}</dd>
+                                        <dt>{tt(context, "Inbox.managerLabel")}</dt>
+                                        <dd class="af-inbox-mono">{manager_display}</dd>
                                     </div>
                                     <div>
-                                        <dt class="text-xs text-slate-400">{tt(context, "Inbox.riskLabel")}</dt>
-                                        <dd class="text-slate-200 break-words">{tt(context, breakdown.risk_level)}</dd>
+                                        <dt>{tt(context, "Inbox.riskLabel")}</dt>
+                                        <dd>{tt(context, breakdown.risk_level)}</dd>
                                     </div>
                                 </dl>
                             </div>
 
                             {(!breakdown.parameters.is_empty()).then(|| view! {
-                                <div class="space-y-1">
-                                    <h4 class="af-caps">
+                                <div class="af-inbox-detail-section">
+                                    <h4 class="af-inbox-section-label">
                                         {tt(context, "Inbox.parametersHeading")}
                                     </h4>
-                                    <dl class="divide-y divide-[var(--af-rule-soft)] text-sm">
+                                    <dl class="af-inbox-params">
                                         {breakdown
                                             .parameters
                                             .into_iter()
                                             .map(|(key, val)| {
                                                 view! {
-                                                    <div class="py-2 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 sm:gap-4 min-w-0">
-                                                        <dt class="font-mono text-xs text-slate-400 shrink-0">{key}</dt>
-                                                        <dd class="font-mono text-xs text-slate-100 break-all">{val}</dd>
+                                                    <div class="af-inbox-param-row">
+                                                        <dt class="af-inbox-param-key">{key}</dt>
+                                                        <dd class="af-inbox-param-val">{val}</dd>
                                                     </div>
                                                 }
                                             })
@@ -1284,58 +1456,60 @@ fn ActionDetailModal(
                                 </div>
                             })}
 
-                            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm pt-4 border-t border-[var(--af-rule-soft)]">
-                                <div>
-                                    <dt class="text-xs text-slate-400">{tt(context, "Status")}</dt>
-                                    <dd class="break-words">{tt(context, &crate::tabs::l10n::fmt_label(&status_str))}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">{tt(context, "Source")}</dt>
-                                    <dd class="break-words">{tt(context, &text(&current, "source"))}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">{tt(context, "Created at")}</dt>
-                                    <dd class="break-words">{crate::tabs::l10n::fmt_time(context, &text(&current, "created_at"))}</dd>
-                                </div>
-                                <div>
-                                    <dt class="text-xs text-slate-400">{tt(context, "Resolved by")}</dt>
-                                    <dd class="break-words">
-                                        {if resolved_by.trim().is_empty() {
-                                            tt(context, "Inbox.unresolved")
-                                        } else {
-                                            resolved_by
-                                        }}
-                                    </dd>
-                                </div>
-                                {(!resolved_at.trim().is_empty()).then(|| view! {
+                            <div class="af-inbox-detail-section af-inbox-detail-divided">
+                                <dl class="af-v2-facts af-inbox-facts">
                                     <div>
-                                        <dt class="text-xs text-slate-400">{tt(context, "Resolved at")}</dt>
-                                        <dd class="break-words">{crate::tabs::l10n::fmt_time(context, &resolved_at)}</dd>
+                                        <dt>{tt(context, "Status")}</dt>
+                                        <dd>{tt(context, &crate::tabs::l10n::fmt_label(&status_str))}</dd>
                                     </div>
-                                })}
-                                {(!job_unit.trim().is_empty()).then(|| view! {
-                                    <div class="sm:col-span-2">
-                                        <dt class="text-xs text-slate-400">{tt(context, "Inbox.receiptLabel")}</dt>
-                                        <dd class="font-mono text-xs text-slate-200 break-all">{job_unit}</dd>
+                                    <div>
+                                        <dt>{tt(context, "Source")}</dt>
+                                        <dd>{tt(context, &text(&current, "source"))}</dd>
                                     </div>
-                                })}
-                            </dl>
+                                    <div>
+                                        <dt>{tt(context, "Created at")}</dt>
+                                        <dd>{crate::tabs::l10n::fmt_time(context, &text(&current, "created_at"))}</dd>
+                                    </div>
+                                    <div>
+                                        <dt>{tt(context, "Resolved by")}</dt>
+                                        <dd>
+                                            {if resolved_by.trim().is_empty() {
+                                                tt(context, "Inbox.unresolved")
+                                            } else {
+                                                resolved_by
+                                            }}
+                                        </dd>
+                                    </div>
+                                    {(!resolved_at.trim().is_empty()).then(|| view! {
+                                        <div>
+                                            <dt>{tt(context, "Resolved at")}</dt>
+                                            <dd>{crate::tabs::l10n::fmt_time(context, &resolved_at)}</dd>
+                                        </div>
+                                    })}
+                                    {(!job_unit.trim().is_empty()).then(|| view! {
+                                        <div class="af-v2-facts-wide">
+                                            <dt>{tt(context, "Inbox.receiptLabel")}</dt>
+                                            <dd class="af-inbox-mono af-inbox-break-all">{job_unit}</dd>
+                                        </div>
+                                    })}
+                                </dl>
+                            </div>
 
                             {(!reason_str.trim().is_empty()).then(|| view! {
-                                <div>
-                                    <h4 class="af-caps mb-1">
+                                <div class="af-inbox-detail-section">
+                                    <h4 class="af-inbox-section-label">
                                         {tt(context, "Reason")}
                                     </h4>
-                                    <p class="text-sm text-slate-200 break-words">{reason_str}</p>
+                                    <p class="af-inbox-detail-reason">{reason_str}</p>
                                 </div>
                             })}
 
                             {(!exec_log.trim().is_empty()).then(|| view! {
-                                <div class="space-y-1.5">
-                                    <h4 class="af-caps">
+                                <div class="af-inbox-detail-section">
+                                    <h4 class="af-inbox-section-label">
                                         {tt(context, "Inbox.executionLogHeading")}
                                     </h4>
-                                    <pre class="af-code p-3 text-xs font-mono text-slate-200 whitespace-pre-wrap break-all max-h-48 overflow-auto">
+                                    <pre class="af-code af-inbox-code af-inbox-code--modal af-v2-scroll" tabindex="0">
                                         {exec_log}
                                     </pre>
                                 </div>
@@ -1343,84 +1517,96 @@ fn ActionDetailModal(
                         </div>
                     }
                 }}
-                <details>
-                    <summary class="af-disclosure">
-                        {move || tt(context, "Full payload and command parameters")}
+                <details class="af-inbox-disclosure">
+                    <summary class="af-disclosure af-inbox-disclosure-summary">
+                        <Icon name=IconName::ChevronRight class="af-inbox-disclosure-chev" />
+                        <span>{move || tt(context, "Full payload and command parameters")}</span>
                     </summary>
-                    <pre class="af-code p-3 mt-2 text-xs whitespace-pre-wrap break-all max-h-80 overflow-auto">
+                    <pre class="af-code af-inbox-code af-inbox-code--payload af-v2-scroll" tabindex="0">
                         {move || serde_json::to_string_pretty(&action.get()).unwrap_or_default()}
                     </pre>
                 </details>
                 <Show when=move || action.with(|a| a["status"] == "pending")>
-                    <label class="block text-xs text-slate-400 space-y-1.5">
-                        <span class="block">{move || tt(context, "Operator reason note (local draft)")}</span>
-                        <textarea
-                            rows="3"
-                            maxlength="2000"
-                            class="af-input w-full"
-                            prop:value=move || {
-                                draft
-                                    .with(|d| {
-                                        d.value().map(|v| text(&v, "reason")).unwrap_or_default()
-                                    })
-                            }
-                            on:input=move |e| {
-                                let value = event_target_value(&e);
-                                draft
-                                    .update(|d| {
-                                        let _ = d.edit("reason", json!(value));
-                                    });
-                            }
-                        ></textarea>
-                    </label>
-                    <p class="text-xs text-slate-400">
-                        {move || tt(
-                            context,
-                            "The current decision API records the operator and timestamp, but does not persist reason notes.",
-                        )}
-                    </p>
-                    <div class="af-actions af-actions-end">
-                        <button
-                            class="af-btn"
-                            data-tone="danger"
-                            disabled=move || {
-                                busy.get()
-                                    || loading.get()
-                                    || error.with(Option::is_some)
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| request.run("reject".into())
-                        >
-                            {move || tt(context, "Reject")}
-                        </button>
-                        <button
-                            class="af-btn-primary"
-                            disabled=move || {
-                                busy.get()
-                                    || loading.get()
-                                    || error.with(Option::is_some)
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
-                            }
-                            title=move || {
-                                context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
-                                    .unwrap_or_default()
-                            }
-                            on:click=move |_| request.run("approve".into())
-                        >
-                            {move || {
-                                if action.with(|a| analyze_action(a).core_impact) {
-                                    tt(context, "Inbox.approveQueueRestart")
-                                } else {
-                                    tt(context, "Approve & Execute")
+                    <div class="af-inbox-decision af-inbox-detail-divided">
+                        <div class="af-v2-field">
+                            <label for="inbox-decision-reason">
+                                {move || tt(context, "Operator reason note (local draft)")}
+                            </label>
+                            <textarea
+                                id="inbox-decision-reason"
+                                rows="3"
+                                maxlength="2000"
+                                class="af-input af-inbox-textarea"
+                                prop:value=move || {
+                                    draft
+                                        .with(|d| {
+                                            d.value().map(|v| text(&v, "reason")).unwrap_or_default()
+                                        })
                                 }
-                            }}
-                        </button>
+                                on:input=move |e| {
+                                    let value = event_target_value(&e);
+                                    draft
+                                        .update(|d| {
+                                            let _ = d.edit("reason", json!(value));
+                                        });
+                                }
+                            ></textarea>
+                            <p class="af-v2-hint">
+                                {move || tt(
+                                    context,
+                                    "The current decision API records the operator and timestamp, but does not persist reason notes.",
+                                )}
+                            </p>
+                        </div>
+                        <div class="af-actions af-actions-end af-inbox-detail-actions">
+                            <button
+                                type="button"
+                                class="af-btn"
+                                data-tone="danger"
+                                disabled=move || {
+                                    busy.get()
+                                        || loading.get()
+                                        || error.with(Option::is_some)
+                                        || !context.can_write_area(crate::state::PeerArea::Services)
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(crate::state::PeerArea::Services, true)
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| request.run("reject".into())
+                            >
+                                <Icon name=IconName::X />
+                                <span>{move || tt(context, "Reject")}</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="af-btn-primary"
+                                disabled=move || {
+                                    busy.get()
+                                        || loading.get()
+                                        || error.with(Option::is_some)
+                                        || !context.can_write_area(crate::state::PeerArea::Services)
+                                }
+                                title=move || {
+                                    context
+                                        .area_block_reason(crate::state::PeerArea::Services, true)
+                                        .unwrap_or_default()
+                                }
+                                on:click=move |_| request.run("approve".into())
+                            >
+                                <Icon name=IconName::Check />
+                                <span>
+                                    {move || {
+                                        if action.with(|a| analyze_action(a).core_impact) {
+                                            tt(context, "Inbox.approveQueueRestart")
+                                        } else {
+                                            tt(context, "Approve & Execute")
+                                        }
+                                    }}
+                                </span>
+                            </button>
+                        </div>
                     </div>
                 </Show>
                 {move || {
@@ -1428,25 +1614,28 @@ fn ActionDetailModal(
                         .get()
                         .map(|message| {
                             view! {
-                                <p role="status" class="text-sm">
-                                    {move || tt(context, &message)}
-                                </p>
+                                <div role="status" class="af-v2-callout af-inbox-callout" data-tone="accent">
+                                    <Icon name=IconName::Info />
+                                    <span>{move || tt(context, &message)}</span>
+                                </div>
                             }
                         })
                 }}
             </div>
         </Modal>
         {move || {
+            let is_reject = decision.get() == "reject";
             view! {
                 <ConfirmDialog
                     open=confirm
-                    title=if decision.get() == "approve" {
-                        "Approve and execute high-risk action?"
-                    } else {
+                    title=if is_reject {
                         "Reject high-risk action?"
+                    } else {
+                        "Approve and execute high-risk action?"
                     }
                     message=Signal::derive(move || tt_with(context, "{verb} action #{id}: {action}. Target / blast radius: {target}. Confirm after reviewing the full command and parameters.", &[("verb", &(tt(context, &(decision.get()).to_string())).to_string()), ("id", &(text(&action.get(), "id")).to_string()), ("action", &(tt(context, &(text(&action.get(), "action")).to_string())).to_string()), ("target", &tt(context, &target_summary(&action.get())))]))
                     busy=Signal::derive(move || busy.get())
+                    danger=is_reject
                     on_confirm=execute
                 />
             }

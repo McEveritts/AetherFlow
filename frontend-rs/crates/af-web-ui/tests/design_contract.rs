@@ -7323,6 +7323,7 @@ const SETTINGS_V2_LATER_PAGE_ROOTS: &[&str] = &[
     "af-users",
     "af-quotas",
     "af-audit",
+    "af-inbox",
 ];
 
 /// The one Dashboard shared form that needs no exclusion: it is positively scoped to the Overview

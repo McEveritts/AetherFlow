@@ -4,8 +4,8 @@ import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settin
 
 /**
  * The computed min-height of the shared `TabsBar` tab (`.af-tab`). Settings draws its
- * own section nav and Network's tabs are v2, so it is read on Approval Inbox; the view
- * then returns to Appearance.
+ * own section nav and Approval Inbox uses the UI v2 segmented tab skin (`30px` compact
+ * desktop / `44px` touch mode); the view then returns to Appearance.
  */
 async function sharedTabMinHeight(page: Page) {
   await page.getByTestId('nav-inbox').click();
@@ -102,7 +102,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     const compactTokens = await readComputedTokens();
     expect(compactTokens.tabHeight).toBeGreaterThan(0);
     expect(compactTokens.tabHeight).toBeLessThan(44);
-    expect(await sharedTabMinHeight(page)).toBe('40px');
+    expect(await sharedTabMinHeight(page)).toBe('30px');
 
     await touchSelect.selectOption('on');
     await expect(html).toHaveAttribute('data-touch-preference', 'on');
@@ -297,7 +297,7 @@ test.describe('WASM Flat Display, Cadence, Touch & Surface parity', () => {
     expect(tabMetrics!.height).toBeGreaterThan(0);
     expect(tabMetrics!.height).toBeLessThan(44);
     expect(tabMetrics!.minHeight).not.toBe('44px');
-    expect(await sharedTabMinHeight(page)).toBe('40px');
+    expect(await sharedTabMinHeight(page)).toBe('30px');
 
     // Rollback safety: dormant legacy keys in localStorage are passively preserved untouched.
     const dormantLegacyKeys = await page.evaluate(() => ({

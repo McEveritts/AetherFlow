@@ -378,6 +378,8 @@ const V2_TOUCH_TARGET_SELECTOR = [
   '.af-modal-head > .af-btn',
   '.af-release-link',
   '.af-svc-cred button',
+  '.af-inbox-inspect-btn',
+  '.af-inbox-pager-actions > button',
 ].join(', ');
 
 async function expectV2TouchTargets(
@@ -1764,6 +1766,79 @@ async function setupSeededAdminAudit(
   }, { theme: options.theme, touchMode: Boolean(options.touchMode) });
 }
 
+async function setupSeededInboxV2Audit(
+  page: Page,
+  options: { theme: 'dark' | 'light'; touchMode?: boolean },
+) {
+  await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+
+  const actions = [
+    {
+      id: 41,
+      action: 'restart_service:aetherflow-api:systemd',
+      classification: 'critical',
+      source: 'FlowAI',
+      reason: 'Recycle control-plane API after socket saturation',
+      status: 'pending',
+      created_at: '2026-12-03T06:10:00Z',
+    },
+    {
+      id: 42,
+      action: 'Apply egress bandwidth throttle',
+      classification: 'warn',
+      source: 'SecurityGateway',
+      reason: 'Sustained outbound spike detected',
+      status: 'pending',
+      created_at: '2026-12-03T06:12:00Z',
+      parameters: {
+        interface: 'eth0',
+        rate_mbps: 250,
+        targets: ['198.51.100.82', '198.51.100.99'],
+      },
+      execution_log: 'tc qdisc replace dev eth0 root handle 1: htb default 30',
+    },
+    {
+      id: 43,
+      action: 'start:sonarr',
+      classification: 'safe',
+      source: 'af-heal',
+      reason: 'Routine recovery check',
+      status: 'pending',
+      created_at: '2026-12-03T06:14:00Z',
+    },
+  ];
+
+  await page.route('**/api/v1/admin/actions/pending?*', route => {
+    const url = new URL(route.request().url());
+    const status = url.searchParams.get('status') ?? 'pending';
+    const matching = status === 'pending' || status === 'all' ? actions : [];
+    const limit = Number(url.searchParams.get('limit') ?? 50);
+    return route.fulfill({
+      json: {
+        count: matching.length,
+        total: matching.length,
+        actions: matching.slice(0, limit),
+      },
+    });
+  });
+
+  for (const item of actions) {
+    await page.route(`**/api/v1/admin/actions/${item.id}`, route =>
+      route.fulfill({ json: { action: item } }),
+    );
+  }
+
+  await page.addInitScript(({ theme, touchMode }) => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.localStorage.setItem('aetherflow-theme', theme);
+    if (touchMode) {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    }
+  }, { theme: options.theme, touchMode: Boolean(options.touchMode) });
+}
+
 test.describe('one-surface layout', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'The computed-style audit runs once, in Chromium.');
 
@@ -2743,6 +2818,68 @@ test.describe('one-surface layout', () => {
       await expect(page.getByRole('dialog', { name: 'Audit event details' })).toBeVisible();
       await audit('audit-drawer');
       await page.keyboard.press('Escape');
+    });
+
+    test(`Approval Inbox v2 populated, empty, and modal states pass flat surface audit in ${theme} mode`, async ({ page }) => {
+      test.setTimeout(60_000);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setupSeededInboxV2Audit(page, { theme });
+
+      await page.goto('/?tab=inbox');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('[data-ui="v2"].af-inbox')).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Approval queue summary', exact: true })).toBeVisible();
+      await expectCleanV2Surface(page, `${theme}-inbox-populated`);
+
+      await page.locator('section.af-row', { hasText: 'Apply egress bandwidth throttle' })
+        .getByRole('button', { name: 'Inspect action', exact: true })
+        .click();
+      const detailDialog = page.getByRole('dialog', { name: 'Action details', exact: true });
+      await expect(detailDialog).toBeVisible();
+      await detailDialog.locator('summary.af-disclosure').click();
+      await expectCleanV2Surface(page, `${theme}-inbox-modal-parameters`);
+      await detailDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+      await expect(detailDialog).toBeHidden();
+
+      await page.locator('section.af-row', { hasText: 'Restart AetherFlow API' })
+        .getByRole('button', { name: 'Inspect action', exact: true })
+        .click();
+      await expect(detailDialog).toBeVisible();
+      await expect(detailDialog.getByRole('alert')).toContainText('Core Control-Plane Impact');
+      await expectCleanV2Surface(page, `${theme}-inbox-modal-core-impact`);
+      await detailDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+      await expect(detailDialog).toBeHidden();
+
+      await page.getByRole('tab', { name: 'Approved / executed', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'No actions in this view', exact: true })).toBeVisible();
+      await expectCleanV2Surface(page, `${theme}-inbox-empty`);
+    });
+
+    test(`Approval Inbox v2 stays flat, overflow-free, and touch-sized in ${theme} narrow Touch Mode`, async ({ page }) => {
+      test.setTimeout(60_000);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await setupSeededInboxV2Audit(page, { theme, touchMode: true });
+
+      await page.goto('/?tab=inbox');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html')).toHaveAttribute('data-touch-mode', 'true');
+      await expect(page.locator('[data-ui="v2"].af-inbox')).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Approval queue summary', exact: true })).toBeVisible();
+      await expectNoNarrowOverflow(page, `${theme}-inbox-touch`);
+      await expectV2TouchTargets(page, `${theme}-inbox-touch`, { minCount: 6 });
+      await expectCleanV2Surface(page, `${theme}-inbox-touch`);
+
+      await page.locator('section.af-row', { hasText: 'Apply egress bandwidth throttle' })
+        .getByRole('button', { name: 'Inspect action', exact: true })
+        .click();
+      const detailDialog = page.getByRole('dialog', { name: 'Action details', exact: true });
+      await expect(detailDialog).toBeVisible();
+      await expectNoNarrowOverflow(page, `${theme}-inbox-touch-modal`);
+      await expectV2TouchTargets(page, `${theme}-inbox-touch-modal`, {
+        scope: '#main-content .af-tab-content dialog[open]',
+        minCount: 3,
+      });
+      await expectCleanV2Surface(page, `${theme}-inbox-touch-modal`);
     });
   }
 
