@@ -1114,3 +1114,424 @@ async fn test_sol_04_fail2ban_update_preserves_operator_jail_local_policy_byte_f
 
     let _ = fs::remove_dir_all(&root);
 }
+
+type RecordedFwCall = (String, Vec<String>);
+
+#[derive(Clone, Default)]
+struct StatefulFirewallCommandRunner {
+    ufw_active: bool,
+    ufw_rules: Arc<std::sync::Mutex<Vec<(String, bool, String)>>>,
+    ipt_v4: Arc<std::sync::Mutex<Vec<String>>>,
+    ipt_v6: Arc<std::sync::Mutex<Vec<String>>>,
+    calls: Arc<std::sync::Mutex<Vec<RecordedFwCall>>>,
+}
+
+impl CommandRunner for StatefulFirewallCommandRunner {
+    fn run_command<'a>(
+        &'a self,
+        program: &'a str,
+        args: &'a [String],
+        _env_vars: &'a [(String, String)],
+        _cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<CommandOutput, PackageExecutorError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_string(), args.to_vec()));
+
+            if program == "ufw" {
+                if args == ["status"] {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: if self.ufw_active {
+                            "Status: active\n".to_string()
+                        } else {
+                            "Status: inactive\n".to_string()
+                        },
+                        stderr: String::new(),
+                    });
+                }
+                if args == ["status", "numbered"] {
+                    let mut out = String::from(
+                        "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n",
+                    );
+                    for (i, (spec, is_v6, comment)) in
+                        self.ufw_rules.lock().unwrap().iter().enumerate()
+                    {
+                        let to = if *is_v6 {
+                            format!("{spec} (v6)")
+                        } else {
+                            spec.clone()
+                        };
+                        let from = if *is_v6 { "Anywhere (v6)" } else { "Anywhere" };
+                        if comment.is_empty() {
+                            out.push_str(&format!(
+                                "[{:2}] {:<26} ALLOW IN    {}\n",
+                                i + 1,
+                                to,
+                                from
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "[{:2}] {:<26} ALLOW IN    {}  # {}\n",
+                                i + 1,
+                                to,
+                                from,
+                                comment
+                            ));
+                        }
+                    }
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: out,
+                        stderr: String::new(),
+                    });
+                }
+                if args.first().map(String::as_str) == Some("allow") && args.len() >= 4 {
+                    let spec = args[1].clone();
+                    let comment = args[3].clone();
+                    let mut rules = self.ufw_rules.lock().unwrap();
+                    for is_v6 in [false, true] {
+                        if let Some(existing) =
+                            rules.iter_mut().find(|r| r.0 == spec && r.1 == is_v6)
+                        {
+                            existing.2 = comment.clone();
+                        } else {
+                            rules.push((spec.clone(), is_v6, comment.clone()));
+                        }
+                    }
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: "Rule added\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.len() == 3 && args[0] == "--force" && args[1] == "delete" {
+                    let num: usize = args[2].parse().unwrap();
+                    let mut rules = self.ufw_rules.lock().unwrap();
+                    rules.remove(num - 1);
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: "Rule deleted\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                return Err(PackageExecutorError::StepFailed {
+                    step: "ufw".to_string(),
+                    reason: format!("unexpected ufw args: {args:?}"),
+                });
+            }
+
+            if program == "iptables" || program == "ip6tables" {
+                let chain_arc = if program == "ip6tables" {
+                    &self.ipt_v6
+                } else {
+                    &self.ipt_v4
+                };
+                let format_rule = |slice: &[String]| -> String {
+                    let mut parts = Vec::new();
+                    let mut i = 0;
+                    while i < slice.len() {
+                        if slice[i] == "--comment" && i + 1 < slice.len() {
+                            parts.push("--comment".to_string());
+                            let v = &slice[i + 1];
+                            parts.push(if v.contains(' ') {
+                                format!("\"{v}\"")
+                            } else {
+                                v.clone()
+                            });
+                            i += 2;
+                        } else {
+                            parts.push(slice[i].clone());
+                            i += 1;
+                        }
+                    }
+                    parts.join(" ")
+                };
+                if args == ["-S", "INPUT"] {
+                    let mut out = String::from("-P INPUT DROP\n");
+                    for r in chain_arc.lock().unwrap().iter() {
+                        out.push_str(&format!("-A INPUT {r}\n"));
+                    }
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: out,
+                        stderr: String::new(),
+                    });
+                }
+                if args.first().map(String::as_str) == Some("-I") && args.len() >= 4 {
+                    let idx: usize = args[2].parse::<usize>().unwrap() - 1;
+                    let rule = format_rule(&args[3..]);
+                    chain_arc.lock().unwrap().insert(idx, rule);
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.first().map(String::as_str) == Some("-A") && args.len() >= 3 {
+                    let rule = format_rule(&args[2..]);
+                    chain_arc.lock().unwrap().push(rule);
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.first().map(String::as_str) == Some("-D") && args.len() == 3 {
+                    let idx: usize = args[2].parse::<usize>().unwrap() - 1;
+                    chain_arc.lock().unwrap().remove(idx);
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+            }
+
+            if program == "netfilter-persistent" {
+                return Ok(CommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "not installed".to_string(),
+                });
+            }
+
+            if program == "iptables-save" || program == "ip6tables-save" {
+                let chain_arc = if program.starts_with("ip6") {
+                    &self.ipt_v6
+                } else {
+                    &self.ipt_v4
+                };
+                let mut out = String::from("*filter\n:INPUT DROP [0:0]\n");
+                for r in chain_arc.lock().unwrap().iter() {
+                    out.push_str(&format!("-A INPUT {r}\n"));
+                }
+                out.push_str("COMMIT\n");
+                return Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: out,
+                    stderr: String::new(),
+                });
+            }
+
+            if program == "openssl" {
+                if let Some(pos) = args.iter().position(|a| a == "-out") {
+                    if let Some(target) = args.get(pos + 1) {
+                        if let Some(parent) = Path::new(target).parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(target, "FAKE-CERT\n");
+                    }
+                }
+            }
+
+            if program == "dpkg-query" {
+                return Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "installed 1:0.14.0-1\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_quassel_declarative_firewall_sync_ufw_and_iptables_fallback() {
+    let _serial = TEST_EXECUTION_SERIALIZER.lock().await;
+    let recipe = get_declarative_recipe("quassel").unwrap();
+
+    // 1. Active UFW: install -> idempotent update -> port change -> tagged-only removal
+    let ufw_root = create_isolated_test_dir("quassel-fw-ufw");
+    let ufw_runner = StatefulFirewallCommandRunner {
+        ufw_active: true,
+        ufw_rules: Arc::new(std::sync::Mutex::new(vec![
+            ("22/tcp".to_string(), false, String::new()),
+            ("22/tcp".to_string(), true, String::new()),
+            (
+                "28442/tcp".to_string(),
+                false,
+                "AetherFlow: outlinevpn".to_string(),
+            ),
+        ])),
+        ..Default::default()
+    };
+    let mut ufw_env = PackageExecutionEnv::isolated(&ufw_root);
+    ufw_env.app_port = 4242;
+    let exec = DeclarativePackageExecutor::with_runner(ufw_env.clone(), ufw_runner.clone());
+    exec.execute_recipe(
+        &recipe,
+        PackageAction::Install,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .expect("quassel install on active UFW should succeed");
+
+    let rules_after_install = ufw_runner.ufw_rules.lock().unwrap().clone();
+    assert!(rules_after_install.contains(&(
+        "4242/tcp".to_string(),
+        false,
+        "AetherFlow: quassel".to_string()
+    )));
+    assert!(rules_after_install.contains(&(
+        "4242/tcp".to_string(),
+        true,
+        "AetherFlow: quassel".to_string()
+    )));
+
+    // Idempotent update must not invoke ufw allow or delete
+    let calls_before = ufw_runner.calls.lock().unwrap().len();
+    exec.execute_recipe(
+        &recipe,
+        PackageAction::Update,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .expect("quassel idempotent update should succeed");
+    let update_ufw_calls: Vec<_> = ufw_runner.calls.lock().unwrap()[calls_before..]
+        .iter()
+        .filter(|(prog, args)| {
+            prog == "ufw" && args.first().is_some_and(|a| a == "allow" || a == "--force")
+        })
+        .cloned()
+        .collect();
+    assert!(update_ufw_calls.is_empty(), "{update_ufw_calls:?}");
+
+    // Port change to 14242 closes 4242/tcp and opens 14242/tcp
+    ufw_env.app_port = 14242;
+    let exec_re = DeclarativePackageExecutor::with_runner(ufw_env.clone(), ufw_runner.clone());
+    exec_re
+        .execute_recipe(
+            &recipe,
+            PackageAction::Reinstall,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("quassel reinstall with new port should succeed");
+    let rules_after_change = ufw_runner.ufw_rules.lock().unwrap().clone();
+    assert!(!rules_after_change.iter().any(|r| r.0 == "4242/tcp"));
+    assert!(rules_after_change.contains(&(
+        "14242/tcp".to_string(),
+        false,
+        "AetherFlow: quassel".to_string()
+    )));
+    assert!(rules_after_change.contains(&(
+        "14242/tcp".to_string(),
+        true,
+        "AetherFlow: quassel".to_string()
+    )));
+
+    // Remove deletes ONLY `AetherFlow: quassel` rules
+    exec_re
+        .execute_recipe(
+            &recipe,
+            PackageAction::Remove,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("quassel remove on active UFW should succeed");
+    assert_eq!(
+        *ufw_runner.ufw_rules.lock().unwrap(),
+        vec![
+            ("22/tcp".to_string(), false, String::new()),
+            ("22/tcp".to_string(), true, String::new()),
+            (
+                "28442/tcp".to_string(),
+                false,
+                "AetherFlow: outlinevpn".to_string()
+            ),
+        ]
+    );
+    let _ = fs::remove_dir_all(&ufw_root);
+
+    // 2. iptables/ip6tables fallback: before catch-all + atomic rules.v4/rules.v6 + tagged-only removal
+    let ipt_root = create_isolated_test_dir("quassel-fw-ipt");
+    let ipt_runner = StatefulFirewallCommandRunner {
+        ufw_active: false,
+        ipt_v4: Arc::new(std::sync::Mutex::new(vec![
+            "-i lo -j ACCEPT".to_string(),
+            "-p tcp --dport 22 -j ACCEPT".to_string(),
+            "-j REJECT --reject-with icmp-host-prohibited".to_string(),
+        ])),
+        ipt_v6: Arc::new(std::sync::Mutex::new(vec![
+            "-i lo -j ACCEPT".to_string(),
+            "-j DROP".to_string(),
+        ])),
+        ..Default::default()
+    };
+    let mut ipt_env = PackageExecutionEnv::isolated(&ipt_root);
+    ipt_env.app_port = 4242;
+    let ipt_exec = DeclarativePackageExecutor::with_runner(ipt_env.clone(), ipt_runner.clone());
+    ipt_exec
+        .execute_recipe(
+            &recipe,
+            PackageAction::Install,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("quassel install on iptables fallback should succeed");
+
+    let expected_rule =
+        "-p tcp --dport 4242 -m comment --comment \"AetherFlow: quassel\" -j ACCEPT";
+    {
+        let v4 = ipt_runner.ipt_v4.lock().unwrap();
+        let v6 = ipt_runner.ipt_v6.lock().unwrap();
+        let pos_v4 = v4.iter().position(|r| r == expected_rule).expect("v4 rule");
+        let catchall_v4 = v4
+            .iter()
+            .position(|r| r.contains("REJECT"))
+            .expect("v4 catchall");
+        assert!(pos_v4 < catchall_v4);
+        let pos_v6 = v6.iter().position(|r| r == expected_rule).expect("v6 rule");
+        let catchall_v6 = v6.iter().position(|r| r == "-j DROP").expect("v6 catchall");
+        assert!(pos_v6 < catchall_v6);
+    }
+    assert!(fs::read_to_string(ipt_root.join("etc/iptables/rules.v4"))
+        .unwrap()
+        .contains(expected_rule));
+    assert!(fs::read_to_string(ipt_root.join("etc/iptables/rules.v6"))
+        .unwrap()
+        .contains(expected_rule));
+
+    ipt_exec
+        .execute_recipe(
+            &recipe,
+            PackageAction::Remove,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("quassel remove on iptables fallback should succeed");
+    assert_eq!(
+        *ipt_runner.ipt_v4.lock().unwrap(),
+        vec![
+            "-i lo -j ACCEPT".to_string(),
+            "-p tcp --dport 22 -j ACCEPT".to_string(),
+            "-j REJECT --reject-with icmp-host-prohibited".to_string(),
+        ]
+    );
+    assert_eq!(
+        *ipt_runner.ipt_v6.lock().unwrap(),
+        vec!["-i lo -j ACCEPT".to_string(), "-j DROP".to_string()]
+    );
+    let _ = fs::remove_dir_all(&ipt_root);
+}

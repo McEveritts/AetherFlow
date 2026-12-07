@@ -9,6 +9,7 @@ COMMON_LIB_MODULES = (
     "state_downloads.sh",
     "config_database.sh",
     "vpn_dns.sh",
+    "firewall.sh",
     "apache_dns_locks.sh",
     "redaction_receipts.sh",
     "systemd_credentials.sh",
@@ -114,6 +115,15 @@ def common_functions(*names):
     if any(n in names for n in ('af_sync_wireguard_client_dns', 'af_adguard_ensure_bind_host', 'af_adguard_dns_ready_for_vpn', 'af_tailscale_ipv4', 'af_check_dns_port_53_hosts')):
         names = tuple(dict.fromkeys((*names, 'af_cmd_usable_in_env', 'af_wireguard_server_ipv4',
                                      'af_adguard_dns_ready_for_vpn', 'validate_config_paths', 'safe_config_python')))
+    if any(n in names for n in ('af_firewall_open_port', 'af_firewall_close_port', 'af_firewall_sync_package_ports', 'af_firewall_close_package', 'af_firewall_tag')):
+        names = tuple(dict.fromkeys((*names,
+                                     '_af_fw_log_info', '_af_fw_log_warn', '_af_fw_log_error',
+                                     '_af_fw_cmd_available', '_af_fw_valid_package', '_af_fw_valid_port_proto',
+                                     'af_firewall_tag', '_af_fw_ufw_is_active', '_af_fw_iptables_catchall_line',
+                                     '_af_fw_iptables_family_is_active', '_af_fw_persist_iptables',
+                                     '_af_fw_ufw_plan', '_af_fw_iptables_plan', '_af_fw_iptables_insert_rule',
+                                     'af_firewall_open_port', 'af_firewall_close_port',
+                                     'af_firewall_sync_package_ports', 'af_firewall_close_package')))
     source = read_common_sh_source()
     functions = []
     for name in names:
@@ -140,6 +150,7 @@ def installer_common_functions(*names):
         "snapshot_app_state", "restore_app_state", "retain_successful_app_backups", "snapshot_state_dirs", "restore_state_snapshot",
         "begin_state_transaction", "cleanup_state_transaction", "systemd_unit_inactive", "stop_systemd_unit", "quiesce_services_for_rollback",
         "verify_systemd_service_active", "wait_for_service_ready", "verify_sha256", "verify_download_sha256", "download_file",
+        "af_firewall_open_port", "af_firewall_close_port", "af_firewall_sync_package_ports", "af_firewall_close_package",
     )
     return common_functions(*dict.fromkeys((*names, *helpers)))
 
