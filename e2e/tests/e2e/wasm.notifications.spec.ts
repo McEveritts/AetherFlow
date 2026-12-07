@@ -494,3 +494,41 @@ for (const populated of [true, false]) {
     }
   });
 }
+
+test('failed notification channel load does not show a false empty state', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page);
+  await page.route('**/api/v1/admin/notifications/channels*', route =>
+    route.fulfill({ status: 500, json: { error: 'Notification store offline' } }));
+  await page.goto('/?tab=notifications', { waitUntil: 'networkidle' });
+  const pane = page.locator('#main-content .af-set-pane');
+  await expect(pane.getByRole('alert').first()).toBeVisible();
+  await expect(pane.getByRole('heading', { name: 'No delivery channels configured' })).toHaveCount(0);
+});
+
+test('non-admin notification view shows only the administrator settings callout', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { role: 'user' });
+  await page.goto('/?tab=notifications', { waitUntil: 'networkidle' });
+  const callout = page.locator('#main-content .af-v2-callout[data-tone="accent"]');
+  await expect(callout).toHaveCount(1);
+  await expect(callout).toContainText('An administrator can change the server settings.');
+});
+
+test('on a phone stacked alert rules carry a Sort by label and aligned touch switches', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installAetherFlowMocks(page, { preserveStorage: true });
+  await installSettingsRichRoutes(page);
+  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
+  await page.goto('/?tab=notifications', { waitUntil: 'networkidle' });
+
+  const rules = gridBlock(page, 'Notification alert rules');
+  await expect(rules.block.locator('.af-grid')).toHaveClass(/af-grid-stacked/);
+  await expect(rules.grid.locator('thead tr')).toHaveAttribute('data-sort-label', 'Sort by');
+  const toggle = rules.grid.getByRole('switch', { name: 'Enable alert rule High CPU alert', exact: true });
+  const toggleBox = (await toggle.boundingBox())!;
+  const panelBox = (await rules.block.boundingBox())!;
+  expect(toggleBox.height).toBeGreaterThanOrEqual(43.5);
+  expect(toggleBox.x).toBeGreaterThanOrEqual(panelBox.x);
+  expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width);
+});

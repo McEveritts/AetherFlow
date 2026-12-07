@@ -184,10 +184,15 @@ pub(super) fn GeneralSettings(
     let change = move |name: &'static str| {
         Callback::new(move |value: String| edit(draft, name, json!(value)))
     };
+    let zone_dirty = Memo::new(move |_| {
+        draft.with(|d| d.dirty_fields().any(|field| field == "/timezone"))
+    });
     let invalid_zone = Memo::new(move |_| {
         let zone = text(&draft_value(draft), "timezone");
-        let edited = draft.with(|d| d.dirty_fields().any(|field| field == "/timezone"));
-        timezone_field_invalid(&zone, edited)
+        timezone_field_invalid(&zone, zone_dirty.get())
+    });
+    let domain_dirty = Memo::new(move |_| {
+        draft.with(|d| d.dirty_fields().any(|field| field == "/baseDomain"))
     });
     let invalid_domain = Memo::new(move |_| {
         normalize_base_domain(&text(&draft_value(draft), "baseDomain")).is_none()
@@ -234,7 +239,13 @@ pub(super) fn GeneralSettings(
                                 autocomplete="off"
                                 spellcheck="false"
                                 aria-labelledby="settings-timezone-label"
-                                aria-describedby="settings-timezone-desc"
+                                aria-describedby=move || {
+                                    if invalid_zone.get() {
+                                        "settings-timezone-desc settings-timezone-error"
+                                    } else {
+                                        "settings-timezone-desc"
+                                    }
+                                }
                                 aria-invalid=move || invalid_zone.get().to_string()
                                 prop:value=move || text(&draft_value(draft), "timezone")
                                 on:input=move |event| {
@@ -249,6 +260,7 @@ pub(super) fn GeneralSettings(
                             </datalist>
                             <Show when=move || invalid_zone.get()>
                                 <p
+                                    id="settings-timezone-error"
                                     role="status"
                                     class="af-v2-hint af-set-field-err"
                                     data-tone="bad"
@@ -261,14 +273,22 @@ pub(super) fn GeneralSettings(
                                         {move || {
                                             let empty = text(&draft_value(draft), "timezone")
                                                 .is_empty();
-                                            tt(
+                                            let base = tt(
                                                 context,
                                                 if empty {
                                                     "Settings.timezoneInvalid"
                                                 } else {
                                                     "Settings.timezoneUnknown"
                                                 },
-                                            )
+                                            );
+                                            if zone_dirty.get() {
+                                                base
+                                            } else {
+                                                format!(
+                                                    "{base} {}",
+                                                    tt(context, "Settings.storedValueUnchanged")
+                                                )
+                                            }
                                         }}
                                     </span>
                                 </p>
@@ -324,7 +344,13 @@ pub(super) fn GeneralSettings(
                                 autocomplete="off"
                                 spellcheck="false"
                                 aria-labelledby="settings-base-domain-label"
-                                aria-describedby="settings-base-domain-desc"
+                                aria-describedby=move || {
+                                    if invalid_domain.get() {
+                                        "settings-base-domain-desc settings-base-domain-error"
+                                    } else {
+                                        "settings-base-domain-desc"
+                                    }
+                                }
                                 prop:value=move || text(&draft_value(draft), "baseDomain")
                                 on:input=move |event| {
                                     edit(draft, "baseDomain", json!(event_target_value(&event)))
@@ -332,6 +358,7 @@ pub(super) fn GeneralSettings(
                             />
                             <Show when=move || invalid_domain.get()>
                                 <p
+                                    id="settings-base-domain-error"
                                     role="status"
                                     class="af-v2-hint af-set-field-err"
                                     data-tone="bad"
@@ -341,10 +368,20 @@ pub(super) fn GeneralSettings(
                                         class="af-set-inline-icon"
                                     />
                                     <span>
-                                        {move || tt(
-                                            context,
-                                            "Enter a base domain without a scheme, port or path",
-                                        )}
+                                        {move || {
+                                            let base = tt(
+                                                context,
+                                                "Enter a base domain without a scheme, port or path",
+                                            );
+                                            if domain_dirty.get() {
+                                                base
+                                            } else {
+                                                format!(
+                                                    "{base} {}",
+                                                    tt(context, "Settings.storedValueUnchanged")
+                                                )
+                                            }
+                                        }}
                                     </span>
                                 </p>
                             </Show>

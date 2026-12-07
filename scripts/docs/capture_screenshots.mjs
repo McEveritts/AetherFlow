@@ -362,14 +362,7 @@ function buildAvatarDataUri() {
 function buildAvatarSvg() {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="av" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="55%" stop-color="#8b5cf6"/>
-      <stop offset="100%" stop-color="#22d3ee"/>
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="28" fill="url(#av)"/>
+  <rect width="128" height="128" rx="64" fill="#4f46e5"/>
   <text x="64" y="80" fill="#ffffff" font-family="Inter,system-ui,sans-serif" font-size="52" font-weight="700" text-anchor="middle">A</text>
 </svg>`;
 }

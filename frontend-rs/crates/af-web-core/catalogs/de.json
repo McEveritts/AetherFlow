@@ -1398,7 +1398,8 @@
     "no": "Nein",
     "noMatchingRows": "Keine passenden Zeilen",
     "noRows": "Noch nichts anzuzeigen",
-    "yes": "Ja"
+    "yes": "Ja",
+    "sortBy": "Sortieren nach"
   },
   "HEAD": "KOPF",
   "HIGH": "HOCH",
@@ -2317,7 +2318,8 @@
     "changeInSettings": "In den Einstellungen ändern",
     "ingressNoBaseDomain": "Keine Basisdomain festgelegt. Legen Sie sie in den Einstellungen fest, um öffentliche Adressen zu bilden.",
     "saveConflict": "Die Einstellungen wurden beim Speichern auf dem Server geändert. Ihre Änderungen sind noch vorhanden; prüfen Sie sie und speichern Sie erneut.",
-    "saveBlocked": "{tab} – {reason}"
+    "saveBlocked": "{tab} – {reason}",
+    "storedValueUnchanged": "Nicht bearbeitete gespeicherte Werte bleiben beim Speichern anderer Einstellungen unverändert."
   },
   "SettingsAppearance": {
     "tab": "Darstellung & Gerät",
@@ -3371,7 +3373,9 @@
     "errorChanged": "Diese Sicherung wurde geändert, nachdem Sie die Liste geöffnet haben. Es wurde nichts gelöscht. Prüfen Sie die neue Datei und versuchen Sie es erneut.",
     "importedAt": "Importiert am {time}",
     "createdUnknown": "Erstellungsdatum unbekannt",
-    "noneMadeHere": "Keine auf diesem Server erstellt"
+    "noneMadeHere": "Keine auf diesem Server erstellt",
+    "badgeDryRun": "Testlauf",
+    "badgeAppliesChanges": "Wendet Änderungen an"
   },
   "SettingsOidc": {
     "addApp": "App hinzufügen",
@@ -3983,5 +3987,10 @@
   "FPS": "FPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} von {total} verbunden"
+  },
+  "SettingsMetadata": {
+    "scanning": "Wird gescannt · {done} / {total} ({progress} %)",
+    "complete": "Abgeschlossen · {done} / {total} ({progress} %)",
+    "scanRunningAnnouncement": "Metadaten-Scan läuft"
   }
 }

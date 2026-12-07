@@ -775,6 +775,13 @@ fn LocalProfileSecurity() -> impl IntoView {
         email_dirty.get() && !valid_email(&text(&draft_value(draft), "email"))
     });
     let email_saveable = Signal::derive(move || email_dirty.get() && !email_invalid.get());
+    let password_ready = Signal::derive(move || {
+        !text(&draft_value(draft), "current_password").is_empty()
+            && !text(&draft_value(draft), "new_password").is_empty()
+            && !text(&draft_value(draft), "confirm_password").is_empty()
+    });
+    let code_ready =
+        Signal::derive(move || !text(&draft_value(draft), "code").trim().is_empty());
     let totp_enabled = Signal::derive(move || {
         context.user.with(|u| {
             u.as_ref()
@@ -959,6 +966,21 @@ fn LocalProfileSecurity() -> impl IntoView {
                                     )}
                                 </span>
                             </span>
+                            <Show when=move || email_dirty.get()>
+                                <button
+                                    type="button"
+                                    class="af-btn"
+                                    data-variant="ghost"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        let baseline_email =
+                                            draft.with_untracked(|d| d.baseline()["email"].clone());
+                                        edit(draft, "email", baseline_email);
+                                    }
+                                >
+                                    {move || tt(context, "Common.discardChanges")}
+                                </button>
+                            </Show>
                             <button
                                 type="submit"
                                 class=move || {
@@ -1013,7 +1035,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                             <button
                                 type="submit"
                                 class="af-btn af-v2-btn"
-                                disabled=move || busy.get()
+                                disabled=move || busy.get() || !password_ready.get()
                             >
                                 {move || tt(context, "Update password")}
                             </button>
@@ -1182,7 +1204,10 @@ fn LocalProfileSecurity() -> impl IntoView {
                         }}
                     </div>
                 </Show>
-                <Show when=move || !sessions.loading.get() && session_rows.with(Vec::is_empty)>
+                <Show when=move || {
+                    sessions.data.with(|value| value["sessions"].is_array())
+                        && session_rows.with(Vec::is_empty)
+                }>
                     <div class="af-v2-panel af-set-empty-panel">
                         <SettingsEmpty title="SettingsUi.noActiveSessions" />
                     </div>
@@ -1307,7 +1332,6 @@ fn LocalProfileSecurity() -> impl IntoView {
                                     <code
                                         class="af-code af-set-copy-value af-set-wrap"
                                         role="group"
-                                        tabindex="0"
                                         aria-labelledby="settings-totp-key-label"
                                     >
                                         {move || enrollment.with(|v| wrapped_value(&text(v, "secret")))}
@@ -1355,9 +1379,15 @@ fn LocalProfileSecurity() -> impl IntoView {
                                         required=true
                                     />
                                     <button
-                                        class="af-btn-primary af-v2-btn-primary"
+                                        class=move || {
+                                            if code_ready.get() {
+                                                "af-btn-primary af-v2-btn-primary"
+                                            } else {
+                                                "af-btn af-v2-btn"
+                                            }
+                                        }
                                         type="submit"
-                                        disabled=move || busy.get()
+                                        disabled=move || busy.get() || !code_ready.get()
                                     >
                                         {move || tt(context, "Verify and enable 2FA")}
                                     </button>

@@ -1398,7 +1398,8 @@
     "no": "No",
     "noMatchingRows": "No matching rows",
     "noRows": "Nothing to show yet",
-    "yes": "Yes"
+    "yes": "Yes",
+    "sortBy": "Sort by"
   },
   "HEAD": "HEAD",
   "HIGH": "HIGH",
@@ -2317,7 +2318,8 @@
     "changeInSettings": "Change in Settings",
     "ingressNoBaseDomain": "No base domain is set. Add one in Settings to build public addresses.",
     "saveConflict": "Settings changed on the server while saving. Your changes are still here; check them and save again.",
-    "saveBlocked": "{tab}: {reason}"
+    "saveBlocked": "{tab}: {reason}",
+    "storedValueUnchanged": "Unedited stored values are left unchanged when saving other settings."
   },
   "SettingsAppearance": {
     "tab": "Appearance & device",
@@ -3371,7 +3373,9 @@
     "errorChanged": "This backup changed after you opened the list. Nothing was deleted. Check the new file and try again.",
     "importedAt": "Imported {time}",
     "createdUnknown": "Creation date unknown",
-    "noneMadeHere": "None made on this server"
+    "noneMadeHere": "None made on this server",
+    "badgeDryRun": "Dry run",
+    "badgeAppliesChanges": "Applies changes"
   },
   "SettingsOidc": {
     "addApp": "Add app",
@@ -3983,5 +3987,10 @@
   "FPS": "FPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} of {total} connected"
+  },
+  "SettingsMetadata": {
+    "scanning": "Scanning · {done} / {total} ({progress}%)",
+    "complete": "Complete · {done} / {total} ({progress}%)",
+    "scanRunningAnnouncement": "Metadata scan running"
   }
 }

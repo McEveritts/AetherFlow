@@ -1398,7 +1398,8 @@
     "no": "Non",
     "noMatchingRows": "Aucune ligne correspondante",
     "noRows": "Rien à afficher pour l’instant",
-    "yes": "Oui"
+    "yes": "Oui",
+    "sortBy": "Trier par"
   },
   "HEAD": "TÊTE",
   "HIGH": "ÉLEVÉ",
@@ -2317,7 +2318,8 @@
     "changeInSettings": "Modifier dans les paramètres",
     "ingressNoBaseDomain": "Aucun domaine de base défini. Ajoutez-en un dans les paramètres pour construire les adresses publiques.",
     "saveConflict": "Les paramètres ont changé sur le serveur pendant l’enregistrement. Vos modifications sont toujours là ; vérifiez-les et enregistrez à nouveau.",
-    "saveBlocked": "{tab} : {reason}"
+    "saveBlocked": "{tab} : {reason}",
+    "storedValueUnchanged": "Les valeurs enregistrées non modifiées restent inchangées lors de l'enregistrement d'autres paramètres."
   },
   "SettingsAppearance": {
     "tab": "Apparence et appareil",
@@ -3371,7 +3373,9 @@
     "errorChanged": "Cette sauvegarde a changé après l’ouverture de la liste. Rien n’a été supprimé. Vérifiez le nouveau fichier et réessayez.",
     "importedAt": "Importée le {time}",
     "createdUnknown": "Date de création inconnue",
-    "noneMadeHere": "Aucune créée sur ce serveur"
+    "noneMadeHere": "Aucune créée sur ce serveur",
+    "badgeDryRun": "Simulation",
+    "badgeAppliesChanges": "Applique les modifications"
   },
   "SettingsOidc": {
     "addApp": "Ajouter une application",
@@ -3983,5 +3987,10 @@
   "FPS": "IPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} sur {total} connectés"
+  },
+  "SettingsMetadata": {
+    "scanning": "Analyse · {done} / {total} ({progress} %)",
+    "complete": "Terminé · {done} / {total} ({progress} %)",
+    "scanRunningAnnouncement": "Analyse des métadonnées en cours"
   }
 }

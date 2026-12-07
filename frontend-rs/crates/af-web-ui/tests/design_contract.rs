@@ -4486,10 +4486,10 @@ fn filter_danger_hits<'a>(hits: &[DangerHit<'a>], theme: &str, state: &str) -> V
 
 /// A v2 selector that the shared-skin cascade checks judge. Settings' and Files' own page rules are
 /// left out: the shared skins they guard never reach those pages (see
-/// `settings_v2_css_is_scoped_and_other_pages_exclude_it` and
-/// `files_v2_css_is_scoped_and_other_pages_exclude_it`), so the pages keep their reviewed switch,
-/// disabled and callout buttons. Files' menus are judged on their own by the menu-danger, the
-/// trigger open-state and the disabled-menu-item checks (`MenuSkinScope::Files`).
+/// Selectors for the shared v2 skin and its page-scoped rules: excludes Files (McBrowser & File
+/// Share), whose custom menu skin is tested separately under `MenuSkinScope::Files`. Settings'
+/// menus are judged on their own by `MenuSkinScope::Settings`, while its buttons and callout ghosts
+/// meet the shared disabled-button and callout-ghost contracts.
 fn is_shared_skin_selector(sel: &str) -> bool {
     !sel.is_empty()
         && is_v2_scoped_selector(sel)
@@ -4497,23 +4497,36 @@ fn is_shared_skin_selector(sel: &str) -> bool {
         && !css_selector_requires_class(sel, &is_files_v2_class)
 }
 
-/// The menu skin a menu cascade check judges. The shared v2 menu skin never reaches Files (it
-/// excludes `.af-files *`), and Files' menu rules never leave Files, so each skin is checked against
-/// its own resting and generic rules rather than against the other's.
+fn is_settings_v2_selector(sel: &str) -> bool {
+    !sel.is_empty()
+        && is_v2_scoped_selector(sel)
+        && css_selector_requires_class(sel, &|class| class == "af-settings")
+}
+
+/// The menu skin a menu cascade check judges. The shared v2 menu skin never reaches Settings or
+/// Files (it excludes them), and their menu rules never leave their own roots, so each skin is
+/// checked against its own resting and generic rules rather than against another's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuSkinScope {
     /// Every v2 menu rule outside Settings and Files.
     Shared,
+    /// Settings' own rules: selectors that require `.af-settings`.
+    Settings,
     /// Files' (McBrowser and File Share) own rules: selectors that require a Files-only class.
     Files,
 }
 
 impl MenuSkinScope {
-    const ALL: [MenuSkinScope; 2] = [MenuSkinScope::Shared, MenuSkinScope::Files];
+    const ALL: [MenuSkinScope; 3] = [
+        MenuSkinScope::Shared,
+        MenuSkinScope::Settings,
+        MenuSkinScope::Files,
+    ];
 
     fn admits(self, sel: &str) -> bool {
         match self {
             MenuSkinScope::Shared => is_shared_skin_selector(sel),
+            MenuSkinScope::Settings => is_settings_v2_selector(sel),
             MenuSkinScope::Files => {
                 !sel.is_empty()
                     && is_v2_scoped_selector(sel)
@@ -4522,10 +4535,11 @@ impl MenuSkinScope {
         }
     }
 
-    /// Inserted after a violation's tag, so the tags stay the same for both scopes.
+    /// Inserted after a violation's tag, so the tags stay the same for every scope.
     fn label(self) -> &'static str {
         match self {
             MenuSkinScope::Shared => "",
+            MenuSkinScope::Settings => "(Settings) ",
             MenuSkinScope::Files => "(Files) ",
         }
     }
@@ -4760,7 +4774,7 @@ fn check_v2_disabled_buttons_keep_fill(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| is_shared_skin_selector(s))
+            .filter(|s| is_shared_skin_selector(s) || is_settings_v2_selector(s))
         {
             let subject = selector_subject(sel);
             let is_button = subject.contains(".af-btn") || subject.contains(".af-v2-btn");
@@ -4996,14 +5010,8 @@ fn check_v2_menu_trigger_open_state_in(css: &str, scope: MenuSkinScope) -> Vec<S
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            // Each skin against its own rules: the shared open state never reaches Files, and Files'
-            // trigger rules never leave it.
-            .filter(|s| {
-                !s.is_empty()
-                    && is_v2_scoped_selector(s)
-                    && (scope == MenuSkinScope::Files)
-                        == css_selector_requires_class(s, &is_files_v2_class)
-            })
+            // Each skin against its own rules: shared, Settings, and Files never mix.
+            .filter(|s| scope.admits(s))
         {
             let subject = selector_subject(sel);
             // Only a positive `.af-menu-trigger` makes the trigger the subject; `:not(.af-menu-trigger)` does not.
@@ -5046,9 +5054,9 @@ fn check_v2_menu_trigger_open_state_in(css: &str, scope: MenuSkinScope) -> Vec<S
             }
         }
     }
-    if scope == MenuSkinScope::Files {
-        // Files' pass applies only while Files styles the trigger; then each resting rule needs an
-        // open rule of its own (its selector plus the hook) that outranks it.
+    if matches!(scope, MenuSkinScope::Settings | MenuSkinScope::Files) {
+        // Settings and Files are checked only for their own trigger rules; each resting rule
+        // needs an open rule of its own (its selector plus the hook) that outranks it.
         for (spec, sel) in &rest {
             let own_open = open
                 .iter()
@@ -5216,8 +5224,32 @@ fn v2_menu_trigger_shows_its_open_state() {
 
 /// Inside a tone callout a neutral (ghost/secondary) button gets a fill that
 /// steps off the tone-soft callout instead of the page's surface-2 patch. It must not turn tonal,
-/// must keep its fill when disabled, and must outrank every page-level neutral button fill.
+/// neutral-button skin (`is_shared_skin_selector` and `is_settings_v2_selector`). Every rest-state
+/// `.af-v2-callout … .af-btn:not([data-tone])` fill must step off the callout rather than using a
+/// surface token or tint, must keep its fill when disabled, and must outrank every page-level
+/// neutral button fill in its own scope.
 fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
+    [
+        ("", is_shared_skin_selector as fn(&str) -> bool, true),
+        (
+            "(Settings) ",
+            is_settings_v2_selector as fn(&str) -> bool,
+            false,
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(label, admit, require_present)| {
+        check_v2_callout_neutral_buttons_in(css, label, admit, require_present)
+    })
+    .collect()
+}
+
+fn check_v2_callout_neutral_buttons_in(
+    css: &str,
+    label: &str,
+    admit: fn(&str) -> bool,
+    require_present: bool,
+) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let mut violations = Vec::new();
     let mut ours: Vec<((u32, u32, u32), String, usize)> = Vec::new();
@@ -5237,7 +5269,7 @@ fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| is_shared_skin_selector(s))
+            .filter(|s| admit(s))
         {
             let subject = selector_subject(sel);
             // Judge the subject by its positive part, so `:not(.af-btn-primary)` and
@@ -5256,7 +5288,7 @@ fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
             if in_callout {
                 if !subject.contains(":not([data-tone])") {
                     violations.push(format!(
-                        "[v2-callout-ghost-tonal] frontend-rs/styles/input.css:{} `{sel}` must exclude tonal buttons with `:not([data-tone])`",
+                        "[v2-callout-ghost-tonal] {label}frontend-rs/styles/input.css:{} `{sel}` must exclude tonal buttons with `:not([data-tone])`",
                         rule.selector_line
                     ));
                 } else if css_is_unfilled_background(background)
@@ -5264,12 +5296,12 @@ fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
                     || background.contains("-tint")
                 {
                     violations.push(format!(
-                        "[v2-callout-ghost-fill] frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; a ghost inside a callout needs a fill that steps off the callout, neither a page surface nor a tonal tint",
+                        "[v2-callout-ghost-fill] {label}frontend-rs/styles/input.css:{} `{sel}` paints `{background}`; a ghost inside a callout needs a fill that steps off the callout, neither a page surface nor a tonal tint",
                         rule.selector_line
                     ));
                 } else if css_selector_has_enabled_guard(sel) {
                     violations.push(format!(
-                        "[v2-callout-ghost-disabled] frontend-rs/styles/input.css:{} `{sel}` is guarded to enabled buttons; the disabled ghost must keep the same fill",
+                        "[v2-callout-ghost-disabled] {label}frontend-rs/styles/input.css:{} `{sel}` is guarded to enabled buttons; the disabled ghost must keep the same fill",
                         rule.selector_line
                     ));
                 } else {
@@ -5294,15 +5326,15 @@ fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
         }
     }
     let Some((best, best_sel, best_line)) = ours.iter().max_by_key(|(spec, _, _)| *spec) else {
-        if violations.is_empty() {
-            violations.push("[v2-callout-ghost-missing] no `[data-ui=\"v2\"] .af-v2-callout … .af-v2-btn:not([data-tone])` rule gives neutral buttons in a callout their own fill".to_string());
+        if violations.is_empty() && (require_present || !competitors.is_empty()) {
+            violations.push(format!("[v2-callout-ghost-missing] {label}no `[data-ui=\"v2\"] .af-v2-callout … .af-v2-btn:not([data-tone])` rule gives neutral buttons in a callout their own fill"));
         }
         return violations;
     };
     for (spec, sel, line) in &competitors {
         if spec >= best {
             violations.push(format!(
-                "[v2-callout-ghost-loses] frontend-rs/styles/input.css:{line} `{sel}` {spec:?} outranks or ties the callout ghost fill `{best_sel}` (line {best_line}) {best:?}"
+                "[v2-callout-ghost-loses] {label}frontend-rs/styles/input.css:{line} `{sel}` {spec:?} outranks or ties the callout ghost fill `{best_sel}` (line {best_line}) {best:?}"
             ));
         }
     }

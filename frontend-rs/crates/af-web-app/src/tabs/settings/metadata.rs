@@ -4,9 +4,25 @@ use af_web_ui::{Icon, IconName};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MetadataStatus {
     Error(String),
-    Scanning(String),
-    Complete(String),
+    Scanning {
+        done: String,
+        total: String,
+        progress: String,
+    },
+    Complete {
+        done: String,
+        total: String,
+        progress: String,
+    },
     Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataPhase {
+    Idle,
+    Scanning,
+    Complete,
+    Error,
 }
 
 fn metadata_status(value: &Value) -> MetadataStatus {
@@ -15,20 +31,25 @@ fn metadata_status(value: &Value) -> MetadataStatus {
         return MetadataStatus::Error(err);
     }
     let scanning = value["scanning"] == true;
-    let total = value["total"].as_u64().unwrap_or(0);
-    if !scanning && total == 0 {
+    let total_num = value["total"].as_u64().unwrap_or(0);
+    if !scanning && total_num == 0 {
         return MetadataStatus::Idle;
     }
-    let summary = format!(
-        "{} / {} · {}%",
-        text(value, "done"),
-        text(value, "total"),
-        text(value, "progress")
-    );
+    let done = text(value, "done");
+    let total = text(value, "total");
+    let progress = text(value, "progress");
     if scanning {
-        MetadataStatus::Scanning(summary)
+        MetadataStatus::Scanning {
+            done,
+            total,
+            progress,
+        }
     } else {
-        MetadataStatus::Complete(summary)
+        MetadataStatus::Complete {
+            done,
+            total,
+            progress,
+        }
     }
 }
 
@@ -98,29 +119,78 @@ pub(super) fn MetadataSettings() -> impl IntoView {
     // Memos and in-closure reads, so a status poll that changes nothing rebuilds
     // neither the group head nor its chip.
     let status_summary = Memo::new(move |_| status.data.with(metadata_status));
+    let status_phase = Memo::new(move |_| match status_summary.get() {
+        MetadataStatus::Idle => MetadataPhase::Idle,
+        MetadataStatus::Scanning { .. } => MetadataPhase::Scanning,
+        MetadataStatus::Complete { .. } => MetadataPhase::Complete,
+        MetadataStatus::Error(_) => MetadataPhase::Error,
+    });
     let scan_error = Memo::new(move |_| match status_summary.get() {
         MetadataStatus::Error(error) => error,
         _ => String::new(),
     });
     let status_chip = ViewFn::from(move || {
         view! {
-            {move || {
-                let (tone, dot, label) = match status_summary.get() {
-                    MetadataStatus::Idle => (None, "muted", tt(context, "Idle")),
-                    MetadataStatus::Scanning(summary) => (Some("accent"), "accent", summary),
-                    MetadataStatus::Complete(summary) => (Some("ok"), "ok", summary),
-                    // The message itself wraps in a callout under the head.
-                    MetadataStatus::Error(_) => {
-                        (Some("bad"), "bad", tt(context, "Failed"))
+            <>
+                <span
+                    role="status"
+                    aria-live=move || {
+                        if status_phase.get() == MetadataPhase::Scanning {
+                            "off"
+                        } else {
+                            "polite"
+                        }
                     }
-                };
-                view! {
-                    <span role="status" class="af-v2-chip af-v2-chip--sm tabular-nums" data-tone=tone>
-                        <span class="af-v2-dot" data-tone=dot></span>
-                        <span>{label}</span>
+                    class="af-v2-chip af-v2-chip--sm tabular-nums"
+                    data-tone=move || match status_phase.get() {
+                        MetadataPhase::Idle => None,
+                        MetadataPhase::Scanning => Some("accent"),
+                        MetadataPhase::Complete => Some("ok"),
+                        MetadataPhase::Error => Some("bad"),
+                    }
+                >
+                    <span
+                        class="af-v2-dot"
+                        aria-hidden="true"
+                        data-tone=move || match status_phase.get() {
+                            MetadataPhase::Idle => "muted",
+                            MetadataPhase::Scanning => "accent",
+                            MetadataPhase::Complete => "ok",
+                            MetadataPhase::Error => "bad",
+                        }
+                    ></span>
+                    <span>
+                        {move || match status_summary.get() {
+                            MetadataStatus::Idle => tt(context, "Idle"),
+                            MetadataStatus::Scanning {
+                                done,
+                                total,
+                                progress,
+                            } => tt_with(
+                                context,
+                                "SettingsMetadata.scanning",
+                                &[("done", &done), ("total", &total), ("progress", &progress)],
+                            ),
+                            MetadataStatus::Complete {
+                                done,
+                                total,
+                                progress,
+                            } => tt_with(
+                                context,
+                                "SettingsMetadata.complete",
+                                &[("done", &done), ("total", &total), ("progress", &progress)],
+                            ),
+                            MetadataStatus::Error(_) => tt(context, "Failed"),
+                        }}
                     </span>
-                }
-            }}
+                </span>
+                <span class="sr-only" role="status">
+                    {move || {
+                        (status_phase.get() == MetadataPhase::Scanning)
+                            .then(|| tt(context, "SettingsMetadata.scanRunningAnnouncement"))
+                    }}
+                </span>
+            </>
         }
     });
     view! {
@@ -293,7 +363,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                         <div class="af-set-dirs-wrap">
                             <crate::tabs::fileshare::DirectoryPicker current_path />
                         </div>
-                        <div class="af-actions af-actions-end af-set-dir-foot">
+                        <div class="af-actions af-actions-end af-set-dir-foot af-set-modal-foot">
                             <button
                                 type="button"
                                 class="af-btn-primary af-v2-btn-primary"
@@ -312,19 +382,31 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             <ResourceFeedback resource=results />
         </SettingsGroup>
         <SettingsGroup title="Enriched media metadata" panel=false>
-            <div class="af-v2-panel af-set-table-panel">
+            <div class="af-v2-panel af-set-table-panel af-set-metadata-grid">
                 <DataGrid
                     label="Enriched media metadata"
                     empty_heading_level=5
+                    row_height=60
                     columns=vec![
                         GridColumn::new("filename", "File").wide(),
                         GridColumn::new("title", "Title").medium(),
                         GridColumn::new("year", "Year").narrow(),
                         GridColumn::new("language", "Language"),
                         GridColumn::new("quality", "Quality"),
-                        GridColumn::new("enriched_at", "Enriched").medium(),
+                        GridColumn::new("enriched_at", "Enriched"),
                     ]
                     rows=Signal::derive(move || json_rows(&results.data.get()))
+                    cell_view=Callback::new(|(key, row): (String, Value)| {
+                        (key == "title").then(|| {
+                            let title = text(&row, "title");
+                            let shown = if title.is_empty() {
+                                af_web_core::format::EMPTY_VALUE.to_string()
+                            } else {
+                                title
+                            };
+                            view! { <span class="af-set-meta-wrap">{shown}</span> }.into_any()
+                        })
+                    })
                 />
             </div>
         </SettingsGroup>
@@ -346,11 +428,19 @@ mod tests {
         );
         assert_eq!(
             metadata_status(&json!({"scanning": true, "done": 4, "total": 10, "progress": 40})),
-            MetadataStatus::Scanning("4 / 10 · 40%".to_string())
+            MetadataStatus::Scanning {
+                done: "4".to_string(),
+                total: "10".to_string(),
+                progress: "40".to_string(),
+            }
         );
         assert_eq!(
             metadata_status(&json!({"scanning": false, "done": 10, "total": 10, "progress": 100})),
-            MetadataStatus::Complete("10 / 10 · 100%".to_string())
+            MetadataStatus::Complete {
+                done: "10".to_string(),
+                total: "10".to_string(),
+                progress: "100".to_string(),
+            }
         );
         assert_eq!(
             metadata_status(&json!({"error": "Permission denied", "scanning": false})),

@@ -284,7 +284,49 @@ fn localized_stamp(date: &js_sys::Date, locale: &str, part: StampPart) -> Option
         .call1(&wasm_bindgen::JsValue::UNDEFINED, date)
         .ok()?
         .as_string()?;
+    let text = keep_meridiem_together(&text);
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// Keeps a 12-hour meridiem (`AM`, `PM`, `a.m.`, `p.m.`) attached to the time
+/// preceding it so narrow layouts never orphan `AM`/`PM` onto a new line.
+#[cfg(any(target_arch = "wasm32", test))]
+fn keep_meridiem_together(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if bytes[i] == b' '
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && matches_meridiem_prefix(&text[i + 1..])
+        {
+            out.push('\u{00A0}');
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn matches_meridiem_prefix(tail: &str) -> bool {
+    for token in ["a.m.", "p.m.", "am", "pm"] {
+        if tail.len() >= token.len() && tail[..token.len()].eq_ignore_ascii_case(token) {
+            let after = &tail[token.len()..];
+            if after
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// [`format_timestamp`] split where the date ends and the time starts, so a
@@ -637,5 +679,14 @@ mod tests {
             EMPTY_VALUE
         );
         assert_eq!(format_timestamp_smart("not-a-timestamp", "en"), None);
+    }
+
+    #[test]
+    fn meridiem_stays_attached_to_preceding_digit() {
+        assert_eq!(keep_meridiem_together("Dec 7, 9:30 AM"), "Dec 7, 9:30\u{00A0}AM");
+        assert_eq!(keep_meridiem_together("2:05 PM"), "2:05\u{00A0}PM");
+        assert_eq!(keep_meridiem_together("11:45 a.m. UTC"), "11:45\u{00A0}a.m. UTC");
+        assert_eq!(keep_meridiem_together("12 apples at 3 pm"), "12 apples at 3\u{00A0}pm");
+        assert_eq!(keep_meridiem_together("18:30 UTC"), "18:30 UTC");
     }
 }

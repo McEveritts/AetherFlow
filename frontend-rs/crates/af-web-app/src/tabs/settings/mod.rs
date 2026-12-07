@@ -389,11 +389,12 @@ fn use_nav_strip() -> Signal<bool> {
 const NAV_STRIP_PEEK: f64 = 48.0;
 
 /// How far the strip must scroll so a tab spanning `left..left + width` (measured
-/// from the strip's own left edge) keeps [`NAV_STRIP_PEEK`] on both sides.
+/// from the strip's own left edge) aligns cleanly at the left edge without leaving
+/// a fragment of the preceding item, while keeping [`NAV_STRIP_PEEK`] on the right.
 fn nav_strip_scroll_delta(left: f64, width: f64, strip_width: f64) -> f64 {
-    let right_limit = strip_width - NAV_STRIP_PEEK;
-    if left < NAV_STRIP_PEEK {
-        left - NAV_STRIP_PEEK
+    let right_limit = (strip_width - NAV_STRIP_PEEK).max(0.0);
+    if left < 0.0 {
+        left
     } else if left + width > right_limit {
         // Never so far that the tab's own start leaves the strip.
         (left + width - right_limit).min(left)
@@ -784,7 +785,6 @@ pub fn SettingsTab() -> impl IntoView {
                                         <button
                                             type="button"
                                             class="af-btn af-v2-btn--sm"
-                                            data-tone="accent"
                                             on:click=move |_| context.select_tab(TabId::AiChat)
                                         >
                                             {move || tt(context, "FlowAI")}
@@ -1004,14 +1004,14 @@ mod tests {
     }
 
     #[test]
-    fn the_nav_strip_scrolls_so_a_neighbour_of_the_open_tab_peeks() {
+    fn the_nav_strip_scrolls_cleanly_without_leaving_a_left_fragment() {
         // Comfortably inside: stay put.
         assert_eq!(nav_strip_scroll_delta(120.0, 100.0, 358.0), 0.0);
-        // Cut off or flush on the right, or on the left.
+        assert_eq!(nav_strip_scroll_delta(0.0, 100.0, 358.0), 0.0);
+        // Cut off or flush on the right keeps a right peek; clipped on the left aligns flush at 0.
         assert_eq!(nav_strip_scroll_delta(300.0, 100.0, 358.0), 90.0);
         assert_eq!(nav_strip_scroll_delta(258.0, 100.0, 358.0), 48.0);
-        assert_eq!(nav_strip_scroll_delta(-30.0, 100.0, 358.0), -78.0);
-        assert_eq!(nav_strip_scroll_delta(0.0, 100.0, 358.0), -48.0);
+        assert_eq!(nav_strip_scroll_delta(-30.0, 100.0, 358.0), -30.0);
         // A tab wider than the room between the peeks keeps its start in view.
         assert_eq!(nav_strip_scroll_delta(60.0, 400.0, 358.0), 60.0);
     }

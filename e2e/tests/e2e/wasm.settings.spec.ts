@@ -78,6 +78,10 @@ test('General rejects an unknown time zone or base domain and stores the normali
   await timezone.fill('Mars/Olympus');
   await expect(fieldError('Not a recognised time zone.')).toBeVisible();
   await expect(timezone).toHaveAttribute('aria-invalid', 'true');
+  await expect(timezone).toHaveAttribute('aria-describedby', 'settings-timezone-desc settings-timezone-error');
+  const footState = page.locator('#main-content .af-set-foot-state');
+  await expect(footState).toHaveAttribute('data-blocked', 'true');
+  await expect(footState).toContainText('Enter a time zone such as Europe/Berlin');
   // An invalid field leaves nothing to press but Discard, and Save says why.
   await expect(save).toBeDisabled();
   await expect(save).toHaveAttribute('title', 'General: Enter a time zone such as Europe/Berlin');
@@ -90,16 +94,21 @@ test('General rejects an unknown time zone or base domain and stores the normali
   await timezone.fill('Europe/Berlin');
   await expect(page.getByText('Not a recognised time zone.')).toHaveCount(0);
   await expect(timezone).toHaveAttribute('aria-invalid', 'false');
+  await expect(timezone).toHaveAttribute('aria-describedby', 'settings-timezone-desc');
   await expect(save).toBeEnabled();
   await domain.fill('https://example.com/path');
   await expect(fieldError('Enter a base domain without a scheme, port or path')).toBeVisible();
   await expect(domain).toHaveAttribute('aria-invalid', 'true');
+  await expect(domain).toHaveAttribute('aria-describedby', 'settings-base-domain-desc settings-base-domain-error');
+  await expect(footState).toHaveAttribute('data-blocked', 'true');
+  await expect(footState).toContainText('Enter a base domain without a scheme, port or path');
   await expect(save).toBeDisabled();
   await expect(save).toHaveAttribute('title', 'General: Enter a base domain without a scheme, port or path');
   await expect(discard).toBeEnabled();
   expect(writes).toEqual([]);
   await domain.fill(' *.Media.Example.COM ');
   await expect(fieldError('Enter a base domain')).toHaveCount(0);
+  await expect(domain).toHaveAttribute('aria-describedby', 'settings-base-domain-desc');
   await expect(save).toBeEnabled();
   await expect(save).toHaveAttribute('title', '');
   await save.click();
@@ -912,9 +921,9 @@ test('enrolls the authenticator through the CSRF-protected setup action', async 
   await page.getByRole('button', { name: 'Enroll authenticator' }).click();
   const dialog = page.getByRole('dialog', { name: 'Enroll TOTP authenticator' });
   await expect(dialog.getByText('MOCK', {exact:true})).toBeVisible();
-  // A long setup key wraps; it stays a focusable group named after its step, with the exact text.
+  // A long setup key wraps; it keeps a named group without adding an extra tab stop.
   const key = dialog.locator('code.af-set-copy-value');
-  await expect(key).toHaveAttribute('tabindex', '0');
+  await expect(key).not.toHaveAttribute('tabindex');
   await expect(key).toHaveAttribute('role', 'group');
   await expect(key).toHaveAccessibleName('Or enter the setup key by hand:');
   expect(await key.textContent()).toBe('MOCK');
@@ -1220,14 +1229,14 @@ test('single sign-on adds an app from a preset, shows its secret once, then edit
   await page.getByRole('tab', { name: /Single sign-on|OIDC/ }).click();
 
   await expect(page.getByTestId('oidc-issuer')).toContainText('https://aetherflow.example.com');
-  // A value wraps instead of being cut, and stays a focusable group named by its label.
+  // A value wraps instead of being cut, and keeps a named group without an extra tab stop.
   const issuer = page.getByTestId('oidc-issuer').locator('code.af-set-copy-value');
-  await expect(issuer).toHaveAttribute('tabindex', '0');
+  await expect(issuer).not.toHaveAttribute('tabindex');
   await expect(issuer).toHaveAttribute('role', 'group');
   await expect(issuer).toHaveAccessibleName('Issuer');
-  // The pane's copy rows use one icon-only button that keeps its name.
-  await expect(page.getByTestId('oidc-issuer').getByRole('button', { name: 'Copy', exact: true }))
-    .toHaveAttribute('title', 'Copy');
+  // The pane's copy rows use one icon-only button named after its field.
+  await expect(page.getByTestId('oidc-issuer').getByRole('button', { name: 'Copy Issuer', exact: true }))
+    .toHaveAttribute('title', 'Copy Issuer');
   await expect(page.getByTestId('oidc-discovery-url')).toContainText('/.well-known/openid-configuration');
   await expect(page.getByTestId('oidc-google')).toContainText('Not configured');
   await expect(page.getByText('No connected apps')).toBeVisible();
@@ -1695,7 +1704,12 @@ test('on a phone the restore commands and the download filename are shown whole'
     expect((await command.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
   }
   await expect(commands.nth(1).locator('.af-set-seg--keep', { hasText: '--apply' })).toBeVisible();
-  for (const copy of await page.getByTestId('backup-restore-steps').getByRole('button', { name: 'Copy', exact: true }).all()) {
+  const restoreSteps = page.getByTestId('backup-restore-steps');
+  await expect(restoreSteps.getByText('Dry run', { exact: true })).toBeVisible();
+  await expect(restoreSteps.getByText('Applies changes', { exact: true })).toBeVisible();
+  const restoreCopyButtons = await restoreSteps.getByRole('button', { name: /^Copy / }).all();
+  expect(restoreCopyButtons).toHaveLength(2);
+  for (const copy of restoreCopyButtons) {
     expect((await copy.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
   }
 
@@ -1756,4 +1770,145 @@ test('on a phone the metadata results stack instead of being cut off', async ({ 
   });
   expect(cut).toEqual([]);
   expect(await grid.evaluate(frame => frame.scrollWidth - frame.clientWidth)).toBeLessThanOrEqual(0);
+});
+
+test('General explains unedited invalid stored values without blocking unrelated edits', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  const writes: Record<string, unknown>[] = [];
+  await page.route('**/api/v1/auth/settings', route =>
+    route.fulfill({
+      json: {
+        timezone: 'UTC',
+        language: 'en',
+        baseDomain: 'https://stale.example.com/bad',
+        setupCompleted: true,
+      },
+    }));
+  await page.route('**/api/v1/admin/settings', route => {
+    const payload = route.request().postDataJSON() as Record<string, unknown>;
+    writes.push(payload);
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.goto('/?tab=settings');
+  const domainError = page.locator('#settings-base-domain-error');
+  await expect(domainError).toContainText('Enter a base domain without a scheme, port or path');
+  await expect(domainError).toContainText(
+    'Unedited stored values are left unchanged when saving other settings.',
+  );
+  await page.getByLabel('Timezone', { exact: true }).fill('Europe/Berlin');
+  const save = page.getByRole('button', { name: 'Save settings', exact: true });
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({
+    timezone: 'Europe/Berlin',
+    baseDomain: 'https://stale.example.com/bad',
+  });
+});
+
+test('Security enforces empty-form guards, profile Discard, and session load errors', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page);
+  await page.route(/\/api\/v1\/auth\/sessions(?:\?.*)?$/, route =>
+    route.fulfill({ status: 500, json: { error: 'Sessions store unavailable' } }));
+  await page.route('**/api/v1/auth/user/2fa/setup', route =>
+    route.fulfill({ json: { secret: 'MOCK', otpauth_uri: 'otpauth://totp/Example?secret=MOCK' } }));
+  await openSettings(page, 'Security & 2FA');
+
+  const main = page.locator('#main-content');
+  const email = main.getByLabel('Email address', { exact: true });
+  await expect(email).toHaveValue('alex@example.com');
+  const profileSection = main.locator('section.af-section').filter({
+    has: page.getByRole('heading', { name: 'Profile & security', exact: true }),
+  });
+  await expect(profileSection.getByRole('button', { name: 'Discard changes', exact: true })).toHaveCount(0);
+  await email.fill('edited@aetherflow.local');
+  const discard = profileSection.getByRole('button', { name: 'Discard changes', exact: true });
+  await expect(discard).toBeVisible();
+  await discard.click();
+  await expect(email).toHaveValue('alex@example.com');
+  await expect(profileSection.getByRole('button', { name: 'Discard changes', exact: true })).toHaveCount(0);
+
+  const updatePassword = main.getByRole('button', { name: 'Update password', exact: true });
+  await expect(updatePassword).toBeDisabled();
+  await main.getByLabel('Current password', { exact: true }).fill('current-pass');
+  await main.getByLabel('New password', { exact: true }).fill('next-pass-123');
+  await expect(updatePassword).toBeDisabled();
+  await main.getByLabel('Confirm new password', { exact: true }).fill('next-pass-123');
+  await expect(updatePassword).toBeEnabled();
+
+  await main.getByRole('button', { name: 'Enroll authenticator', exact: true }).click();
+  const totpDialog = page.getByRole('dialog', { name: 'Enroll TOTP authenticator' });
+  const verify = totpDialog.getByRole('button', { name: 'Verify and enable 2FA', exact: true });
+  await expect(verify).toBeDisabled();
+  await expect(verify).not.toHaveClass(/af-btn-primary/);
+  await totpDialog.getByLabel('Six-digit verification code', { exact: true }).fill('123456');
+  await expect(verify).toBeEnabled();
+  await expect(verify).toHaveClass(/af-btn-primary/);
+  await page.keyboard.press('Escape');
+
+  const sessionsSection = main.locator('section.af-section').filter({
+    has: page.getByRole('heading', { name: 'Active session families', exact: true }),
+  });
+  await expect(sessionsSection.getByRole('alert')).toBeVisible();
+  await expect(sessionsSection.getByText('No active sessions', { exact: true })).toHaveCount(0);
+});
+
+test('Updates hides stale status details on transport error', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { updatesStatusTransportError: true });
+  await openSettings(page, 'Updates');
+  const hero = page.locator('#main-content .af-set-hero');
+  await expect(hero.locator('.af-set-hero-feedback').getByRole('alert')).toContainText(
+    'The updater status service did not answer.',
+  );
+  await expect(page.locator('#main-content .af-set-updates-diag')).toHaveCount(0);
+});
+
+test('Updates stops polling cleanly once a launch becomes unverified', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-03T11:00:00Z') });
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { updateState: 'available' });
+  let statusCalls = 0;
+  await page.route(/\/api(\/v1)?(\/(auth|admin))?\/system\/update\/status(?:\?.*)?$/, route => {
+    statusCalls++;
+    return route.fulfill({
+      json: { state: 'idle', status: 'idle', phase: '', operationId: '', error: '' },
+    });
+  });
+  await page.route('**/api/v1/admin/system/update/run', route =>
+    route.fulfill({ status: 502, json: { code: 'BAD_GATEWAY', message: 'Upstream timeout' } }));
+  await openSettings(page, 'Updates');
+
+  await page.getByRole('button', { name: 'Install update', exact: true }).click();
+  const confirm = page.getByRole('dialog', { name: 'Apply system update?' });
+  await confirm.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.locator('#main-content .af-set-hero-callout').filter({
+    hasText: 'Update in progress. Reconnecting automatically',
+  })).toBeVisible();
+
+  await page.clock.fastForward(185_000);
+  await page.clock.runFor(2_100);
+  await expect(page.locator('#main-content .af-set-hero-callout').filter({
+    hasText: 'The launch outcome remains unverified.',
+  })).toBeVisible();
+  await expect(page.locator('#main-content .af-set-hero-callout').filter({
+    hasText: 'Update in progress. Reconnecting automatically',
+  })).toHaveCount(0);
+
+  const settledCalls = statusCalls;
+  await page.clock.runFor(6_500);
+  expect(statusCalls).toBe(settledCalls);
+});
+
+test('Metadata renders structured scan progress quietly with an accessible transition announcement', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page);
+  await page.route('**/api/v1/admin/ai/metadata/status*', route =>
+    route.fulfill({ json: { scanning: true, done: 4, total: 10, progress: 40 } }));
+  await openSettings(page, 'Metadata');
+  const chip = page.locator('#main-content span.af-v2-chip[role="status"]');
+  await expect(chip).toHaveText('Scanning · 4 / 10 (40%)');
+  await expect(chip).toHaveAttribute('aria-live', 'off');
+  await expect(page.locator('#main-content .sr-only[role="status"]')).toHaveText('Metadata scan running');
 });

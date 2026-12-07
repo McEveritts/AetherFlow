@@ -1398,7 +1398,8 @@
     "no": "No",
     "noMatchingRows": "No hay filas coincidentes",
     "noRows": "Aún no hay nada que mostrar",
-    "yes": "Sí"
+    "yes": "Sí",
+    "sortBy": "Ordenar por"
   },
   "HEAD": "CABEZA",
   "HIGH": "ALTO",
@@ -2317,7 +2318,8 @@
     "changeInSettings": "Cambiar en Configuración",
     "ingressNoBaseDomain": "No hay un dominio base. Añada uno en Configuración para crear direcciones públicas.",
     "saveConflict": "Los ajustes cambiaron en el servidor mientras se guardaban. Sus cambios siguen aquí; revíselos y vuelva a guardar.",
-    "saveBlocked": "{tab} – {reason}"
+    "saveBlocked": "{tab} – {reason}",
+    "storedValueUnchanged": "Los valores guardados sin editar permanecen sin cambios al guardar otros ajustes."
   },
   "SettingsAppearance": {
     "tab": "Apariencia y dispositivo",
@@ -3371,7 +3373,9 @@
     "errorChanged": "Esta copia de seguridad cambió después de abrir la lista. No se eliminó nada. Revise el archivo nuevo e inténtelo de nuevo.",
     "importedAt": "Importada el {time}",
     "createdUnknown": "Fecha de creación desconocida",
-    "noneMadeHere": "Ninguna creada en este servidor"
+    "noneMadeHere": "Ninguna creada en este servidor",
+    "badgeDryRun": "Simulación",
+    "badgeAppliesChanges": "Aplica cambios"
   },
   "SettingsOidc": {
     "addApp": "Añadir aplicación",
@@ -3983,5 +3987,10 @@
   "FPS": "FPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} de {total} conectados"
+  },
+  "SettingsMetadata": {
+    "scanning": "Escaneando · {done} / {total} ({progress}%)",
+    "complete": "Completado · {done} / {total} ({progress}%)",
+    "scanRunningAnnouncement": "Escaneo de metadatos en curso"
   }
 }

@@ -2062,6 +2062,34 @@ test.describe('one-surface layout', () => {
       }
     });
 
+    test(`Settings v2 Updates status error stays flat in ${theme} mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+      await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
+      await installOutlineMocks(page, { variant: 'running' });
+      await installSettingsRichRoutes(page, {
+        role: 'admin',
+        updateState: 'available',
+        updatesStatusTransportError: true,
+      });
+      await page.addInitScript(({ theme }) => {
+        window.localStorage.clear();
+        window.sessionStorage.clear();
+        window.localStorage.setItem('aetherflow-theme', theme);
+      }, { theme });
+      await page.goto('/?tab=settings');
+      await page.getByRole('tab', { name: 'Updates', exact: true }).click();
+      await expect(page.locator('#main-content .af-set-hero-feedback').getByRole('alert')).toBeVisible();
+      const result = await page.evaluate(auditPaintedSurfaces, {
+        scope: '#main-content .af-tab-content',
+        allowed: ALLOWED_BOXES,
+      });
+      const findings = Object.entries(result).flatMap(([kind, list]) =>
+        list.map(finding => ({ state: `${theme}-updates-status-error`, kind, ...finding })),
+      );
+      expect(findings).toEqual([]);
+    });
+
     test(`FlowAI v2 populated state passes flat surface audit in ${theme} mode`, async ({ page }) => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await setupSeededFlowAiAudit(page, { theme });

@@ -135,7 +135,7 @@ fn ClientFields(
                     {move || tt(context, "SettingsOidc.redirectUris")}
                 </span>
                 <textarea
-                    class="af-input af-v2-input w-full min-w-0 font-mono"
+                    class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
                     rows="3"
                     spellcheck="false"
                     autocomplete="off"
@@ -230,7 +230,25 @@ fn ClientCredentials(
                     class="af-code af-v2-code af-set-config-pre af-set-wrap"
                     data-testid="oidc-config-block"
                 >
-                    {move || block.with(|block| wrapped_value(block))}
+                    {move || {
+                        block.with(|block| {
+                            let lines: Vec<&str> = block.split('\n').collect();
+                            let last = lines.len().saturating_sub(1);
+                            lines
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, line)| {
+                                    view! {
+                                        <span class="af-set-config-line">
+                                            {wrapped_value(line)}
+                                        </span>
+                                        {(index < last)
+                                            .then(|| view! { <span class="af-set-config-nl">{"\n"}</span> })}
+                                    }
+                                })
+                                .collect_view()
+                        })
+                    }}
                 </pre>
             </div>
             <div class="af-actions af-actions-end af-set-modal-foot">

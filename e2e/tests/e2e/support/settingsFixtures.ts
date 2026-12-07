@@ -17,6 +17,8 @@ export interface SettingsFixtureOptions {
   metadataError?: boolean;
   /** The update check itself fails at the HTTP level (not a reported release error). */
   updatesTransportError?: boolean;
+  /** The updater status endpoint fails at the HTTP level. */
+  updatesStatusTransportError?: boolean;
   /** Adds one eligible linked server, with this grant on its settings. Pick it in `server-switcher`. */
   remotePeer?: { settingsAccess: 'none' | 'read' | 'write' };
   nowMs?: number;
@@ -803,7 +805,13 @@ export async function installSettingsRichRoutes(
       : fulfillJson(route, updateCheck),
   );
   await page.route(/\/api(\/v1)?(\/(auth|admin))?\/system\/update\/status(?:\?.*)?$/, (route) =>
-    fulfillJson(route, updateStatus),
+    options.updatesStatusTransportError
+      ? fulfillJson(
+          route,
+          { code: 'UPDATE_STATUS_FAILED', message: 'The updater status service did not answer.' },
+          502,
+        )
+      : fulfillJson(route, updateStatus),
   );
   await page.route(/\/api(\/v1)?\/auth\/ready(?:\?.*)?$/, (route) =>
     fulfillJson(route, { service: 'aetherflow-api', status: 'ready', database: 'ok' }),

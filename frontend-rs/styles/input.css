@@ -3071,18 +3071,6 @@ html[data-theme="light"] {
   scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
 }
 
-/* v1 only: unlayered, so it would otherwise beat every layered v2 channel row. */
-@container dashboard (max-width: 36rem) {
-  .af-channel-row:not([data-ui="v2"] *) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .af-channel-row:not([data-ui="v2"] *) > .af-actions {
-    justify-content: space-between;
-  }
-}
-
 @media (min-width: 768px) {
   [data-dashboard-main="true"],
   [data-scroller="main"] {
@@ -26398,12 +26386,6 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
   }
 
   /* --- Settings-only shared --- */
-  /* The shared ConfirmDialog's Cancel (the one ghost button that takes autofocus) carries
-     `data-variant="ghost"` for Services and Marketplace. Settings was reviewed with it in primary
-     text, so keep that here; hover, tone and disabled colours come from their own rules. */
-  [data-ui="v2"]:where(.af-settings) .af-btn[data-variant="ghost"]:where([data-af-autofocus]:not([data-tone="accent"], [data-tone="success"], [data-tone="warn"], [data-tone="danger"], :disabled, [aria-disabled="true"])) {
-    color: var(--af-fg-primary);
-  }
 
   /* Looks Settings needs that table A (above, verbatim from the Streaming branch) does not carry.
      Everything is scoped to `.af-settings`, so none of it reaches another v2 page after a merge, and
@@ -26486,6 +26468,14 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
     height: 16px;
     margin-top: 2px;
     color: var(--af-v2-accent);
+  }
+
+  [data-ui="v2"].af-settings .af-v2-callout.af-set-resource-error:has(> .af-icon) {
+    align-items: center;
+  }
+
+  [data-ui="v2"].af-settings .af-v2-callout.af-set-resource-error > .af-icon {
+    margin-top: 0;
   }
 
   [data-ui="v2"].af-settings .af-v2-callout[data-tone="warn"] > .af-icon {
@@ -26667,6 +26657,10 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
     transition: transform 140ms ease, background-color 140ms ease;
   }
 
+  html[data-theme="light"] [data-ui="v2"]:where(.af-settings) .af-btn[role="switch"]:where(:not([aria-checked="true"]))::before {
+    background-color: #7c8ba1;
+  }
+
   html[data-theme="light"] [data-ui="v2"].af-settings .af-btn[role="switch"]::after {
     background-color: #ffffff;
   }
@@ -26683,7 +26677,6 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
   [data-ui="v2"].af-settings .af-btn[role="switch"]:disabled {
     opacity: 0.5;
     cursor: not-allowed;
-    background-color: transparent;
   }
 
   /* Disclosures: one chevron class; a summary rule light enough for a page rule such as
@@ -26735,11 +26728,6 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
 
   [data-ui="v2"].af-settings .af-set-table-panel > div > div:has(> input[type="search"]) {
     padding: 12px 16px 0;
-  }
-
-  [data-ui="v2"].af-settings .af-set-table-panel .af-grid ~ p {
-    margin-bottom: 0;
-    padding: 0 16px 12px;
   }
 
   /* Section groups: 14px titles and one 10px head-to-body rhythm. */
@@ -26844,8 +26832,13 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
     color: var(--af-v2-warn-fg);
   }
 
-  [data-ui="v2"].af-settings .af-menu > .af-btn[data-tone="danger"] {
+  [data-ui="v2"].af-settings .af-menu > .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
     background-color: transparent;
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"].af-settings .af-menu > .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):focus-visible {
+    background-color: var(--af-v2-bad-tint);
     color: var(--af-v2-bad-fg);
   }
 
@@ -26949,7 +26942,9 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network :is(
       color: var(--af-v2-warn-fg);
     }
 
-    [data-ui="v2"].af-settings .af-menu > .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover {
+    [data-ui="v2"].af-settings .af-menu > .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover,
+    html[data-theme="light"] [data-ui="v2"].af-settings .af-menu > .af-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]):hover {
+      background-color: var(--af-v2-bad-tint);
       color: var(--af-v2-bad-fg);
     }
   }
@@ -27072,6 +27067,18 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) div:has(> input.
     height: 44px;
   }
 
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-settings .af-set-row--switch > .af-btn[role="switch"] {
+    margin-right: -5px;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-settings .af-set-cell-control {
+    padding-inline: 0;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-settings .af-set-cell-control > .af-btn[role="switch"] {
+    margin-left: -5px;
+  }
+
   html:not([data-touch-mode="false"]) [data-ui="v2"].af-settings :is(.af-input, .af-v2-select) {
     min-height: 44px;
     font-size: 16px;
@@ -27091,6 +27098,18 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings :is(.af-btn[role="switch
   min-height: 44px;
   width: 44px;
   height: 44px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-set-row--switch > .af-btn[role="switch"] {
+  margin-right: -5px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-set-cell-control {
+  padding-inline: 0;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-set-cell-control > .af-btn[role="switch"] {
+  margin-left: -5px;
 }
 
 html[data-touch-mode="true"] [data-ui="v2"].af-settings :is(.af-input, .af-v2-select) {
@@ -27433,8 +27452,19 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
     color: var(--af-v2-fg-faint);
   }
 
+  [data-ui="v2"]:where(.af-settings) .af-set-foot-state[data-blocked="true"] {
+    color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-foot-state[data-blocked="true"] > .af-icon {
+    width: 13px;
+    height: 13px;
+    flex: none;
+    color: var(--af-status-bad);
+  }
+
   /* State on the left. Needs this weight to beat the .af-actions first-child reset. */
-  [data-ui="v2"]:where(.af-settings) .af-actions.af-set-foot > .af-set-foot-state {
+  [data-ui="v2"]:where(.af-settings) :is(.af-actions.af-set-foot, .af-actions.af-set-modal-foot) > .af-set-foot-state {
     margin-inline: 0 auto;
   }
 
@@ -27550,6 +27580,10 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
     padding: 16px 0;
     border: 0;
     overflow: visible;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-facts.af-set-facts--three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   [data-ui="v2"]:where(.af-settings) .af-set-facts > * {
@@ -27763,6 +27797,13 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
     align-items: flex-start;
   }
 
+  [data-ui="v2"]:where(.af-settings) .af-set-copy-label-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
   [data-ui="v2"]:where(.af-settings) .af-set-copy-label {
     font-size: 12.5px;
     font-weight: 500;
@@ -27889,6 +27930,11 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
     margin-top: 1px;
   }
 
+  [data-ui="v2"]:where(.af-settings) .af-set-steps > li[data-step="restore"]::before {
+    background-color: var(--af-v2-warn-tint);
+    color: var(--af-v2-warn-fg);
+  }
+
   [data-ui="v2"]:where(.af-settings) .af-set-step-body {
     flex: 1 1 auto;
     display: grid;
@@ -27948,28 +27994,28 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
 
   /* A button inside a tinted callout takes a stronger step of the callout's tone,
      so it reads as a button against the tint in both themes. */
-  [data-ui="v2"]:where(.af-settings) .af-v2-callout .af-btn:not([role="switch"]) {
+  [data-ui="v2"]:where(.af-settings) .af-v2-callout .af-btn:not([role="switch"]):not([data-tone]) {
     background-color: color-mix(in srgb, var(--af-v2-accent) 24%, transparent);
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="warn"] .af-btn:not([role="switch"]) {
+  [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="warn"] .af-btn:not([role="switch"]):not([data-tone]) {
     background-color: color-mix(in srgb, var(--af-v2-warn-rule) 22%, transparent);
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="bad"] .af-btn:not([role="switch"]) {
+  [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="bad"] .af-btn:not([role="switch"]):not([data-tone]) {
     background-color: color-mix(in srgb, var(--af-v2-bad-rule) 22%, transparent);
   }
 
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"]:where(.af-settings) .af-v2-callout .af-btn:not([role="switch"]):not(:disabled):hover {
+    [data-ui="v2"]:where(.af-settings) .af-v2-callout .af-btn:not([role="switch"]):not([data-tone]):not(:disabled):hover {
       background-color: color-mix(in srgb, var(--af-v2-accent) 34%, transparent);
     }
 
-    [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="warn"] .af-btn:not([role="switch"]):not(:disabled):hover {
+    [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="warn"] .af-btn:not([role="switch"]):not([data-tone]):not(:disabled):hover {
       background-color: color-mix(in srgb, var(--af-v2-warn-rule) 32%, transparent);
     }
 
-    [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="bad"] .af-btn:not([role="switch"]):not(:disabled):hover {
+    [data-ui="v2"]:where(.af-settings) .af-v2-callout[data-tone="bad"] .af-btn:not([role="switch"]):not([data-tone]):not(:disabled):hover {
       background-color: color-mix(in srgb, var(--af-v2-bad-rule) 32%, transparent);
     }
   }
@@ -28019,7 +28065,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
       overflow-x: auto;
       padding-bottom: 2px;
       scrollbar-width: none;
-      scroll-padding-inline: 48px;
+      scroll-padding-inline: 0 48px;
     }
 
     [data-ui="v2"]:where(.af-settings) .af-set-nav::-webkit-scrollbar {
@@ -28092,6 +28138,12 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
       border-left: 0;
     }
 
+    [data-ui="v2"]:where(.af-settings) .af-set-facts.af-set-facts--three > *:nth-child(3) {
+      grid-column: 1 / -1;
+      padding-top: 14px;
+      border-top: 1px solid var(--af-v2-border-subtle);
+    }
+
     [data-ui="v2"]:where(.af-settings) .af-set-item {
       grid-template-columns: 32px minmax(0, 1fr);
     }
@@ -28110,6 +28162,15 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
 
     [data-ui="v2"]:where(.af-settings) .af-set-foot-state {
       flex-basis: 100%;
+    }
+
+    [data-ui="v2"]:where(.af-settings) .af-set-hero-actions,
+    [data-ui="v2"]:where(.af-settings) .af-set-totp-actions,
+    [data-ui="v2"]:where(.af-settings) dialog.af-modal .af-actions.af-actions-end,
+    [data-ui="v2"]:where(.af-settings) .af-actions.af-set-modal-foot {
+      flex-direction: column;
+      align-items: stretch;
+      width: 100%;
     }
 
     [data-ui="v2"]:where(.af-settings) .af-set-group-head {
@@ -28328,6 +28389,15 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
     [data-ui="v2"]:where(.af-settings) .af-set-backup-summary .af-set-facts > * {
       border-left: 0;
     }
+
+    [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts > div {
+      padding-left: 0;
+      border-left: 0;
+    }
   }
 
   /* Backups file upload trigger styled as a v2 soft button */
@@ -28503,10 +28573,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
     }
 
     [data-ui="v2"]:where(.af-settings) .af-set-backups-table tbody tr {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px 14px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+      gap: 10px 14px;
       padding: 12px 16px;
     }
 
@@ -28523,9 +28593,9 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
 
     [data-ui="v2"]:where(.af-settings) table.af-set-backups-table tbody tr > td.af-set-backup-created,
     [data-ui="v2"]:where(.af-settings) table.af-set-backups-table tbody tr > td.af-set-backup-actions {
-      flex: 0 0 100%;
-      width: 100%;
-      max-width: 100%;
+      grid-column: 1 / -1;
+      width: auto;
+      max-width: none;
       min-width: 0;
     }
 
@@ -28538,17 +28608,20 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
       display: inline-block;
     }
 
-    /* The hidden column header, repeated beside values that need naming. */
+    /* The hidden column header, repeated above values that need naming. */
     [data-ui="v2"]:where(.af-settings) .af-set-backups-table td[data-label]::before {
-      content: attr(data-label) " ";
+      content: attr(data-label);
+      display: block;
+      margin-bottom: 2px;
       font-family: var(--af-font-ui);
       font-size: 12px;
+      font-weight: 400;
+      line-height: 16px;
       color: var(--af-v2-fg-faint);
     }
 
     [data-ui="v2"]:where(.af-settings) .af-set-backup-checksum {
-      display: inline-block;
-      vertical-align: bottom;
+      display: block;
     }
 
     [data-ui="v2"]:where(.af-settings) .af-set-backup-actions .af-set-row-actions {
@@ -28569,13 +28642,22 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
   [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-    gap: 10px 16px;
+    gap: 10px 0;
     margin: 0;
   }
 
   [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts > div {
     position: relative;
     min-width: 0;
+    padding: 0 16px;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts > div:first-child {
+    padding-left: 0;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts > div + div {
+    border-left: 1px solid var(--af-v2-border-subtle);
   }
 
   [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts dt {
@@ -28826,6 +28908,20 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
     line-height: 1.5;
   }
 
+  [data-ui="v2"]:where(.af-settings) .af-set-config-line {
+    display: block;
+    padding-left: 2ch;
+    text-indent: -2ch;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-config-line .af-set-seg {
+    display: inline;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-config-nl {
+    white-space: normal;
+  }
+
   @media (hover: hover) and (pointer: fine) {
     [data-ui="v2"]:where(.af-settings) button.af-option.af-v2-card.af-set-preset-card:hover {
       background-color: var(--af-v2-surface-3);
@@ -28845,10 +28941,13 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
       grid-template-columns: minmax(0, 1fr);
     }
 
-    /* The secret dialog's actions stack full width: the two ghost actions, then Done. */
-    [data-ui="v2"]:where(.af-settings) .af-set-creds > .af-actions.af-set-modal-foot {
-      flex-direction: column;
-      align-items: stretch;
+    [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    [data-ui="v2"]:where(.af-settings) .af-set-backup-window-facts > div:nth-child(odd) {
+      padding-left: 0;
+      border-left: 0;
     }
 
     /* Refresh draws its icon only, so all three backup tools share one row. A longer
@@ -29078,11 +29177,6 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
     gap: 32px;
   }
 
-  /* One wider control column for the whole panel, so a model's full label fits. */
-  [data-ui="v2"]:where(.af-settings) .af-set-prov-default .af-set-row:not(.af-set-row--wide) {
-    grid-template-columns: minmax(0, 1fr) minmax(220px, 360px);
-  }
-
   /* Four whole lines, ending on a line boundary. A textarea paints overflow into
      its bottom padding, so keep that under the half-leading (the part of a line
      box above its glyphs) and no fifth line shows. */
@@ -29104,12 +29198,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
       gap: 26px;
     }
 
-    [data-ui="v2"]:where(.af-settings) .af-set-prov-default .af-set-row:not(.af-set-row--wide),
     [data-ui="v2"]:where(.af-settings) .af-set-prov-kv {
       grid-template-columns: minmax(0, 1fr);
-    }
-
-    [data-ui="v2"]:where(.af-settings) .af-set-prov-kv {
       gap: 6px;
     }
 
@@ -29133,7 +29223,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
     border-top: 1px solid var(--af-v2-border-subtle);
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-set-field-err {
+  [data-ui="v2"].af-settings .af-v2-hint.af-set-field-err {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -29141,6 +29231,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
     font-size: 12px;
     line-height: 1.4;
     color: var(--af-v2-bad-fg);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-row:has(.af-set-field-err) {
+    align-items: start;
   }
 
   [data-ui="v2"]:where(.af-settings) .af-set-inline-icon {
@@ -29431,13 +29525,15 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
 
   /* The read-only threshold boxes: the outline is drawn as a fill (not a border) so
      the empty box reaches 3:1 on both themes; the ticked box keeps the app's locked
-     fill. Measured from rendered pixels (Chromium and Firefox agree):
+     fill in light theme and steps up to #64748b in dark theme so it holds >=3:1
+     contrast against the dark panel. Measured from rendered pixels:
        unticked ring #64748b: dark 4.00:1 on the panel, 3.83:1 on the box fill;
                               light 4.76:1 and 4.34:1
-       ticked fill #475569:   dark 2.51:1, light 7.58:1 on the panel; tick 7.58:1
+       ticked fill #64748b:   dark ~3.9:1 on the panel
+       ticked fill #475569:   light 7.58:1 on the panel; tick 7.58:1
      All four are disabled summaries (exempt from 1.4.11); the nightly spec pins the
-     ticked fill. The ring colour is a literal, so re-measure if the panel changes.
-     Every property is pinned, so another v2 page's checkbox skin changes nothing. */
+     light-theme ticked fill. The ring colour is a literal, so re-measure if the panel
+     changes. Every property is pinned, so another v2 page's checkbox skin changes nothing. */
   [data-ui="v2"]:where(.af-settings) .af-set-trigger-strip input.obs-checkbox[type="checkbox"] {
     width: 1.125rem;
     height: 1.125rem;
@@ -29454,8 +29550,12 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
   }
 
   [data-ui="v2"]:where(.af-settings) .af-set-trigger-strip input.obs-checkbox[type="checkbox"]:checked {
-    background-color: #475569;
+    background-color: #64748b;
     background-image: url("data:image/svg+xml,%3csvg viewBox='0 0 16 16' fill='none' xmlns='http://www.w3.org/2000/svg'%3e%3cpath d='M4 8l3 3 5-6' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3e%3c/svg%3e");
+  }
+
+  html[data-theme="light"] [data-ui="v2"]:where(.af-settings) .af-set-trigger-strip input.obs-checkbox[type="checkbox"]:checked {
+    background-color: #475569;
   }
 
   /* Forced colours replace fills, so the native box draws its own state there. */
@@ -29726,6 +29826,14 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
       grid-template-columns: minmax(0, 1fr);
     }
 
+    [data-ui="v2"]:where(.af-settings) .af-set-qr-row > .af-set-qr {
+      justify-self: center;
+    }
+
+    [data-ui="v2"]:where(.af-settings) .af-set-code-form > :is(.af-btn, .af-btn-primary) {
+      width: 100%;
+    }
+
     [data-ui="v2"]:where(.af-settings) .af-set-recovery-grid {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -29793,7 +29901,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
 }
 
 /* Recent notifications: Time and the two chips take what they need, Title keeps
-   26%, and the message (auto width) takes what is left. */
+   20%, and the message (auto width) takes what is left. */
 [data-ui="v2"]:where(.af-settings) .af-set-recent-grid .af-grid:not(.af-grid-stacked) table {
   table-layout: auto;
 }
@@ -29808,13 +29916,63 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
 }
 
 [data-ui="v2"]:where(.af-settings) .af-set-recent-grid .af-grid:not(.af-grid-stacked) :is(thead th, tbody tr:not([data-grid-spacer]) > td):nth-child(2) {
-  width: 26%;
+  width: 20%;
   max-width: 0;
 }
 
 [data-ui="v2"]:where(.af-settings) .af-set-recent-grid .af-grid:not(.af-grid-stacked) :is(thead th, tbody tr:not([data-grid-spacer]) > td):nth-child(3) {
   width: auto;
   max-width: 0;
+}
+
+/* Alert rules: keep Enabled & Severity compact, give Rule/Trigger/Threshold clean balance. */
+[data-ui="v2"]:where(.af-settings) .af-set-rules-grid .af-grid:not(.af-grid-stacked) table {
+  table-layout: auto;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-rules-grid .af-grid:not(.af-grid-stacked) colgroup {
+  display: none;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-rules-grid .af-grid:not(.af-grid-stacked) :is(thead th, tbody tr:not([data-grid-spacer]) > td):is(:nth-child(2), :nth-child(5)) {
+  width: 1%;
+  white-space: nowrap;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-rules-grid .af-grid:not(.af-grid-stacked) :is(thead th, tbody tr:not([data-grid-spacer]) > td):nth-child(1) {
+  width: 28%;
+  max-width: 0;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-rules-grid .af-grid:not(.af-grid-stacked) :is(thead th, tbody tr:not([data-grid-spacer]) > td):nth-child(3) {
+  width: 22%;
+  max-width: 0;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-rules-grid .af-grid:not(.af-grid-stacked) :is(thead th, tbody tr:not([data-grid-spacer]) > td):nth-child(4) {
+  width: auto;
+  max-width: 0;
+}
+
+/* Metadata results: 60px rows with a two-line title clamp in table mode. */
+[data-ui="v2"]:where(.af-settings) .af-set-metadata-grid .af-grid:not(.af-grid-stacked) tbody tr:not([data-grid-spacer]) {
+  height: 60px;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-metadata-grid .af-grid:not(.af-grid-stacked) tbody tr:not([data-grid-spacer]) > td:has(.af-set-meta-wrap) {
+  white-space: normal;
+  text-overflow: clip;
+  line-height: 1.35;
+}
+
+[data-ui="v2"]:where(.af-settings) .af-set-metadata-grid .af-grid:not(.af-grid-stacked) .af-set-meta-wrap {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* Stacked: each row is a card of label/value pairs and the header becomes a row
@@ -29852,9 +30010,19 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
 [data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked thead tr {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 4px 6px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--af-v2-border-subtle);
+}
+
+[data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked thead tr[data-sort-label]::before {
+  content: attr(data-sort-label);
+  flex: 0 0 auto;
+  margin-inline-end: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--af-v2-fg-faint);
 }
 
 [data-ui="v2"]:where(.af-settings) .af-set-table-panel .af-grid.af-grid-stacked thead tr > th[role="columnheader"] {
@@ -29866,9 +30034,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
 
 [data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked th button {
   min-height: 28px;
-  padding-inline: 10px;
+  padding-inline: 8px;
   border-radius: var(--af-radius-sm);
-  background-color: var(--af-v2-surface-2);
+  background-color: transparent;
+  color: var(--af-v2-fg-faint);
 }
 
 [data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked th[role="columnheader"] button > .af-grid-sort {
@@ -29876,7 +30045,15 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wra
 }
 
 [data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked th:is([aria-sort="ascending"], [aria-sort="descending"]) button {
+  background-color: var(--af-v2-surface-2);
   color: var(--af-fg-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked th button:hover {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+  }
 }
 
 [data-ui="v2"]:where(.af-settings) .af-grid.af-grid-stacked th:is([aria-sort="ascending"], [aria-sort="descending"]) button > .af-grid-sort {

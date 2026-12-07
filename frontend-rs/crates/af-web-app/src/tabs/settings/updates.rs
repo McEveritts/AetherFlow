@@ -353,6 +353,8 @@ pub(super) fn SystemUpdates(
     let ready = RwSignal::new(false);
     let ready_busy = RwSignal::new(false);
     let observed_terminal = RwSignal::new(String::new());
+    let unverified =
+        Signal::derive(move || uncertain.get() && clock.get() - launch_at.get() > 180_000.0);
     let tick = StoredValue::new_local(None::<gloo_timers::callback::Interval>);
     Effect::new(move |_| {
         context.session_epoch.track();
@@ -381,6 +383,7 @@ pub(super) fn SystemUpdates(
     });
     Effect::new(move |_| {
         let active = can_read_updates.get()
+            && !unverified.get()
             && (launching.get()
                 || uncertain.get()
                 || status_value
@@ -634,10 +637,15 @@ pub(super) fn SystemUpdates(
             .map(release_channel)
             .unwrap_or("stable")
     };
-    let unverified =
-        Signal::derive(move || uncertain.get() && clock.get() - launch_at.get() > 180_000.0);
     let in_progress = Signal::derive(move || {
-        status_value.with(|v| v["state"] == "running") || launching.get() || uncertain.get()
+        status_value.with(|v| {
+            update_installing(
+                v["state"].as_str().unwrap_or_default(),
+                launching.get(),
+                uncertain.get(),
+                unverified.get(),
+            )
+        })
     });
     let hero_state = Signal::derive(move || {
         let installing = status_value.with(|v| {
@@ -879,7 +887,10 @@ pub(super) fn SystemUpdates(
                             )}
                         </SettingsCallout>
                     </Show>
-                    <Show when=move || !status_value.with(|v| text(v, "error")).is_empty()>
+                    <Show when=move || {
+                        status.error.get().is_none()
+                            && !status_value.with(|v| text(v, "error")).is_empty()
+                    }>
                         <SettingsCallout tone="bad" role="alert" class="af-notice af-notice-danger af-set-hero-callout">
                             {move || status_value.with(|v| text(v, "error"))}
                         </SettingsCallout>
@@ -894,7 +905,10 @@ pub(super) fn SystemUpdates(
                     </div>
                 </div>
                 <hr class="af-v2-divider af-set-panel-divider" />
-                <dl class="af-set-facts">
+                <dl
+                    class="af-set-facts"
+                    class:af-set-facts--three=move || !can_read_settings.get()
+                >
                     <div>
                         <dt>{move || tt(context, "SettingsUpdates.currentVersion")}</dt>
                         <dd class="tabular-nums">
@@ -957,11 +971,12 @@ pub(super) fn SystemUpdates(
                 </dl>
                 // Operation details only mean something once an update has started.
                 <Show when=move || {
-                    status_value.with(|v| {
-                        !reported_state(&text(v, "state")).is_empty()
-                            || !text(v, "phase").is_empty()
-                            || !text(v, "operationId").is_empty()
-                    })
+                    status.error.get().is_none()
+                        && status_value.with(|v| {
+                            !reported_state(&text(v, "state")).is_empty()
+                                || !text(v, "phase").is_empty()
+                                || !text(v, "operationId").is_empty()
+                        })
                 }>
                     <div class="af-set-updates-diag">
                         <p class="af-set-wrap">

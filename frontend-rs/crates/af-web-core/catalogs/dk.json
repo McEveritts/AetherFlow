@@ -1398,7 +1398,8 @@
     "no": "Nej",
     "noMatchingRows": "Ingen matchende rækker",
     "noRows": "Intet at vise endnu",
-    "yes": "Ja"
+    "yes": "Ja",
+    "sortBy": "Sortér efter"
   },
   "HEAD": "HOVED",
   "HIGH": "HØJ",
@@ -2317,7 +2318,8 @@
     "changeInSettings": "Skift i Indstillinger",
     "ingressNoBaseDomain": "Der er ikke angivet et basisdomæne. Tilføj et i Indstillinger for at danne offentlige adresser.",
     "saveConflict": "Indstillingerne blev ændret på serveren, mens du gemte. Dine ændringer er her stadig; kontrollér dem, og gem igen.",
-    "saveBlocked": "{tab} – {reason}"
+    "saveBlocked": "{tab} – {reason}",
+    "storedValueUnchanged": "Uredigerede gemte værdier forbliver uændrede, når andre indstillinger gemmes."
   },
   "SettingsAppearance": {
     "tab": "Udseende & enhed",
@@ -3371,7 +3373,9 @@
     "errorChanged": "Denne sikkerhedskopi blev ændret, efter du åbnede listen. Intet blev slettet. Kontrollér den nye fil, og prøv igen.",
     "importedAt": "Importeret {time}",
     "createdUnknown": "Oprettelsesdato ukendt",
-    "noneMadeHere": "Ingen oprettet på denne server"
+    "noneMadeHere": "Ingen oprettet på denne server",
+    "badgeDryRun": "Prøvekørsel",
+    "badgeAppliesChanges": "Anvender ændringer"
   },
   "SettingsOidc": {
     "addApp": "Tilføj app",
@@ -3983,5 +3987,10 @@
   "FPS": "FPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} af {total} tilsluttet"
+  },
+  "SettingsMetadata": {
+    "scanning": "Scanner · {done} / {total} ({progress}%)",
+    "complete": "Fuldført · {done} / {total} ({progress}%)",
+    "scanRunningAnnouncement": "Metadatascanning kører"
   }
 }

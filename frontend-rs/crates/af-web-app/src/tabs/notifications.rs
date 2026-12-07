@@ -270,6 +270,11 @@ pub fn NotificationsSettings() -> impl IntoView {
         move || context.can_read_area(PeerArea::Settings) || !activity.with(Vec::is_empty);
     view! {
         <div class="af-set-sections min-w-0 max-w-full">
+            <Show when=move || !context.is_admin()>
+                <SettingsCallout tone="accent" class="af-notice af-notice-info">
+                    {move || tt(context, "Settings.nonAdminSettings")}
+                </SettingsCallout>
+            </Show>
             <Show when=move || context.is_admin()>
                 <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
                     <NotificationsAdminContent events />
@@ -320,7 +325,11 @@ pub fn NotificationsSettings() -> impl IntoView {
                             />
                         </div>
                     </Show>
-                    <Show when=move || !events.loading.get() && activity.with(Vec::is_empty)>
+                    <Show when=move || {
+                        !events.loading.get()
+                            && !events.data.with(Value::is_null)
+                            && activity.with(Vec::is_empty)
+                    }>
                         <GroupEmpty title="No recent notifications" />
                     </Show>
                 </SettingsGroup>
@@ -851,19 +860,9 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
     });
     view! {
         <div class="af-set-sections min-w-0 max-w-full">
-            <Show
-                when=move || context.is_admin()
-                fallback=move || {
-                    view! {
-                        <SettingsCallout tone="accent" class="af-notice af-notice-info">
-                            {move || tt(context, "Common.adminRequired")}
-                        </SettingsCallout>
-                    }
-                }
-            >
-                // Without the grant these groups would claim "nothing configured";
-                // the pane's one callout explains the gate instead.
-                <Show when=move || can_read_settings.get()>
+            // Without the grant these groups would claim "nothing configured";
+            // the pane's one callout explains the gate instead.
+            <Show when=move || can_read_settings.get()>
                     <SettingsGroup
                         title="Notification channels"
                         panel=false
@@ -1019,7 +1018,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                 }}
                             </div>
                         </Show>
-                        <Show when=move || !channels.loading.get() && channel_rows.with(Vec::is_empty)>
+                        <Show when=move || {
+                            channels.data.with(|value| value["channels"].is_array())
+                                && channel_rows.with(Vec::is_empty)
+                        }>
                             <GroupEmpty title="SettingsUi.noChannels" />
                         </Show>
                         <p class="af-set-note">
@@ -1063,56 +1065,60 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         })
                     >
                         <ResourceFeedback resource=rules />
-                        <div class="af-v2-panel af-set-table-panel">
-                            <div class="af-set-trigger-strip">
-                                {["Service failure", "Disk threshold", "CPU threshold", "Memory threshold"]
-                                    .into_iter()
-                                    .zip(["service_down", "disk_usage", "cpu_usage", "memory_usage"])
-                                    .map(move |(label, kind)| {
-                                        view! {
-                                            <label class="flex gap-2 items-center">
-                                                <input
-                                                    type="checkbox"
-                                                    class="obs-checkbox"
-                                                    disabled
-                                                    prop:checked=move || {
-                                                        rules
-                                                            .data
-                                                            .get()["rules"]
-                                                            .as_array()
-                                                            .is_some_and(|rows| {
-                                                                rows.iter().any(|r| {
-                                                                    r["condition_type"] == kind
-                                                                        && r["enabled"] == true
+                        <Show when=move || {
+                            rules.data.with(|value| value["rules"].is_array())
+                        }>
+                            <div class="af-v2-panel af-set-table-panel af-set-rules-grid">
+                                <div class="af-set-trigger-strip">
+                                    {["Service failure", "Disk threshold", "CPU threshold", "Memory threshold"]
+                                        .into_iter()
+                                        .zip(["service_down", "disk_usage", "cpu_usage", "memory_usage"])
+                                        .map(move |(label, kind)| {
+                                            view! {
+                                                <label class="flex gap-2 items-center">
+                                                    <input
+                                                        type="checkbox"
+                                                        class="obs-checkbox"
+                                                        disabled
+                                                        prop:checked=move || {
+                                                            rules
+                                                                .data
+                                                                .get()["rules"]
+                                                                .as_array()
+                                                                .is_some_and(|rows| {
+                                                                    rows.iter().any(|r| {
+                                                                        r["condition_type"] == kind
+                                                                            && r["enabled"] == true
+                                                                    })
                                                                 })
-                                                            })
-                                                    }
-                                                />
-                                                <span>{move || tt(context, label)}</span>
-                                            </label>
-                                        }
+                                                        }
+                                                    />
+                                                    <span>{move || tt(context, label)}</span>
+                                                </label>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                                <DataGrid
+                                    label="Notification alert rules"
+                                    columns=vec![
+                                        GridColumn::new("name", "Rule").medium(),
+                                        // Second, so the switch is on screen on a phone
+                                        // before the table scrolls sideways.
+                                        GridColumn::new("enabled", "Enabled").narrow(),
+                                        GridColumn::new("condition_type_label", "Trigger"),
+                                        GridColumn::new("condition_value_label", "Threshold / service"),
+                                        GridColumn::new("level_label", "Severity"),
+                                    ]
+                                    rows=Signal::derive(move || rule_rows.get())
+                                    on_select=Callback::new(move |row: Value| {
+                                        open_rule_editor(row["id"].clone())
                                     })
-                                    .collect_view()}
+                                    cell_view=rule_cell
+                                    empty_heading_level=5
+                                />
                             </div>
-                            <DataGrid
-                                label="Notification alert rules"
-                                columns=vec![
-                                    GridColumn::new("name", "Rule").medium(),
-                                    // Second, so the switch is on screen on a phone
-                                    // before the table scrolls sideways.
-                                    GridColumn::new("enabled", "Enabled").narrow(),
-                                    GridColumn::new("condition_type_label", "Trigger"),
-                                    GridColumn::new("condition_value_label", "Threshold / service"),
-                                    GridColumn::new("level_label", "Severity"),
-                                ]
-                                rows=Signal::derive(move || rule_rows.get())
-                                on_select=Callback::new(move |row: Value| {
-                                    open_rule_editor(row["id"].clone())
-                                })
-                                cell_view=rule_cell
-                                empty_heading_level=5
-                            />
-                        </div>
+                        </Show>
                         <p class="af-set-note">
                             <Icon name=IconName::Info />
                             <span>
@@ -1157,7 +1163,6 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         </p>
                     </SettingsGroup>
                 </Show>
-            </Show>
             <Modal open=channel_open title="Configure delivery channel">
                 <div class="af-set-modal-form">
                     <div class="grid sm:grid-cols-2 gap-4">

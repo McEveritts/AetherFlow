@@ -649,15 +649,26 @@ impl GridNoMatch {
     }
 }
 
+/// Virtual-scroll window `(start, end)` for `len` rows of `row_height`px.
+pub fn grid_window_with_height(
+    scroll_top: f64,
+    viewport_height: f64,
+    len: usize,
+    row_height: usize,
+) -> (usize, usize) {
+    let row_h = row_height.max(1) as f64;
+    let start = ((scroll_top / row_h).floor() as usize)
+        .saturating_sub(5)
+        .min(len);
+    let end = (start + (viewport_height / row_h).ceil() as usize + 12).min(len);
+    (start, end)
+}
+
 /// Virtual-scroll window `(start, end)` for `len` rows of 44px. A viewport that
 /// is as tall as its content (a `fill` grid that isn't height-capped, e.g. on
 /// phones where the page scrolls) yields `end == len`, so every row renders.
 pub fn grid_window(scroll_top: f64, viewport_height: f64, len: usize) -> (usize, usize) {
-    let start = ((scroll_top / 44.0).floor() as usize)
-        .saturating_sub(5)
-        .min(len);
-    let end = (start + (viewport_height / 44.0).ceil() as usize + 12).min(len);
-    (start, end)
+    grid_window_with_height(scroll_top, viewport_height, len, 44)
 }
 
 /// Keyboard-cursor index after the row count changes to `len`. With
@@ -679,11 +690,22 @@ pub fn grid_cursor_for_len(current: usize, len: usize, keep_when_empty: bool) ->
 /// New `scrollTop` that keeps cursor row `index` (44px rows, one row of
 /// look-ahead) inside a grid scroller, or `None` when it is already visible.
 pub fn grid_cursor_scroll_top(index: usize, scroll_top: i32, client_height: i32) -> Option<i32> {
-    let y = index as i32 * 44;
+    grid_cursor_scroll_top_with_height(index, scroll_top, client_height, 44)
+}
+
+/// New `scrollTop` for cursor row `index` with custom `row_height`px rows.
+fn grid_cursor_scroll_top_with_height(
+    index: usize,
+    scroll_top: i32,
+    client_height: i32,
+    row_height: i32,
+) -> Option<i32> {
+    let row_h = row_height.max(1);
+    let y = index as i32 * row_h;
     if y < scroll_top {
         Some(y)
-    } else if y + 88 > scroll_top + client_height {
-        Some(y + 88 - client_height)
+    } else if y + row_h * 2 > scroll_top + client_height {
+        Some(y + row_h * 2 - client_height)
     } else {
         None
     }
@@ -1472,9 +1494,23 @@ fn grid_adapts(viewport: &web_sys::Element) -> bool {
         .is_some_and(|value| value.trim() == "1")
 }
 
+/// Deadband (px) above [`grid_min_width`] that prevents stack/unstack
+/// oscillation when a classic vertical scrollbar changes container width.
+const STACK_HYSTERESIS_PX: f64 = 24.0;
+
 /// Whether a container this wide is too narrow for the table's columns.
 fn grid_stacks(width: f64, columns_len: usize) -> bool {
     width < grid_min_width(columns_len) as f64
+}
+
+/// Applies [`STACK_HYSTERESIS_PX`] deadband once stacked so scrollbar width
+/// changes cannot flip-flop between stacked and table layouts.
+fn grid_stacks_with_hysteresis(width: f64, columns_len: usize, currently_stacked: bool) -> bool {
+    if currently_stacked {
+        width < grid_min_width(columns_len) as f64 + STACK_HYSTERESIS_PX
+    } else {
+        grid_stacks(width, columns_len)
+    }
 }
 
 /// Whether a stacked card gives this cell the whole row: the first column names
@@ -1495,11 +1531,28 @@ fn mark_clipped_values(viewport: &web_sys::Element) {
         else {
             continue;
         };
-        let _ = if value.scroll_width() > value.client_width() {
+        let clipped =
+            value.scroll_width() > value.client_width() || value.scroll_height() > value.client_height();
+        let _ = if clipped {
             value.set_attribute("data-clipped", "")
         } else {
             value.remove_attribute("data-clipped")
         };
+    }
+}
+
+/// Clears `data-clipped` attributes when entering stacked card mode.
+fn clear_clipped_values(viewport: &web_sys::Element) {
+    let Ok(values) = viewport.query_selector_all(".af-grid-value[data-clipped]") else {
+        return;
+    };
+    for index in 0..values.length() {
+        if let Some(value) = values
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+        {
+            let _ = value.remove_attribute("data-clipped");
+        }
     }
 }
 
@@ -1643,6 +1696,16 @@ mod tests {
         assert!(card_cell_spans(1, GridWidth::Medium));
         assert!(!card_cell_spans(1, GridWidth::Narrow));
         assert!(!card_cell_spans(3, GridWidth::Regular));
+    }
+    #[test]
+    fn stacked_mode_hysteresis_stops_scrollbar_oscillation() {
+        // 5 columns: threshold is 680px, hysteresis releases at 704px.
+        assert!(grid_stacks_with_hysteresis(674.0, 5, false));
+        assert!(grid_stacks_with_hysteresis(689.0, 5, true));
+        assert!(grid_stacks_with_hysteresis(703.0, 5, true));
+        assert!(!grid_stacks_with_hysteresis(704.0, 5, true));
+        assert!(!grid_stacks_with_hysteresis(680.0, 5, false));
+        assert!(grid_stacks_with_hysteresis(679.0, 5, false));
     }
     #[test]
     fn column_widths_follow_their_weights_and_fill_the_table() {
@@ -2874,7 +2937,12 @@ pub fn DataGrid(
     /// bottom edge; moving up, its top lands right under the header. Off by default (unchanged scroll).
     #[prop(optional)]
     cursor_below_head: bool,
+    /// Optional virtualized body row height (px) for tables whose wide cells wrap
+    /// onto two lines. Defaults to `44`.
+    #[prop(default = 44)]
+    row_height: usize,
 ) -> impl IntoView {
+    let row_height = row_height.max(44);
     let keep_state = keep_state || no_match.is_some();
     let has_no_match = no_match.is_some();
     let no_match = StoredValue::new(no_match);
@@ -2893,14 +2961,42 @@ pub fn DataGrid(
     let viewport = NodeRef::<leptos::html::Div>::new();
     let keyboard_target = NodeRef::<leptos::html::Table>::new();
     let size = use_element_size(viewport, (800.0, 440.0));
-    // Re-read whenever the container is measured, once it is in the document.
     // Card stacking belongs to the v1 markup; a `v2` grid never opts in.
-    let adapts = Memo::new(move |_| {
+    // Wait for connected layout once so detached initial mounts see CSS `--af-grid-adapt`,
+    // then lock so subsequent resizes never call `getComputedStyle`.
+    let adapt_settled = StoredValue::new(false);
+    let adapts = Memo::new(move |previous: Option<&bool>| {
+        if v2 {
+            return false;
+        }
+        if adapt_settled.get_value() {
+            return previous.copied().unwrap_or(false);
+        }
+        let Some(node) = viewport.get() else {
+            return false;
+        };
+        if node.is_connected() {
+            if grid_adapts(&node) {
+                adapt_settled.set_value(true);
+                return true;
+            }
+            if size.get() == (800.0, 440.0) {
+                return false;
+            }
+            adapt_settled.set_value(true);
+            return false;
+        }
         size.track();
-        !v2 && viewport.get().is_some_and(|node| grid_adapts(&node))
+        false
     });
-    let stacked =
-        Memo::new(move |_| adapts.get() && grid_stacks(size.get().0, columns.with(Vec::len)));
+    let stacked = Memo::new(move |previous: Option<&bool>| {
+        adapts.get()
+            && grid_stacks_with_hysteresis(
+                size.get().0,
+                columns.with(Vec::len),
+                previous.copied().unwrap_or(false),
+            )
+    });
     let sorted = Memo::new(move |_| {
         let (key, descending) = sort.get();
         let mut data = filtered.get();
@@ -2987,7 +3083,7 @@ pub fn DataGrid(
         if stacked.get() {
             return (0, len);
         }
-        grid_window(scroll.get(), size.get().1, len)
+        grid_window_with_height(scroll.get(), size.get().1, len, row_height)
     });
     if fill {
         // D25: expose the rows' full height so page CSS can shrink a fill grid to
@@ -3005,11 +3101,20 @@ pub fn DataGrid(
         if !adapts.get() {
             return;
         }
+        let is_stacked = stacked.get();
+        if is_stacked {
+            // Stacked cards never truncate `.af-grid-value` horizontally or re-measure on resize.
+            request_animation_frame(move || {
+                if let Some(node) = viewport.try_get_untracked().flatten() {
+                    clear_clipped_values(&node);
+                }
+            });
+            return;
+        }
         size.track();
         window.track();
         sorted.track();
         locale.track();
-        stacked.track();
         request_animation_frame(move || {
             if let Some(node) = viewport.try_get_untracked().flatten() {
                 mark_clipped_values(&node);
@@ -3100,8 +3205,15 @@ pub fn DataGrid(
                     node.client_height(),
                     head,
                 )
-            } else {
+            } else if row_height == 44 {
                 grid_cursor_scroll_top(next, node.scroll_top(), node.client_height())
+            } else {
+                grid_cursor_scroll_top_with_height(
+                    next,
+                    node.scroll_top(),
+                    node.client_height(),
+                    row_height as i32,
+                )
             } {
                 node.set_scroll_top(top);
             }
@@ -3417,7 +3529,10 @@ pub fn DataGrid(
                             .collect_view()
                     })}</colgroup>
                     <thead class="sticky top-0 z-10">
-                        <tr role="row">{move || columns.get().into_iter().map(|column| {
+                        <tr
+                            role="row"
+                            data-sort-label=move || stacked.get().then(|| ui_t("Grid.sortBy"))
+                        >{move || columns.get().into_iter().map(|column| {
                             let key = column.key.clone();
                             let col_attr = column.key.clone();
                             let sort_key = column.key.clone();
@@ -3454,7 +3569,7 @@ pub fn DataGrid(
                     <tbody>
                         <tr role="row" aria-hidden="true" data-grid-spacer="true">
                             <td role="gridcell" colspan=move || columns.with(Vec::len) class="p-0 border-0">
-                                <svg width="1" height=move || (window.get().0 * 44).to_string() class="block" aria-hidden="true"></svg>
+                                <svg width="1" height=move || (window.get().0 * row_height).to_string() class="block" aria-hidden="true"></svg>
                             </td>
                         </tr>
                         {move || {
@@ -3483,7 +3598,7 @@ pub fn DataGrid(
                                         aria-rowindex=index + 2
                                         aria-selected=move || (focused.get() == index).to_string()
                                         aria-current=move || is_external_selected().then_some("true")
-                                        class="h-11"
+                                        class:h-11=(row_height == 44)
                                         class:cursor-pointer=on_select.is_some()
                                         class:af-v2-row-sel=is_external_selected
                                         on:click=move |_| {
@@ -3608,7 +3723,7 @@ pub fn DataGrid(
                         }}
                         <tr role="row" aria-hidden="true" data-grid-spacer="true">
                             <td role="gridcell" colspan=move || columns.with(Vec::len) class="p-0 border-0">
-                                <svg width="1" height=move || (sorted.with(Vec::len).saturating_sub(window.get().1) * 44).to_string() class="block" aria-hidden="true"></svg>
+                                <svg width="1" height=move || (sorted.with(Vec::len).saturating_sub(window.get().1) * row_height).to_string() class="block" aria-hidden="true"></svg>
                             </td>
                         </tr>
                     </tbody>

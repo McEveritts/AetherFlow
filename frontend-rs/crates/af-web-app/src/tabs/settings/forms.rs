@@ -132,8 +132,9 @@ pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
     let context = app();
     let v2 = in_settings_v2();
     let retry = move || {
+        let retry_class = if v2 { "af-btn af-v2-btn--sm" } else { "af-btn" };
         view! {
-            <button type="button" class="af-btn" on:click=move |_| resource.refresh()>
+            <button type="button" class=retry_class on:click=move |_| resource.refresh()>
                 {move || tt(context, "Common.retry")}
             </button>
         }
@@ -338,27 +339,43 @@ pub fn DraftButtons(
         </button>
     };
     if footer || v2_dialog {
+        let blocked =
+            move || draft.with(FormDraft::is_dirty) && disabled.get() && !title.get().is_empty();
         let state = view! {
             <span
                 role="status"
                 class="af-set-foot-state"
                 data-dirty=move || draft.with(FormDraft::is_dirty).then_some("true")
+                data-blocked=move || blocked().then_some("true")
             >
-                <Show
-                    when=move || draft.with(FormDraft::is_dirty)
-                    fallback=move || view! { <Icon name=IconName::Check /> }
-                >
-                    <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
-                </Show>
-                <span>
-                    {move || {
-                        if draft.with(FormDraft::is_dirty) {
-                            tt(context, "Common.unsavedChanges")
-                        } else {
-                            tt(context, "Common.upToDate")
+                {move || {
+                    if blocked() {
+                        view! {
+                            <Icon name=IconName::CircleAlert class="af-set-inline-icon" />
+                            <span>{move || title.get()}</span>
                         }
-                    }}
-                </span>
+                            .into_any()
+                    } else {
+                        view! {
+                            <Show
+                                when=move || draft.with(FormDraft::is_dirty)
+                                fallback=move || view! { <Icon name=IconName::Check /> }
+                            >
+                                <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                            </Show>
+                            <span>
+                                {move || {
+                                    if draft.with(FormDraft::is_dirty) {
+                                        tt(context, "Common.unsavedChanges")
+                                    } else {
+                                        tt(context, "Common.upToDate")
+                                    }
+                                }}
+                            </span>
+                        }
+                            .into_any()
+                    }
+                }}
             </span>
         };
         let row_class = if v2_dialog {
@@ -808,6 +825,7 @@ const KEEP_LIMIT: usize = 32;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ValuePart<'a> {
     /// Whitespace, kept verbatim: always a break point.
+    #[cfg_attr(not(test), allow(dead_code))]
     Space(&'a str),
     /// Moves to the next line whole; splits only when wider than the whole box.
     Piece(&'a str),
@@ -818,6 +836,7 @@ pub(crate) enum ValuePart<'a> {
 /// Splits `value` at the places it may wrap: whitespace, and after a run of
 /// [`BREAK_AFTER`] characters (outside `<…>`). A dot that follows a slash stays with
 /// the name it starts (`/.well-known`). Joining the parts gives `value` back.
+#[cfg(test)]
 pub(crate) fn value_parts(value: &str) -> Vec<ValuePart<'_>> {
     let mut parts = Vec::new();
     let mut rest = value;
@@ -881,20 +900,67 @@ fn value_part(piece: &str, starts_word: bool) -> ValuePart<'_> {
     }
 }
 
-/// The text of a value that must stay readable at any width, split so it wraps only
-/// between tokens. Put it inside an element with the `af-set-wrap` class; the
-/// element's `textContent` is exactly `value`.
+/// Splits `value` into whitespace runs and per-word segment lists so a word
+/// wraps onto its own line before breaking internally at separator `<wbr>`s.
+fn word_tokens(value: &str) -> Vec<Result<&str, Vec<ValuePart<'_>>>> {
+    let mut tokens = Vec::new();
+    let mut rest = value;
+    while let Some(first) = rest.chars().next() {
+        let space = first.is_whitespace();
+        let end = rest
+            .find(|c: char| c.is_whitespace() != space)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        if space {
+            tokens.push(Ok(run));
+        } else {
+            let mut parts = Vec::new();
+            push_word(run, &mut parts);
+            tokens.push(Err(parts));
+        }
+    }
+    tokens
+}
+
+/// The text of a value that must stay readable at any width, split so it wraps
+/// at spaces first and breaks inside a token (at `<wbr>`) only when the token
+/// alone is wider than the line. Put it inside an element with `af-set-wrap`;
+/// the element's `textContent` is exactly `value`.
 pub fn wrapped_value(value: &str) -> impl IntoView + use<> {
-    value_parts(value)
+    word_tokens(value)
         .into_iter()
-        .map(|part| match part {
-            ValuePart::Space(space) => space.to_string().into_any(),
-            ValuePart::Piece(piece) => {
-                view! { <span class="af-set-seg">{piece.to_string()}</span> }.into_any()
-            }
-            ValuePart::Keep(piece) => {
-                view! { <span class="af-set-seg af-set-seg--keep">{piece.to_string()}</span> }
-                    .into_any()
+        .map(|token| match token {
+            Ok(space) => space.to_string().into_any(),
+            Err(parts) => {
+                if parts.len() == 1 && matches!(parts[0], ValuePart::Keep(_)) {
+                    let ValuePart::Keep(piece) = parts[0] else {
+                        unreachable!()
+                    };
+                    view! { <span class="af-set-seg af-set-seg--keep">{piece.to_string()}</span> }
+                        .into_any()
+                } else {
+                    let body = parts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, part)| {
+                            let piece = match part {
+                                ValuePart::Keep(p) => view! {
+                                    <span class="af-set-seg--keep">{p.to_string()}</span>
+                                }
+                                .into_any(),
+                                ValuePart::Piece(p) | ValuePart::Space(p) => {
+                                    p.to_string().into_any()
+                                }
+                            };
+                            view! {
+                                {(idx > 0).then(|| view! { <wbr /> })}
+                                {piece}
+                            }
+                        })
+                        .collect_view();
+                    view! { <span class="af-set-seg">{body}</span> }.into_any()
+                }
             }
         })
         .collect_view()
@@ -912,6 +978,8 @@ pub fn CopyField(
     #[prop(default = true)] mono: bool,
     #[prop(optional)] testid: Option<&'static str>,
     #[prop(optional)] icon_only: bool,
+    #[prop(optional)] raw_label: bool,
+    #[prop(default = None)] badge: Option<(&'static str, Option<&'static str>)>,
 ) -> impl IntoView {
     let context = app();
     let testid = testid.filter(|value| !value.is_empty());
@@ -925,6 +993,25 @@ pub fn CopyField(
         "af-set-copy af-set-copy--icon"
     } else {
         "af-set-copy"
+    };
+    let label_for_text = label.clone();
+    let label_for_aria = label;
+    let resolved_label = move || {
+        let raw = label_for_text.get();
+        if raw_label {
+            raw.to_string()
+        } else {
+            tt(context, &raw)
+        }
+    };
+    let copy_aria = move || {
+        let raw = label_for_aria.get();
+        let name = if raw_label {
+            raw.to_string()
+        } else {
+            tt(context, &raw)
+        };
+        tt_with(context, "Copy {label}", &[("label", &name)])
     };
     let copy = move |_| {
         let text = value.get_untracked();
@@ -942,24 +1029,45 @@ pub fn CopyField(
             }
         });
     };
+    let label_view = if let Some((badge_key, tone)) = badge {
+        view! {
+            <div class="af-set-copy-label-row">
+                <p class="af-set-copy-label" id=title_id.clone()>
+                    {resolved_label}
+                </p>
+                <span class="af-v2-chip af-v2-chip--sm" data-tone=tone>
+                    {move || tt(context, badge_key)}
+                </span>
+            </div>
+        }
+        .into_any()
+    } else {
+        view! {
+            <p class="af-set-copy-label" id=title_id.clone()>
+                {resolved_label}
+            </p>
+        }
+        .into_any()
+    };
     view! {
         <div class="af-v2-field min-w-0" data-testid=testid>
-            <p class="af-set-copy-label" id=title_id.clone()>
-                {move || tt(context, &label.get())}
-            </p>
+            {label_view}
             <div class=row_class>
-                <code class=value_class role="group" tabindex="0" aria-labelledby=title_id>
+                <code class=value_class role="group" aria-labelledby=title_id>
                     {move || value.with(|value| wrapped_value(value))}
                 </code>
                 <button
                     type="button"
                     class="af-btn af-v2-btn--sm shrink-0"
-                    title=move || icon_only.then(|| tt(context, "SettingsUi.copy"))
+                    aria-label=copy_aria.clone()
+                    title=move || icon_only.then(&copy_aria)
                     disabled=move || value.with(String::is_empty)
                     on:click=copy
                 >
                     <Icon name=IconName::Copy />
-                    <span class:sr-only=icon_only>{move || tt(context, "SettingsUi.copy")}</span>
+                    <span class:sr-only=icon_only aria-hidden=(!icon_only).then_some("true")>
+                        {move || tt(context, "SettingsUi.copy")}
+                    </span>
                 </button>
             </div>
         </div>
@@ -969,7 +1077,8 @@ pub fn CopyField(
 #[cfg(test)]
 mod primitive_tests {
     use super::{
-        field_classes, next_setting_id, setting_row_classes, value_parts, ValuePart, V1_FIELD_LABEL,
+        field_classes, next_setting_id, setting_row_classes, value_parts, word_tokens, ValuePart,
+        V1_FIELD_LABEL,
     };
 
     #[test]
@@ -1097,5 +1206,30 @@ mod primitive_tests {
                 .collect();
             assert_eq!(joined, value);
         }
+    }
+
+    #[test]
+    fn word_tokens_keep_identifiers_in_one_group_with_internal_break_points() {
+        let tokens = word_tokens("authorization_code, refresh_token, urn:ietf:params");
+        assert_eq!(tokens.len(), 5);
+        assert!(matches!(tokens[1], Ok(" ")));
+        let Err(ref refresh) = tokens[2] else {
+            panic!("expected word token");
+        };
+        assert_eq!(
+            refresh,
+            &[ValuePart::Piece("refresh_"), ValuePart::Piece("token,")]
+        );
+        let Err(ref urn) = tokens[4] else {
+            panic!("expected word token");
+        };
+        assert_eq!(
+            urn,
+            &[
+                ValuePart::Piece("urn:"),
+                ValuePart::Piece("ietf:"),
+                ValuePart::Piece("params")
+            ]
+        );
     }
 }

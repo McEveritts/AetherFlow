@@ -769,7 +769,9 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             <SettingsGroup
                 class="af-set-backup-list"
                 title="SettingsBackups.listTitle"
-                description=move || overview.data.with(|data| retention_text(context, data))
+                description_view=ViewFn::from(move || {
+                    view! { {move || overview.data.with(|data| retention_text(context, data))} }
+                })
                 description_testid="backup-retention"
                 panel=false
                 tools=move || {
@@ -957,7 +959,11 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                                                 {wrapped_value(&filename)}
                                                             </p>
                                                         </td>
-                                                        <td role="cell" class="af-v2-table-num af-set-backup-size">
+                                                        <td
+                                                            role="cell"
+                                                            class="af-v2-table-num af-set-backup-size"
+                                                            data-label=move || tt(context, "Size")
+                                                        >
                                                             {move || crate::tabs::l10n::fmt_bytes(context, size)}
                                                         </td>
                                                         <td
@@ -981,7 +987,11 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                                                 {crate::tabs::l10n::fmt_or_dash(&shown_checksum)}
                                                             </span>
                                                         </td>
-                                                        <td role="cell" class="af-set-backup-status">
+                                                        <td
+                                                            role="cell"
+                                                            class="af-set-backup-status"
+                                                            data-label=move || tt(context, "Status")
+                                                        >
                                                             {verified
                                                                 .then(|| {
                                                                     view! {
@@ -1215,14 +1225,29 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                         let id = text(&step, "id");
                                         let fallback = text(&step, "description");
                                         let command = text(&step, "command");
+                                        let badge = match id.as_str() {
+                                            "preflight" => {
+                                                Some(("SettingsBackups.badgeDryRun", None))
+                                            }
+                                            "restore" => Some((
+                                                "SettingsBackups.badgeAppliesChanges",
+                                                Some("warn"),
+                                            )),
+                                            _ => None,
+                                        };
+                                        let step_key = restore_step_key(&id);
+                                        let raw_label = step_key.is_none();
+                                        let label = move || match step_key {
+                                            Some(key) => key.to_string(),
+                                            None => fallback.clone(),
+                                        };
                                         view! {
-                                            <li>
+                                            <li data-step=id>
                                                 <div class="af-set-step-body">
                                                     <CopyField
-                                                        label=move || match restore_step_key(&id) {
-                                                            Some(key) => tt(context, key),
-                                                            None => fallback.clone(),
-                                                        }
+                                                        label
+                                                        raw_label=raw_label
+                                                        badge=badge
                                                         value=Signal::stored(command)
                                                     />
                                                 </div>
@@ -1309,14 +1334,29 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     />
                 </Show>
                 <div class="af-actions af-actions-end af-set-modal-foot">
-                    <button
-                        type="submit"
-                        class="af-btn-primary"
-                        disabled=move || busy.get() || write_blocked.get()
-                        title=move || write_reason.get()
-                    >
-                        {move || tt(context, "Download archive")}
-                    </button>
+                    {
+                        let download_ready = Signal::derive(move || {
+                            !write_blocked.get()
+                                && (context.is_remote()
+                                    || !text(&draft_value(password), "password").is_empty())
+                        });
+                        view! {
+                            <button
+                                type="submit"
+                                class=move || {
+                                    if download_ready.get() {
+                                        "af-btn-primary"
+                                    } else {
+                                        "af-btn"
+                                    }
+                                }
+                                disabled=move || busy.get() || !download_ready.get()
+                                title=move || write_reason.get()
+                            >
+                                {move || tt(context, "Download archive")}
+                            </button>
+                        }
+                    }
                 </div>
             </form>
         </Modal>

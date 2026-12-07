@@ -274,7 +274,7 @@ The `--af-v2-fill-*` custom properties are declared on `[data-ui="v2"]:where(.af
 
 ### UI v2 primitives
 
-Every primitive is defined inside `@layer components` under `[data-ui="v2"]`, uses crisp `:focus-visible` outlines or accent input borders without halos (`>= 3:1`), expands interactive hit targets to `>= 44px` in Touch Mode and on coarse pointers, and suppresses all transitions/animations under reduced motion.
+Primitives live inside `@layer components` under `[data-ui="v2"]`, while targeted overrides that must beat Tailwind utilities or v1 unlayered rules (touch targets, `<DataGrid>` padding/stacked layout, and `DraftInput` label grids) intentionally live outside `@layer` while remaining positively scoped to `[data-ui="v2"]`. Every rule uses crisp `:focus-visible` outlines or accent input borders without halos (`>= 3:1`), expands interactive hit targets to `>= 44px` in Touch Mode and on coarse pointers, and suppresses all transitions/animations under reduced motion.
 
 Page-scoped shared additions: Streaming's `UI v2 shared additions (Streaming B1)` block applies only on Streaming (`[data-ui="v2"]:where(.af-streaming)`), keeping its specificity. Where a row below says "On Streaming", that refinement comes from Streaming's scoped block.
 

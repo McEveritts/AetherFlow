@@ -1398,7 +1398,8 @@
     "no": "否",
     "noMatchingRows": "没有匹配的行",
     "noRows": "暂无内容",
-    "yes": "是"
+    "yes": "是",
+    "sortBy": "排序方式"
   },
   "HEAD": "头",
   "HIGH": "高",
@@ -2317,7 +2318,8 @@
     "changeInSettings": "在设置中更改",
     "ingressNoBaseDomain": "尚未设置基础域名。请在设置中添加，以生成公开地址。",
     "saveConflict": "保存时服务器上的设置发生了变化。您的更改仍然保留，请检查后重新保存。",
-    "saveBlocked": "{tab}：{reason}"
+    "saveBlocked": "{tab}：{reason}",
+    "storedValueUnchanged": "保存其他设置时，未编辑的已保存值将保持不变。"
   },
   "SettingsAppearance": {
     "tab": "外观与设备",
@@ -3371,7 +3373,9 @@
     "errorChanged": "打开列表后此备份已发生变化，未删除任何内容。请检查新文件后重试。",
     "importedAt": "导入时间：{time}",
     "createdUnknown": "创建时间未知",
-    "noneMadeHere": "本服务器尚未创建备份"
+    "noneMadeHere": "本服务器尚未创建备份",
+    "badgeDryRun": "预演",
+    "badgeAppliesChanges": "应用更改"
   },
   "SettingsOidc": {
     "addApp": "添加应用",
@@ -3983,5 +3987,10 @@
   "FPS": "帧率",
   "NetworkSummary": {
     "connectedOfTotal": "已连接 {connected} / {total}"
+  },
+  "SettingsMetadata": {
+    "scanning": "正在扫描 · {done} / {total} ({progress}%)",
+    "complete": "已完成 · {done} / {total} ({progress}%)",
+    "scanRunningAnnouncement": "元数据扫描正在运行"
   }
 }
