@@ -2278,7 +2278,7 @@ const V2_OUTLINE_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         r#"[data-ui="v2"].af-files.af-mcb .af-mcb-ai-input"#,
         "outline",
-        "1px solid color-mix(in srgb, var(--af-v2-accent) 45%, transparent)",
+        "1px solid color-mix(in srgb, var(--af-v2-accent) 65%, transparent)",
     ),
     (
         r#"[data-ui="v2"] .af-fs-panel[data-dragging="true"]"#,
@@ -4484,12 +4484,10 @@ fn filter_danger_hits<'a>(hits: &[DangerHit<'a>], theme: &str, state: &str) -> V
         .collect()
 }
 
-/// A v2 selector that the shared-skin cascade checks judge. Settings' and Files' own page rules are
-/// left out: the shared skins they guard never reach those pages (see
-/// Selectors for the shared v2 skin and its page-scoped rules: excludes Files (McBrowser & File
-/// Share), whose custom menu skin is tested separately under `MenuSkinScope::Files`. Settings'
-/// menus are judged on their own by `MenuSkinScope::Settings`, while its buttons and callout ghosts
-/// meet the shared disabled-button and callout-ghost contracts.
+/// Selectors for the shared v2 skin and its page-scoped rules: excludes Settings (`.af-settings`)
+/// and Files (McBrowser & File Share), whose own skins are tested separately under
+/// `V2SkinScope::Settings` and `V2SkinScope::Files` across the menu-danger, disabled-button,
+/// callout-button and trigger open-state checks.
 fn is_shared_skin_selector(sel: &str) -> bool {
     !sel.is_empty()
         && is_v2_scoped_selector(sel)
@@ -4503,33 +4501,35 @@ fn is_settings_v2_selector(sel: &str) -> bool {
         && css_selector_requires_class(sel, &|class| class == "af-settings")
 }
 
-/// The menu skin a menu cascade check judges. The shared v2 menu skin never reaches Settings or
-/// Files (it excludes them), and their menu rules never leave their own roots, so each skin is
+/// The UI v2 skin scope a cascade check judges. The shared v2 skin never reaches Settings or
+/// Files (it excludes them), and their rules never leave their own roots, so each skin is
 /// checked against its own resting and generic rules rather than against another's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MenuSkinScope {
-    /// Every v2 menu rule outside Settings and Files.
+enum V2SkinScope {
+    /// Every v2 rule outside Settings and Files.
     Shared,
     /// Settings' own rules: selectors that require `.af-settings`.
     Settings,
-    /// Files' (McBrowser and File Share) own rules: selectors that require a Files-only class.
+    /// Files' (McBrowser and File Share) own rules: selectors that require a Files-only class and
+    /// not `.af-settings` (so Settings' directory picker wrapper rules stay on Settings' side).
     Files,
 }
 
-impl MenuSkinScope {
-    const ALL: [MenuSkinScope; 3] = [
-        MenuSkinScope::Shared,
-        MenuSkinScope::Settings,
-        MenuSkinScope::Files,
+impl V2SkinScope {
+    const ALL: [V2SkinScope; 3] = [
+        V2SkinScope::Shared,
+        V2SkinScope::Settings,
+        V2SkinScope::Files,
     ];
 
     fn admits(self, sel: &str) -> bool {
         match self {
-            MenuSkinScope::Shared => is_shared_skin_selector(sel),
-            MenuSkinScope::Settings => is_settings_v2_selector(sel),
-            MenuSkinScope::Files => {
+            V2SkinScope::Shared => is_shared_skin_selector(sel),
+            V2SkinScope::Settings => is_settings_v2_selector(sel),
+            V2SkinScope::Files => {
                 !sel.is_empty()
                     && is_v2_scoped_selector(sel)
+                    && !css_selector_requires_class(sel, &|class| class == "af-settings")
                     && css_selector_requires_class(sel, &is_files_v2_class)
             }
         }
@@ -4538,9 +4538,9 @@ impl MenuSkinScope {
     /// Inserted after a violation's tag, so the tags stay the same for every scope.
     fn label(self) -> &'static str {
         match self {
-            MenuSkinScope::Shared => "",
-            MenuSkinScope::Settings => "(Settings) ",
-            MenuSkinScope::Files => "(Files) ",
+            V2SkinScope::Shared => "",
+            V2SkinScope::Settings => "(Settings) ",
+            V2SkinScope::Files => "(Files) ",
         }
     }
 }
@@ -4552,12 +4552,16 @@ fn css_selector_targets_menu_item(sel: &str) -> bool {
     positive.contains(".af-menu >") || positive.contains(".af-menu>")
 }
 
-/// True when the selector excludes menu items, `:not(.af-menu > *)` (inside a `:where()` or not).
+/// True when the selector excludes menu items, `:not(.af-menu > *)` or `:not(.af-menu *)`
+/// (inside a `:where()` or not). Token-boundary checked so `:not(.af-menu-trigger)` or
+/// `:not(.af-menu-anchor)` does not count as excluding menu items.
 fn css_selector_excludes_menu_items(sel: &str) -> bool {
-    css_split_not_groups(sel)
-        .0
-        .iter()
-        .any(|group| group.contains(".af-menu"))
+    css_split_not_groups(sel).0.iter().any(|group| {
+        line_has_token_boundary(group, ".af-menu")
+            && (group.contains(".af-menu >")
+                || group.contains(".af-menu>")
+                || group.contains(".af-menu "))
+    })
 }
 
 /// Inside `[data-ui="v2"] .af-menu`, a danger item is a rose label on a transparent row;
@@ -4567,13 +4571,13 @@ fn css_selector_excludes_menu_items(sel: &str) -> bool {
 /// (0,4,0) menu reset, and an unguarded light-theme danger colour (0,5,1) beat the (0,4,0)
 /// `:disabled` rule. This check fails on either shape, for the shared skin and for Files' own.
 fn check_v2_menu_danger_cascade(css: &str) -> Vec<String> {
-    MenuSkinScope::ALL
+    V2SkinScope::ALL
         .into_iter()
         .flat_map(|scope| check_v2_menu_danger_cascade_in(css, scope))
         .collect()
 }
 
-fn check_v2_menu_danger_cascade_in(css: &str, scope: MenuSkinScope) -> Vec<String> {
+fn check_v2_menu_danger_cascade_in(css: &str, scope: V2SkinScope) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let rules = parse_css_rules(&stripped);
     let mut violations = Vec::new();
@@ -4622,7 +4626,8 @@ fn check_v2_menu_danger_cascade_in(css: &str, scope: MenuSkinScope) -> Vec<Strin
                     ));
                 }
                 menu.push(hit);
-            } else if subject.contains(".af-btn")
+            } else if (line_has_token_boundary(subject, ".af-btn")
+                || line_has_token_boundary(subject, ".af-v2-btn"))
                 && !sel.contains("[data-confirm")
                 && !css_selector_excludes_menu_items(sel)
             {
@@ -4755,6 +4760,33 @@ fn v2_menu_danger_items_are_transparent_at_rest_and_outrank_the_generic_danger_f
         caught.iter().any(|v| v.contains("[v2-menu-danger-loses]")),
         "guard must treat an unlayered generic fill as winning: {caught:?}"
     );
+
+    // Excluding `.af-menu-trigger` or `.af-menu-anchor` does not exclude menu items, and `.af-v2-btn`
+    // generic danger fills (like those inside dialog menus) are checked alongside `.af-btn`.
+    for tricky_generic in [
+        r#"@layer components {
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
+    background-color: transparent;
+  }
+  [data-ui="v2"] .af-btn[data-tone="danger"]:not(.af-menu-trigger):not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--af-v2-bad-tint);
+  }
+}"#,
+        r#"@layer components {
+  [data-ui="v2"] .af-menu > :is(.af-btn, .af-v2-btn)[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
+    background-color: transparent;
+  }
+  [data-ui="v2"] dialog.af-modal .af-v2-btn[data-tone="danger"]:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--af-v2-bad-tint);
+  }
+}"#,
+    ] {
+        let caught = check_v2_menu_danger_cascade(tricky_generic);
+        assert!(
+            caught.iter().any(|v| v.contains("[v2-menu-danger-loses]")),
+            "guard must catch `{tricky_generic}`: {caught:?}"
+        );
+    }
 }
 
 /// Ghost buttons are filled app-wide, and a disabled ghost keeps
@@ -4774,7 +4806,7 @@ fn check_v2_disabled_buttons_keep_fill(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| is_shared_skin_selector(s) || is_settings_v2_selector(s))
+            .filter(|s| V2SkinScope::ALL.iter().any(|scope| scope.admits(s)))
         {
             let subject = selector_subject(sel);
             let is_button = subject.contains(".af-btn") || subject.contains(".af-v2-btn");
@@ -4818,6 +4850,19 @@ fn v2_disabled_ghost_buttons_keep_a_faint_fill() {
         caught.len(),
         2,
         "only the two disabled ghost selectors may be flagged (menu rows and enabled states are exempt): {caught:?}"
+    );
+    let files_regression = r#"
+@layer components {
+  [data-ui="v2"].af-files .af-v2-btn[data-variant="ghost"]:disabled {
+    background-color: transparent;
+  }
+}
+"#;
+    let caught_files = check_v2_disabled_buttons_keep_fill(files_regression);
+    assert_eq!(
+        caught_files.len(),
+        1,
+        "Files disabled ghost drop to transparent must be flagged: {caught_files:?}"
     );
 }
 
@@ -4988,13 +5033,13 @@ fn css_is_unfilled_background(value: &str) -> bool {
 /// Files' pass is stricter: every Files resting trigger needs its own open rule (the same selector
 /// plus the open hook) that outranks it, and it runs only when Files styles the trigger at all.
 fn check_v2_menu_trigger_open_state(css: &str) -> Vec<String> {
-    MenuSkinScope::ALL
+    V2SkinScope::ALL
         .into_iter()
         .flat_map(|scope| check_v2_menu_trigger_open_state_in(css, scope))
         .collect()
 }
 
-fn check_v2_menu_trigger_open_state_in(css: &str, scope: MenuSkinScope) -> Vec<String> {
+fn check_v2_menu_trigger_open_state_in(css: &str, scope: V2SkinScope) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let mut violations = Vec::new();
     let label = scope.label();
@@ -5054,7 +5099,7 @@ fn check_v2_menu_trigger_open_state_in(css: &str, scope: MenuSkinScope) -> Vec<S
             }
         }
     }
-    if matches!(scope, MenuSkinScope::Settings | MenuSkinScope::Files) {
+    if matches!(scope, V2SkinScope::Settings | V2SkinScope::Files) {
         // Settings and Files are checked only for their own trigger rules; each resting rule
         // needs an open rule of its own (its selector plus the hook) that outranks it.
         for (spec, sel) in &rest {
@@ -5222,36 +5267,24 @@ fn v2_menu_trigger_shows_its_open_state() {
     assert!(check_action_menu_popover_follows_trigger(moved).is_some());
 }
 
-/// Inside a tone callout a neutral (ghost/secondary) button gets a fill that
-/// steps off the tone-soft callout instead of the page's surface-2 patch. It must not turn tonal,
-/// neutral-button skin (`is_shared_skin_selector` and `is_settings_v2_selector`). Every rest-state
-/// `.af-v2-callout … .af-btn:not([data-tone])` fill must step off the callout rather than using a
-/// surface token or tint, must keep its fill when disabled, and must outrank every page-level
-/// neutral button fill in its own scope.
+/// Inside a tone callout a neutral (ghost/secondary) button gets a fill that steps off the
+/// tone-soft callout instead of the page's surface-2 patch. Checked separately across all three
+/// `V2SkinScope` passes (`Shared`, `Settings`, `Files`) so each skin faces only its own
+/// neutral-button rules. Every rest-state `.af-v2-callout … .af-btn:not([data-tone])` fill must
+/// step off the callout rather than using a surface token or tint, must keep its fill when
+/// disabled, and must outrank every page-level neutral button fill in its own scope.
 fn check_v2_callout_neutral_buttons(css: &str) -> Vec<String> {
-    [
-        ("", is_shared_skin_selector as fn(&str) -> bool, true),
-        (
-            "(Settings) ",
-            is_settings_v2_selector as fn(&str) -> bool,
-            false,
-        ),
-    ]
-    .into_iter()
-    .flat_map(|(label, admit, require_present)| {
-        check_v2_callout_neutral_buttons_in(css, label, admit, require_present)
-    })
-    .collect()
+    V2SkinScope::ALL
+        .into_iter()
+        .flat_map(|scope| check_v2_callout_neutral_buttons_in(css, scope))
+        .collect()
 }
 
-fn check_v2_callout_neutral_buttons_in(
-    css: &str,
-    label: &str,
-    admit: fn(&str) -> bool,
-    require_present: bool,
-) -> Vec<String> {
+fn check_v2_callout_neutral_buttons_in(css: &str, scope: V2SkinScope) -> Vec<String> {
     let stripped = strip_css_comments(css);
     let mut violations = Vec::new();
+    let label = scope.label();
+    let mut saw_any = false;
     let mut ours: Vec<((u32, u32, u32), String, usize)> = Vec::new();
     let mut competitors: Vec<((u32, u32, u32), String, usize)> = Vec::new();
     let page_fills = [
@@ -5269,8 +5302,9 @@ fn check_v2_callout_neutral_buttons_in(
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| admit(s))
+            .filter(|s| scope.admits(s))
         {
+            saw_any = true;
             let subject = selector_subject(sel);
             // Judge the subject by its positive part, so `:not(.af-btn-primary)` and
             // `:not(.af-menu-trigger)` exclusions do not read as primary or trigger buttons.
@@ -5284,7 +5318,8 @@ fn check_v2_callout_neutral_buttons_in(
             if !neutral_button || css_selector_interaction_state(sel) != "rest" {
                 continue;
             }
-            let in_callout = sel.contains(".af-v2-callout");
+            let in_callout = sel.contains(".af-v2-callout")
+                || (scope == V2SkinScope::Files && sel.contains(".af-fx-callout"));
             if in_callout {
                 if !subject.contains(":not([data-tone])") {
                     violations.push(format!(
@@ -5325,9 +5360,15 @@ fn check_v2_callout_neutral_buttons_in(
             }
         }
     }
+    if scope == V2SkinScope::Files && !saw_any {
+        return violations;
+    }
     let Some((best, best_sel, best_line)) = ours.iter().max_by_key(|(spec, _, _)| *spec) else {
+        let require_present = scope != V2SkinScope::Settings;
         if violations.is_empty() && (require_present || !competitors.is_empty()) {
-            violations.push(format!("[v2-callout-ghost-missing] {label}no `[data-ui=\"v2\"] .af-v2-callout … .af-v2-btn:not([data-tone])` rule gives neutral buttons in a callout their own fill"));
+            violations.push(format!(
+                "[v2-callout-ghost-missing] {label}no `[data-ui=\"v2\"] .af-v2-callout … .af-v2-btn:not([data-tone])` rule gives neutral buttons in a callout their own fill"
+            ));
         }
         return violations;
     };
@@ -5395,6 +5436,30 @@ fn v2_ghost_buttons_inside_callouts_step_off_the_callout() {
             .any(|v| v.contains("[v2-callout-ghost-loses]")),
         "{:?}",
         check_v2_callout_neutral_buttons(&outranked)
+    );
+    // Files regressions: missing Files callout rule, or a Files page rule outranking it.
+    let files_missing = format!(
+        "{good}\n@layer components {{ [data-ui=\"v2\"].af-files .af-v2-btn[data-variant=\"ghost\"] {{ background-color: transparent; }} }}"
+    );
+    let caught_files_missing = check_v2_callout_neutral_buttons(&files_missing);
+    assert!(
+        caught_files_missing
+            .iter()
+            .any(|v| v.contains("[v2-callout-ghost-missing]") && v.contains("(Files)")),
+        "{caught_files_missing:?}"
+    );
+    let files_outranked = format!(
+        "{good}\n@layer components {{
+  [data-ui=\"v2\"].af-files .af-fx-callout .af-v2-btn:not([data-tone]) {{ background-color: var(--af-v2-callout-ghost); }}
+  [data-ui=\"v2\"].af-files .af-mcb .af-fx-bar .af-v2-btn[data-variant=\"ghost\"] {{ background-color: var(--af-v2-surface-2); }}
+}}"
+    );
+    let caught_files_loses = check_v2_callout_neutral_buttons(&files_outranked);
+    assert!(
+        caught_files_loses
+            .iter()
+            .any(|v| v.contains("[v2-callout-ghost-loses]") && v.contains("(Files)")),
+        "{caught_files_loses:?}"
     );
 }
 
@@ -7069,10 +7134,8 @@ fn v2_templates_forbid_tailwind_radius_and_shadow_utilities() {
             continue;
         }
 
-        // The shared Settings widgets and the File Share directory picker keep their v1 classes for
-        // v1 pages in one marked block.
-        let shared_widgets = rel.ends_with("tabs/settings/forms.rs")
-            || rel.ends_with("tabs/fileshare/directory_picker.rs");
+        // The shared Settings widgets keep their v1 classes for v1 pages in one marked block.
+        let shared_widgets = rel.ends_with("tabs/settings/forms.rs");
         let mut v1_defaults = false;
 
         for (idx, line) in src.lines().enumerate() {
@@ -8543,7 +8606,7 @@ fn admin_v2_exclusion_check_rejects_missing_unpaired_and_stray_exclusions() {
 //
 // Files restyles `ActionMenu` with its own skin (the shared v2 menu skin excludes `.af-files *`), so
 // the menu-danger and trigger open-state checks judge Files' rules in a pass of their own
-// (`MenuSkinScope::Files`), and this check holds Files' disabled menu items to the disabled v2 button.
+// (`V2SkinScope::Files`), and this check holds Files' disabled menu items to the disabled v2 button.
 
 /// The last value a rule declares for `prop`.
 fn css_rule_declared<'a>(rule: &'a CssRule, prop: &str) -> Option<&'a str> {
@@ -8584,7 +8647,7 @@ fn check_files_v2_menu_disabled_items(css: &str) -> Vec<String> {
         for sel in split_top_level_commas(&rule.selector)
             .into_iter()
             .map(str::trim)
-            .filter(|s| MenuSkinScope::Files.admits(s) && css_selector_targets_menu_item(s))
+            .filter(|s| V2SkinScope::Files.admits(s) && css_selector_targets_menu_item(s))
         {
             let positive = css_split_not_groups(sel).1;
             let interactive =
@@ -8681,7 +8744,7 @@ fn files_v2_menus_show_disabled_danger_and_open_states() {
                 .map(|s| s.trim().to_string())
                 .collect::<Vec<_>>()
         })
-        .filter(|s| MenuSkinScope::Files.admits(s))
+        .filter(|s| V2SkinScope::Files.admits(s))
         .filter(|s| s.contains(".af-menu-trigger") || css_selector_targets_menu_item(s))
         .count();
     assert!(

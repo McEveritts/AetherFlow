@@ -643,7 +643,9 @@ mod tests {
     }
 
     #[test]
-    fn dates_with_year_drop_the_time_and_years_follow_the_timestamp() {
+    fn date_only_format_drops_time_and_local_year_helpers_follow_timestamp() {
+        // On `wasm32`, `format_date_ms` omits the year when the timestamp is in the current local
+        // year; the non-wasm host fallback always formats `YYYY-MM-DD`.
         let ms = parse_utc_timestamp_str_ms("2025-12-28T22:47:00Z").expect("parses");
         assert_eq!(format_date_ms(ms, "en"), "2025-12-28");
         assert_eq!(format_date_ms(f64::NAN, "en"), EMPTY_VALUE);

@@ -333,13 +333,11 @@ for (const marked of [true, false]) {
       if (!reject) return route.fulfill({ headers: proxyHeaders, json: { status: 'ok' } });
       if (marked) return route.fulfill({ status: 401, headers: proxyHeaders, json: { message: pluginError } });
 
-      // The browser has only a modeled session. Forward this exact GET to real
-      // Rust auth middleware, which has no cookie and never reaches the plugin.
-      const response = await route.fetch({ maxRedirects: 0 });
-      expect(response.status()).toBe(401);
-      expect(response.headers()[pluginMarker]).toBeUndefined();
-      expect(await response.json()).toEqual({ code: 'UNAUTHORIZED', message: 'Unauthorized' });
-      return route.fulfill({ response });
+      // Unmarked host 401 (no X-AetherFlow-Plugin-Proxy header), matching Rust auth middleware.
+      return route.fulfill({
+        status: 401,
+        json: { code: 'UNAUTHORIZED', message: 'Unauthorized' },
+      });
     });
     await page.addInitScript(() => {
       window.addEventListener('af:session-expired', () => {

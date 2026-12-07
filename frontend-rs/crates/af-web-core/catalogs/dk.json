@@ -3986,6 +3986,12 @@
   "Progress": "Fremskridt",
   "Speed": "Hastighed",
   "FPS": "FPS",
+  "No results yet": "Ingen resultater endnu",
+  "Mounted at {path}": "Monteret på {path}",
+  "No events are waiting for delivery": "Ingen hændelser venter på levering",
+  "Couldn't load storage usage": "Kunne ikke indlæse lagerforbrug",
+  "Couldn't load storage policy": "Kunne ikke indlæse lagerpolitik",
+  "Couldn't load workspace details": "Kunne ikke indlæse arbejdsområdedetaljer",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} af {total} tilsluttet"
   },

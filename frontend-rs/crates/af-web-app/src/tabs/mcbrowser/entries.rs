@@ -1,5 +1,5 @@
 use super::*;
-use crate::tabs::mcbrowser::fx_icons::{file_icon_for, split_extension, FxIcon, FxIconName};
+use crate::tabs::mcbrowser::fx_icons::{file_icon_for, split_display_name, FxIcon, FxIconName};
 
 pub(super) fn highlight_stem(stem: &str, query: &str) -> Vec<(String, bool)> {
     let trimmed = query.trim();
@@ -43,29 +43,6 @@ pub(super) fn highlight_stem(stem: &str, query: &str) -> Vec<(String, bool)> {
         vec![(stem.to_owned(), false)]
     } else {
         parts
-    }
-}
-
-/// The longest text after a name's last dot that is still shown as an extension, dot not
-/// counted (WO-LF).
-const MAX_SHOWN_EXTENSION_CHARS: usize = 10;
-
-/// Splits a file name for the headers and grid captions, which cut a long name inside the stem
-/// and keep the extension after the "…" (WO-LF). The split is `split_extension`'s, but the
-/// extension is kept only when it looks like one: the text after the last dot has no white space
-/// and is at most 10 characters. Otherwise the whole name is the stem, so a long name is cut at
-/// its end and its start stays visible ("Meeting notes 12.3 with the…"). The fitters add the
-/// third rule, on width (`stem_fit::keeps_extension`).
-pub(super) fn split_display_name(name: &str) -> (&str, &str) {
-    let (stem, ext) = split_extension(name);
-    let last = ext.rsplit('.').next().unwrap_or_default();
-    if ext.is_empty()
-        || last.chars().any(char::is_whitespace)
-        || last.chars().count() > MAX_SHOWN_EXTENSION_CHARS
-    {
-        (name, "")
-    } else {
-        (stem, ext)
     }
 }
 
@@ -158,7 +135,7 @@ pub(super) fn EntryRow(
     let (stem, ext) = if is_dir {
         (row_name.clone(), String::new())
     } else {
-        let (s, e) = split_extension(&row_name);
+        let (s, e) = split_display_name(&row_name);
         (s.to_owned(), e.to_owned())
     };
     let encoded_path = (!is_raw_dir).then(|| encode(&row_path));
@@ -1003,7 +980,11 @@ pub(super) mod stem_fit {
 
     /// Width of the "…" the stem's `text-overflow` draws, in the stem's own font; cached per
     /// font (see `Fitter::ellipsis`).
-    fn cached_ellipsis_width(document: &web_sys::Document, stem: &HtmlElement) -> f64 {
+    fn cached_ellipsis_width(
+        document: &web_sys::Document,
+        label: &Element,
+        stem: &HtmlElement,
+    ) -> f64 {
         let key = ellipsis_key(stem);
         if let Some(Some(width)) = with_fitter(|fitter| {
             fitter
@@ -1014,18 +995,22 @@ pub(super) mod stem_fit {
         }) {
             return width;
         }
-        let width = ellipsis_width(document, stem);
+        let width = ellipsis_width(document, label);
         with_fitter(|fitter| fitter.ellipsis = Some((key, width)));
         width
     }
 
     /// Width of the "…" the stem's `text-overflow` draws, in the stem's own font.
-    fn ellipsis_width(document: &web_sys::Document, stem: &HtmlElement) -> f64 {
+    ///
+    /// Appended as a flex sibling inside `label` rather than inside `stem` so Chromium Blink's
+    /// inline shaping of fallback CJK tofu boxes inside `stem` is never altered by measuring `"…"`.
+    fn ellipsis_width(document: &web_sys::Document, label: &Element) -> f64 {
         let Ok(probe) = document.create_element("span") else {
             return 0.0;
         };
+        probe.set_class_name("af-mcb-tile-ext");
         probe.set_text_content(Some("\u{2026}"));
-        if stem.append_child(&probe).is_err() {
+        if label.append_child(&probe).is_err() {
             return 0.0;
         }
         let width = probe.get_bounding_client_rect().width();
@@ -1084,14 +1069,15 @@ pub(super) mod stem_fit {
                 done.add(label.unchecked_ref());
                 continue;
             }
-            let ellipsis = *ellipsis.get_or_insert_with(|| cached_ellipsis_width(&document, &stem));
+            let ellipsis =
+                *ellipsis.get_or_insert_with(|| cached_ellipsis_width(&document, label, &stem));
             let stem_left = stem.get_bounding_client_rect().left();
             let title_width = label_rect.right() - stem_left;
             let available = title_width - ext_rect.width();
             nodes.clear();
             stops.clear();
             text_stops(stem.as_ref(), &mut nodes, &mut stops);
-            if range.set_start(stem.as_ref(), 0).is_err() {
+            if nodes.is_empty() || range.set_start(&nodes[0], 0).is_err() {
                 continue;
             }
             // Measured widths by character count (NaN = not measured yet): the final `max-width`
@@ -1162,54 +1148,11 @@ pub(super) mod stem_fit {
 #[cfg(test)]
 mod tests {
     use super::{
-        highlight_stem, split_display_name,
+        highlight_stem,
         stem_fit::{fit_count, keeps_extension},
         tile_date_in,
     };
     use crate::tabs::mcbrowser::fx_icons::split_extension;
-
-    #[test]
-    fn display_split_keeps_only_extensions_that_look_like_one() {
-        // Ordinary names split as `split_extension` does.
-        for (name, stem, ext) in [
-            ("atlas-cluster-policy.toml", "atlas-cluster-policy", ".toml"),
-            ("Amélie.tar.gz", "Amélie", ".tar.gz"),
-            (
-                "atlas-snapshot-20261125.tar.zst",
-                "atlas-snapshot-20261125",
-                ".tar.zst",
-            ),
-            ("日本語の議事録.md", "日本語の議事録", ".md"),
-            (
-                "Interstellar.Horizon.2025.2160p.HEVC.mkv",
-                "Interstellar.Horizon.2025.2160p.HEVC",
-                ".mkv",
-            ),
-            // Ten characters after the dot is still an extension.
-            ("service.properties", "service", ".properties"),
-            ("README", "README", ""),
-            (".gitignore", ".gitignore", ""),
-            ("trailing.", "trailing.", ""),
-        ] {
-            assert_eq!(split_display_name(name), (stem, ext), "{name}");
-            assert_eq!(split_display_name(name), split_extension(name), "{name}");
-        }
-        // Text after the last dot with white space, or over 10 characters: no extension.
-        for name in [
-            "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed",
-            "Meeting notes 12.3 with the whole team",
-            "draft.final version",
-            "tab.a\tb",
-            "notes.abcdefghijk",
-            "日本語.とても長い拡張子のような文字列です",
-        ] {
-            assert_eq!(split_display_name(name), (name, ""), "{name}");
-        }
-        assert_eq!(split_display_name("ws.a\u{3000}b"), ("ws.a\u{3000}b", ""));
-        // Ten characters counted as characters, not bytes.
-        assert_eq!(split_display_name("x.ääääääääää"), ("x", ".ääääääääää"));
-        assert_eq!(split_display_name("x.äääääääääää"), ("x.äääääääääää", ""));
-    }
 
     #[test]
     fn a_cut_name_keeps_its_extension_only_when_the_stem_keeps_a_third_of_the_title() {

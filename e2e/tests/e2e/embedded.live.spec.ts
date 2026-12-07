@@ -2202,4 +2202,13 @@ test.describe('Real service-worker cache boundaries', () => {
     await expect(page).toHaveURL(/\/login(?:\?|$)/);
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toHaveCount(0);
   });
+
+  test('an unauthenticated plugin proxy request returns an unmarked host 401', async ({ request, baseURL }) => {
+    const response = await request.get(`${baseURL}/api/v1/auth/plugins/recovery-probe/proxy/status`, {
+      maxRedirects: 0,
+    });
+    expect(response.status()).toBe(401);
+    expect(response.headers()['x-aetherflow-plugin-proxy']).toBeUndefined();
+    expect(await response.json()).toEqual({ code: 'UNAUTHORIZED', message: 'Unauthorized' });
+  });
 });

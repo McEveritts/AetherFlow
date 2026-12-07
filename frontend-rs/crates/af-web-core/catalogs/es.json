@@ -3986,6 +3986,12 @@
   "Progress": "Progreso",
   "Speed": "Velocidad",
   "FPS": "FPS",
+  "No results yet": "Aún no hay resultados",
+  "Mounted at {path}": "Montado en {path}",
+  "No events are waiting for delivery": "No hay eventos esperando entrega",
+  "Couldn't load storage usage": "No se pudo cargar el uso de almacenamiento",
+  "Couldn't load storage policy": "No se pudo cargar la política de almacenamiento",
+  "Couldn't load workspace details": "No se pudieron cargar los detalles del espacio de trabajo",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} de {total} conectados"
   },

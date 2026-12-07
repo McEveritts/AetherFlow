@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const MAX_EDITOR_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 payload editable in plain-text mode (10 MiB).
+pub const MAX_TEXT_EDITOR_BYTES: usize = 10 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SearchItem {
     pub id: String,
@@ -590,8 +592,8 @@ pub fn execute_worker_request(request: WorkerRequest) -> WorkerResponse {
             } else {
                 0
             };
-            if text.len() > MAX_EDITOR_BYTES {
-                return error("Replacement exceeds 256 KiB editor limit".into());
+            if text.len() > MAX_TEXT_EDITOR_BYTES {
+                return error("Editor limit is 10 MiB".into());
             }
             WorkerResponse::FindResult {
                 ranges,
@@ -843,6 +845,34 @@ mod tests {
                 language: "rust".into()
             }),
             WorkerResponse::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn replace_all_on_small_files_shares_ten_mib_limit() {
+        let growth = execute_worker_request(WorkerRequest::FindReplace {
+            code: "a".repeat(200 * 1024),
+            pattern: "a".into(),
+            replacement: Some("ab".into()),
+            regex: false,
+            case_sensitive: true,
+        });
+        assert!(matches!(
+            growth,
+            WorkerResponse::FindResult { text, replacements, .. }
+            if text.len() == 400 * 1024 && replacements == 200 * 1024
+        ));
+
+        let overflow = execute_worker_request(WorkerRequest::FindReplace {
+            code: "a".repeat(200 * 1024),
+            pattern: "a".into(),
+            replacement: Some("x".repeat(64)),
+            regex: false,
+            case_sensitive: true,
+        });
+        assert!(matches!(
+            overflow,
+            WorkerResponse::Error { message } if message == "Editor limit is 10 MiB"
         ));
     }
     #[test]

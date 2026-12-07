@@ -93,7 +93,7 @@ impl EditorStatus {
 }
 
 /// Maximum UTF-8 payload editable in plain-text mode (matches backend `MAX_EDITOR_CONTENT_BYTES`).
-pub const MAX_TEXT_EDITOR_BYTES: usize = 10 * 1024 * 1024;
+pub use af_web_core::worker::MAX_TEXT_EDITOR_BYTES;
 
 pub const BUNDLED_EDITOR_THEMES: [&str; 17] = [
     "chrome",
@@ -1705,22 +1705,34 @@ pub fn McBrowserCodeEditor(
                         </button>
                         <label class="af-fx-ed-field">
                             <span class="af-fx-ed-lb">{move || ui_t("Language")}</span>
-                            <select
-                                class="af-input af-fx-select af-fx-select--sm"
-                                data-testid="editor-language-select"
-                                aria-label=move || ui_t("Syntax language")
-                                prop:value=move || active_language.get()
-                                on:change=move |event| active_language.set(event_target_value(&event))
-                            >
-                                {EDITOR_LANGUAGES
-                                    .iter()
-                                    .map(|(code, label)| {
-                                        let code_val = (*code).to_owned();
-                                        let label_txt = (*label).to_owned();
-                                        view! { <option value=code_val>{label_txt}</option> }
-                                    })
-                                    .collect_view()}
-                            </select>
+                            <span class="af-fx-select-wrap af-fx-ed-select-wrap">
+                                <span class="af-fx-select-sizer af-fx-select-sizer--sm" aria-hidden="true">
+                                    {move || {
+                                        let cur = active_language.get();
+                                        EDITOR_LANGUAGES
+                                            .iter()
+                                            .find(|(code, _)| *code == cur)
+                                            .map(|(_, label)| (*label).to_owned())
+                                            .unwrap_or(cur)
+                                    }}
+                                </span>
+                                <select
+                                    class="af-input af-fx-select af-fx-select--sm af-fx-ed-select"
+                                    data-testid="editor-language-select"
+                                    aria-label=move || ui_t("Syntax language")
+                                    prop:value=move || active_language.get()
+                                    on:change=move |event| active_language.set(event_target_value(&event))
+                                >
+                                    {EDITOR_LANGUAGES
+                                        .iter()
+                                        .map(|(code, label)| {
+                                            let code_val = (*code).to_owned();
+                                            let label_txt = (*label).to_owned();
+                                            view! { <option value=code_val>{label_txt}</option> }
+                                        })
+                                        .collect_view()}
+                                </select>
+                            </span>
                         </label>
                         {children.map(|tools| tools())}
                         <Show when=move || plain_mode.get()>

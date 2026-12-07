@@ -394,20 +394,27 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                             </span>
                         </div>
                     </Show>
-                    <Show when=move || !actions.results.with(Vec::is_empty)>
-                        <details class="af-fx-disc-sm">
-                            <summary>
-                                <FxIcon name=FxIconName::ChevronRight class="af-mcb-disc-chev" />
-                                <span>{move || tt(context, "Per-item results")}</span>
-                            </summary>
+                    <details class="af-fx-disc-sm">
+                        <summary>
+                            <FxIcon name=FxIconName::ChevronRight class="af-mcb-disc-chev" />
+                            <span>{move || tt(context, "Per-item results")}</span>
+                        </summary>
+                        <Show
+                            when=move || !actions.results.with(Vec::is_empty)
+                            fallback=move || {
+                                view! {
+                                    <p class="af-mcb-op-empty">{move || tt(context, "No results yet")}</p>
+                                }
+                            }
+                        >
                             <pre class="af-mcb-res-pre af-mcb-op-pre af-v2-scroll">
                                 {move || {
                                     serde_json::to_string_pretty(&actions.results.get())
                                         .unwrap_or_default()
                                 }}
                             </pre>
-                        </details>
-                    </Show>
+                        </Show>
+                    </details>
                 </div>
                 <div class="af-fx-dialog-foot af-mcb-op-foot">
                     <button

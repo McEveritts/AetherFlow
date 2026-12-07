@@ -46,6 +46,16 @@ pub(super) fn parent(path: &str) -> &str {
 pub(super) fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
+/// The path line under the file name in the editor and media preview headers: the path from
+/// the workspace root with a leading `/`, for every file (`/name` in the root,
+/// `/Folder/sub/name` in a sub-folder), as the path field above the list writes it.
+pub(super) fn full_path(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    }
+}
 pub(super) fn name_path(parent: &str, name: &str) -> Result<String, String> {
     if name.trim().is_empty() || name.contains('/') {
         return Err("Enter a single file or folder name.".into());
@@ -1239,5 +1249,18 @@ mod helper_tests {
         sync.reset();
         assert!(!sync.hydrated);
         assert!(!sync.queue_change(true, "size".into(), true, "dracula".into()));
+    }
+
+    #[test]
+    fn the_path_line_always_shows_the_full_path() {
+        assert_eq!(
+            full_path("atlas-cluster-policy.toml"),
+            "/atlas-cluster-policy.toml"
+        );
+        assert_eq!(
+            full_path("Configs/cluster/atlas-cluster-policy.toml"),
+            "/Configs/cluster/atlas-cluster-policy.toml"
+        );
+        assert_eq!(full_path("/abs/name.txt"), "/abs/name.txt");
     }
 }

@@ -1,7 +1,6 @@
+use super::fx_icons::split_display_name;
 use super::*;
 use af_web_ui::{editor_theme_label, Icon, IconName, McBrowserCodeEditor, MAX_TEXT_EDITOR_BYTES};
-
-pub(super) use super::media_preview::MediaPreview;
 
 /// The line ending a file is saved with. The editor itself always works in LF, because
 /// a textarea reports LF whatever it was given; the file's own ending comes back on save.
@@ -45,17 +44,6 @@ fn normalize_line_endings(text: &str) -> (String, LineEnding) {
     (out, ending)
 }
 
-/// The path line under the file name in the editor and media preview headers: the path from
-/// the workspace root with a leading `/`, for every file (`/name` in the root,
-/// `/Folder/sub/name` in a sub-folder), as the path field above the list writes it.
-pub(super) fn full_path(path: &str) -> String {
-    if path.starts_with('/') {
-        path.to_owned()
-    } else {
-        format!("/{path}")
-    }
-}
-
 /// The name-and-path block of the editor and media preview headers (WO-r9 B2.1).
 ///
 /// The name stays on one line and keeps its extension: a long name is cut inside the stem
@@ -77,7 +65,7 @@ pub(super) fn FileTitle(
             if path.is_empty() {
                 (tt(context, fallback_key), String::new())
             } else {
-                let (stem, ext) = super::entries::split_display_name(leaf(path));
+                let (stem, ext) = split_display_name(leaf(path));
                 (stem.to_owned(), ext.to_owned())
             }
         })
@@ -198,13 +186,15 @@ mod title_fit {
         }
     }
 
-    /// Width of a "…" in the stem's own font.
-    fn ellipsis_width(document: &web_sys::Document, stem: &HtmlElement) -> f64 {
+    /// Width of a "…" in the heading's own font, appended as a sibling inside `heading` so
+    /// Blink's fallback shaping inside `stem` is unchanged.
+    fn ellipsis_width(document: &web_sys::Document, heading: &Element) -> f64 {
         let Ok(probe) = document.create_element("span") else {
             return 0.0;
         };
+        probe.set_class_name("af-fx-ed-ext");
         probe.set_text_content(Some("\u{2026}"));
-        if stem.append_child(&probe).is_err() {
+        if heading.append_child(&probe).is_err() {
             return 0.0;
         }
         let width = probe.get_bounding_client_rect().width();
@@ -271,7 +261,7 @@ mod title_fit {
         if !keeps_extension(ext_width, title_width) {
             return Some(StemFit::End);
         }
-        let ellipsis = ellipsis_width(document, stem);
+        let ellipsis = ellipsis_width(document, heading);
         let count = fit_count(stops.len(), available, ellipsis, width)?;
         Some(StemFit::Stem(
             (width(count) + ellipsis + 0.5).min(available).max(0.0),
@@ -755,7 +745,7 @@ pub(super) fn EditorPanel(
                                     }
                                     toolbar_meta=move || {
                                         view! {
-                                            <span class="af-fx-ed-meta af-fx-hide-sm">
+                                            <span class="af-fx-ed-meta">
                                                 <Icon name=IconName::ShieldCheck />
                                                 {move || tt(context, "ETag guarded")}
                                             </span>
@@ -814,39 +804,44 @@ pub(super) fn EditorPanel(
                                 >
                                     <label class="af-fx-ed-field">
                                         <span class="af-fx-ed-lb">{move || tt(context, "Editor theme")}</span>
-                                        <select
-                                            id="mcbrowser-editor-theme"
-                                            class="af-input af-fx-select af-fx-select--sm"
-                                            data-testid="editor-theme-select"
-                                            aria-label=move || tt(context, "Editor theme")
-                                            prop:value=move || editor_theme.get()
-                                            on:change=move |event| {
-                                                let next = event_target_value(&event);
-                                                if is_valid_editor_theme(&next) {
-                                                    editor_theme.set(next);
+                                        <span class="af-fx-select-wrap af-fx-ed-select-wrap">
+                                            <span class="af-fx-select-sizer af-fx-select-sizer--sm" aria-hidden="true">
+                                                {move || editor_theme_label(&editor_theme.get())}
+                                            </span>
+                                            <select
+                                                id="mcbrowser-editor-theme"
+                                                class="af-input af-fx-select af-fx-select--sm af-fx-ed-select"
+                                                data-testid="editor-theme-select"
+                                                aria-label=move || tt(context, "Editor theme")
+                                                prop:value=move || editor_theme.get()
+                                                on:change=move |event| {
+                                                    let next = event_target_value(&event);
+                                                    if is_valid_editor_theme(&next) {
+                                                        editor_theme.set(next);
+                                                    }
                                                 }
-                                            }
-                                        >
-                                            {move || {
-                                                let current = editor_theme.get();
-                                                let mut options: Vec<String> = EDITOR_THEME_OPTIONS
-                                                    .iter()
-                                                    .map(|opt| (*opt).to_owned())
-                                                    .collect();
-                                                if is_valid_editor_theme(&current)
-                                                    && !options.iter().any(|opt| opt == &current)
-                                                {
-                                                    options.push(current);
-                                                }
-                                                options
-                                                    .into_iter()
-                                                    .map(|theme_name| {
-                                                        let label = editor_theme_label(&theme_name);
-                                                        view! { <option value=theme_name>{label}</option> }
-                                                    })
-                                                    .collect_view()
-                                            }}
-                                        </select>
+                                            >
+                                                {move || {
+                                                    let current = editor_theme.get();
+                                                    let mut options: Vec<String> = EDITOR_THEME_OPTIONS
+                                                        .iter()
+                                                        .map(|opt| (*opt).to_owned())
+                                                        .collect();
+                                                    if is_valid_editor_theme(&current)
+                                                        && !options.iter().any(|opt| opt == &current)
+                                                    {
+                                                        options.push(current);
+                                                    }
+                                                    options
+                                                        .into_iter()
+                                                        .map(|theme_name| {
+                                                            let label = editor_theme_label(&theme_name);
+                                                            view! { <option value=theme_name>{label}</option> }
+                                                        })
+                                                        .collect_view()
+                                                }}
+                                            </select>
+                                        </span>
                                     </label>
                                 </McBrowserCodeEditor>
                             }
@@ -892,19 +887,6 @@ pub(super) fn EditorPanel(
 #[cfg(test)]
 mod line_ending_tests {
     use super::*;
-
-    #[test]
-    fn the_path_line_always_shows_the_full_path() {
-        assert_eq!(
-            full_path("atlas-cluster-policy.toml"),
-            "/atlas-cluster-policy.toml"
-        );
-        assert_eq!(
-            full_path("Configs/cluster/atlas-cluster-policy.toml"),
-            "/Configs/cluster/atlas-cluster-policy.toml"
-        );
-        assert_eq!(full_path("/abs/name.txt"), "/abs/name.txt");
-    }
 
     #[test]
     fn load_and_edit_agree_on_the_size_limit() {

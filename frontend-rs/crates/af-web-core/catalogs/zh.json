@@ -3986,6 +3986,12 @@
   "Progress": "进度",
   "Speed": "速度",
   "FPS": "帧率",
+  "No results yet": "暂无结果",
+  "Mounted at {path}": "挂载于 {path}",
+  "No events are waiting for delivery": "没有等待投递的事件",
+  "Couldn't load storage usage": "无法加载存储使用情况",
+  "Couldn't load storage policy": "无法加载存储策略",
+  "Couldn't load workspace details": "无法加载工作区详情",
   "NetworkSummary": {
     "connectedOfTotal": "已连接 {connected} / {total}"
   },

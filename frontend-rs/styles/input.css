@@ -29360,7 +29360,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
     overflow-wrap: anywhere;
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection {
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-content: start;
@@ -29372,28 +29372,55 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
     background-color: var(--af-v2-surface-sunken);
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection > :not(button) {
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > :not(button) {
     grid-column: 1 / -1;
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection > button.af-btn {
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > .af-fs-dirs-empty {
+    margin: 0;
+    padding: 6px 4px;
+    font-size: 13px;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn {
     min-height: 34px;
+    width: 100%;
+    min-width: 0;
     padding: 0 10px;
     margin: 0;
+    display: flex;
+    align-items: center;
     justify-content: flex-start;
+    gap: 10px;
+    text-align: left;
     border-radius: var(--af-radius-sm);
     background-color: transparent;
     color: var(--af-fg-secondary);
     font-weight: 400;
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection > button.af-btn:focus-visible {
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn .af-icon {
+    width: 16px;
+    height: 16px;
+    color: var(--af-fg-muted);
+    flex: none;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn .af-fs-dir-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn:focus-visible {
     outline: 2px solid var(--af-v2-accent);
     outline-offset: 2px;
   }
 
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection > button.af-btn:hover {
+    [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn:hover {
       background-color: var(--af-v2-surface-2);
       color: var(--af-fg-primary);
     }
@@ -29408,19 +29435,19 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) :is(
       width: 100%;
     }
 
-    [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection {
+    [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs {
       grid-template-columns: minmax(0, 1fr);
     }
   }
 }
 
 @media (pointer: coarse), (hover: none) {
-  html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection > button.af-btn {
+  html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn {
     min-height: 44px;
   }
 }
 
-html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-subsection > button.af-btn {
+html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-dirs-wrap > .af-fs-dirs > button.af-fs-dir-btn {
   min-height: 44px;
 }
 
@@ -30174,8 +30201,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
 
   /* Foundation button completions & Files v2 ghost buttons (WO-r3 B1.1/B1.15).
      Ghost buttons are transparent at rest on the Files pages (the mockup draws them without
-     a fill); hover fills surface-2 (see the hover block); disabled stays transparent; the
-     expanded/pressed/accent state fills below win because they come later at equal specificity. */
+     a fill); hover and disabled keep surface-2; the expanded/pressed/accent state fills below
+     win because they come later at equal specificity. */
   [data-ui="v2"].af-files .af-v2-btn[data-variant="ghost"] {
     background-color: transparent;
   }
@@ -30193,7 +30220,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
 
   [data-ui="v2"].af-files .af-v2-btn[data-variant="ghost"]:disabled,
   [data-ui="v2"].af-files .af-v2-btn[data-variant="ghost"][aria-disabled="true"] {
-    background-color: transparent;
+    background-color: var(--af-v2-surface-2);
   }
 
   [data-ui="v2"].af-files .af-v2-panel {
@@ -30536,6 +30563,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
     padding: 16px 16px 12px 20px;
     margin: -20px -20px 14px;
     border-bottom: 1px solid var(--af-v2-border-subtle);
+    align-items: center;
   }
 
   [data-ui="v2"].af-files dialog.af-modal > .af-modal-head .af-dialog-title {
@@ -30704,13 +30732,16 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
     cursor: not-allowed;
   }
 
-  /* Open state: while its popover menu is open the "⋯" trigger keeps the hover fill and the bright
-     glyph (any pointer), as on the other v2 pages. ActionMenu renders the `[popover].af-menu` as the
-     trigger's next sibling and sets no `aria-expanded`; that form is matched too in case it does.
+  /* Open state: while its popover menu is open the "⋯" trigger takes surface-3 in dark mode
+     (so it stays distinct from a hovered dark row's surface-2) and keeps surface-2 in light mode.
      (0,5,0) outranks the resting trigger (0,3,0). */
   [data-ui="v2"].af-files .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) {
-    background-color: var(--af-v2-surface-2);
+    background-color: var(--af-v2-surface-3);
     color: var(--af-fg-primary);
+  }
+
+  html[data-theme="light"] [data-ui="v2"].af-files .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) {
+    background-color: var(--af-v2-surface-2);
   }
 
   [data-ui="v2"].af-files .af-menu hr {
@@ -30880,6 +30911,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
     white-space: nowrap;
   }
 
+  [data-ui="v2"] .af-fx-selbar-actions {
+    display: contents;
+  }
+
   [data-ui="v2"] .af-fx-group {
     display: inline-flex;
     gap: 2px;
@@ -30895,7 +30930,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
   }
 
   [data-ui="v2"] .af-fx-selbar .af-v2-btn:disabled {
-    background-color: transparent;
+    background-color: var(--af-v2-callout-ghost);
     color: var(--af-v2-fg-faint);
     opacity: 0.7;
   }
@@ -31374,6 +31409,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
     color: var(--af-v2-bad-fg);
   }
 
+  [data-ui="v2"].af-files :is(.af-fx-callout, .af-v2-callout, .af-notice) :is(.af-v2-btn, .af-btn):not([data-tone]):not(.af-btn-primary):not(.af-menu-trigger) {
+    background-color: var(--af-v2-callout-ghost);
+  }
+
   /* Facts row (value over label, separated by rules, no tiles) */
   [data-ui="v2"] .af-fx-facts {
     display: flex;
@@ -31438,7 +31477,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 14px 12px 16px;
+    padding: 14px 16px 12px 16px;
     flex-wrap: wrap;
     min-width: 0;
   }
@@ -31762,6 +31801,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
       background-color: var(--af-v2-surface-1);
     }
 
+    [data-ui="v2"].af-files :is(.af-fx-callout, .af-v2-callout, .af-notice) :is(.af-v2-btn, .af-btn):not([data-tone]):not(.af-btn-primary):not(.af-menu-trigger):not(:disabled):not([aria-disabled="true"]):hover {
+      background-color: var(--af-v2-callout-ghost-hover);
+    }
+
     [data-ui="v2"].af-files .af-v2-btn:is([aria-pressed="true"], [data-tone="accent"]):not(:disabled):not([aria-disabled="true"]):hover {
       background-color: color-mix(in srgb, var(--af-v2-accent) 22%, transparent);
       color: var(--af-v2-accent-fg);
@@ -31850,7 +31893,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
     [data-ui="v2"] .af-fx-tools {
       width: 100%;
       justify-content: flex-start;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
       gap: 6px;
     }
 
@@ -31924,35 +31967,42 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
       opacity: 1;
     }
 
-    [data-ui="v2"] .af-fx-row-act .af-v2-icon-btn {
+    [data-ui="v2"] .af-fx-row-act :is(.af-v2-icon-btn, .af-menu-trigger) {
       width: 44px;
+      min-width: 44px;
       height: 44px;
+      min-height: 44px;
     }
 
     [data-ui="v2"] .af-fx-selbar {
-      gap: 6px;
+      gap: 8px;
       padding: 8px 12px;
-    }
-
-    [data-ui="v2"].af-files .af-fx-selbar .af-fx-group {
-      gap: 6px;
     }
 
     [data-ui="v2"] .af-fx-selbar-count {
       order: 0;
       flex: 1 1 auto;
+      margin-right: 0;
     }
 
-    [data-ui="v2"] .af-fx-selbar .af-fx-group-end {
+    [data-ui="v2"] .af-fx-selbar > .af-fx-selbar-clear {
       order: 1;
     }
 
-    [data-ui="v2"] .af-fx-selbar .af-fx-group {
+    [data-ui="v2"] .af-fx-selbar-actions {
       order: 2;
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, 40px);
+      gap: 6px;
     }
 
-    [data-ui="v2"] .af-fx-selbar .af-fx-spacer,
-    [data-ui="v2"] .af-fx-selbar .af-fx-vsep {
+    [data-ui="v2"].af-files .af-fx-selbar-actions .af-fx-group {
+      display: contents;
+    }
+
+    [data-ui="v2"] .af-fx-selbar-actions .af-fx-spacer,
+    [data-ui="v2"] .af-fx-selbar-actions .af-fx-vsep {
       display: none;
     }
 
@@ -31976,10 +32026,11 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
       justify-content: center;
     }
 
-    /* 8 actions x 36px + 6px gaps fit one line inside a 390px phone panel (12px insets). */
-    [data-ui="v2"] .af-fx-selbar .af-fx-group .af-v2-btn {
-      width: 36px;
-      height: 36px;
+    [data-ui="v2"] .af-fx-selbar .af-fx-selbar-actions .af-v2-btn {
+      width: 40px;
+      height: 40px;
+      min-width: 40px;
+      min-height: 40px;
       padding: 0;
       justify-content: center;
     }
@@ -32041,6 +32092,14 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-grid.af-grid
       margin-top: 6px;
     }
   }
+}
+
+/* Beat Modal's utility-layer `min-w-10` and `.af-flush-end` (`-12px`) so dialog close buttons
+   stay 32x32px and align with `.af-mcb-op-head` (16px right inset; touch rules below still expand to 44px). */
+[data-ui="v2"].af-files dialog.af-modal > .af-modal-head > button {
+  width: 32px;
+  min-width: 32px;
+  margin-inline-end: 0;
 }
 
 /* Touch mode & coarse pointer hit targets for Files v2 shared kit */
@@ -32160,7 +32219,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
      inset outline over the wrap's 1px transparent border (the v2 contract keeps resting borders
      subtle), so it draws on the same pixels the kit's focus border uses. */
   [data-ui="v2"].af-files.af-mcb .af-mcb-ai-input {
-    outline: 1px solid color-mix(in srgb, var(--af-v2-accent) 45%, transparent);
+    outline: 1px solid color-mix(in srgb, var(--af-v2-accent) 65%, transparent);
     outline-offset: -1px;
   }
 
@@ -32242,13 +32301,6 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     height: 32px;
   }
 
-  /* "Recursive search" / "Folder tools" toggles: filled at rest (mockup), accent-tonal while
-     their strip is open (WO-r3 B1.11). */
-  [data-ui="v2"].af-mcb .af-fx-tools .af-v2-btn[aria-expanded="true"] {
-    background-color: var(--af-v2-accent-soft);
-    color: var(--af-v2-accent-fg);
-  }
-
   [data-ui="v2"].af-mcb .af-mcb-tg {
     display: grid;
     gap: 6px;
@@ -32296,7 +32348,9 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
 
   /* Search results match highlight & taller rows */
   [data-ui="v2"].af-mcb .af-mcb-mark {
-    background-color: transparent;
+    background-color: var(--af-v2-accent-soft);
+    border-radius: 4px;
+    padding: 0 2px;
     color: var(--af-v2-accent-fg);
     font-weight: 600;
   }
@@ -32386,6 +32440,14 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     background-color: var(--af-v2-accent-soft);
   }
 
+  html[data-theme="light"] [data-ui="v2"].af-mcb .af-mcb-tile[data-selected="true"] {
+    background-color: color-mix(in srgb, var(--af-v2-accent) 12%, var(--af-v2-surface-1));
+  }
+
+  html[data-theme="light"] [data-ui="v2"].af-mcb .af-mcb-tile[data-selected="true"] .af-mcb-thumb {
+    background-color: color-mix(in srgb, var(--af-v2-accent) 18%, var(--af-v2-surface-2));
+  }
+
   /* A selected tile keeps its normal sunken well in both themes: the tile's accent-soft fill
      alone shows the selection (WO-r6 B1.2; r5's white light well read as a box in a box). */
 
@@ -32441,13 +32503,15 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     align-items: start;
     gap: 0 4px;
     margin-left: -10px;
+    padding-right: 4px;
     min-width: 0;
   }
 
   [data-ui="v2"].af-mcb .af-mcb-tile-foot > .af-fx-hit {
     grid-column: 1;
     grid-row: 1 / span 2;
-    margin-top: -4px;
+    align-self: center;
+    margin-top: 4px;
   }
 
   /* Captions are one line each (WO-r4 B1.4): the name ends in an ellipsis (full name in the
@@ -32702,8 +32766,12 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
   }
 
   [data-ui="v2"].af-mcb .af-mcb-op-head {
-    padding: 18px 14px 14px 20px;
+    padding: 18px 16px 14px 20px;
     align-items: flex-start;
+  }
+
+  [data-ui="v2"].af-mcb .af-mcb-op-head > .af-v2-icon-btn {
+    margin-top: -5px;
   }
 
   [data-ui="v2"].af-mcb .af-mcb-op-meta {
@@ -32757,6 +32825,12 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     max-height: 200px;
   }
 
+  [data-ui="v2"].af-mcb .af-mcb-op-empty {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: var(--af-v2-fg-faint);
+  }
+
   @media (hover: hover) and (pointer: fine) {
     [data-ui="v2"].af-mcb .af-mcb-tile:hover {
       background-color: var(--af-v2-surface-2);
@@ -32774,18 +32848,34 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
       background-color: var(--af-v2-surface-3);
     }
 
+    html[data-theme="light"] [data-ui="v2"].af-mcb .af-mcb-tile:not([data-selected="true"]):hover {
+      background-color: color-mix(in srgb, var(--af-v2-surface-2) 55%, var(--af-v2-surface-1));
+    }
+
+    html[data-theme="light"] [data-ui="v2"].af-mcb .af-mcb-tile[data-selected="true"]:hover {
+      background-color: color-mix(in srgb, var(--af-v2-accent) 15%, var(--af-v2-surface-1));
+    }
+
+    html[data-theme="light"] [data-ui="v2"].af-mcb .af-mcb-tile[data-selected="true"]:hover .af-mcb-thumb {
+      background-color: color-mix(in srgb, var(--af-v2-accent) 22%, var(--af-v2-surface-2));
+    }
+
     /* The tile's hover fill is the cue; no underline on its name (WO-r4 B1.4, P7). */
     [data-ui="v2"].af-mcb .af-mcb-tile .af-fx-name:not(:disabled):hover .af-fx-name-label {
       text-decoration: none;
     }
-
-    [data-ui="v2"].af-mcb .af-fx-tools .af-v2-btn[aria-expanded="true"]:not(:disabled):hover {
-      background-color: color-mix(in srgb, var(--af-v2-accent) 22%, transparent);
-      color: var(--af-v2-accent-fg);
-    }
   }
 
-  @media (max-width: 1400px) {
+  @media (max-width: 1400px) and (min-width: 641px) {
+    [data-ui="v2"].af-mcb .af-fx-tools {
+      flex: 1 1 100%;
+      justify-content: flex-start;
+    }
+
+    [data-ui="v2"].af-mcb .af-fx-tools > .af-fx-vsep {
+      margin-left: auto;
+    }
+
     [data-ui="v2"].af-mcb .af-mcb-search {
       width: 240px;
       flex-basis: 240px;
@@ -32794,9 +32884,13 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
 
   @media (max-width: 640px) {
     [data-ui="v2"].af-mcb .af-mcb-search {
-      flex: 1 1 0;
-      width: 0;
+      flex: 1 1 100%;
+      width: 100%;
       min-width: 0;
+    }
+
+    [data-ui="v2"].af-mcb .af-fx-tools > .af-v2-btn-primary {
+      margin-left: auto;
     }
 
     [data-ui="v2"].af-mcb .af-mcb-ai-input {
@@ -33183,6 +33277,35 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     position: relative;
   }
 
+  [data-ui="v2"] .af-fx-select-wrap {
+    display: inline-grid;
+    align-items: center;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-fx-select-sizer {
+    grid-area: 1 / 1;
+    visibility: hidden;
+    white-space: nowrap;
+    pointer-events: none;
+    padding: 0 18px 0 0;
+    font: inherit;
+    overflow: hidden;
+    max-width: 100%;
+  }
+
+  [data-ui="v2"] .af-fx-select-sizer--sm {
+    font-size: 12.5px;
+    padding: 0 26px 0 8px;
+    line-height: 1.3;
+  }
+
+  [data-ui="v2"] .af-fx-select-wrap > select {
+    grid-area: 1 / 1;
+    width: 0;
+    min-width: 100%;
+  }
+
   [data-ui="v2"] .af-fx-select-native {
     appearance: none;
     -webkit-appearance: none;
@@ -33266,6 +33389,11 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     background-color: transparent;
   }
 
+  [data-ui="v2"] .af-fx-grid-wrap .af-grid tbody tr:not([data-grid-spacer]) > td.af-grid-empty-cell,
+  [data-ui="v2"] .af-fx-faint {
+    color: var(--af-v2-fg-faint);
+  }
+
   [data-ui="v2"] .af-fx-events-grid .af-grid tbody tr:not([data-grid-spacer]) > td:nth-child(1) {
     font-variant-numeric: tabular-nums;
   }
@@ -33334,7 +33462,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     align-items: center;
     gap: 10px 16px;
     flex-wrap: wrap;
-    padding: 12px 14px 12px 16px;
+    padding: 12px 16px 12px 16px;
     min-width: 0;
   }
 
@@ -33343,6 +33471,24 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     font-size: 14px;
     font-weight: 600;
     color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-fx-queue-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 20px 16px;
+    border-top: 1px solid var(--af-v2-border-subtle);
+    font-size: 13px;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"] .af-fx-queue-empty-icon {
+    width: 16px;
+    height: 16px;
+    color: var(--af-v2-fg-faint);
+    flex: none;
   }
 
   [data-ui="v2"] .af-fx-q-acts {
@@ -33675,6 +33821,20 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
       flex-basis: 100%;
       margin-right: 0;
     }
+
+    [data-ui="v2"] .af-fx-rule-flags {
+      gap: 4px 24px;
+    }
+
+    [data-ui="v2"] .af-fx-rule-ck {
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    [data-ui="v2"] .af-fx-perm-grid .af-fx-perm-ck {
+      min-height: 44px;
+    }
   }
 }
 
@@ -33819,11 +33979,11 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
   margin: 0 16px 0 0;
 }
 
-[data-ui="v2"].af-files .af-fx-events-panel > .af-fx-events-filters {
+[data-ui="v2"].af-files .af-fx-events-panel[data-filter-column] > .af-fx-events-filters {
   padding-right: 8px;
 }
 
-[data-ui="v2"].af-files .af-fx-queue-panel > .af-fx-q-head {
+[data-ui="v2"].af-files .af-fx-queue-panel[data-filter-column] > .af-fx-q-head {
   padding-right: 12px;
 }
 
@@ -33856,11 +34016,13 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     margin: 0 14px 10px;
   }
 
-  [data-ui="v2"].af-files .af-fx-queue-panel > .af-fx-q-head {
+  [data-ui="v2"].af-files .af-fx-queue-panel > .af-fx-q-head,
+  [data-ui="v2"].af-files .af-fx-queue-panel[data-filter-column] > .af-fx-q-head {
     padding-right: 14px;
   }
 
-  [data-ui="v2"].af-files .af-fx-events-panel > .af-fx-events-filters {
+  [data-ui="v2"].af-files .af-fx-events-panel > .af-fx-events-filters,
+  [data-ui="v2"].af-files .af-fx-events-panel[data-filter-column] > .af-fx-events-filters {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
     padding-right: 14px;
@@ -33874,7 +34036,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files .af-fx-tools :is(.af-v2-ico
     width: auto;
   }
 
-  [data-ui="v2"].af-files .af-fx-events-filters > .af-fx-filter-ctl > :is(select, input) {
+  [data-ui="v2"].af-files .af-fx-events-filters > .af-fx-filter-ctl > :is(select, input, .af-fx-select-wrap) {
     flex: 1 1 0;
     min-width: 0;
   }
@@ -33993,23 +34155,23 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
     font-size: 12px;
   }
 
-  [data-ui="v2"] .af-fs-dirs {
+  [data-ui="v2"].af-files .af-fs-dirs {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
     gap: 2px;
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-fs-dirs > * + * {
+  [data-ui="v2"].af-files .af-fs-dirs > * + * {
     margin-top: 0;
   }
 
-  [data-ui="v2"] .af-fs-dirs-full {
+  [data-ui="v2"].af-files .af-fs-dirs-full {
     grid-column: 1 / -1;
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-fs-dir-btn {
+  [data-ui="v2"].af-files .af-fs-dir-btn {
     height: 36px;
     min-height: 36px;
     width: 100%;
@@ -34031,26 +34193,26 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-fs-dir-btn .af-icon {
+  [data-ui="v2"].af-files .af-fs-dir-btn .af-icon {
     width: 16px;
     height: 16px;
     color: var(--af-fg-muted);
     flex: none;
   }
 
-  [data-ui="v2"] .af-fs-dir-label {
+  [data-ui="v2"].af-files .af-fs-dir-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
   }
 
-  [data-ui="v2"] .af-fs-dir-btn:focus-visible {
+  [data-ui="v2"].af-files .af-fs-dir-btn:focus-visible {
     outline: 2px solid var(--af-v2-accent);
     outline-offset: 2px;
   }
 
-  [data-ui="v2"] .af-fs-dirs-empty {
+  [data-ui="v2"].af-files .af-fs-dirs-empty {
     margin: 0;
     padding: 6px 2px;
     font-size: 13px;
@@ -34328,9 +34490,10 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
   }
 
   [data-ui="v2"].af-files .af-fs-share-host > dialog.af-modal > .af-modal-head {
-    padding: 18px 16px 2px 20px;
+    padding: 13px 16px 2px 20px;
     margin: -20px -20px 0;
     border-bottom: 0;
+    align-items: center;
   }
 
   /* Title-to-subtitle gap ≈ 4px */
@@ -34424,7 +34587,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
 
   /* Fine-pointer hovers */
   @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"] .af-fs-dir-btn:hover {
+    [data-ui="v2"].af-files .af-fs-dir-btn:hover {
       background-color: var(--af-v2-surface-2);
     }
 
@@ -34713,8 +34876,8 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
 
     /* :nth-child(n) beats the kit's first-cell / div + div padding split */
     [data-ui="v2"] .af-fs-limits > div:nth-child(n) {
-      padding-left: 14px;
-      padding-right: 10px;
+      padding-left: 12px;
+      padding-right: 12px;
     }
 
     [data-ui="v2"] .af-fs-links-search {
@@ -34759,7 +34922,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
 }
 
 /* Unlayered utility overrides for shared components inside Files v2 File Share */
-[data-ui="v2"] .af-fs-dirs {
+[data-ui="v2"].af-files .af-fs-dirs {
   max-height: none;
   overflow: visible;
 }
@@ -34771,7 +34934,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
 
 /* Touch mode & coarse pointer hit targets for File Share (B4) */
 @media (pointer: coarse), (hover: none) {
-  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(.af-fs-name, .af-fs-dir-btn, .af-fs-disc, .af-fs-status-wrap, .af-fs-status-select) {
+  html:not([data-touch-mode="false"]) [data-ui="v2"].af-files :is(.af-fs-name, .af-fs-dir-btn, .af-fs-disc, .af-fs-status-wrap, .af-fs-status-select) {
     min-height: 44px;
   }
 
@@ -34793,7 +34956,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fx-filter-ctl, .af-
   }
 }
 
-html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-name, .af-fs-dir-btn, .af-fs-disc, .af-fs-status-wrap, .af-fs-status-select) {
+html[data-touch-mode="true"] [data-ui="v2"].af-files :is(.af-fs-name, .af-fs-dir-btn, .af-fs-disc, .af-fs-status-wrap, .af-fs-status-select) {
   min-height: 44px;
 }
 
@@ -34844,11 +35007,11 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     right: auto;
     bottom: auto;
     width: min(1120px, calc(var(--af-editor-width) - 1rem));
-    height: min(760px, calc(var(--af-editor-height) - 1rem));
+    height: min(788px, calc(var(--af-editor-height) - 1rem));
     max-width: calc(var(--af-editor-width) - 1rem);
     max-height: calc(var(--af-editor-height) - 1rem);
     margin: 0;
-    margin-block-start: max(0.5rem, calc((var(--af-editor-height) - 760px) / 2));
+    margin-block-start: max(0.5rem, calc((var(--af-editor-height) - 788px) / 2));
     margin-inline-start: max(0.5rem, calc((var(--af-editor-width) - 1120px) / 2));
     background-color: var(--af-v2-surface-1);
     border: 1px solid var(--af-v2-border-default);
@@ -35003,7 +35166,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     align-items: center;
     gap: 4px;
     flex-wrap: wrap;
-    padding: 6px 12px;
+    padding: 6px 16px;
     border-bottom: 1px solid var(--af-v2-border-subtle);
     min-width: 0;
   }
@@ -35046,7 +35209,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     align-items: center;
     gap: 6px 12px;
     flex-wrap: wrap;
-    padding: 8px 12px;
+    padding: 8px 16px;
     font-size: 12.5px;
   }
 
@@ -35060,6 +35223,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     min-width: 64px;
     text-align: center;
     font-size: 12.5px;
+    line-height: 1.2;
     color: var(--af-fg-secondary);
   }
 
@@ -35068,7 +35232,12 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     align-items: center;
     gap: 6px;
     font-size: 12.5px;
+    line-height: 1.2;
     color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"].af-files .af-fx-ed-select-wrap {
+    min-width: 0;
   }
 
   [data-ui="v2"].af-files .af-fx-ed-lb {
@@ -35125,7 +35294,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     font-weight: 500;
   }
 
-  [data-ui="v2"].af-files dialog.af-modal .af-editor .af-v2-btn[data-tone="danger"] {
+  [data-ui="v2"].af-files dialog.af-modal .af-editor .af-v2-btn[data-tone="danger"]:where(:not(.af-menu > *)) {
     background-color: var(--af-v2-bad-tint);
     color: var(--af-v2-bad-fg);
     font-weight: 500;
@@ -35153,7 +35322,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
   }
 
   [data-ui="v2"].af-files dialog.af-modal .af-editor .af-v2-btn[data-variant="ghost"]:disabled {
-    background-color: transparent;
+    background-color: var(--af-v2-surface-2);
   }
 
   [data-ui="v2"].af-files dialog.af-modal .af-editor .af-fx-select {
@@ -35588,7 +35757,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
   [data-ui="v2"].af-files .af-transfers-host .af-drawer > dialog.af-modal > .af-modal-head {
     position: static;
     margin: 0;
-    padding: 16px 14px 8px 20px;
+    padding: 16px 16px 8px 20px;
     border-bottom: 0;
     flex: none;
   }
@@ -35707,11 +35876,15 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     color: var(--af-fg-muted);
   }
 
-  /* Open state of the transfers-drawer "⋯" (WO-LF LF-A): the drawer hover fill while its menu is open,
-     on every pointer. (0,7,1) outranks the drawer's resting trigger (0,5,1) above. */
+  /* Open state of the transfers-drawer "⋯" (WO-LF LF-A): surface-3 in dark mode and
+     surface-2 in light mode, on every pointer. (0,7,1) outranks the drawer's resting trigger (0,5,1). */
   [data-ui="v2"].af-files .af-transfers-host dialog.af-modal .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) {
-    background-color: var(--af-v2-surface-2);
+    background-color: var(--af-v2-surface-3);
     color: var(--af-fg-primary);
+  }
+
+  html[data-theme="light"] [data-ui="v2"].af-files .af-transfers-host dialog.af-modal .af-menu-trigger:is([aria-expanded="true"], :has(+ .af-menu:popover-open)) {
+    background-color: var(--af-v2-surface-2);
   }
 
   /* Phones: row actions are at least 32px tall (the visual floor of phone buttons);
@@ -35759,7 +35932,7 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
       color: var(--af-v2-warn-fg);
     }
 
-    [data-ui="v2"].af-files dialog.af-modal .af-editor .af-v2-btn[data-tone="danger"]:not(:disabled):hover {
+    [data-ui="v2"].af-files dialog.af-modal .af-editor .af-v2-btn[data-tone="danger"]:not(:disabled):where(:not(.af-menu > *)):hover {
       background-color: var(--af-v2-bad-tint-hover);
       color: var(--af-v2-bad-fg);
     }
@@ -35847,15 +36020,29 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(.af-fs-pathform .af-v2-btn, .af-
     }
 
     [data-ui="v2"].af-files .af-fx-ed-tools {
-      padding: 6px 8px;
-      flex-wrap: nowrap;
+      padding: 6px 12px;
+      flex-wrap: wrap;
+      gap: 4px 8px;
       overflow-x: auto;
     }
 
     [data-ui="v2"].af-files .af-fx-ed-tools > .af-fx-spacer,
-    [data-ui="v2"].af-files .af-fx-ed-meta,
     [data-ui="v2"].af-files .af-fx-ed-hint {
       display: none;
+    }
+
+    [data-ui="v2"].af-files .af-editor .af-editor-gutter {
+      width: 34px;
+      padding: 12px 8px calc(var(--af-fx-ed-pad-end) + 24px) 4px;
+    }
+
+    [data-ui="v2"].af-files .af-editor .af-editor-highlight {
+      padding: 12px 10px calc(var(--af-fx-ed-pad-end) + 24px) 10px;
+    }
+
+    [data-ui="v2"].af-files .af-editor .af-editor-input,
+    [data-ui="v2"].af-files .af-editor .af-editor-measure {
+      padding: 12px 10px var(--af-fx-ed-pad-end);
     }
 
     [data-ui="v2"].af-files .af-fx-mp-stage {

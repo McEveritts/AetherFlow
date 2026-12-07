@@ -6,7 +6,9 @@ use super::types::*;
 use super::upload::{browser_error, stream_upload, upload_id, MAX_UPLOAD_BYTES};
 use crate::state::{app, use_api_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, ConfirmDialog, EmptyState};
-use crate::tabs::mcbrowser::fx_icons::{file_icon_for, split_extension, FxIcon, FxIconName};
+use crate::tabs::mcbrowser::fx_icons::{
+    file_icon_for, is_shown_extension, split_display_name, FxIcon, FxIconName,
+};
 use crate::tabs::settings::{bytes, ResourceFeedback};
 use af_web_core::api::{api_url, ApiClient};
 use af_web_ui::{Icon, IconName};
@@ -33,6 +35,25 @@ fn keep_units_together(text: &str) -> String {
         previous = Some(ch);
     }
     out
+}
+
+/// Split a File Share entry's name and API extension into `(stem, ext, type_column)` using the
+/// same real-extension guard as McBrowser so prose tails and long build IDs are neither dimmed as
+/// extensions nor shown as oversized uppercase types.
+fn display_file_parts(name: &str, api_extension: &str, is_dir: bool) -> (String, String, String) {
+    if is_dir {
+        return (name.to_owned(), String::new(), String::new());
+    }
+    let (s, e) = split_display_name(name);
+    let api_trimmed = api_extension.trim_start_matches('.');
+    let ext_upper = if is_shown_extension(api_trimmed) {
+        api_trimmed.to_ascii_uppercase()
+    } else if !e.is_empty() {
+        e.rsplit('.').next().unwrap_or("").to_ascii_uppercase()
+    } else {
+        String::new()
+    };
+    (s.to_owned(), e.to_owned(), ext_upper)
 }
 
 #[derive(Clone)]
@@ -527,7 +548,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                 )
                             }}
                         </span>
-                        <DirectoryPicker current_path v2=true />
+                        <DirectoryPicker current_path />
                     </div>
                 </Show>
                 <Show when=move || uploading.get()>
@@ -625,25 +646,9 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                             let delete_name = file.name.clone();
                                             let menu_name = file.name.clone();
                                             let is_dir = file.is_dir;
-                                            let (stem, ext) = if is_dir {
-                                                (file.name.clone(), String::new())
-                                            } else {
-                                                let (s, e) = split_extension(&file.name);
-                                                (s.to_owned(), e.to_owned())
-                                            };
+                                            let (stem, ext, ext_upper) =
+                                                display_file_parts(&file.name, &file.extension, is_dir);
                                             let file_icon = file_icon_for(&file.name, is_dir);
-                                            let ext_upper = if !file.extension.is_empty() {
-                                                file.extension
-                                                    .trim_start_matches('.')
-                                                    .to_ascii_uppercase()
-                                            } else if !ext.is_empty() {
-                                                ext.rsplit('.')
-                                                    .next()
-                                                    .unwrap_or("")
-                                                    .to_ascii_uppercase()
-                                            } else {
-                                                String::new()
-                                            };
                                             let mod_time_raw = file.mod_time.clone();
                                             let mod_time_display =
                                                 crate::tabs::l10n::fmt_time(context, &file.mod_time);
@@ -706,7 +711,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                                                                 " "
                                                                             </span>
                                                                             {stem}
-                                                                            <span class="af-fx-ext">{ext}</span>
+                                                                            {(!ext.is_empty()).then(|| view! { <span class="af-fx-ext">{ext}</span> })}
                                                                         </span>
                                                                     </span>
                                                                     <span
@@ -905,13 +910,22 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         </span>
                         <span
                             class="af-fs-limit-meta"
-                            class:af-fx-mono=move || storage.get().source.is_some()
-                        >
-                            {move || {
+                            class:af-fx-mono=move || {
                                 storage
                                     .get()
                                     .source
-                                    .unwrap_or_else(|| tt(context, "Host storage telemetry"))
+                                    .as_deref()
+                                    .is_some_and(|src| src.trim() != "/")
+                            }
+                        >
+                            {move || {
+                                match storage.get().source {
+                                    Some(src) if src.trim() == "/" => {
+                                        tt_with(context, "Mounted at {path}", &[("path", "/")])
+                                    }
+                                    Some(src) => src,
+                                    None => tt(context, "Host storage telemetry"),
+                                }
                             }}
                         </span>
                     </div>
@@ -1077,6 +1091,50 @@ mod tests {
         assert_eq!(
             fileshare_download_url_encoded("archive%201.zip", "%2Fmnt%2Fmedia"),
             "/api/v1/peers/peer%2Fa%20b/auth/fileshare/download/archive%201.zip?path=%2Fmnt%2Fmedia"
+        );
+    }
+
+    #[test]
+    fn display_file_parts_hides_prose_tails_and_fake_long_extensions() {
+        assert_eq!(
+            display_file_parts("atlas-cluster-policy.toml", "", false),
+            (
+                "atlas-cluster-policy".to_owned(),
+                ".toml".to_owned(),
+                "TOML".to_owned()
+            )
+        );
+        assert_eq!(
+            display_file_parts("Meeting notes 12.3 with the whole team", "", false),
+            (
+                "Meeting notes 12.3 with the whole team".to_owned(),
+                String::new(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            display_file_parts(
+                "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed",
+                "",
+                false
+            ),
+            (
+                "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed".to_owned(),
+                String::new(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            display_file_parts(
+                "report.3 with the whole team",
+                ".3 with the whole team",
+                false
+            ),
+            (
+                "report.3 with the whole team".to_owned(),
+                String::new(),
+                String::new()
+            )
         );
     }
 }

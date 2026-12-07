@@ -3986,6 +3986,12 @@
   "Progress": "Fortschritt",
   "Speed": "Geschwindigkeit",
   "FPS": "FPS",
+  "No results yet": "Noch keine Ergebnisse",
+  "Mounted at {path}": "Eingebunden unter {path}",
+  "No events are waiting for delivery": "Keine Ereignisse warten auf die Zustellung",
+  "Couldn't load storage usage": "Speichernutzung konnte nicht geladen werden",
+  "Couldn't load storage policy": "Speicherrichtlinie konnte nicht geladen werden",
+  "Couldn't load workspace details": "Arbeitsbereichsdetails konnten nicht geladen werden",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} von {total} verbunden"
   },

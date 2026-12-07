@@ -6,48 +6,15 @@ use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
 use crate::tabs::settings::ResourceFeedback;
 use leptos::prelude::*;
 
-/// Class sets for the two markups; the data, handlers and states are shared.
-struct PickerClasses {
-    container: &'static str,
-    notice: &'static str,
-    button: &'static str,
-    empty: &'static str,
-}
-
-// v1-default-classes: begin (the v1 list for v1 callers; see `v2_templates_forbid_tailwind_radius_and_shadow_utilities`)
-const LEGACY_CLASSES: PickerClasses = PickerClasses {
-    container: "af-subsection obs-scroller max-h-64 overflow-auto",
-    notice: "af-notice af-notice-warn text-xs",
-    button: "block text-left af-btn af-flush-start w-full break-all",
-    empty: "text-sm text-slate-400 py-2",
-};
-// v1-default-classes: end
-
-const V2_CLASSES: PickerClasses = PickerClasses {
-    container: "af-fs-dirs space-y-1 max-h-64 overflow-auto",
-    notice: "af-notice af-notice-warn text-xs af-fs-dirs-full",
-    button: "af-btn af-flush-start af-fs-dir-btn",
-    empty: "af-fs-dirs-empty af-fs-dirs-full",
-};
-
-/// Lists the subdirectories of `current_path`.
-///
-/// `v2` opts into the File Share v2 markup (`af-fs-dirs` grid with folder icons), which is only
-/// styled under `[data-ui="v2"]`. The default keeps the legacy full-width list for callers such as
-/// Settings → Metadata "Browse Directories". Both share the listing, the click handler and the
-/// permission, feedback and empty states; only classes, icons and the feedback wrapper differ.
+/// Lists the subdirectories of `current_path` with UI v2 folder rows and icon labels.
 #[component]
-pub(crate) fn DirectoryPicker(
-    current_path: RwSignal<String>,
-    #[prop(optional)] v2: bool,
-) -> impl IntoView {
+pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
     let context = app();
     let can_read_files = Signal::derive(move || context.can_read_area(PeerArea::Files));
     let resource = use_api_when(
         can_read_files,
         Signal::derive(move || format!("/api/v1/auth/fs?path={}", encode(&current_path.get()))),
     );
-    let classes = if v2 { &V2_CLASSES } else { &LEGACY_CLASSES };
     let names = Memo::new(move |_| {
         if !can_read_files.get() || resource.loading.get() || resource.error.get().is_some() {
             Vec::new()
@@ -68,9 +35,17 @@ pub(crate) fn DirectoryPicker(
                 Err(error) => context.toast(tt(context, &error), true),
             },
         );
-    // Legacy: unconditional feedback. v2: only on first load or error, spanning the grid.
-    let feedback = if v2 {
-        view! {
+    view! {
+        <div class="af-fs-dirs max-h-64 overflow-auto" aria-label=move || tt(context, "Directory picker")>
+            <Show when=move || !can_read_files.get()>
+                <p role="status" class="af-notice af-notice-warn text-xs af-fs-dirs-full">
+                    {move || {
+                        context
+                            .area_block_reason(PeerArea::Files, false)
+                            .unwrap_or_default()
+                    }}
+                </p>
+            </Show>
             <Show when=move || {
                 (resource.loading.get() && resource.data.with(serde_json::Value::is_null))
                     || resource.error.get().is_some()
@@ -79,51 +54,27 @@ pub(crate) fn DirectoryPicker(
                     <ResourceFeedback resource />
                 </div>
             </Show>
-        }
-        .into_any()
-    } else {
-        view! { <ResourceFeedback resource /> }.into_any()
-    };
-    view! {
-        <div class=classes.container aria-label=move || tt(context, "Directory picker")>
-            <Show when=move || !can_read_files.get()>
-                <p role="status" class=classes.notice>
-                    {move || {
-                        context
-                            .area_block_reason(PeerArea::Files, false)
-                            .unwrap_or_default()
-                    }}
-                </p>
-            </Show>
-            {feedback}
             {move || {
                 names
                     .get()
                     .into_iter()
                     .map(|name| {
-                        let label = if v2 {
-                            view! {
-                                <FxIcon name=FxIconName::Folder />
-                                <span class="af-fs-dir-label">{name.clone()}</span>
-                            }
-                                .into_any()
-                        } else {
-                            name.clone().into_any()
-                        };
+                        let label = name.clone();
                         view! {
                             <button
                                 type="button"
-                                class=classes.button
+                                class="af-btn af-flush-start af-fs-dir-btn"
                                 on:click=move |_| open_dir.run(name.clone())
                             >
-                                {label}
+                                <FxIcon name=FxIconName::Folder />
+                                <span class="af-fs-dir-label">{label}</span>
                             </button>
                         }
                     })
                     .collect_view()
             }}
             <Show when=empty>
-                <p class=classes.empty>{move || tt(context, "No subdirectories in this path.")}</p>
+                <p class="af-fs-dirs-empty af-fs-dirs-full">{move || tt(context, "No subdirectories in this path.")}</p>
             </Show>
         </div>
     }

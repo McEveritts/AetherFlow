@@ -1002,7 +1002,7 @@ test.describe('Files v2 (McBrowser & File Share)', () => {
     await expectNoCspViolations(page, 'mcbrowser same-path refresh');
   });
 
-  test('Settings → Metadata "Browse directories" keeps Settings\' folder list without icons (S2)', async ({ page }) => {
+  test('Settings → Metadata "Browse directories" uses the v2 folder picker inside Settings\' two-column grid (S2)', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await mountFilesV2Mocks(page, { theme: 'dark' });
     const folders = ['media', 'Movies', 'Series', 'a-much-longer-folder-name-for-wrapping'];
@@ -1018,11 +1018,13 @@ test.describe('Files v2 (McBrowser & File Share)', () => {
     const rows = folders.map((name) => picker.getByRole('button', { name, exact: true }));
     for (const row of rows) await expect(row).toBeVisible();
 
-    // Settings renders the picker's default markup (not File Share's), so the rows carry no icons and the
-    // v2 File Share row class is absent (the 16px icon check runs against File Share below).
-    await expect(picker.locator('.af-fs-dir-btn')).toHaveCount(0);
+    await expect(picker.locator('.af-fs-dir-btn')).toHaveCount(folders.length);
     for (const [index, row] of rows.entries()) {
-      await expect(row.locator('svg'), `${folders[index]} row has no icon`).toHaveCount(0);
+      const icon = row.locator('svg');
+      await expect(icon, `${folders[index]} row shows one folder icon`).toHaveCount(1);
+      const iconBox = await icon.boundingBox();
+      expect(iconBox?.width).toBeCloseTo(16, 1);
+      expect(iconBox?.height).toBeCloseTo(16, 1);
     }
 
     // Settings v2 lays the list out as its own two-column grid (`.af-set-dirs-wrap`): every
@@ -1941,7 +1943,11 @@ test.describe('Files v2 (McBrowser & File Share)', () => {
 
     test('with an empty queue, the queue header reaches the panel\'s right edge', async ({ page }) => {
       const { events, queue } = await openAuditEvents(page, []);
-      await expect(queue.locator('.af-grid-empty').first()).toBeVisible();
+      const emptyQueue = queue.locator('.af-fx-queue-empty');
+      await expect(emptyQueue).toBeVisible();
+      await expect(emptyQueue).toContainText('No events are waiting for delivery');
+      await expect(emptyQueue.locator('svg')).toHaveCount(1);
+      await expect(queue.locator('thead')).toHaveCount(0);
       await expect(queue.getByRole('searchbox'), 'no "Filter rows" without rows').toHaveCount(0);
       await expect(queue, 'an empty queue reserves no filter column').not.toHaveAttribute('data-filter-column', /.*/);
 
@@ -3689,8 +3695,9 @@ test.describe('Files v2 (McBrowser & File Share)', () => {
             const widthOf = (n: number) => (n ? rectOf(first, first + n).right - stemBox.left : 0);
             if (widthOf(count) > stemBox.width + 0.01) {
               const probe = document.createElement('span');
+              probe.className = extEl.className;
               probe.textContent = '…';
-              stemEl.appendChild(probe);
+              el.appendChild(probe);
               const ellipsis = probe.getBoundingClientRect().width;
               probe.remove();
               let drawn = 0;
@@ -3846,11 +3853,8 @@ test.describe('Files v2 (McBrowser & File Share)', () => {
             const layout = await titleCut(caption, '.af-mcb-tile');
             const ext = ordinary.get(name);
             if (ext) {
-              // As on dist-land, even ".tar.zst" in a 113px phone caption. Chromium's CJK caption "…"
-              // gap is not checked (7.7px at 1920, 13.3px at 390): dist-land fits it identically, an
-              // older, separate issue (see notes/done-LF-B.md). Firefox's is checked.
-              const knownCjkGap = browserName === 'chromium' && ext === '.md';
-              expectKeepsExtension(layout, name, ext, label, !knownCjkGap);
+              // S18: Chromium and Firefox both fit CJK grid captions cleanly within 0.5px.
+              expectKeepsExtension(layout, name, ext, label, true);
             } else if (name === WIDE_EXT_NAME) {
               const fits = layout.ext !== null && layout.ext.width * 3 <= layout.title.width * 2;
               if (width === 390) {
@@ -4168,6 +4172,7 @@ test.describe('landing: Files menus show disabled and open states', () => {
     fgPrimary: string;
     fgMuted: string;
     surface2: string;
+    surface3: string;
   };
 
   /** Files' own looks, read inside the page root: a disabled ghost button (`.af-v2-btn[data-variant="ghost"]:disabled`,
@@ -4195,6 +4200,7 @@ test.describe('landing: Files menus show disabled and open states', () => {
         fgPrimary: read('color', 'var(--af-fg-primary)'),
         fgMuted: read('color', 'var(--af-fg-muted)'),
         surface2: read('backgroundColor', 'var(--af-v2-surface-2)'),
+        surface3: read('backgroundColor', 'var(--af-v2-surface-3)'),
       };
       ghost.remove();
       swatch.remove();
@@ -4250,14 +4256,19 @@ test.describe('landing: Files menus show disabled and open states', () => {
     trigger: ReturnType<Page['locator']>,
     menu: ReturnType<Page['locator']>,
     looks: Looks,
+    theme: Theme,
     label: string,
   ) => {
     await page.mouse.move(2, 2);
     await page.waitForTimeout(250);
     await expect(menu, `${label}: precondition, the menu stays open with the pointer away`).toBeVisible();
     const open = await lookOf(trigger);
-    expect(open.background, `${label}: the open trigger keeps the hover fill`).toBe(looks.surface2);
-    expect(open.color, `${label}: the open trigger keeps the hover foreground`).toBe(looks.fgPrimary);
+    const expectedOpenBg = theme === 'dark' ? looks.surface3 : looks.surface2;
+    expect(open.background, `${label}: the open trigger takes the expected tonal fill`).toBe(expectedOpenBg);
+    if (theme === 'dark') {
+      expect(open.background, `${label}: dark open trigger steps above a hovered dark row (surface-2)`).not.toBe(looks.surface2);
+    }
+    expect(open.color, `${label}: the open trigger keeps the bright foreground`).toBe(looks.fgPrimary);
     await page.keyboard.press('Escape');
     await expect(menu, `${label}: Escape closes the menu`).toBeHidden();
     await page.waitForTimeout(250);
@@ -4289,7 +4300,7 @@ test.describe('landing: Files menus show disabled and open states', () => {
       expect(rest.color, `admin "Delete folder" (${theme}): rose`).toBe(looks.danger);
       expect(rest.color, `admin "Delete folder" (${theme}): the reviewed rose`).toBe(ROSE[theme]);
       expect(rest.opacity, `admin "Delete folder" (${theme}): full opacity`).toBe('1');
-      await expectTriggerOpenThenRest(page, trigger, menu, looks, `File Share "Movies" (${theme})`);
+      await expectTriggerOpenThenRest(page, trigger, menu, looks, theme, `File Share "Movies" (${theme})`);
     });
 
     test(`File Share "Public share links": "QR / preview" on a share without a URL is muted, and enabled on one with a URL (${theme})`, async ({ page }) => {
@@ -4349,7 +4360,7 @@ test.describe('landing: Files menus show disabled and open states', () => {
       await page.getByRole('tab', { name: 'Public share links', exact: true }).click();
       const looks = await filesLooks(page, theme);
       const { trigger, menu } = await openMenu(page, 'Media/Stills');
-      await expectTriggerOpenThenRest(page, trigger, menu, looks, `share "Media/Stills" (${theme})`);
+      await expectTriggerOpenThenRest(page, trigger, menu, looks, theme, `share "Media/Stills" (${theme})`);
     });
 
     test(`McBrowser "Storage policy" rule menu: "Move up"/"Move down" are muted when disabled, "Remove" is rose, and the trigger shows the open state (${theme})`, async ({ page }) => {
@@ -4365,7 +4376,509 @@ test.describe('landing: Files menus show disabled and open states', () => {
       const remove = menu.getByRole('button', { name: 'Remove', exact: true });
       await expect(remove).toBeEnabled();
       expect((await lookOf(remove)).color, `McBrowser "Remove" (${theme}): rose`).toBe(looks.danger);
-      await expectTriggerOpenThenRest(page, trigger, menu, looks, `McBrowser "Rule 1" (${theme})`);
+      await expectTriggerOpenThenRest(page, trigger, menu, looks, theme, `McBrowser "Rule 1" (${theme})`);
     });
   }
+});
+
+// ------------------------------------------------------------------ Issue #24 follow-ups
+// Covers Code C2/C4, Screen S2–S17 / S19, and N1 preview & error states.
+test.describe('issue #24 follow-ups: C2, C4, S2–S19, and N1 previews/states', () => {
+  const TINY_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const TINY_WEBM = Buffer.from(
+    'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAK7EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEkTbuMU6uEHFO7a1OsggKl7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDNXQYxMYXZmNjEuNy4xMDNEiYhAeQAAAAAAABZUrmvJrgEAAAAAAABA14EBc8WI4WLyfwihkQScgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QF9eEA4JGwggFAuoG0moECVbCEVbmBARJUw2f7c3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2MS43LjEwM3Nz1mPAi2PFiOFi8n8IoZEEZ8ihRaOHRU5DT0RFUkSHlExhdmM2MS4xOS4xMDEgbGlidnB4Z8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMC40MDAwMDAwMDAAH0O2dUD754EAo0CYgQAAgFAPAJ0BKkABtAAARwiFhYiFhIgCAgJ1qgIGZmT3BoFkn2vbmyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eycuAP7++Y1/3BmfV2OHzfY9mOCjnYEAZACxAgABEBAAGAAYWC/0AAiABDNfrXJPlYAAo52BAMgAsQIAARAQABgAGFgv9AAIgAQzX61yT5WAAKOdgQEsALECAAEQEAAYABhYL/QACIAEM1+tck+VgAAcU7trkbuPs4EAt4r3gQHxggGk8IED',
+    'base64',
+  );
+  const tinyWav = () => {
+    const samples = 800;
+    const wav = Buffer.alloc(44 + samples * 2);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24);
+    wav.writeUInt32LE(16000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write('data', 36);
+    wav.writeUInt32LE(samples * 2, 40);
+    return wav;
+  };
+  const TINY_PDF = Buffer.from(
+    '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000105 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n173\n%%EOF\n',
+    'utf-8',
+  );
+
+  async function openTextEditor(page: Page, content: string) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mountFilesV2Mocks(page, { theme: 'dark' });
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/content(?:\?.*)?$/, (route) =>
+      route.fulfill({
+        status: 200,
+        headers: { etag: '"sha256-v1"' },
+        contentType: 'application/json',
+        body: JSON.stringify({ path: 'atlas-cluster-policy.toml', content, etag: '"sha256-v1"' }),
+      }),
+    );
+    await page.goto('/?tab=mcbrowser');
+    await page.getByRole('button', { name: 'File atlas-cluster-policy.toml', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Code editor' });
+    await expect(dialog).toBeVisible();
+    const textarea = dialog.getByLabel('Editor text', { exact: true });
+    await expect(textarea).toHaveValue(content);
+    return {
+      dialog,
+      textarea,
+      status: dialog.locator('.af-fx-ed-foot-msg'),
+      chip: dialog.getByRole('status').filter({ hasText: /^(Saved|Unsaved changes)$/ }),
+      undo: dialog.locator('button[aria-label="Undo"]'),
+    };
+  }
+
+  test('C2: Replace all reports "No matches" and "No changes" cleanly and shares the 10 MiB limit on small and large files', async ({ page }) => {
+    test.setTimeout(90_000);
+    // Worker path (<= 256 KiB)
+    {
+      const small = 'alpha\nbravo\n';
+      const { dialog, textarea, status, chip, undo } = await openTextEditor(page, small);
+      await dialog.getByRole('button', { name: /^Find \/ replace$/i }).click();
+      const findInput = dialog.getByLabel('Find', { exact: true });
+      const replaceInput = dialog.getByLabel('Replace', { exact: true });
+      const replaceAll = dialog.getByRole('button', { name: 'Replace all', exact: true });
+
+      await findInput.fill('missing-token');
+      await replaceInput.fill('replacement');
+      await replaceAll.click();
+      await expect(status).toHaveText('No matches');
+      await expect(chip).toHaveText('Saved');
+      await expect(undo).toBeDisabled();
+
+      await findInput.fill('alpha');
+      await replaceInput.fill('alpha');
+      await replaceAll.click();
+      await expect(status).toHaveText('No changes');
+      await expect(chip).toHaveText('Saved');
+      await expect(undo).toBeDisabled();
+      await expect(textarea).toHaveValue(small);
+      await dialog.getByRole('button', { name: 'Editor tools', exact: true }).click();
+      await expect(dialog.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+    }
+
+    // Worker growth past 256 KiB succeeds; growth past 10 MiB shows "Editor limit is 10 MiB".
+    {
+      const code200k = 'a'.repeat(200 * 1024);
+      const { dialog, textarea, status } = await openTextEditor(page, code200k);
+      await dialog.getByRole('button', { name: /^Find \/ replace$/i }).click();
+      const findInput = dialog.getByLabel('Find', { exact: true });
+      const replaceInput = dialog.getByLabel('Replace', { exact: true });
+      const replaceAll = dialog.getByRole('button', { name: 'Replace all', exact: true });
+
+      await findInput.fill('a');
+      await replaceInput.fill('ab');
+      await replaceAll.click();
+      await expect(status).toHaveText(`Replaced ${(200 * 1024).toString()} matches`);
+      expect((await textarea.inputValue()).length).toBe(400 * 1024);
+
+      // In-place path (> 256 KiB now): "No matches", "No changes", and 10 MiB guard.
+      await findInput.fill('zzz');
+      await replaceAll.click();
+      await expect(status).toHaveText('No matches');
+
+      await findInput.fill('ab');
+      await replaceInput.fill('ab');
+      await replaceAll.click();
+      await expect(status).toHaveText('No changes');
+
+      await replaceInput.fill('x'.repeat(64));
+      await replaceAll.click();
+      await expect(status).toHaveText('Editor limit is 10 MiB');
+      expect((await textarea.inputValue()).length).toBe(400 * 1024);
+    }
+  });
+
+  test('C4 & S11: list rows avoid false extension dimming / uppercase fake types and root mount shows "Mounted at /"', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mountFilesV2Mocks(page, { theme: 'dark' });
+    const proseName = 'Meeting notes 12.3 with the whole team';
+    const buildName = 'release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed';
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, (route) =>
+      json(route, {
+        path: '',
+        entries: [
+          { name: 'atlas-cluster-policy.toml', path: 'atlas-cluster-policy.toml', kind: 'file', size: 4820, modified: '2026-12-03T10:11:00Z' },
+          { name: proseName, path: proseName, kind: 'file', size: 1200, modified: '2026-12-03T10:11:00Z' },
+          { name: buildName, path: buildName, kind: 'file', size: 2400, modified: '2026-12-03T10:11:00Z' },
+        ],
+      }),
+    );
+    await page.route(/\/api\/v1\/auth\/system\/metrics$/, (route) =>
+      json(route, {
+        cpu_usage: 18.2,
+        memory: { used: 12, total: 64 },
+        network: { down: '12.3MB/s', up: '1.4MB/s' },
+        disk_io: { read_bytes_sec: 1048576, write_bytes_sec: 524288 },
+        disks: [{ mount_point: '/', total_gb: 4000, used_gb: 1500, used_pct: 37.5 }],
+      }),
+    );
+    await page.route(/\/api\/v1\/auth\/fileshare(?:\?.*)?$/, (route) =>
+      json(route, {
+        path: '/srv/media',
+        files: [
+          { name: 'atlas-cluster-policy.toml', size: 4820, modTime: '2026-12-03T10:11:00Z', extension: 'toml', isDir: false },
+          { name: proseName, size: 1200, modTime: '2026-12-03T10:11:00Z', extension: '3 with the whole team', isDir: false },
+          { name: buildName, size: 2400, modTime: '2026-12-03T10:11:00Z', extension: '', isDir: false },
+        ],
+      }),
+    );
+
+    await page.goto('/?tab=mcbrowser');
+    for (const [name, extCount] of [[proseName, 0], [buildName, 0], ['atlas-cluster-policy.toml', 1]] as const) {
+      const btn = page.getByRole('button', { name: `File ${name}`, exact: true });
+      await expect(btn).toBeVisible();
+      await expect(btn.locator('.af-fx-ext')).toHaveCount(extCount);
+    }
+
+    await page.goto('/?tab=fileshare');
+    for (const [name, extCount, typeCell] of [
+      [proseName, 0, 'File'],
+      [buildName, 0, 'File'],
+      ['atlas-cluster-policy.toml', 1, 'TOML'],
+    ] as const) {
+      const link = page.getByRole('link', { name: `Download ${name}`, exact: true });
+      await expect(link).toBeVisible();
+      await expect(link.locator('.af-fx-ext')).toHaveCount(extCount);
+      await expect(link.locator('xpath=ancestor::tr[1]').locator('.c-type')).toHaveText(typeCell);
+    }
+
+    await page.getByRole('button', { name: 'Storage and upload limits', exact: true }).click();
+    const mountMeta = page.locator('.af-fs-limits .af-fs-limit-meta', { hasText: 'Mounted at /' });
+    await expect(mountMeta).toBeVisible();
+    await expect(mountMeta).not.toHaveClass(/\baf-fx-mono\b/);
+    await expect(page.locator('.af-fs-limits .af-fs-limit-meta').filter({ hasText: /^\/$/ })).toHaveCount(0);
+    await expectNoCspViolations(page, 'C4 & S11 list rows and root mount');
+  });
+
+  test('S2–S5, S10, S14, S19#3/#8: dialogs, neutral tools, audit alignment/selects, editor room, error callout title, policy tone', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mountFilesV2Mocks(page, { theme: 'dark' });
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/usage(?:\?.*)?$/, (route) =>
+      route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'USAGE_DOWN', message: 'Usage backend offline' }) }),
+    );
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/policy(?:\/\d+)?(?:\?.*)?$/, (route) =>
+      json(route, {
+        user_id: 1,
+        scope: 'private',
+        permissions: { ...FULL_PERMISSIONS, delete: false },
+        rules: [{ path: 'Backups', allow: true, regex: false }],
+      }),
+    );
+
+    // S19#3: usage-failure callout title + S4 neutral expanded buttons.
+    await page.goto('/?tab=mcbrowser');
+    const usageErr = page.getByTestId('mcbrowser-meta-error');
+    await expect(usageErr.locator('.af-fx-callout-title')).toHaveText("Couldn't load storage usage");
+
+    const neutral = await page.locator('[data-ui="v2"].af-files').evaluate((root) => {
+      const s = document.createElement('span');
+      root.append(s);
+      s.style.backgroundColor = 'var(--af-v2-surface-3)';
+      const s3 = getComputedStyle(s).backgroundColor;
+      s.style.backgroundColor = 'var(--af-v2-accent-soft)';
+      const acc = getComputedStyle(s).backgroundColor;
+      s.remove();
+      return { s3, acc };
+    });
+    for (const name of ['Recursive search', 'Folder tools']) {
+      const btn = page.getByRole('button', { name, exact: true });
+      await btn.click();
+      await settle(page);
+      const bg = await btn.evaluate((el) => getComputedStyle(el).backgroundColor);
+      expect(bg, `${name} expanded background is neutral`).toBe(neutral.s3);
+      expect(bg, `${name} expanded background is not accent-soft`).not.toBe(neutral.acc);
+    }
+
+    // S2 & S3: Rename dialog closed disclosure & header alignment vs Create public share / Share link ready.
+    await page.getByRole('checkbox', { name: 'Select atlas-cluster-policy.toml', exact: true }).check({ force: true });
+    await page.getByRole('button', { name: 'Rename', exact: true }).click();
+    const renameDialog = page.getByRole('dialog', { name: 'File operation', exact: true });
+    await expect(renameDialog).toBeVisible();
+    const disc = renameDialog.locator('details.af-fx-disc-sm');
+    await expect(disc).toBeVisible();
+    await expect(disc).not.toHaveAttribute('open', '');
+    await disc.locator('summary').click();
+    await expect(disc).toContainText('No results yet');
+    const renameHead = await renameDialog.evaluate((d) => {
+      const t = d.querySelector('.af-mcb-op-kind')!.getBoundingClientRect();
+      const x = d.querySelector('.af-mcb-op-head > button')!.getBoundingClientRect();
+      const db = d.getBoundingClientRect();
+      return { titleY: t.top + t.height / 2 - db.top, closeY: x.top + x.height / 2 - db.top, closeRight: db.right - x.right };
+    });
+    expect(Math.abs(renameHead.titleY - renameHead.closeY)).toBeLessThanOrEqual(1.5);
+    await renameDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+
+    await page.getByRole('tab', { name: 'Audit events', exact: true }).click();
+    await page.waitForSelector('.af-fx-queue-empty');
+    // S14: Status "All" hugs its label + S5 panel alignment
+    const auditGeom = await page.evaluate(() => {
+      const statusLbl = document.querySelector('.af-fx-events-filters .af-fx-filter-select')!;
+      const eventsPanel = document.querySelector('.af-fx-events-panel')!;
+      const queuePanel = document.querySelector('.af-fx-queue-panel')!;
+      const trunc = document.querySelector('.af-fx-events-panel .af-fx-head');
+      const filters = document.querySelector('.af-fx-events-filters');
+      const qHead = document.querySelector('.af-fx-q-head');
+      return {
+        statusW: statusLbl.getBoundingClientRect().width,
+        eventsRight: eventsPanel.getBoundingClientRect().right,
+        queueRight: queuePanel.getBoundingClientRect().right,
+        headRight: trunc?.getBoundingClientRect().right ?? 0,
+        filtersRight: filters?.getBoundingClientRect().right ?? 0,
+        qHeadRight: qHead?.getBoundingClientRect().right ?? 0,
+      };
+    });
+    expect(auditGeom.statusW, 'Audit Status "All" control hugs label (< 125px)').toBeLessThan(125);
+    expect(Math.abs(auditGeom.eventsRight - auditGeom.queueRight)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(auditGeom.headRight - auditGeom.qHeadRight)).toBeLessThanOrEqual(1.5);
+
+    // S3 Share headers, S19#7 empty cell faint tone & S19#8 Denied amber dot
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/audit-events(?:\?.*)?$/, (route) =>
+      json(route, {
+        events: [
+          {
+            event_id: 'evt-share-empty',
+            timestamp: '2026-12-03T10:00:00Z',
+            user_id: 2,
+            username: '',
+            trigger: 'public_share_create',
+            relative_path: '',
+            status: 'pending',
+          },
+        ],
+        total: 1,
+        truncated: false,
+      }),
+    );
+    await page.goto('/?tab=fileshare');
+    await page.getByRole('tab', { name: 'Share policy', exact: true }).click();
+    await expect(page.locator('.af-fx-perm-item.af-fx-perm-no[data-tone="warn"]').first()).toBeVisible();
+    await expect(page.locator('.af-fx-perm-item[data-tone="bad"]')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'Audit log', exact: true }).click();
+    await expect(page.locator('.af-fx-audit-panel tbody tr').first().locator('td.af-fx-faint')).toHaveCount(2);
+
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/shares(?:\?.*)?$/, (route) =>
+      route.request().method() === 'POST'
+        ? json(route, {
+            share: {
+              id: 'shr-created-s3',
+              path: 'Movies/clip.mp4',
+              name: 'clip.mp4',
+              is_directory: false,
+              password_required: false,
+              expires_at: null,
+              allow_download: true,
+              created_at: '2026-12-05T10:00:00Z',
+              url: '/share?token=AfCreated52d1ExampleToken0123456789ABCDEFGH',
+            },
+          })
+        : route.fallback(),
+    );
+    await page.getByRole('tab', { name: 'Public share links', exact: true }).click();
+    await page.getByRole('button', { name: 'Create share', exact: true }).first().click();
+    const shareDlg = page.getByRole('dialog', { name: 'Create public share', exact: true });
+    await expect(shareDlg).toBeVisible();
+    const shareHead = await shareDlg.evaluate((d) => {
+      const t = d.querySelector('.af-dialog-title')!.getBoundingClientRect();
+      const x = d.querySelector('.af-modal-head > button')!.getBoundingClientRect();
+      const db = d.getBoundingClientRect();
+      return { titleY: t.top + t.height / 2 - db.top, closeY: x.top + x.height / 2 - db.top, closeRight: db.right - x.right };
+    });
+    expect(Math.abs(shareHead.titleY - renameHead.titleY)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(shareHead.closeY - renameHead.closeY)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(shareHead.closeRight - renameHead.closeRight)).toBeLessThanOrEqual(1.5);
+    await shareDlg.getByLabel('File or folder path', { exact: true }).fill('Movies/clip.mp4');
+    await shareDlg.getByRole('button', { name: 'Create share', exact: true }).click();
+    const readyDlg = page.getByRole('dialog', { name: 'Share link ready', exact: true });
+    await expect(readyDlg).toBeVisible();
+    const readyHead = await readyDlg.evaluate((d) => {
+      const t = d.querySelector('.af-dialog-title')!.getBoundingClientRect();
+      const x = d.querySelector('.af-modal-head > button')!.getBoundingClientRect();
+      const db = d.getBoundingClientRect();
+      return { titleY: t.top + t.height / 2 - db.top, closeY: x.top + x.height / 2 - db.top, closeRight: db.right - x.right };
+    });
+    expect(Math.abs(readyHead.titleY - renameHead.titleY)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(readyHead.closeY - renameHead.closeY)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(readyHead.closeRight - renameHead.closeRight)).toBeLessThanOrEqual(1.5);
+
+    // S10: Short file in editor has bottom room >= 12px above footer at scroll-top
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const shortContent = Array.from({ length: 27 }, (_, i) => `key_${i + 1} = ${i + 1}`).join('\n');
+    const { dialog: edDlg } = await openTextEditor(page, shortContent);
+    const room = await edDlg.evaluate((d) => {
+      const pre = d.querySelector('.af-editor-highlight')!;
+      const foot = d.querySelector('.af-fx-ed-foot')!;
+      const r = document.createRange();
+      r.selectNodeContents(pre);
+      const textBottom = r.getBoundingClientRect().bottom;
+      return { gap: foot.getBoundingClientRect().top - textBottom };
+    });
+    expect(room.gap).toBeGreaterThanOrEqual(12);
+    await expectNoCspViolations(page, 'S2-S5 S10 S14 S19 desktop checks');
+  });
+
+  test('S1, S7, S9, S13, S17: 390px phone editor, row actions, search placeholder, and storage policy tap targets', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mountFilesV2Mocks(page, { theme: 'dark' });
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/content(?:\?.*)?$/, (route) =>
+      route.fulfill({
+        status: 200,
+        headers: { etag: '"sha256-v1"' },
+        contentType: 'application/json',
+        body: JSON.stringify({ path: 'atlas-cluster-policy.toml', content: 'alpha = 1\nbravo = 2\n', etag: '"sha256-v1"' }),
+      }),
+    );
+
+    // S17 phone search input fits placeholder without clipping
+    await page.goto('/?tab=mcbrowser');
+    const searchFit = await page.locator('.af-mcb-search').evaluate((el) => {
+      const inp = el as HTMLInputElement;
+      return { client: inp.clientWidth, scroll: inp.scrollWidth, placeholder: inp.placeholder };
+    });
+    expect(searchFit.client).toBeGreaterThan(220);
+
+    // S13 storage policy phone tap targets >= 44px
+    await page.getByRole('tab', { name: 'Storage policy', exact: true }).click();
+    for (const label of ['Allow', 'Regular expression']) {
+      const box = await page.locator('.af-fx-rule-ck', { hasText: label }).first().boundingBox();
+      expect(box?.height, `${label} checkbox row height >= 44`).toBeGreaterThanOrEqual(44);
+    }
+    const permBox = await page.locator('.af-fx-perm-ck').first().boundingBox();
+    expect(permBox?.height, 'permission checkbox height >= 44').toBeGreaterThanOrEqual(44);
+
+    // S1 & S7 phone editor shows ETag guarded and narrow gutter
+    await page.getByRole('tab', { name: 'Workspace', exact: true }).click();
+    await page.getByRole('button', { name: 'File atlas-cluster-policy.toml', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Code editor' });
+    await expect(dialog.locator('.af-fx-ed-meta')).toBeVisible();
+    await expect(dialog.locator('.af-fx-ed-meta')).toContainText('ETag guarded');
+    const gutterBox = await dialog.locator('.af-editor-gutter').boundingBox();
+    expect(gutterBox?.width, 'phone gutter width narrowed').toBeLessThanOrEqual(36);
+    await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+
+    // S9 File Share phone row actions >= 44px apart centre-to-centre
+    await page.goto('/?tab=fileshare');
+    const row = page.locator('.af-fs-table tbody tr:not(.af-fx-dir)').first();
+    const dlBox = await row.locator('.af-fs-dl-slot').boundingBox();
+    const menuBox = await row.locator('.af-menu-trigger').first().boundingBox();
+    expect(dlBox, 'phone file row download slot present').not.toBeNull();
+    expect(menuBox, 'phone file row menu trigger present').not.toBeNull();
+    if (dlBox && menuBox) {
+      const dist = Math.hypot((menuBox.x + menuBox.width / 2) - (dlBox.x + dlBox.width / 2), (menuBox.y + menuBox.height / 2) - (dlBox.y + dlBox.height / 2));
+      expect(dist, 'row action buttons >= 44px apart').toBeGreaterThanOrEqual(43.5);
+    }
+    await expectNoHorizontalOverflow(page, 'phone S1/S7/S9/S13/S17');
+    await expectNoCspViolations(page, 'phone S1/S7/S9/S13/S17');
+  });
+
+  test('N1: CSV, EPUB, PDF, audio, video previews, expired share row, quota meters, search error, and phone grid/preview', async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mountFilesV2Mocks(page, { theme: 'dark' });
+    const entries = [
+      { name: 'telemetry.csv', path: 'telemetry.csv', kind: 'file', size: 256, modified: '2026-12-03T10:11:00Z' },
+      { name: 'handbook.epub', path: 'handbook.epub', kind: 'file', size: 4096, modified: '2026-12-03T10:11:00Z' },
+      { name: 'manual.pdf', path: 'manual.pdf', kind: 'file', size: 8192, modified: '2026-12-03T10:11:00Z' },
+      { name: 'chime.wav', path: 'chime.wav', kind: 'file', size: tinyWav().length, modified: '2026-12-03T10:11:00Z' },
+      { name: 'clip.webm', path: 'clip.webm', kind: 'file', size: TINY_WEBM.length, modified: '2026-12-03T10:11:00Z' },
+      { name: 'diagram.png', path: 'diagram.png', kind: 'file', size: 2048, modified: '2026-12-03T10:11:00Z' },
+    ];
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, (route) => json(route, { path: '', entries }));
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/csv\?/, (route) =>
+      route.fulfill({ status: 200, contentType: 'text/csv; charset=utf-8', body: 'host,status\nnode-1,healthy\nnode-2,degraded\n' }),
+    );
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/epub\?/, (route) =>
+      json(route, { path: 'handbook.epub', title: 'Operator Handbook', author: 'AetherFlow', language: 'en', description: 'Guide', chapters: [{ title: 'Ch 1', paragraphs: ['Hello handbook.'], text: 'Hello handbook.' }] }),
+    );
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/(?:media|preview\/big|preview\/thumb)\?/, (route) => {
+      const p = new URL(route.request().url()).searchParams.get('path') || '';
+      if (p.endsWith('.wav')) return route.fulfill({ status: 200, contentType: 'audio/wav', body: tinyWav() });
+      if (p.endsWith('.webm')) return route.fulfill({ status: 200, contentType: 'video/webm', body: TINY_WEBM });
+      if (p.endsWith('.pdf')) return route.fulfill({ status: 200, contentType: 'application/pdf', body: TINY_PDF });
+      return route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG });
+    });
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/media-info\?/, (route) =>
+      json(route, { path: 'diagram.png', content_type: 'image/png', size: 2048, resolution: { width: 640, height: 480 }, subtitles: [] }),
+    );
+
+    // Warning quota (92.5%) & recursive search error
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/usage(?:\?.*)?$/, (route) =>
+      json(route, { used_bytes: Math.round(3.7 * 1024 ** 4), quota_bytes: 4 * 1024 ** 4, status: 'active' }),
+    );
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/search(?:\?.*)?$/, (route) =>
+      route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ message: 'Recursive search index offline.' }) }),
+    );
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/shares(?:\?.*)?$/, (route) =>
+      json(route, {
+        shares: [{
+          id: SHARE_UUID,
+          path: 'Documents/expired.md',
+          name: 'expired.md',
+          is_directory: false,
+          password_required: false,
+          expires_at: '2020-01-01T00:00:00Z',
+          allow_download: true,
+          created_at: '2019-12-01T00:00:00Z',
+        }],
+      }),
+    );
+
+    await page.goto('/?tab=mcbrowser');
+    await expect(page.locator('.af-fx-meter[data-tone="warn"]')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Recursive search', exact: true }).click();
+    await page.locator('#mcbrowser-recursive-search input[type="search"]').fill('logs');
+    await page.getByRole('button', { name: 'Search recursively', exact: true }).click();
+    await expect(page.locator('#mcbrowser-recursive-search .af-fx-callout[data-tone="bad"]')).toContainText('Recursive search index offline.');
+
+    // Preview CSV, EPUB, PDF, audio, video
+    for (const [name, sel] of [
+      ['telemetry.csv', '.af-fx-mp-csv'],
+      ['handbook.epub', '.af-fx-mp-epub-book'],
+      ['manual.pdf', '.af-fx-mp-doc'],
+      ['chime.wav', 'audio.af-fx-mp-audio'],
+      ['clip.webm', 'video.af-fx-mp-video'],
+    ] as const) {
+      await page.getByRole('button', { name: `File ${name}`, exact: true }).click();
+      const dlg = page.getByRole('dialog', { name: 'Media preview', exact: true });
+      await expect(dlg.locator(sel)).toBeVisible();
+      await dlg.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    }
+
+    // Exceeded quota meter (>= 100%)
+    await page.route(/\/api\/v1\/auth\/mcbrowser\/usage(?:\?.*)?$/, (route) =>
+      json(route, { used_bytes: Math.round(4.2 * 1024 ** 4), quota_bytes: 4 * 1024 ** 4, status: 'exceeded' }),
+    );
+    await page.goto('/?tab=mcbrowser');
+    await expect(page.locator('.af-fx-meter[data-tone="bad"]')).toBeVisible();
+
+    // Phone grid + phone media preview
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
+    await page.getByRole('button', { name: 'Grid', exact: true }).click();
+    await expect(page.locator('.af-mcb-tile').first()).toBeVisible();
+    await expectNoHorizontalOverflow(page, 'N1 phone grid');
+    await page.getByRole('button', { name: 'File diagram.png', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'Media preview', exact: true }).locator('img')).toBeVisible();
+    await expectNoHorizontalOverflow(page, 'N1 phone preview');
+
+    // Expired share row
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?tab=fileshare');
+    await page.getByRole('tab', { name: 'Public share links', exact: true }).click();
+    await expect(page.locator('.af-fs-links-tbl .af-fs-exp-cell .af-v2-chip', { hasText: 'Expired' }).first()).toBeVisible();
+    await expectNoCspViolations(page, 'N1 previews and states');
+  });
 });

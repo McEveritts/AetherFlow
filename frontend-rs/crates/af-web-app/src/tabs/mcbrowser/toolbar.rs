@@ -457,17 +457,27 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                         {move || tt(context, "Sort")}
                     </label>
                     <div class="af-mcb-tg-row">
-                        <select
-                            id="mcbrowser-sort-select"
-                            class="af-fx-select af-fx-select--sm"
-                            prop:value=move || sort.get()
-                            on:change=move |event| sort.set(event_target_value(&event))
-                        >
-                            <option value="name">{move || tt(context, "Name")}</option>
-                            <option value="size">{move || tt(context, "Size")}</option>
-                            <option value="modified">{move || tt(context, "Modified")}</option>
-                            <option value="kind">{move || tt(context, "Type")}</option>
-                        </select>
+                        <span class="af-fx-select-wrap af-fx-ed-select-wrap">
+                            <span class="af-fx-select-sizer af-fx-select-sizer--sm" aria-hidden="true">
+                                {move || match sort.get().as_str() {
+                                    "size" => tt(context, "Size"),
+                                    "modified" => tt(context, "Modified"),
+                                    "kind" => tt(context, "Type"),
+                                    _ => tt(context, "Name"),
+                                }}
+                            </span>
+                            <select
+                                id="mcbrowser-sort-select"
+                                class="af-fx-select af-fx-select--sm af-fx-ed-select"
+                                prop:value=move || sort.get()
+                                on:change=move |event| sort.set(event_target_value(&event))
+                            >
+                                <option value="name">{move || tt(context, "Name")}</option>
+                                <option value="size">{move || tt(context, "Size")}</option>
+                                <option value="modified">{move || tt(context, "Modified")}</option>
+                                <option value="kind">{move || tt(context, "Type")}</option>
+                            </select>
+                        </span>
                         <button
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
@@ -499,19 +509,29 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                         {move || tt(context, "Large upload conflicts")}
                     </label>
                     <div class="af-mcb-tg-row">
-                        <select
-                            id="mcbrowser-conflict-select"
-                            class="af-fx-select af-fx-select--sm"
-                            prop:value=move || conflict.get()
-                            on:change=move |event| conflict.set(event_target_value(&event))
-                        >
-                            <option value="error">{move || tt(context, "Reject existing")}</option>
-                            <option value="skip">{move || tt(context, "Skip existing")}</option>
-                            <option value="overwrite">{move || tt(context, "Overwrite")}</option>
-                            <option value="resume">
-                                {move || tt(context, "Resume existing")}
-                            </option>
-                        </select>
+                        <span class="af-fx-select-wrap af-fx-ed-select-wrap">
+                            <span class="af-fx-select-sizer af-fx-select-sizer--sm" aria-hidden="true">
+                                {move || match conflict.get().as_str() {
+                                    "skip" => tt(context, "Skip existing"),
+                                    "overwrite" => tt(context, "Overwrite"),
+                                    "resume" => tt(context, "Resume existing"),
+                                    _ => tt(context, "Reject existing"),
+                                }}
+                            </span>
+                            <select
+                                id="mcbrowser-conflict-select"
+                                class="af-fx-select af-fx-select--sm af-fx-ed-select"
+                                prop:value=move || conflict.get()
+                                on:change=move |event| conflict.set(event_target_value(&event))
+                            >
+                                <option value="error">{move || tt(context, "Reject existing")}</option>
+                                <option value="skip">{move || tt(context, "Skip existing")}</option>
+                                <option value="overwrite">{move || tt(context, "Overwrite")}</option>
+                                <option value="resume">
+                                    {move || tt(context, "Resume existing")}
+                                </option>
+                            </select>
+                        </span>
                     </div>
                 </div>
             </div>
@@ -528,68 +548,70 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                         )
                     }}
                 </span>
-                <span class="af-fx-group">
-                    {render_action_btn("rename", false)}
-                    {render_action_btn("move", false)}
-                    {render_action_btn("copy", false)}
-                </span>
-                <span class="af-fx-vsep" aria-hidden="true"></span>
-                <span class="af-fx-group">
-                    {render_action_btn("archive", false)}
-                    {render_action_btn("extract", false)}
-                </span>
-                <span class="af-fx-vsep" aria-hidden="true"></span>
-                <span class="af-fx-group">
-                    {render_action_btn("checksums", false)}
-                    {render_action_btn("info", false)}
-                </span>
-                <span class="af-fx-vsep" aria-hidden="true"></span>
-                <span class="af-fx-group">
-                    <button
-                        type="button"
-                        class="af-v2-btn af-v2-btn--sm"
-                        data-variant="ghost"
-                        disabled=move || {
-                            selected.with(BTreeSet::len) != 1
-                                || !can("share")
-                                || !context.can_write_area(crate::state::PeerArea::Files)
-                                || !crate::tabs::fileshare::share_origin_available(context)
-                        }
-                        title=move || {
-                            context
-                                .area_block_reason(crate::state::PeerArea::Files, true)
-                                .or_else(|| crate::tabs::fileshare::share_origin_block_reason(context))
-                                .unwrap_or_default()
-                        }
-                        on:click=move |_| {
-                            if !context.can_write_area(crate::state::PeerArea::Files)
-                                || !crate::tabs::fileshare::share_origin_available_untracked(context)
-                            {
-                                return;
+                <div class="af-fx-selbar-actions">
+                    <span class="af-fx-group">
+                        {render_action_btn("rename", false)}
+                        {render_action_btn("move", false)}
+                        {render_action_btn("copy", false)}
+                    </span>
+                    <span class="af-fx-vsep" aria-hidden="true"></span>
+                    <span class="af-fx-group">
+                        {render_action_btn("archive", false)}
+                        {render_action_btn("extract", false)}
+                    </span>
+                    <span class="af-fx-vsep" aria-hidden="true"></span>
+                    <span class="af-fx-group">
+                        {render_action_btn("checksums", false)}
+                        {render_action_btn("info", false)}
+                    </span>
+                    <span class="af-fx-vsep" aria-hidden="true"></span>
+                    <span class="af-fx-group">
+                        <button
+                            type="button"
+                            class="af-v2-btn af-v2-btn--sm"
+                            data-variant="ghost"
+                            disabled=move || {
+                                selected.with(BTreeSet::len) != 1
+                                    || !can("share")
+                                    || !context.can_write_area(crate::state::PeerArea::Files)
+                                    || !crate::tabs::fileshare::share_origin_available(context)
                             }
-                            share_path.set(selected.with_untracked(|selection| {
-                                selection.first().cloned().unwrap_or_default()
-                            }));
-                            share_open.set(true);
-                        }
-                    >
-                        <FxIcon name=FxIconName::Link />
-                        <span class="af-fx-btn-lbl">{move || tt(context, "Share…")}</span>
-                    </button>
-                </span>
-                <span class="af-fx-spacer" aria-hidden="true"></span>
-                <span class="af-fx-group af-fx-group-end">
-                    {render_action_btn("delete", true)}
-                    <button
-                        type="button"
-                        class="af-v2-icon-btn af-v2-icon-btn--sm"
-                        aria-label=move || tt(context, "Clear selection")
-                        title=move || tt(context, "Clear selection")
-                        on:click=move |_| selected.set(BTreeSet::new())
-                    >
-                        <Icon name=IconName::X />
-                    </button>
-                </span>
+                            title=move || {
+                                context
+                                    .area_block_reason(crate::state::PeerArea::Files, true)
+                                    .or_else(|| crate::tabs::fileshare::share_origin_block_reason(context))
+                                    .unwrap_or_default()
+                            }
+                            on:click=move |_| {
+                                if !context.can_write_area(crate::state::PeerArea::Files)
+                                    || !crate::tabs::fileshare::share_origin_available_untracked(context)
+                                {
+                                    return;
+                                }
+                                share_path.set(selected.with_untracked(|selection| {
+                                    selection.first().cloned().unwrap_or_default()
+                                }));
+                                share_open.set(true);
+                            }
+                        >
+                            <FxIcon name=FxIconName::Link />
+                            <span class="af-fx-btn-lbl">{move || tt(context, "Share…")}</span>
+                        </button>
+                    </span>
+                    <span class="af-fx-spacer" aria-hidden="true"></span>
+                    <span class="af-fx-group af-fx-group-end">
+                        {render_action_btn("delete", true)}
+                    </span>
+                </div>
+                <button
+                    type="button"
+                    class="af-v2-icon-btn af-v2-icon-btn--sm af-fx-selbar-clear"
+                    aria-label=move || tt(context, "Clear selection")
+                    title=move || tt(context, "Clear selection")
+                    on:click=move |_| selected.set(BTreeSet::new())
+                >
+                    <Icon name=IconName::X />
+                </button>
             </div>
         </Show>
 

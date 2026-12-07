@@ -263,37 +263,59 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                 <div class="af-fx-filters af-fx-events-filters">
                     <label class="af-fx-filter-ctl af-fx-filter-select">
                         <span class="af-fx-filter-lbl">{move || tt(context, "Status")}</span>
-                        <select
-                            class="af-fx-select-native"
-                            prop:value=move || status.get()
-                            on:change=move |event| status.set(event_target_value(&event))
-                        >
-                            <option value="">{move || tt(context, "All")}</option>
-                            <option value="pending">{move || tt(context, "Pending")}</option>
-                            <option value="completed">{move || tt(context, "Completed")}</option>
-                            <option value="failed">{move || tt(context, "Failed")}</option>
-                        </select>
+                        <span class="af-fx-select-wrap">
+                            <span class="af-fx-select-sizer" aria-hidden="true">
+                                {move || match status.get().as_str() {
+                                    "pending" => tt(context, "Pending"),
+                                    "completed" => tt(context, "Completed"),
+                                    "failed" => tt(context, "Failed"),
+                                    _ => tt(context, "All"),
+                                }}
+                            </span>
+                            <select
+                                class="af-fx-select-native"
+                                prop:value=move || status.get()
+                                on:change=move |event| status.set(event_target_value(&event))
+                            >
+                                <option value="">{move || tt(context, "All")}</option>
+                                <option value="pending">{move || tt(context, "Pending")}</option>
+                                <option value="completed">{move || tt(context, "Completed")}</option>
+                                <option value="failed">{move || tt(context, "Failed")}</option>
+                            </select>
+                        </span>
                         <Icon name=IconName::ChevronDown class="af-fx-select-chev" />
                     </label>
                     <label class="af-fx-filter-ctl af-fx-filter-select af-fx-filter-trigger">
                         <span class="af-fx-filter-lbl">{move || tt(context, "Trigger")}</span>
-                        <select
-                            class="af-fx-select-native"
-                            prop:value=move || trigger.get()
-                            on:change=move |event| trigger.set(event_target_value(&event))
-                        >
-                            <option value="">{move || tt(context, "All mutations")}</option>
-                            {AUDIT_TRIGGER_IDS
-                                .into_iter()
-                                .map(|id| {
-                                    view! {
-                                        <option value=id>
-                                            {move || tt(context, &trigger_translation_key(id))}
-                                        </option>
+                        <span class="af-fx-select-wrap">
+                            <span class="af-fx-select-sizer" aria-hidden="true">
+                                {move || {
+                                    let current = trigger.get();
+                                    if current.is_empty() {
+                                        tt(context, "All mutations")
+                                    } else {
+                                        tt(context, &trigger_translation_key(&current))
                                     }
-                                })
-                                .collect_view()}
-                        </select>
+                                }}
+                            </span>
+                            <select
+                                class="af-fx-select-native"
+                                prop:value=move || trigger.get()
+                                on:change=move |event| trigger.set(event_target_value(&event))
+                            >
+                                <option value="">{move || tt(context, "All mutations")}</option>
+                                {AUDIT_TRIGGER_IDS
+                                    .into_iter()
+                                    .map(|id| {
+                                        view! {
+                                            <option value=id>
+                                                {move || tt(context, &trigger_translation_key(id))}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </select>
+                        </span>
                         <Icon name=IconName::ChevronDown class="af-fx-select-chev" />
                     </label>
                     <label class="af-fx-filter-ctl af-fx-filter-input">
@@ -309,15 +331,27 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     </label>
                     <label class="af-fx-filter-ctl af-fx-filter-select">
                         <span class="af-fx-filter-lbl">{move || tt(context, "Limit")}</span>
-                        <select
-                            class="af-fx-select-native"
-                            prop:value=move || limit.get()
-                            on:change=move |event| limit.set(event_target_value(&event))
-                        >
-                            <option value="100">{move || tt(context, "100")}</option>
-                            <option value="250">{move || tt(context, "250")}</option>
-                            <option value="500">{move || tt(context, "500")}</option>
-                        </select>
+                        <span class="af-fx-select-wrap">
+                            <span class="af-fx-select-sizer" aria-hidden="true">
+                                {move || {
+                                    let current = limit.get();
+                                    if current.is_empty() {
+                                        tt(context, "100")
+                                    } else {
+                                        tt(context, &current)
+                                    }
+                                }}
+                            </span>
+                            <select
+                                class="af-fx-select-native"
+                                prop:value=move || limit.get()
+                                on:change=move |event| limit.set(event_target_value(&event))
+                            >
+                                <option value="100">{move || tt(context, "100")}</option>
+                                <option value="250">{move || tt(context, "250")}</option>
+                                <option value="500">{move || tt(context, "500")}</option>
+                            </select>
+                        </span>
                         <Icon name=IconName::ChevronDown class="af-fx-select-chev" />
                     </label>
                     <button
@@ -470,26 +504,38 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                             }
                         })
                 }}
-                <div
-                    class="af-fx-grid-wrap af-fx-queue-grid"
-                    data-has-selection=move || {
-                        (!selected.with(Value::is_null)).then_some("true")
+                <Show
+                    when=move || !queue_rows.with(Vec::is_empty)
+                    fallback=move || {
+                        view! {
+                            <div class="af-fx-queue-empty" role="status">
+                                <Icon name=IconName::History class="af-fx-queue-empty-icon" />
+                                <span>{move || tt(context, "No events are waiting for delivery")}</span>
+                            </div>
+                        }
                     }
                 >
-                    <DataGrid
-                        label="Queued McBrowser event tasks"
-                        columns=vec![
-                            GridColumn::new("event_id", "Event"),
-                            GridColumn::new("trigger_label", "Trigger"),
-                            GridColumn::new("relative_path", "Path").wide(),
-                            GridColumn::label("status", "Status"),
-                            GridColumn::new("enqueued_at", "Queued at"),
-                        ]
-                        rows=queue_rows
-                        on_select=Callback::new(move |row| selected.set(row))
-                        split_footer_hint=true
-                    />
-                </div>
+                    <div
+                        class="af-fx-grid-wrap af-fx-queue-grid"
+                        data-has-selection=move || {
+                            (!selected.with(Value::is_null)).then_some("true")
+                        }
+                    >
+                        <DataGrid
+                            label="Queued McBrowser event tasks"
+                            columns=vec![
+                                GridColumn::new("event_id", "Event"),
+                                GridColumn::new("trigger_label", "Trigger"),
+                                GridColumn::new("relative_path", "Path").wide(),
+                                GridColumn::label("status", "Status"),
+                                GridColumn::new("enqueued_at", "Queued at"),
+                            ]
+                            rows=queue_rows
+                            on_select=Callback::new(move |row| selected.set(row))
+                            split_footer_hint=true
+                        />
+                    </div>
+                </Show>
             </section>
         </div>
     }

@@ -265,6 +265,32 @@ pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     (name, "")
 }
 
+/// The longest text after a name's last dot that is still shown as an extension, dot not
+/// counted (WO-LF).
+const MAX_SHOWN_EXTENSION_CHARS: usize = 10;
+
+/// True when a candidate extension label (without leading dots) looks like a real extension:
+/// non-empty, no white space, and at most 10 characters.
+pub(crate) fn is_shown_extension(ext_no_dot: &str) -> bool {
+    !ext_no_dot.is_empty()
+        && !ext_no_dot.chars().any(char::is_whitespace)
+        && ext_no_dot.chars().count() <= MAX_SHOWN_EXTENSION_CHARS
+}
+
+/// Splits a file name for list rows, headers, and grid captions: the split is `split_extension`'s,
+/// but the extension is kept only when the text after the last dot has no white space and is at
+/// most 10 characters. Otherwise the whole name is the stem, so prose tails (".3 with the whole
+/// team…") and long build suffixes are not dimmed as extensions or printed as fake file types.
+pub(crate) fn split_display_name(name: &str) -> (&str, &str) {
+    let (stem, ext) = split_extension(name);
+    let last = ext.rsplit('.').next().unwrap_or_default();
+    if ext.is_empty() || !is_shown_extension(last) {
+        (name, "")
+    } else {
+        (stem, ext)
+    }
+}
+
 /// Choose a neutral Lucide icon for a filesystem entry.
 pub(crate) fn file_icon_for(name: &str, is_dir: bool) -> FxIconName {
     if is_dir {
@@ -330,7 +356,9 @@ pub(crate) fn FxIcon(name: FxIconName, #[prop(optional, into)] class: String) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{file_icon_for, split_extension, FxIconName};
+    use super::{
+        file_icon_for, is_shown_extension, split_display_name, split_extension, FxIconName,
+    };
 
     #[test]
     fn every_fx_icon_has_valid_moveto_paths() {
@@ -367,6 +395,52 @@ mod tests {
         assert_eq!(split_extension("ü.tar"), ("ü", ".tar"));
         assert_eq!(split_extension("日本語"), ("日本語", ""));
         assert_eq!(split_extension(".日本語"), (".日本語", ""));
+    }
+
+    #[test]
+    fn display_split_keeps_only_extensions_that_look_like_one() {
+        // Ordinary names split as `split_extension` does.
+        for (name, stem, ext) in [
+            ("atlas-cluster-policy.toml", "atlas-cluster-policy", ".toml"),
+            ("Amélie.tar.gz", "Amélie", ".tar.gz"),
+            (
+                "atlas-snapshot-20261125.tar.zst",
+                "atlas-snapshot-20261125",
+                ".tar.zst",
+            ),
+            ("日本語の議事録.md", "日本語の議事録", ".md"),
+            (
+                "Interstellar.Horizon.2025.2160p.HEVC.mkv",
+                "Interstellar.Horizon.2025.2160p.HEVC",
+                ".mkv",
+            ),
+            // Ten characters after the dot is still an extension.
+            ("service.properties", "service", ".properties"),
+            ("README", "README", ""),
+            (".gitignore", ".gitignore", ""),
+            ("trailing.", "trailing.", ""),
+        ] {
+            assert_eq!(split_display_name(name), (stem, ext), "{name}");
+            assert_eq!(split_display_name(name), split_extension(name), "{name}");
+        }
+        // Text after the last dot with white space, or over 10 characters: no extension.
+        for name in [
+            "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed",
+            "Meeting notes 12.3 with the whole team",
+            "draft.final version",
+            "tab.a\tb",
+            "notes.abcdefghijk",
+            "日本語.とても長い拡張子のような文字列です",
+        ] {
+            assert_eq!(split_display_name(name), (name, ""), "{name}");
+        }
+        assert_eq!(split_display_name("ws.a\u{3000}b"), ("ws.a\u{3000}b", ""));
+        // Ten characters counted as characters, not bytes.
+        assert_eq!(split_display_name("x.ääääääääää"), ("x", ".ääääääääää"));
+        assert_eq!(split_display_name("x.äääääääääää"), ("x.äääääääääää", ""));
+        assert!(is_shown_extension("toml"));
+        assert!(!is_shown_extension("3 with the whole team"));
+        assert!(!is_shown_extension("abcdefghijk"));
     }
 
     #[test]

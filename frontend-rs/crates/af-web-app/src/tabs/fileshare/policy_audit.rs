@@ -14,7 +14,7 @@ use serde_json::Value;
 fn permission_state(value: Option<bool>) -> (Option<&'static str>, &'static str) {
     match value {
         Some(true) => (None, "Allowed"),
-        Some(false) => (Some("bad"), "Denied"),
+        Some(false) => (Some("warn"), "Denied"),
         None => (Some("muted"), "Unrecorded"),
     }
 }
@@ -394,17 +394,20 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                                     let raw_trigger = row.trigger;
                                     let status_tone = audit_status_tone(&row.status);
                                     let raw_status = row.status;
+                                    let has_user = !row.username.trim().is_empty();
                                     let has_path = !row.relative_path.trim().is_empty();
                                     view! {
                                         <tr>
                                             <td class="af-fx-num" title=raw_timestamp>
                                                 {move || fmt_time(context, &display_timestamp)}
                                             </td>
-                                            <td>{or_empty_value(row.username)}</td>
+                                            <td class:af-fx-faint=!has_user>
+                                                {or_empty_value(row.username)}
+                                            </td>
                                             <td>
                                                 {move || audit_action_label(context, &raw_trigger)}
                                             </td>
-                                            <td class:af-fx-mono=has_path>
+                                            <td class:af-fx-mono=has_path class:af-fx-faint=!has_path>
                                                 {or_empty_value(row.relative_path)}
                                             </td>
                                             <td>
@@ -452,7 +455,7 @@ mod tests {
     #[test]
     fn permission_state_maps_allowed_denied_and_unrecorded() {
         assert_eq!(permission_state(Some(true)), (None, "Allowed"));
-        assert_eq!(permission_state(Some(false)), (Some("bad"), "Denied"));
+        assert_eq!(permission_state(Some(false)), (Some("warn"), "Denied"));
         assert_eq!(permission_state(None), (Some("muted"), "Unrecorded"));
     }
 

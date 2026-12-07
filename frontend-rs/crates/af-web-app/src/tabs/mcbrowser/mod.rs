@@ -32,6 +32,7 @@ use editor::*;
 mod actions;
 mod media_preview;
 use actions::*;
+use media_preview::MediaPreview;
 pub(crate) mod events;
 use events::*;
 mod toolbar;
@@ -619,6 +620,15 @@ pub fn McBrowserTab() -> impl IntoView {
             });
         }
     });
+    let aux_error_title =
+        Memo::new(
+            move |_| match (policy.error.get().is_some(), usage.error.get().is_some()) {
+                (false, true) => "Couldn't load storage usage",
+                (true, false) => "Couldn't load storage policy",
+                (true, true) => "Couldn't load workspace details",
+                (false, false) => "",
+            },
+        );
     let aux_errors = Memo::new(move |_| {
         let mut messages = Vec::new();
         if let Some(failure) = policy.error.get() {
@@ -734,6 +744,9 @@ pub fn McBrowserTab() -> impl IntoView {
                             data-testid="mcbrowser-meta-error"
                         >
                             <Icon name=IconName::CircleAlert />
+                            <span class="af-fx-callout-title">
+                                {move || tt(context, aux_error_title.get())}
+                            </span>
                             <span class="af-fx-callout-body">
                                 {move || aux_errors.get().join(" · ")}
                             </span>
