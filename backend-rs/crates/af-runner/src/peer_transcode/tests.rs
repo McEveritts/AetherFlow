@@ -298,6 +298,10 @@ fn serde_shapes_match_p9_contract() {
             r#"{"action":"enable_jellyfin"}"#,
         ),
         (
+            PeerTranscodeRequest::RestartJellyfinIfIdle,
+            r#"{"action":"restart_jellyfin_if_idle"}"#,
+        ),
+        (
             PeerTranscodeRequest::DisableJellyfin,
             r#"{"action":"disable_jellyfin"}"#,
         ),
@@ -720,7 +724,7 @@ async fn enable_and_disable_jellyfin_preserves_sandbox_dropins_and_protects_unma
     assert!(ffmpeg_env_text.starts_with(PEER_MANAGED_HEADER));
     assert!(ffmpeg_env_text
         .contains("\nJELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n"));
-    let transcode_env_line = "EnvironmentFile=-/etc/aetherflow/transcode.env\n";
+    let transcode_env_line = "EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n";
     let ffmpeg_env_line = format!(
         "EnvironmentFile=-/etc/systemd/system/jellyfin.service.d/{JELLYFIN_FFMPEG_ENV_NAME}\n"
     );
@@ -1559,6 +1563,10 @@ async fn execute_dispatches_all_request_variants_and_client_timeouts() {
         TRANSCODE_DEFAULT_CLIENT_TIMEOUT
     );
     assert_eq!(
+        client_timeout_for_request(&PeerTranscodeRequest::RestartJellyfinIfIdle),
+        TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT
+    );
+    assert_eq!(
         client_timeout_for_request(&PeerTranscodeRequest::MountTranscodeDirs {
             link_id: "a".to_string(),
             tunnel_ip: "10.231.0.1".to_string(),
@@ -1572,6 +1580,7 @@ async fn execute_dispatches_all_request_variants_and_client_timeouts() {
         PeerTranscodeRequest::EnsureDispatcherDir,
         PeerTranscodeRequest::InstallShim,
         PeerTranscodeRequest::EnableJellyfin,
+        PeerTranscodeRequest::RestartJellyfinIfIdle,
         PeerTranscodeRequest::DisableJellyfin,
         PeerTranscodeRequest::InstallWorkerUnit,
         PeerTranscodeRequest::RemoveWorkerUnit,
@@ -2345,7 +2354,7 @@ async fn transcode_env_file_is_0640_idempotent_secret_free_and_wired_to_all_four
 
     // 1. Direct idempotent helper creates `0640` file documenting both env vars and never overwrites.
     assert!(mgr.ensure_transcode_env_file().unwrap());
-    let env_path = fx.root.join("etc/aetherflow/transcode.env");
+    let env_path = fx.root.join("etc/aetherflow-transcode/transcode.env");
     assert_eq!(
         fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
         0o640
@@ -2362,7 +2371,7 @@ async fn transcode_env_file_is_0640_idempotent_secret_free_and_wired_to_all_four
     fs::write(&env_path, operator_content).unwrap();
     assert!(!mgr.ensure_transcode_env_file().unwrap());
 
-    // 2. Provision all 4 consuming units and verify EnvironmentFile=-/etc/aetherflow/transcode.env.
+    // 2. Provision all 4 consuming units and verify EnvironmentFile=-/etc/aetherflow-transcode/transcode.env.
     mgr.ensure_dispatcher_dir().await.unwrap();
     mgr.install_shim().await.unwrap();
     mgr.enable_jellyfin().await.unwrap();
@@ -2404,7 +2413,7 @@ async fn transcode_env_file_is_0640_idempotent_secret_free_and_wired_to_all_four
         );
         assert!(
             content.contains(&expected_env_line),
-            "{label} missing EnvironmentFile=-/etc/aetherflow/transcode.env:\n{content}"
+            "{label} missing EnvironmentFile=-/etc/aetherflow-transcode/transcode.env:\n{content}"
         );
     }
     // NEVER load `/etc/aetherflow/aetherflow.env` into worker or jellyfin!
@@ -2461,7 +2470,7 @@ async fn worker_unit_hardening_and_dynamic_readwritepaths_dropin_lifecycle() {
         "DeviceAllow=/dev/nvidia-uvm rw\n",
         "DeviceAllow=/dev/nvidia-uvm-tools rw\n",
         "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin\n",
-        "EnvironmentFile=-/etc/aetherflow/transcode.env\n",
+        "EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n",
     ] {
         assert!(
             unit_text.contains(expected),
@@ -3207,7 +3216,7 @@ async fn shim_check_runs_with_a_clean_environment_and_only_the_real_ffmpeg_overr
 
     // An operator's AF_TRANSCODE_REAL_FFMPEG reaches the shim, which cannot read transcode.env.
     fs::write(
-        fx.root.join("etc/aetherflow/transcode.env"),
+        fx.root.join("etc/aetherflow-transcode/transcode.env"),
         "# tuned\nAF_TRANSCODE_WORKER_MAX_JOBS=4\nAF_TRANSCODE_REAL_FFMPEG=\"/opt/ffmpeg/bin/ffmpeg\"\n",
     )
     .unwrap();
@@ -3291,4 +3300,200 @@ async fn enable_jellyfin_waits_for_jellyfin_to_exec_after_a_simple_restart() {
         .join("etc/systemd/system/jellyfin.service.d")
         .join(JELLYFIN_TRANSCODE_DROPIN_NAME)
         .exists());
+}
+
+#[tokio::test]
+async fn ensure_transcode_env_file_migrates_legacy_and_detects_jellyfin_unreadable_cases() {
+    let fx = TranscodeFixture::new();
+    let legacy_env = fx.root.join("etc/aetherflow/transcode.env");
+    fs::create_dir_all(legacy_env.parent().unwrap()).unwrap();
+    fs::set_permissions(legacy_env.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    let legacy_body = "# Legacy config\nAF_TRANSCODE_WORKER_MAX_JOBS=16\n";
+    fs::write(&legacy_env, legacy_body).unwrap();
+    fs::set_permissions(&legacy_env, fs::Permissions::from_mode(0o640)).unwrap();
+
+    // Use a distinct synthetic jellyfin UID sharing our primary GID so mode 0640 is group-readable
+    // by `jellyfin` without running the test as root, and `uid+1, gid+1` models wrong-group access!
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+
+    let mut cfg = fx.config();
+    cfg.jellyfin_identity_override = Some((my_uid.saturating_add(1), my_gid));
+    let mgr = PeerTranscodeManager::new(cfg, fx.runner.clone()).unwrap();
+
+    assert!(mgr.ensure_transcode_env_file().unwrap());
+    let new_env = fx.root.join("etc/aetherflow-transcode/transcode.env");
+    assert_eq!(fs::read_to_string(&new_env).unwrap(), legacy_body);
+    assert_eq!(fs::read_to_string(&legacy_env).unwrap(), legacy_body);
+    assert_eq!(
+        fs::metadata(new_env.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(&new_env).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    // Second call never overwrites newer edits.
+    fs::write(&new_env, "# New config\nAF_TRANSCODE_WORKER_MAX_JOBS=8\n").unwrap();
+    assert!(!mgr.ensure_transcode_env_file().unwrap());
+    assert_eq!(
+        fs::read_to_string(&new_env).unwrap(),
+        "# New config\nAF_TRANSCODE_WORKER_MAX_JOBS=8\n"
+    );
+
+    mgr.install_worker_unit().await.unwrap();
+    let healthy = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert_eq!(
+        healthy.transcode_env_path.as_deref(),
+        Some("/etc/aetherflow-transcode/transcode.env")
+    );
+    assert_eq!(healthy.transcode_env_access_issue, None);
+
+    // 0600 file owned by another user is unreadable by jellyfin.
+    fs::set_permissions(&new_env, fs::Permissions::from_mode(0o600)).unwrap();
+    let mode_600 = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert!(mode_600
+        .transcode_env_access_issue
+        .as_deref()
+        .is_some_and(|s| s.contains("cannot read")));
+
+    // 0666 world-writable file is flagged insecure.
+    fs::set_permissions(&new_env, fs::Permissions::from_mode(0o666)).unwrap();
+    let mode_666 = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert!(mode_666
+        .transcode_env_access_issue
+        .as_deref()
+        .is_some_and(|s| s.contains("world-writable")));
+    fs::set_permissions(&new_env, fs::Permissions::from_mode(0o640)).unwrap();
+
+    // Unsearchable parent directory (0700) is flagged cleanly.
+    fs::set_permissions(new_env.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    let unsearchable = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert!(unsearchable
+        .transcode_env_access_issue
+        .as_deref()
+        .is_some_and(|s| s.contains("cannot enter")));
+    fs::set_permissions(new_env.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Wrong GID + unmigrated legacy worker unit (0750 /etc/aetherflow owned by aetherflow) is caught!
+    let mut legacy_cfg = fx.config();
+    legacy_cfg.jellyfin_identity_override =
+        Some((my_uid.saturating_add(1), my_gid.saturating_add(1)));
+    let legacy_mgr = PeerTranscodeManager::new(legacy_cfg, fx.runner.clone()).unwrap();
+    fs::write(
+        fx.root.join("etc/systemd/system/af-transcode-worker.service"),
+        format!(
+            "{PEER_MANAGED_HEADER}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\nExecStart=/opt/AetherFlow/current/bin/af-transcode worker\n"
+        ),
+    )
+    .unwrap();
+    let legacy_inspect = legacy_mgr.inspect_jellyfin_paths().await.unwrap();
+    assert_eq!(
+        legacy_inspect.transcode_env_path.as_deref(),
+        Some("/etc/aetherflow/transcode.env")
+    );
+    assert!(legacy_inspect
+        .transcode_env_access_issue
+        .as_deref()
+        .is_some_and(|s| s.contains("cannot enter") && s.contains("/etc/aetherflow")));
+}
+
+#[tokio::test]
+async fn inspect_and_restart_jellyfin_if_idle_respects_children_and_install_worker_uses_current() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager_with_shim().await;
+    mgr.enable_jellyfin().await.unwrap();
+
+    // Simulate Jellyfin still running the stock ffmpeg after an offline self-update of the drop-in.
+    fx.set_jellyfin_process(
+        &[
+            "/usr/bin/jellyfin",
+            "--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg",
+        ],
+        &[],
+    );
+    let inspect_pending = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert!(inspect_pending.jellyfin_restart_required);
+
+    // 1. Active ffmpeg child in /proc defers restart cleanly without calling systemctl restart.
+    let child_pid = FIXTURE_JELLYFIN_PID + 77;
+    let child_proc = fx.root.join("proc").join(child_pid.to_string());
+    fs::create_dir_all(&child_proc).unwrap();
+    fs::write(
+        child_proc.join("stat"),
+        format!("{child_pid} (ffmpeg) S {FIXTURE_JELLYFIN_PID} 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0"),
+    )
+    .unwrap();
+    fx.runner.clear_calls();
+    let deferred = mgr.restart_jellyfin_if_idle().await.unwrap();
+    assert!(!deferred.changed);
+    assert!(deferred.detail.contains("active ffmpeg child"));
+    assert!(!fx
+        .runner
+        .calls()
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args.first().map(String::as_str) == Some("restart")));
+
+    // 2. Once child exits, restart_jellyfin_if_idle restarts jellyfin and verifies the shim.
+    fs::remove_dir_all(&child_proc).unwrap();
+    let ok = || {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    };
+    let main_pid_ok = || {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!("{FIXTURE_JELLYFIN_PID}\n"),
+            stderr: String::new(),
+        })
+    };
+    let proc_dir = fx.root.join("proc").join(FIXTURE_JELLYFIN_PID.to_string());
+    let restart_proc = proc_dir.clone();
+    fx.runner.clear_calls();
+    fx.runner.push_rule(move |_, _| main_pid_ok()); // 1. jellyfin_main_pid()
+    fx.runner.push_rule(move |_, _| main_pid_ok()); // 2. jellyfin_running_ffmpeg()
+    fx.runner.push_rule(move |_, _| ok()); // 3. setpriv (verify_shim_runs_as_jellyfin)
+    fx.runner.push_rule(move |_, _| ok()); // 4. systemctl daemon-reload
+    fx.runner.push_rule(move |_, _| {
+        fs::write(
+            restart_proc.join("cmdline"),
+            nul_joined(&[
+                "/usr/bin/jellyfin",
+                "--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg",
+            ]),
+        )
+        .unwrap();
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }); // 5. systemctl restart jellyfin.service
+    fx.runner.push_rule(move |_, _| main_pid_ok()); // 6. verify_jellyfin_uses_shim()
+    let restarted = mgr.restart_jellyfin_if_idle().await.unwrap();
+    assert!(restarted.changed, "expected changed, got: {restarted:?}");
+
+    // 3. Re-running when already using the shim is a no-op.
+    let noop = mgr.restart_jellyfin_if_idle().await.unwrap();
+    assert!(!noop.changed);
+
+    // 4. stable_worker_exec_binary_path rewrites releases/<epoch>/bin/af-transcode -> current/bin/af-transcode.
+    let rel_dir = fx.root.join("opt/AetherFlow/releases/1700000001/bin");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let rel_bin = rel_dir.join("af-transcode");
+    fs::write(&rel_bin, b"#!/bin/sh\necho rel\n").unwrap();
+    fs::set_permissions(&rel_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let current_link = fx.root.join("opt/AetherFlow/current");
+    let _ = fs::remove_dir_all(&current_link);
+    symlink(rel_dir.parent().unwrap(), &current_link).unwrap();
+
+    let mut prod_cfg = fx.config();
+    prod_cfg.transcode_bin_override = None;
+    let prod_mgr = PeerTranscodeManager::new(prod_cfg, fx.runner.clone()).unwrap();
+    let rewritten = prod_mgr.stable_worker_exec_binary_path(&rel_bin);
+    assert_eq!(rewritten, current_link.join("bin/af-transcode"));
 }

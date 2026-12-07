@@ -282,6 +282,15 @@ pub struct TranscodeConfigResponse {
     pub jellyfin_running_ffmpeg: Option<String>,
     /// Why the `jellyfin` user cannot execute the shim, when it cannot.
     pub shim_access_issue: Option<String>,
+    /// Transcode environment file path configured for the shim/worker, when configured.
+    #[serde(default)]
+    pub transcode_env_path: Option<String>,
+    /// Why the `jellyfin` user cannot read `transcode.env`, when it cannot.
+    #[serde(default)]
+    pub transcode_env_access_issue: Option<String>,
+    /// `true` when the updated drop-in is installed on disk, but Jellyfin has not been restarted yet.
+    #[serde(default)]
+    pub jellyfin_restart_required: bool,
     #[serde(default)]
     pub api_restart_scheduled: bool,
     #[serde(default)]
@@ -647,33 +656,60 @@ pub fn format_load_summary(
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// A problem that keeps Jellyfin from using the distributed transcode shim.
+/// A problem that keeps Jellyfin or the local worker from using distributed transcode config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JellyfinShimProblem {
     /// The `jellyfin` user cannot execute the shim.
     NotRunnable(String),
+    /// The updated drop-in is installed on disk, but Jellyfin has not been restarted yet.
+    RestartRequired(String),
     /// Jellyfin is running a different ffmpeg binary.
     OtherFfmpeg(String),
+    /// The `jellyfin` user cannot read `transcode.env`.
+    EnvNotReadable(String),
 }
 
-/// Only reported while the Jellyfin drop-in is enabled; otherwise the shim is not meant to be used.
+/// Reports shim problems while the Jellyfin drop-in is enabled, and `transcode.env` permission
+/// issues whenever either the Jellyfin drop-in or the worker service is enabled.
 pub fn jellyfin_shim_problem(cfg: &TranscodeConfigResponse) -> Option<JellyfinShimProblem> {
-    if !cfg.jellyfin_dropin_enabled {
-        return None;
+    if cfg.jellyfin_dropin_enabled {
+        if let Some(reason) = cfg
+            .shim_access_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(JellyfinShimProblem::NotRunnable(reason.to_string()));
+        }
+        if cfg.jellyfin_restart_required {
+            let path = cfg
+                .jellyfin_running_ffmpeg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/usr/lib/jellyfin-ffmpeg/ffmpeg");
+            return Some(JellyfinShimProblem::RestartRequired(path.to_string()));
+        }
+        if let Some(path) = cfg
+            .jellyfin_running_ffmpeg
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && *path != cfg.shim_path.trim())
+        {
+            return Some(JellyfinShimProblem::OtherFfmpeg(path.to_string()));
+        }
     }
-    if let Some(reason) = cfg
-        .shim_access_issue
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(JellyfinShimProblem::NotRunnable(reason.to_string()));
+    if cfg.jellyfin_dropin_enabled || cfg.worker_service_enabled {
+        if let Some(reason) = cfg
+            .transcode_env_access_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(JellyfinShimProblem::EnvNotReadable(reason.to_string()));
+        }
     }
-    cfg.jellyfin_running_ffmpeg
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty() && *path != cfg.shim_path.trim())
-        .map(|path| JellyfinShimProblem::OtherFfmpeg(path.to_string()))
+    None
 }
 
 fn jellyfin_shim_warning(
@@ -686,10 +722,20 @@ fn jellyfin_shim_warning(
             "Cluster.transcodeShimNotRunnable",
             &[("reason", reason.trim_end_matches('.'))],
         ),
+        JellyfinShimProblem::RestartRequired(path) => tt_with(
+            context,
+            "Cluster.transcodeJellyfinRestartRequired",
+            &[("path", &path)],
+        ),
         JellyfinShimProblem::OtherFfmpeg(path) => tt_with(
             context,
             "Cluster.transcodeJellyfinFfmpegMismatch",
             &[("path", &path)],
+        ),
+        JellyfinShimProblem::EnvNotReadable(reason) => tt_with(
+            context,
+            "Cluster.transcodeEnvNotReadable",
+            &[("reason", reason.trim_end_matches('.'))],
         ),
     })
 }
@@ -5165,8 +5211,28 @@ mod tests {
             Some(JellyfinShimProblem::NotRunnable(_))
         ));
 
-        // Unknown running path (Jellyfin stopped) is not reported as a mismatch.
+        // RestartRequired precedes OtherFfmpeg and falls back to NotRunnable when unrunnable.
         cfg.shim_access_issue = None;
+        cfg.jellyfin_restart_required = true;
+        assert_eq!(
+            jellyfin_shim_problem(&cfg),
+            Some(JellyfinShimProblem::RestartRequired(
+                "/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string()
+            ))
+        );
+
+        // EnvNotReadable surfaces on controllers when shim/ffmpeg are healthy.
+        cfg.jellyfin_restart_required = false;
+        cfg.jellyfin_running_ffmpeg = Some("/usr/lib/aetherflow/transcode/ffmpeg".to_string());
+        cfg.transcode_env_access_issue =
+            Some("The jellyfin user cannot enter /etc/aetherflow (mode 0750)".to_string());
+        assert!(matches!(
+            jellyfin_shim_problem(&cfg),
+            Some(JellyfinShimProblem::EnvNotReadable(_))
+        ));
+
+        // Unknown running path (Jellyfin stopped) is not reported as a mismatch when env is readable.
+        cfg.transcode_env_access_issue = None;
         cfg.jellyfin_running_ffmpeg = None;
         assert_eq!(jellyfin_shim_problem(&cfg), None);
 
@@ -5174,11 +5240,25 @@ mod tests {
         cfg.jellyfin_running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string());
         assert_eq!(jellyfin_shim_problem(&cfg), None);
 
-        // Older APIs omit both fields.
+        // On worker-only hosts (drop-in disabled, worker enabled), EnvNotReadable still surfaces.
+        cfg.worker_service_enabled = true;
+        cfg.transcode_env_access_issue =
+            Some("The jellyfin user cannot read /etc/aetherflow-transcode/transcode.env (mode 0600)".to_string());
+        assert!(matches!(
+            jellyfin_shim_problem(&cfg),
+            Some(JellyfinShimProblem::EnvNotReadable(_))
+        ));
+        cfg.worker_service_enabled = false;
+        cfg.transcode_env_access_issue = None;
+
+        // Older APIs omit the new fields.
         let parsed: TranscodeConfigResponse =
             serde_json::from_str(r#"{"jellyfin_dropin_enabled":true}"#).unwrap();
         assert_eq!(parsed.jellyfin_running_ffmpeg, None);
         assert_eq!(parsed.shim_access_issue, None);
+        assert_eq!(parsed.transcode_env_path, None);
+        assert_eq!(parsed.transcode_env_access_issue, None);
+        assert!(!parsed.jellyfin_restart_required);
     }
 
     #[test]

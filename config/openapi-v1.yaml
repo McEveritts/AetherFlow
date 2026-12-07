@@ -8104,6 +8104,24 @@ components:
           type:
             - string
             - 'null'
+        jellyfin_running_ffmpeg:
+          type:
+            - string
+            - 'null'
+        shim_access_issue:
+          type:
+            - string
+            - 'null'
+        transcode_env_path:
+          type:
+            - string
+            - 'null'
+        transcode_env_access_issue:
+          type:
+            - string
+            - 'null'
+        jellyfin_restart_required:
+          type: boolean
         api_restart_scheduled:
           type: boolean
         local:

@@ -679,6 +679,8 @@
     "transcodeJellyfinReportedLabel": "Jellyfin ffmpeg-sti",
     "transcodeShimNotRunnable": "Jellyfin kan ikke køre transcode-shimmen: {reason}. Transkodninger fejler, indtil det er rettet.",
     "transcodeJellyfinFfmpegMismatch": "Jellyfin bruger ffmpeg fra {path} i stedet for transcode-shimmen, så alle transkodninger bliver på denne server. Slå distribueret transkodning fra og til igen for at reparere det.",
+    "transcodeJellyfinRestartRequired": "Det opdaterede Jellyfin-transcode-drop-in er installeret, men Jellyfin kører stadig {path}. Genstart jellyfin.service når den er inaktiv for at aktivere transcode-shimmen.",
+    "transcodeEnvNotReadable": "Brugeren jellyfin kan ikke læse transcode-miljøfilen: {reason}. Worker- og shim-tilsidesættelser i transcode.env ignoreres, indtil dette er rettet.",
     "transcodeLocalPathsLabel": "Transkodnings- / temp-stier",
     "transcodeVersionHeading": "Tilpasning af jellyfin-ffmpeg-version",
     "transcodeVersionDescription": "Parrede servere skal køre samme jellyfin-ffmpeg-pakkeversion til fjerntranskodning. Afvigende workere falder tilbage til lokal kørsel, indtil versionerne stemmer overens.",

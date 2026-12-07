@@ -32,6 +32,8 @@ enum TargetOwnership<'a> {
     PreserveOrService(Option<&'a OwnershipMetadata>),
     /// Own as `root:aetherflow` (or `root:root` if `aetherflow` is absent) when `geteuid() == 0`.
     RootAetherflow,
+    /// Own as `root:jellyfin` (or `root:root` if `jellyfin` group is absent) when `geteuid() == 0`.
+    RootJellyfin,
     /// Own as `root:root` when `geteuid() == 0`.
     RootOwned,
 }
@@ -367,6 +369,14 @@ fn apply_fd_ownership_and_mode(
                 let gid = lookup_aetherflow_ugid()
                     .map(|(_, g)| g as libc::gid_t)
                     .unwrap_or(0);
+                Some((0, gid))
+            } else {
+                None
+            }
+        }
+        TargetOwnership::RootJellyfin => {
+            if euid == 0 {
+                let gid = lookup_group_gid("jellyfin").unwrap_or(0) as libc::gid_t;
                 Some((0, gid))
             } else {
                 None
@@ -1544,17 +1554,131 @@ pub fn atomic_write_bytes_with_mode(
         drop(tmp_file);
 
         fs::rename(&tmp_path, target).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            ReleaseError::io(
+        let _ = fs::remove_file(&tmp_path);
+        ReleaseError::io(
+            format!(
+                "atomically renaming {} -> {}",
+                tmp_path.display(),
+                target.display()
+            ),
+            e,
+        )
+    })?;
+    Ok(())
+    }
+}
+
+/// Atomically writes `contents` to `target` with `root:root` ownership (when `geteuid() == 0`)
+/// and explicit `mode`.
+pub(crate) fn atomic_write_bytes_root_owned(
+    target: &Path,
+    contents: &[u8],
+    mode: u32,
+) -> ReleaseResult<()> {
+    #[cfg(unix)]
+    {
+        let mut slice = contents;
+        atomic_publish_from_reader_unix(&mut slice, target, mode, TargetOwnership::RootOwned)
+    }
+    #[cfg(not(unix))]
+    {
+        atomic_write_bytes_with_mode(target, contents, mode)
+    }
+}
+
+/// Atomically writes `contents` to `target` with `root:jellyfin` ownership (when `geteuid() == 0`)
+/// and explicit `mode`.
+pub(crate) fn atomic_write_bytes_root_jellyfin(
+    target: &Path,
+    contents: &[u8],
+    mode: u32,
+) -> ReleaseResult<()> {
+    #[cfg(unix)]
+    {
+        let mut slice = contents;
+        atomic_publish_from_reader_unix(&mut slice, target, mode, TargetOwnership::RootJellyfin)
+    }
+    #[cfg(not(unix))]
+    {
+        atomic_write_bytes_with_mode(target, contents, mode)
+    }
+}
+
+/// Ensures `dir` has group/other search bits (`0o011`) set without following symlinks.
+/// Returns `Ok(true)` when permissions changed.
+pub(crate) fn ensure_dir_searchable_nofollow(dir: &Path) -> ReleaseResult<bool> {
+    #[cfg(unix)]
+    {
+        let dir_file = open_dir_nofollow(dir)?;
+        let st = fstat_fd(dir_file.as_raw_fd(), dir, "fstat directory")?;
+        let mode = st.st_mode & 0o7777;
+        if (mode & 0o011) == 0o011 {
+            return Ok(false);
+        }
+        let new_mode = mode | 0o011;
+        if unsafe { libc::fchmod(dir_file.as_raw_fd(), new_mode as libc::mode_t) } != 0 {
+            return Err(ReleaseError::io(
                 format!(
-                    "atomically renaming {} -> {}",
-                    tmp_path.display(),
-                    target.display()
+                    "setting search bits {:o} on directory {}",
+                    new_mode,
+                    dir.display()
                 ),
-                e,
-            )
-        })?;
-        Ok(())
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
+}
+
+/// Ensures an existing regular non-symlink `transcode.env` file is owned by `root:jellyfin`
+/// (when running as root) and has group-read (`0o040`) without world-write (`0o002`).
+pub(crate) fn ensure_file_root_jellyfin_readable_nofollow(path: &Path) -> ReleaseResult<bool> {
+    #[cfg(unix)]
+    {
+        let file = open_existing_regular_file_nofollow(path)?;
+        let st = fstat_fd(file.as_raw_fd(), path, "fstat transcode env file")?;
+        if st.st_nlink != 1 {
+            return Err(ReleaseError::PathValidation {
+                path: path.to_path_buf(),
+                reason: "refusing hard-linked transcode env file".to_string(),
+            });
+        }
+        let mut changed = false;
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            let target_gid = lookup_group_gid("jellyfin").unwrap_or(0) as libc::gid_t;
+            if st.st_uid != 0 || st.st_gid != target_gid {
+                if unsafe { libc::fchown(file.as_raw_fd(), 0, target_gid) } != 0 {
+                    return Err(ReleaseError::io(
+                        format!("fchown 0:{} on {}", target_gid, path.display()),
+                        std::io::Error::last_os_error(),
+                    ));
+                }
+                changed = true;
+            }
+        }
+        let mode = st.st_mode & 0o7777;
+        if (mode & 0o040) == 0 || (mode & 0o002) != 0 {
+            let new_mode = (mode & !0o002) | 0o040;
+            if unsafe { libc::fchmod(file.as_raw_fd(), new_mode as libc::mode_t) } != 0 {
+                return Err(ReleaseError::io(
+                    format!("fchmod {:o} on {}", new_mode, path.display()),
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
     }
 }
 
@@ -3509,6 +3633,39 @@ impl OwnershipMetadata {
             None
         }
     }
+}
+
+/// Resolves a named Unix group's GID via thread-safe `getgrnam_r`.
+#[cfg(unix)]
+pub(crate) fn lookup_group_gid(groupname: &str) -> Option<u32> {
+    let name = CString::new(groupname).ok()?;
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    let mut buf_len = 4096usize;
+    while buf_len <= 16 * 1024 {
+        let mut buf = vec![0 as libc::c_char; buf_len];
+        let rc = unsafe {
+            libc::getgrnam_r(
+                name.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            return Some(grp.gr_gid);
+        }
+        if rc == libc::ERANGE {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 /// Resolves any named Unix account's `(uid, gid)` via thread-safe `getpwnam_r`.

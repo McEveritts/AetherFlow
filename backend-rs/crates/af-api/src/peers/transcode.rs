@@ -114,6 +114,7 @@ const WORKER_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const KILL_SIGNAL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const JELLYFIN_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const JELLYFIN_PROBE_MAX_BODY_BYTES: usize = 256 * 1024;
+const JELLYFIN_SESSIONS_MAX_BODY_BYTES: usize = 1024 * 1024;
 const JELLYFIN_ENABLE_PROBE_RETRIES: usize = 5;
 const JELLYFIN_ENABLE_PROBE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_PARITY_TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,12 +208,30 @@ pub(crate) enum JellyfinFfmpegProbeOutcome {
     ReachableMissingPath,
 }
 
+/// Live playback activity reported by the local Jellyfin `/Sessions` API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JellyfinPlaybackStatus {
+    /// Jellyfin responded cleanly with zero sessions carrying an active `NowPlayingItem`.
+    Idle,
+    /// Jellyfin responded with at least one session actively playing media.
+    Busy(usize),
+    /// Jellyfin is unconfigured, unreachable, or returned an invalid/oversized payload (fail closed).
+    Unknown,
+}
+
 /// Injectable local Jellyfin API probe for `GET`/`PUT /api/v1/admin/peers/transcode`.
 pub(crate) trait JellyfinFfmpegProbe: Send + Sync {
     fn probe_reported_ffmpeg<'a>(
         &'a self,
         runtime: &'a PeerRuntime,
     ) -> BoxFuture<'a, JellyfinFfmpegProbeOutcome>;
+
+    fn probe_playback_status<'a>(
+        &'a self,
+        _runtime: &'a PeerRuntime,
+    ) -> BoxFuture<'a, JellyfinPlaybackStatus> {
+        Box::pin(async { JellyfinPlaybackStatus::Unknown })
+    }
 }
 
 struct ProductionJellyfinFfmpegProbe;
@@ -223,6 +242,13 @@ impl JellyfinFfmpegProbe for ProductionJellyfinFfmpegProbe {
         runtime: &'a PeerRuntime,
     ) -> BoxFuture<'a, JellyfinFfmpegProbeOutcome> {
         Box::pin(async move { probe_local_jellyfin_ffmpeg_path(runtime).await })
+    }
+
+    fn probe_playback_status<'a>(
+        &'a self,
+        runtime: &'a PeerRuntime,
+    ) -> BoxFuture<'a, JellyfinPlaybackStatus> {
+        Box::pin(async move { probe_local_jellyfin_playback_status(runtime).await })
     }
 }
 
@@ -343,6 +369,67 @@ async fn probe_local_jellyfin_ffmpeg_path(runtime: &PeerRuntime) -> JellyfinFfmp
         JellyfinFfmpegProbeOutcome::ReachableMissingPath
     } else {
         JellyfinFfmpegProbeOutcome::NotConfiguredOrUnreachable
+    }
+}
+
+async fn probe_local_jellyfin_playback_status(runtime: &PeerRuntime) -> JellyfinPlaybackStatus {
+    let creds = runtime
+        .db
+        .read(
+            &runtime.local_server_name(),
+            "jellyfin_playback_probe",
+            |conn| Ok(load_local_jellyfin_credentials(conn)),
+        )
+        .await
+        .ok()
+        .flatten();
+    let Some(creds) = creds else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+    let Ok(clean_url) = af_services::validate_server_url(&creds.url) else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+    let Ok(mut token_hv) = HeaderValue::from_str(&creds.api_key) else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+    token_hv.set_sensitive(true);
+
+    let Ok(client) = af_services::streaming_http_client_builder()
+        .connect_timeout(JELLYFIN_PROBE_TIMEOUT)
+        .timeout(JELLYFIN_PROBE_TIMEOUT)
+        .build()
+    else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+
+    let Ok(resp) = client
+        .get(format!("{clean_url}/Sessions"))
+        .header(header::ACCEPT, "application/json")
+        .header("X-Emby-Token", token_hv)
+        .send()
+        .await
+    else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+    if !resp.status().is_success() {
+        return JellyfinPlaybackStatus::Unknown;
+    }
+    let Ok(bytes) = super::read_bounded_reqwest_body(resp, JELLYFIN_SESSIONS_MAX_BODY_BYTES).await
+    else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+    let Ok(serde_json::Value::Array(sessions)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return JellyfinPlaybackStatus::Unknown;
+    };
+    let active = sessions
+        .iter()
+        .filter(|entry| entry.get("NowPlayingItem").is_some_and(|v| !v.is_null()))
+        .count();
+    if active == 0 {
+        JellyfinPlaybackStatus::Idle
+    } else {
+        JellyfinPlaybackStatus::Busy(active)
     }
 }
 
@@ -489,6 +576,8 @@ pub(crate) struct TranscodeRuntimeState {
     remote_load: StdMutex<HashMap<String, WorkerLoadSnapshot>>,
     last_notified_mismatch: StdMutex<HashMap<String, (String, String)>>,
     jellyfin_probe: StdMutex<Arc<dyn JellyfinFfmpegProbe>>,
+    jellyfin_restart_pending: AtomicBool,
+    jellyfin_reconcile_restart_attempted: AtomicBool,
     dispatcher_socket_override: StdMutex<Option<PathBuf>>,
     worker_socket_override: StdMutex<Option<PathBuf>>,
     remote_start_timeout: StdMutex<Duration>,
@@ -517,6 +606,8 @@ impl TranscodeRuntimeState {
             remote_load: StdMutex::new(HashMap::new()),
             last_notified_mismatch: StdMutex::new(HashMap::new()),
             jellyfin_probe: StdMutex::new(Arc::new(ProductionJellyfinFfmpegProbe)),
+            jellyfin_restart_pending: AtomicBool::new(false),
+            jellyfin_reconcile_restart_attempted: AtomicBool::new(false),
             dispatcher_socket_override: StdMutex::new(None),
             worker_socket_override: StdMutex::new(None),
             remote_start_timeout: StdMutex::new(RECOMMENDED_DISPATCHER_REMOTE_START_TIMEOUT),
@@ -562,6 +653,15 @@ impl TranscodeRuntimeState {
             .get(link_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub(crate) fn total_remote_active_jobs(&self) -> usize {
+        self.active_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .sum()
     }
 
     pub(crate) fn try_acquire_job_slot(
@@ -4989,12 +5089,146 @@ pub(crate) async fn start_dispatcher_if_configured(runtime: &Arc<PeerRuntime>) {
     reconcile_dispatcher_if_configured(runtime).await;
 }
 
+async fn maybe_reconcile_jellyfin_restart_when_idle(runtime: &Arc<PeerRuntime>) {
+    if runtime
+        .transcode_state
+        .jellyfin_reconcile_restart_attempted
+        .load(AtomicOrdering::Acquire)
+    {
+        return;
+    }
+
+    let local_active = runtime
+        .transcode_state
+        .prune_and_count_local_jobs_by_resource()
+        .total();
+    let remote_active = runtime.transcode_state.total_remote_active_jobs();
+    if local_active > 0 || remote_active > 0 {
+        runtime
+            .transcode_state
+            .jellyfin_restart_pending
+            .store(true, AtomicOrdering::Release);
+        tracing::info!(
+            local_active,
+            remote_active,
+            "Deferring jellyfin.service restart until active transcode jobs finish"
+        );
+        return;
+    }
+
+    let probe = runtime
+        .transcode_state
+        .jellyfin_probe
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match probe.probe_playback_status(runtime).await {
+        JellyfinPlaybackStatus::Busy(sessions) => {
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(true, AtomicOrdering::Release);
+            tracing::info!(
+                sessions,
+                "Deferring jellyfin.service restart until active Jellyfin playback sessions finish"
+            );
+            return;
+        }
+        JellyfinPlaybackStatus::Unknown => {
+            runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .store(true, AtomicOrdering::Release);
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(false, AtomicOrdering::Release);
+            tracing::warn!(
+                "Jellyfin needs a restart to apply the updated transcode drop-in, but Jellyfin playback status could not be verified; restart jellyfin.service manually when idle"
+            );
+            return;
+        }
+        JellyfinPlaybackStatus::Idle => {}
+    }
+
+    match runtime
+        .transcode_runner
+        .dispatch(&PeerTranscodeRequest::RestartJellyfinIfIdle)
+        .await
+        .and_then(|resp| resp.into_mutation())
+    {
+        Ok(report) if report.changed => {
+            runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .store(true, AtomicOrdering::Release);
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(false, AtomicOrdering::Release);
+            tracing::info!(
+                detail = %report.detail,
+                "Restarted idle jellyfin.service to activate updated transcode drop-in"
+            );
+        }
+        Ok(report) if !report.changed && report.detail.contains("active ffmpeg child") => {
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(true, AtomicOrdering::Release);
+            tracing::info!(
+                detail = %report.detail,
+                "Deferred jellyfin.service restart because an active ffmpeg child process is running"
+            );
+        }
+        Ok(report) => {
+            runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .store(true, AtomicOrdering::Release);
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(false, AtomicOrdering::Release);
+            tracing::debug!(
+                detail = %report.detail,
+                "Completed Jellyfin restart reconciliation check"
+            );
+        }
+        Err(err) => {
+            runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .store(true, AtomicOrdering::Release);
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(false, AtomicOrdering::Release);
+            tracing::warn!(
+                %err,
+                "Failed automatic idle restart of jellyfin.service; restart jellyfin.service manually when idle"
+            );
+        }
+    }
+}
+
 /// Reconciles the local Jellyfin transcode dispatcher on boot and every 15-second peer health
 /// tick: returns immediately when the dispatcher is already active or no peer identity exists,
 /// logs a warning on transient `InspectJellyfinPaths` failures instead of failing silently, and
 /// automatically starts the dispatcher once `dropin_enabled && shim_installed` succeeds.
 pub(crate) async fn reconcile_dispatcher_if_configured(runtime: &Arc<PeerRuntime>) {
     if runtime.transcode_state.is_dispatcher_active().await {
+        if runtime
+            .transcode_state
+            .jellyfin_restart_pending
+            .load(AtomicOrdering::Acquire)
+            && !runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .load(AtomicOrdering::Acquire)
+        {
+            maybe_reconcile_jellyfin_restart_when_idle(runtime).await;
+        }
         return;
     }
 
@@ -5032,6 +5266,9 @@ pub(crate) async fn reconcile_dispatcher_if_configured(runtime: &Arc<PeerRuntime
         let _ = refresh_local_capabilities_if_stale(runtime).await;
         if let Err(err) = ensure_dispatcher_started(runtime).await {
             tracing::warn!(%err, "Failed starting transcode dispatcher during reconciliation");
+        }
+        if paths.jellyfin_restart_required {
+            maybe_reconcile_jellyfin_restart_when_idle(runtime).await;
         }
     }
 }
@@ -6477,6 +6714,13 @@ pub struct TranscodeConfigResponse {
     pub jellyfin_running_ffmpeg: Option<String>,
     /// Why the `jellyfin` user cannot execute the shim, when it cannot.
     pub shim_access_issue: Option<String>,
+    /// Transcode environment file path configured for the shim/worker, when transcoding is configured.
+    pub transcode_env_path: Option<String>,
+    /// Why the `jellyfin` user cannot read `transcode.env`, when it cannot.
+    pub transcode_env_access_issue: Option<String>,
+    /// `true` when the managed drop-in is up to date on disk but Jellyfin still runs another ffmpeg
+    /// and only needs a restart to activate the shim.
+    pub jellyfin_restart_required: bool,
     pub api_restart_scheduled: bool,
     pub dispatch_policy: String,
     /// Cap on concurrent local hardware (GPU) jobs on the controller.
@@ -6558,6 +6802,9 @@ fn default_jellyfin_paths() -> JellyfinTranscodePaths {
         jellyfin_gid: None,
         jellyfin_running_ffmpeg: None,
         shim_access_issue: None,
+        transcode_env_path: None,
+        transcode_env_access_issue: None,
+        jellyfin_restart_required: false,
     }
 }
 
@@ -6922,6 +7169,9 @@ async fn build_transcode_config_response(
         jellyfin_reported_ffmpeg,
         jellyfin_running_ffmpeg: paths.jellyfin_running_ffmpeg,
         shim_access_issue: paths.shim_access_issue,
+        transcode_env_path: paths.transcode_env_path,
+        transcode_env_access_issue: paths.transcode_env_access_issue,
+        jellyfin_restart_required: paths.jellyfin_restart_required,
         api_restart_scheduled: false,
         dispatch_policy: dispatch_policy_enum.as_str().to_string(),
         local_max_jobs: local_job_caps.gpu as i64,
@@ -7519,6 +7769,14 @@ async fn put_transcode_settings_inner(
                 .await
                 .and_then(|resp| resp.into_mutation())
                 .map_err(|err| map_transcode_runner_error(err, &server, "enable_jellyfin"))?;
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(false, AtomicOrdering::Release);
+            runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .store(false, AtomicOrdering::Release);
 
             // `EnableJellyfin` already ran the shim as `jellyfin` and confirmed that the restarted
             // Jellyfin process uses it. As a second opinion, ask Jellyfin's API (retrying briefly
@@ -7642,6 +7900,14 @@ async fn put_transcode_settings_inner(
                 .await
                 .and_then(|resp| resp.into_mutation())
                 .map_err(|err| map_transcode_runner_error(err, &server, "disable_jellyfin"))?;
+            runtime
+                .transcode_state
+                .jellyfin_restart_pending
+                .store(false, AtomicOrdering::Release);
+            runtime
+                .transcode_state
+                .jellyfin_reconcile_restart_attempted
+                .store(false, AtomicOrdering::Release);
 
             // Tear down controller transcode exports for all configured workers and send
             // best-effort remote mount teardown to enabled workers without failing local disable

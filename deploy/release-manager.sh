@@ -4088,6 +4088,283 @@ install_packaged_unit() {
     log_info "Installed systemd unit ${dest} from ${src}."
 }
 
+is_managed_transcode_file() {
+    local path="$1"
+    local header="# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+    [[ ! -L "${path}" && -f "${path}" ]] || return 1
+    local first_line=""
+    IFS= read -r first_line < "${path}" || true
+    [[ "${first_line%$'\r'}" == "${header}" ]]
+}
+
+logical_transcode_path() {
+    local raw="$1"
+    if [[ -n "${EFFECTIVE_RELEASE_ROOT:-}" ]]; then
+        local root_prefix="${EFFECTIVE_RELEASE_ROOT%/}"
+        if [[ "${raw}" == "${root_prefix}/"* ]]; then
+            printf '/%s\n' "${raw#"${root_prefix}/"}"
+            return 0
+        fi
+    fi
+    printf '%s\n' "${raw}"
+}
+
+escape_systemd_specifiers_sh() {
+    local raw="$1"
+    printf '%s' "${raw//%/%%}"
+}
+
+atomic_write_transcode_file_if_changed() {
+    local dest="$1"
+    local mode="$2"
+    local content="$3"
+    local dest_dir tmp_file=""
+    dest_dir="$(dirname "${dest}")"
+    if [[ -L "${dest_dir}" || -L "${dest}" ]]; then
+        printf 'Refusing symlinked transcode file path: %s\n' "${dest}" >&2
+        return 1
+    fi
+    mkdir -p "${dest_dir}" || return 1
+    tmp_file="$(mktemp "${dest_dir}/.$(basename "${dest}").tmp.XXXXXX")" || return 1
+    if ! printf '%s' "${content}" > "${tmp_file}"; then
+        rm -f "${tmp_file}"
+        return 1
+    fi
+    if [[ -f "${dest}" ]] && cmp -s "${tmp_file}" "${dest}"; then
+        rm -f "${tmp_file}"
+        return 0
+    fi
+    if ! chmod "${mode}" "${tmp_file}" || ! mv -Tf "${tmp_file}" "${dest}"; then
+        rm -f "${tmp_file}"
+        return 1
+    fi
+    return 10
+}
+
+parse_worker_exec_binary_sh() {
+    local unit_path="$1"
+    local line="" rest="" bin=""
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ "${line}" == ExecStart=* ]]; then
+            rest="${line#ExecStart=}"
+            if [[ "${rest}" == *" worker" ]]; then
+                bin="${rest% worker}"
+                bin="${bin//%%/%}"
+                if [[ -n "${bin}" && "${bin}" != *[[:space:]]* ]]; then
+                    printf '%s\n' "${bin}"
+                    return 0
+                fi
+            fi
+        fi
+    done < "${unit_path}"
+    return 1
+}
+
+reconcile_peer_transcode_state() {
+    local shim_path="$1"
+    local managed_hdr="# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+    local transcode_env_logical="/etc/aetherflow-transcode/transcode.env"
+    local jf_dropin_dir="${SYSTEMD_UNITS_DST}/jellyfin.service.d"
+    local jf_conf="${jf_dropin_dir}/20-aetherflow-transcode.conf"
+    local jf_env="${jf_dropin_dir}/20-aetherflow-transcode.env"
+    local worker_unit="${SYSTEMD_UNITS_DST}/af-transcode-worker.service"
+    local api_dropin_dir="${SYSTEMD_UNITS_DST}/aetherflow-api.service.d"
+    local api_conf="${api_dropin_dir}/20-aetherflow-transcode.conf"
+    local runner_dropin_dir="${SYSTEMD_UNITS_DST}/aetherflow-runner.service.d"
+    local runner_conf="${runner_dropin_dir}/20-aetherflow-transcode.conf"
+
+    local check_path=""
+    for check_path in "${SYSTEMD_UNITS_DST}" "${jf_dropin_dir}" "${jf_conf}" "${jf_env}" "${worker_unit}" "${api_dropin_dir}" "${api_conf}" "${runner_dropin_dir}" "${runner_conf}"; do
+        if [[ -L "${check_path}" ]]; then
+            printf 'Refusing symlinked peer transcode path: %s\n' "${check_path}" >&2
+            return 1
+        fi
+    done
+
+    local shim_present=0 any_managed=0
+    if [[ ! -L "${shim_path}" && -f "${shim_path}" ]]; then
+        shim_present=1
+    fi
+    if is_managed_transcode_file "${jf_conf}" || is_managed_transcode_file "${worker_unit}" || is_managed_transcode_file "${api_conf}" || is_managed_transcode_file "${runner_conf}"; then
+        any_managed=1
+    fi
+    if [[ "${shim_present}" -eq 0 && "${any_managed}" -eq 0 ]]; then
+        return 0
+    fi
+
+    local etc_base new_env_dir new_env_file legacy_env_file
+    etc_base="$(dirname "${ENV_DIR:-/etc/aetherflow}")"
+    new_env_dir="${etc_base}/aetherflow-transcode"
+    new_env_file="${new_env_dir}/transcode.env"
+    legacy_env_file="${ENV_DIR:-/etc/aetherflow}/transcode.env"
+    if [[ -L "${new_env_dir}" || -L "${new_env_file}" ]]; then
+        printf 'Refusing symlinked transcode environment path: %s\n' "${new_env_file}" >&2
+        return 1
+    fi
+    if [[ -e "${new_env_file}" && ! -f "${new_env_file}" ]]; then
+        printf 'Refusing non-regular transcode environment file: %s\n' "${new_env_file}" >&2
+        return 1
+    fi
+    mkdir -p "${new_env_dir}" || return 1
+    chmod 0755 "${new_env_dir}" || return 1
+
+    if [[ ! -e "${new_env_file}" ]]; then
+        if [[ -L "${legacy_env_file}" ]]; then
+            printf 'Refusing symlinked legacy transcode environment file: %s\n' "${legacy_env_file}" >&2
+            return 1
+        fi
+        local tmp_env=""
+        tmp_env="$(mktemp "${new_env_dir}/.transcode.env.tmp.XXXXXX")" || return 1
+        if [[ -f "${legacy_env_file}" ]]; then
+            if ! cp -f -- "${legacy_env_file}" "${tmp_env}"; then
+                rm -f -- "${tmp_env}"
+                return 1
+            fi
+        else
+            if ! cat <<'EOF' > "${tmp_env}"
+# AetherFlow distributed transcoding configuration (secret-free).
+# Loaded by af-transcode-worker.service, jellyfin.service, aetherflow-api.service,
+# and aetherflow-runner.service. Never place API keys, tokens, or secrets in this file.
+#
+# Override the real ffmpeg binary executed by the shim and worker:
+# AF_TRANSCODE_REAL_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg
+#
+# Override the maximum concurrent transcode jobs allowed on this worker (1..=64):
+# AF_TRANSCODE_WORKER_MAX_JOBS=8
+#
+# Optional per-job software/filter thread cap (e.g. 4-8 on multi-NUMA hosts):
+# AF_TRANSCODE_FFMPEG_THREADS=
+#
+# Cross-vendor backend adaptation mode (off, gpu, prefer_qsv, or all for QSV<->VA-API or CPU overflow):
+# AF_TRANSCODE_ADAPT_BACKEND=off
+#
+# Enable hardware Vulkan Compute for libplacebo HDR tone-mapping and *_vulkan filters (true/false):
+# AF_TRANSCODE_VULKAN_COMPUTE=true
+#
+# Scale via scale_vaapi before Vulkan libplacebo HDR tone-mapping (default true; set false to disable):
+# AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP=true
+#
+# Enable experimental Vulkan Video hardware decode/encode (-hwaccel vulkan, *_vulkan codecs; off by default):
+# AF_TRANSCODE_VULKAN_VIDEO=false
+#
+# Enable Mesa Rusticl OpenCL for AMD HDR tone-mapping on workers:
+# RUSTICL_ENABLE=radeonsi
+#
+# Override host-local Mesa shader cache path or max size on workers:
+# MESA_SHADER_CACHE_DIR=/var/cache/aetherflow-transcode-worker/mesa-cache
+# MESA_SHADER_CACHE_MAX_SIZE=512M
+#
+# Worker handshake timeout in milliseconds (raise e.g. to 3000 on high-RTT WAN links):
+# AF_TRANSCODE_HANDSHAKE_TIMEOUT_MS=2000
+#
+# Controller dispatch policy (remote_first, local_first, or balanced):
+# AF_TRANSCODE_DISPATCH_POLICY=remote_first
+#
+# Local GPU (hardware) job cap for local_first / balanced dispatch:
+# AF_TRANSCODE_LOCAL_MAX_JOBS=2
+#
+# Local CPU (software and Live TV) job cap; defaults to AF_TRANSCODE_LOCAL_MAX_JOBS:
+# AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=2
+EOF
+            then
+                rm -f -- "${tmp_env}"
+                return 1
+            fi
+        fi
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]] && getent group jellyfin >/dev/null 2>&1; then
+            if ! chown root:jellyfin "${tmp_env}"; then
+                rm -f -- "${tmp_env}"
+                return 1
+            fi
+        fi
+        if ! chmod 0640 "${tmp_env}" || ! mv -Tf -- "${tmp_env}" "${new_env_file}"; then
+            rm -f -- "${tmp_env}"
+            return 1
+        fi
+        log_info "Migrated transcode environment file to ${new_env_file}."
+    else
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]] && getent group jellyfin >/dev/null 2>&1; then
+            chown root:jellyfin "${new_env_file}" || return 1
+        fi
+        chmod g+r,o-w "${new_env_file}" || return 1
+    fi
+
+    local escaped_env=""
+    escaped_env="$(escape_systemd_specifiers_sh "${transcode_env_logical}")"
+
+    if is_managed_transcode_file "${jf_conf}"; then
+        if [[ -e "${jf_env}" ]] && ! is_managed_transcode_file "${jf_env}"; then
+            log_warn "Skipping Jellyfin transcode drop-in reconciliation because ${jf_env} is unmanaged."
+        else
+            local shim_logical jf_env_logical escaped_jf_env rendered_jf_env rendered_jf_conf write_rc=0
+            shim_logical="$(logical_transcode_path "${shim_path}")"
+            jf_env_logical="$(logical_transcode_path "${jf_env}")"
+            escaped_jf_env="$(escape_systemd_specifiers_sh "${jf_env_logical}")"
+            rendered_jf_env="${managed_hdr}"$'\n'"# Replaces the stock --ffmpeg option from /etc/default/jellyfin with the AetherFlow shim."$'\n'"JELLYFIN_FFMPEG_OPT=--ffmpeg=${shim_logical}"$'\n'
+            rendered_jf_conf="${managed_hdr}"$'\n'"[Service]"$'\n'"EnvironmentFile=-${escaped_env}"$'\n'"EnvironmentFile=-${escaped_jf_env}"$'\n'"Environment=JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg"$'\n'"Environment=TMPDIR=/var/cache/jellyfin/af-tmp"$'\n'
+            write_rc=0
+            atomic_write_transcode_file_if_changed "${jf_env}" "0644" "${rendered_jf_env}" || write_rc=$?
+            if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
+                return 1
+            fi
+            local env_changed="${write_rc}"
+            write_rc=0
+            atomic_write_transcode_file_if_changed "${jf_conf}" "0644" "${rendered_jf_conf}" || write_rc=$?
+            if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
+                return 1
+            fi
+            if [[ "${env_changed}" -eq 10 || "${write_rc}" -eq 10 ]]; then
+                log_info "Reconciled managed Jellyfin transcode drop-in ${jf_conf}."
+            fi
+        fi
+    fi
+
+    if is_managed_transcode_file "${worker_unit}"; then
+        local worker_bin_logical=""
+        if [[ -f "${CURRENT_LINK}/bin/af-transcode" ]]; then
+            worker_bin_logical="$(logical_transcode_path "${CURRENT_LINK}/bin/af-transcode")"
+        elif [[ -f "${CURRENT_LINK}/af-transcode" ]]; then
+            worker_bin_logical="$(logical_transcode_path "${CURRENT_LINK}/af-transcode")"
+        else
+            worker_bin_logical="$(parse_worker_exec_binary_sh "${worker_unit}" || true)"
+        fi
+        if [[ -n "${worker_bin_logical}" ]]; then
+            local escaped_bin rendered_worker write_rc=0
+            escaped_bin="$(escape_systemd_specifiers_sh "${worker_bin_logical}")"
+            rendered_worker="${managed_hdr}"$'\n'"[Unit]"$'\n'"Description=AetherFlow Peer Transcode Worker"$'\n'"After=network-online.target"$'\n'"Wants=network-online.target"$'\n'$'\n'"[Service]"$'\n'"Type=simple"$'\n'"User=jellyfin"$'\n'"Group=jellyfin"$'\n'"SupplementaryGroups=render video"$'\n'"RuntimeDirectory=aetherflow-transcode-worker"$'\n'"RuntimeDirectoryMode=0750"$'\n'"CacheDirectory=aetherflow-transcode-worker"$'\n'"CacheDirectoryMode=0750"$'\n'"WorkingDirectory=/run/aetherflow-transcode-worker"$'\n'"Environment=MESA_SHADER_CACHE_DIR=/var/cache/aetherflow-transcode-worker/mesa-cache"$'\n'"Environment=MESA_SHADER_CACHE_MAX_SIZE=512M"$'\n'"EnvironmentFile=-${escaped_env}"$'\n'"Environment=AF_TRANSCODE_WORKER_SOCK=/run/aetherflow-transcode-worker/worker.sock"$'\n'"Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660"$'\n'"ExecStart=${escaped_bin} worker"$'\n'"Restart=on-failure"$'\n'"RestartSec=2"$'\n'"NoNewPrivileges=yes"$'\n'"PrivateNetwork=yes"$'\n'"RestrictAddressFamilies=AF_UNIX"$'\n'"ProtectSystem=strict"$'\n'"ProtectHome=read-only"$'\n'"DevicePolicy=closed"$'\n'"DeviceAllow=char-drm rw"$'\n'"DeviceAllow=/dev/dri rw"$'\n'"DeviceAllow=/dev/kfd rw"$'\n'"DeviceAllow=char-nvidia-frontend rw"$'\n'"DeviceAllow=char-nvidia-uvm rw"$'\n'"DeviceAllow=char-nvidia-caps rw"$'\n'"DeviceAllow=/dev/nvidiactl rw"$'\n'"DeviceAllow=/dev/nvidia-modeset rw"$'\n'"DeviceAllow=/dev/nvidia-uvm rw"$'\n'"DeviceAllow=/dev/nvidia-uvm-tools rw"$'\n'"ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin"$'\n'$'\n'"[Install]"$'\n'"WantedBy=multi-user.target"$'\n'
+            write_rc=0
+            atomic_write_transcode_file_if_changed "${worker_unit}" "0644" "${rendered_worker}" || write_rc=$?
+            if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
+                return 1
+            fi
+            if [[ "${write_rc}" -eq 10 ]]; then
+                log_info "Updated managed transcode worker unit ${worker_unit}."
+            fi
+        fi
+    fi
+
+    if is_managed_transcode_file "${api_conf}"; then
+        local rendered_api write_rc=0
+        rendered_api="${managed_hdr}"$'\n'"[Service]"$'\n'"EnvironmentFile=-${escaped_env}"$'\n'"SupplementaryGroups=jellyfin"$'\n'"ReadWritePaths=-/run/aetherflow-transcode -/run/aetherflow-transcode-worker"$'\n'
+        atomic_write_transcode_file_if_changed "${api_conf}" "0644" "${rendered_api}" || write_rc=$?
+        if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
+            return 1
+        fi
+    fi
+
+    if is_managed_transcode_file "${runner_conf}"; then
+        local rendered_runner write_rc=0
+        rendered_runner="${managed_hdr}"$'\n'"[Service]"$'\n'"EnvironmentFile=-${escaped_env}"$'\n'
+        atomic_write_transcode_file_if_changed "${runner_conf}" "0644" "${rendered_runner}" || write_rc=$?
+        if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
 restart_systemd_units() {
     verify_isolated_systemd_lifecycle_authorized
     if [[ -d "${CURRENT_LINK}/deploy/systemd" ]]; then
@@ -4177,6 +4454,7 @@ restart_systemd_units() {
             printf 'Refusing symlinked transcode binary source: %s\n' "${transcode_src}" >&2
             return 1
         fi
+        chmod go+x "${shim_parent}" "${shim_dir}" || return 1
         if [[ -f "${transcode_src}" && -x "${transcode_src}" ]]; then
             local tmp_shim=""
             tmp_shim="$(mktemp "${shim_dir}/.ffmpeg.tmp.XXXXXX")" || return 1
@@ -4187,6 +4465,8 @@ restart_systemd_units() {
             log_info "Refreshed transcode shim ${shim_path} from ${transcode_src}."
         fi
     fi
+
+    reconcile_peer_transcode_state "${shim_path}" || return 1
 
     systemctl daemon-reload || return 1
 

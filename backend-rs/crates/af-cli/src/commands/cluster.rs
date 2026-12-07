@@ -220,6 +220,23 @@ pub struct JellyfinShimDiagnostic {
     /// cannot run it or runs another ffmpeg, `None` when unknown (Jellyfin stopped). `None` when
     /// the drop-in is disabled.
     pub jellyfin_uses_shim: Option<bool>,
+    /// `true` when the updated drop-in is installed on disk, but Jellyfin has not been restarted yet.
+    pub jellyfin_restart_required: bool,
+}
+
+/// Local transcode worker state on this host (separate from outbound offload settings in `transcode_worker`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalTranscodeWorkerDiagnostic {
+    pub available: bool,
+    pub error: Option<String>,
+    pub service_installed: bool,
+    pub service_active: bool,
+    pub inbound_transcode_grant_active: bool,
+    pub transcode_mount_count: usize,
+    pub transcode_env_path: Option<String>,
+    pub transcode_env_readable_by_jellyfin: Option<bool>,
+    pub transcode_env_access_issue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +260,8 @@ pub struct ClusterDiagnoseReport {
     pub exports: Vec<ExportDiagnosticEntry>,
     pub mounts: Vec<MountDiagnosticEntry>,
     pub transcode_worker: TranscodeWorkerDiagnostic,
+    #[serde(default)]
+    pub local_transcode_worker: LocalTranscodeWorkerDiagnostic,
     #[serde(default)]
     pub jellyfin_shim: JellyfinShimDiagnostic,
     pub audit: Vec<AuditDiagnosticEntry>,
@@ -321,23 +340,50 @@ pub(crate) fn resolve_cluster_db_path(
 }
 
 fn open_readonly_db(db_path: &Path) -> CliResult<Connection> {
-    if !db_path.exists() {
-        return Err(CliError::Execution(format!(
-            "SQLite database not found at {}",
-            db_path.display()
-        )));
-    }
-    if !db_path.is_file() {
-        return Err(CliError::Validation(format!(
-            "SQLite database path is not a regular file: {}",
-            db_path.display()
-        )));
+    match std::fs::metadata(db_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(CliError::Validation(format!(
+                    "SQLite database path is not a regular file: {}",
+                    db_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::Execution(format!(
+                "SQLite database not found at {}",
+                db_path.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(CliError::Execution(format!(
+                "permission denied accessing SQLite database at {} (run as root, e.g. with sudo, or as the aetherflow user): {}",
+                db_path.display(),
+                err
+            )));
+        }
+        Err(err) => {
+            return Err(CliError::Execution(format!(
+                "failed to inspect SQLite database at {}: {}",
+                db_path.display(),
+                err
+            )));
+        }
     }
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|err| {
+        if let Err(io_err) = std::fs::File::open(db_path) {
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                return CliError::Execution(format!(
+                    "permission denied opening SQLite database '{}' (run as root, e.g. with sudo, or as the aetherflow user): {}",
+                    db_path.display(),
+                    io_err
+                ));
+            }
+        }
         CliError::Execution(format!(
             "failed to open SQLite database '{}' read-only: {}",
             db_path.display(),
@@ -712,10 +758,10 @@ fn build_mount_diagnostics(
 }
 
 fn build_jellyfin_shim_summary(
-    transport: &dyn RunnerClientTransport,
+    paths_result: &CliResult<af_runner::JellyfinTranscodePaths>,
     exact_secrets: &[String],
 ) -> JellyfinShimDiagnostic {
-    match transport.query_jellyfin_transcode_paths() {
+    match paths_result {
         Ok(paths) => {
             // Unknown (Jellyfin stopped) stays `None` rather than reading as a mismatch.
             let running = paths
@@ -735,16 +781,69 @@ fn build_jellyfin_shim_summary(
                 error: None,
                 dropin_enabled: paths.dropin_enabled,
                 shim_installed: paths.shim_installed,
-                shim_path: paths.shim_path,
-                shim_access_issue: paths.shim_access_issue,
-                jellyfin_running_ffmpeg: paths.jellyfin_running_ffmpeg,
+                shim_path: paths.shim_path.clone(),
+                shim_access_issue: redact_optional(
+                    paths.shim_access_issue.as_deref(),
+                    exact_secrets,
+                ),
+                jellyfin_running_ffmpeg: paths.jellyfin_running_ffmpeg.clone(),
                 jellyfin_uses_shim,
+                jellyfin_restart_required: paths.jellyfin_restart_required,
             }
         }
         Err(err) => JellyfinShimDiagnostic {
             available: false,
             error: Some(redact_diagnostic_secrets(&err.to_string(), exact_secrets)),
             ..JellyfinShimDiagnostic::default()
+        },
+    }
+}
+
+fn build_local_transcode_worker_summary(
+    paths_result: &CliResult<af_runner::JellyfinTranscodePaths>,
+    inbound_grant: Option<&PeerGrant>,
+    mounts: &[MountDiagnosticEntry],
+    exact_secrets: &[String],
+) -> LocalTranscodeWorkerDiagnostic {
+    let inbound_transcode_grant_active = inbound_grant.is_some_and(|g| {
+        g.revoked_at.is_none() && g.token_hash.is_some() && g.access.transcoding.allows_write()
+    });
+    let transcode_mount_count = mounts
+        .iter()
+        .filter(|m| m.purpose == "transcode" || m.purpose == "transcode_bind")
+        .count();
+
+    match paths_result {
+        Ok(paths) => {
+            let transcode_env_access_issue = redact_optional(
+                paths.transcode_env_access_issue.as_deref(),
+                exact_secrets,
+            );
+            let transcode_env_readable_by_jellyfin = if transcode_env_access_issue.is_some() {
+                Some(false)
+            } else if paths.transcode_env_path.is_some() {
+                Some(true)
+            } else {
+                None
+            };
+            LocalTranscodeWorkerDiagnostic {
+                available: true,
+                error: None,
+                service_installed: paths.worker_unit_installed,
+                service_active: paths.worker_unit_active,
+                inbound_transcode_grant_active,
+                transcode_mount_count,
+                transcode_env_path: paths.transcode_env_path.clone(),
+                transcode_env_readable_by_jellyfin,
+                transcode_env_access_issue,
+            }
+        }
+        Err(err) => LocalTranscodeWorkerDiagnostic {
+            available: false,
+            error: Some(redact_diagnostic_secrets(&err.to_string(), exact_secrets)),
+            inbound_transcode_grant_active,
+            transcode_mount_count,
+            ..LocalTranscodeWorkerDiagnostic::default()
         },
     }
 }
@@ -1053,7 +1152,14 @@ pub(crate) fn build_cluster_diagnose_report(
     let wireguard = build_wireguard_summary(&link, transport, &exact_secrets);
     let mounts = build_mount_diagnostics(raw_mounts, transport, &exact_secrets);
     let transcode_worker = build_transcode_summary(worker, recent_jobs, &exact_secrets);
-    let jellyfin_shim = build_jellyfin_shim_summary(transport, &exact_secrets);
+    let jellyfin_paths_res = transport.query_jellyfin_transcode_paths();
+    let local_transcode_worker = build_local_transcode_worker_summary(
+        &jellyfin_paths_res,
+        inbound_grant.as_ref(),
+        &mounts,
+        &exact_secrets,
+    );
+    let jellyfin_shim = build_jellyfin_shim_summary(&jellyfin_paths_res, &exact_secrets);
 
     let public_state = public_link_state(&link.state).to_string();
     let wg_peer_owned = is_wg_peer_owned(&link.state);
@@ -1106,6 +1212,7 @@ pub(crate) fn build_cluster_diagnose_report(
         exports,
         mounts,
         transcode_worker,
+        local_transcode_worker,
         jellyfin_shim,
         audit,
     })
@@ -1367,12 +1474,20 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
     if !tw.configured {
         lines.push("  Configured:           no".to_string());
     } else {
-        lines.push(format!(
-            "  Enabled:              {} (weight={}, max_jobs={})",
-            tw.enabled,
-            tw.weight.unwrap_or(1),
-            tw.max_jobs.unwrap_or(2)
-        ));
+        let offload_not_configured = !tw.enabled && !tw.parity_ok && tw.parity_error.is_none();
+        if offload_not_configured {
+            lines.push(format!(
+                "  Outbound Offload:     disabled (cached peer capabilities; parity only runs on a controller offloading to {})",
+                report.link.name
+            ));
+        } else {
+            lines.push(format!(
+                "  Outbound Offload:     {} (weight={}, max_jobs={})",
+                if tw.enabled { "enabled" } else { "disabled" },
+                tw.weight.unwrap_or(1),
+                tw.max_jobs.unwrap_or(2)
+            ));
+        }
         lines.push(format!(
             "  FFmpeg Version:       {}",
             tw.ffmpeg_version.as_deref().unwrap_or("unknown")
@@ -1389,9 +1504,13 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
             "  Render Node:          {}",
             tw.render_node.as_deref().unwrap_or("none")
         ));
-        lines.push(format!("  Parity OK:            {}", tw.parity_ok));
-        if let Some(ref err) = tw.parity_error {
-            lines.push(format!("  Parity Error:         {err}"));
+        if offload_not_configured {
+            lines.push("  Outbound Parity:      not tested (outbound offload disabled)".to_string());
+        } else {
+            lines.push(format!("  Parity OK:            {}", tw.parity_ok));
+            if let Some(ref err) = tw.parity_error {
+                lines.push(format!("  Parity Error:         {err}"));
+            }
         }
     }
     lines.push(format!("  Recent Jobs ({}):", tw.recent_jobs.len()));
@@ -1411,6 +1530,67 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
                 job.started_at,
                 job.ended_at.as_deref().unwrap_or("-"),
                 exit
+            ));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("[Local Transcode Worker]".to_string());
+    let lw = &report.local_transcode_worker;
+    if !lw.available {
+        lines.push(format!(
+            "  Status:               unavailable ({})",
+            lw.error.as_deref().unwrap_or("runner did not answer")
+        ));
+        lines.push(format!(
+            "  Inbound Grant:        {}",
+            if lw.inbound_transcode_grant_active {
+                "active (transcoding: write)"
+            } else {
+                "none"
+            }
+        ));
+        lines.push(format!("  Transcode Mounts:     {}", lw.transcode_mount_count));
+    } else {
+        let unit_state = if lw.service_active {
+            "active"
+        } else if lw.service_installed {
+            "installed (stopped)"
+        } else {
+            "not installed"
+        };
+        lines.push(format!("  Service Unit:         {unit_state}"));
+        lines.push(format!(
+            "  Inbound Grant:        {}",
+            if lw.inbound_transcode_grant_active {
+                "active (transcoding: write)"
+            } else {
+                "none"
+            }
+        ));
+        lines.push(format!("  Transcode Mounts:     {}", lw.transcode_mount_count));
+        let env_display = lw
+            .transcode_env_path
+            .as_deref()
+            .unwrap_or("/etc/aetherflow-transcode/transcode.env");
+        let env_line = match lw.transcode_env_readable_by_jellyfin {
+            Some(true) => format!("{env_display} (readable by jellyfin)"),
+            Some(false) => format!(
+                "{env_display} (NOT readable by jellyfin: {})",
+                lw.transcode_env_access_issue
+                    .as_deref()
+                    .unwrap_or("permission denied")
+            ),
+            None => "-".to_string(),
+        };
+        lines.push(format!("  Transcode Env:        {env_line}"));
+        if lw.transcode_env_readable_by_jellyfin == Some(false) {
+            lines.push(format!(
+                "  WARNING:              The jellyfin user cannot read {} ({}); af-transcode-worker.service and the Jellyfin shim will ignore transcode.env settings until fixed.",
+                env_display,
+                lw.transcode_env_access_issue
+                    .as_deref()
+                    .unwrap_or("permission denied")
             ));
         }
     }
@@ -1446,7 +1626,15 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
             "  Jellyfin ffmpeg:      {}",
             js.jellyfin_running_ffmpeg.as_deref().unwrap_or("unknown")
         ));
-        if js.jellyfin_uses_shim == Some(false) {
+        if js.jellyfin_restart_required {
+            lines.push("  Restart Required:     yes".to_string());
+            lines.push(format!(
+                "  WARNING:              Updated transcode drop-in is installed, but Jellyfin is still running {}; restart jellyfin.service when idle to activate the shim.",
+                js.jellyfin_running_ffmpeg
+                    .as_deref()
+                    .unwrap_or("another ffmpeg")
+            ));
+        } else if js.jellyfin_uses_shim == Some(false) {
             lines.push(
                 "  WARNING:              Jellyfin is not running the shim; transcodes stay local or fail. \
                  Turn distributed transcoding off and on again to repair it."

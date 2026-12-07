@@ -1476,6 +1476,9 @@ fn jellyfin_paths_fixture(running_ffmpeg: Option<&str>) -> JellyfinTranscodePath
         jellyfin_gid: Some(114),
         jellyfin_running_ffmpeg: running_ffmpeg.map(str::to_string),
         shim_access_issue: None,
+        transcode_env_path: Some("/etc/aetherflow-transcode/transcode.env".to_string()),
+        transcode_env_access_issue: None,
+        jellyfin_restart_required: false,
     }
 }
 
@@ -1538,4 +1541,153 @@ fn cluster_diagnose_reports_whether_jellyfin_runs_the_transcode_shim() {
     assert_eq!(shim["available"], false);
     assert!(shim["jellyfin_uses_shim"].is_null());
     assert!(env.message.contains("Status:               unavailable"));
+}
+
+#[test]
+fn cluster_diagnose_reports_permission_denied_instead_of_missing_db() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct ModeGuard {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    let tmp = TempTestDir::new("cluster-diagnose-perm-denied");
+    let protected_dir = tmp.path().join("var-lib-aetherflow");
+    fs::create_dir_all(&protected_dir).unwrap();
+    let db_path = protected_dir.join("aetherflow.sqlite");
+    create_cluster_test_db(&db_path);
+    let db_str = db_path.to_string_lossy().to_string();
+    let transport = MockClusterTransport::default();
+    let inv = parse_cli_args(["cluster", "diagnose", "media-2", "--db", &db_str]).unwrap();
+
+    // 1. Unsearchable parent dir (like 0700 aetherflow:aetherflow) must report permission denied.
+    fs::set_permissions(&protected_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let dir_guard = ModeGuard {
+        path: protected_dir.clone(),
+        mode: 0o755,
+    };
+    let dir_env = execute_invocation(&inv, &transport);
+    assert_ne!(dir_env.status, "ok");
+    assert!(
+        dir_env.message.contains("permission denied"),
+        "expected permission denied error on 0000 dir, got: {}",
+        dir_env.message
+    );
+    assert!(
+        !dir_env.message.contains("SQLite database not found"),
+        "must not misreport PermissionDenied as NotFound: {}",
+        dir_env.message
+    );
+    drop(dir_guard);
+
+    // 2. Readable parent dir with unreadable DB file (0000) must also report permission denied.
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let file_guard = ModeGuard {
+        path: db_path.clone(),
+        mode: 0o600,
+    };
+    let file_env = execute_invocation(&inv, &transport);
+    assert_ne!(file_env.status, "ok");
+    assert!(
+        file_env.message.contains("permission denied"),
+        "expected permission denied error on 0000 db file, got: {}",
+        file_env.message
+    );
+    assert!(!file_env.message.contains("SQLite database not found"));
+    drop(file_guard);
+}
+
+#[test]
+fn cluster_diagnose_distinguishes_local_worker_from_outbound_offload_and_flags_env_and_restart() {
+    let tmp = TempTestDir::new("cluster-diagnose-worker-env");
+    let db_path = tmp.path().join("aetherflow.sqlite");
+    create_cluster_test_db(&db_path);
+
+    // Simulate a worker host: controller peer has cached caps, but outbound offload is disabled (0)
+    // and parity has never run on this worker host.
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE transcode_workers SET enabled = 0, parity_ok = 0, parity_error = NULL WHERE link_id = 'link-media-2'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let db_str = db_path.to_string_lossy().to_string();
+    let inv =
+        parse_cli_args(["--json", "cluster", "diagnose", "media-2", "--db", &db_str]).unwrap();
+
+    let mut worker_paths = jellyfin_paths_fixture(None);
+    worker_paths.shim_installed = false;
+    worker_paths.dropin_enabled = false;
+    worker_paths.worker_unit_installed = true;
+    worker_paths.worker_unit_active = true;
+
+    let transport = MockClusterTransport::default();
+    *transport.jellyfin_paths.lock().unwrap() = Some(worker_paths);
+
+    let env = execute_invocation(&inv, &transport);
+    assert_eq!(env.status, "ok", "{}", env.message);
+    assert!(
+        !env.message.contains("Parity OK:            false"),
+        "worker host must not print misleading 'Parity OK: false':\n{}",
+        env.message
+    );
+    assert!(env
+        .message
+        .contains("Outbound Parity:      not tested (outbound offload disabled)"));
+    assert!(env.message.contains("[Local Transcode Worker]"));
+    assert!(env.message.contains("Service Unit:         active"));
+    assert!(env
+        .message
+        .contains("Inbound Grant:        active (transcoding: write)"));
+    assert!(env.message.contains("Transcode Mounts:     2"));
+    assert!(env
+        .message
+        .contains("Transcode Env:        /etc/aetherflow-transcode/transcode.env (readable by jellyfin)"));
+
+    let local_worker = &env.data.as_ref().unwrap()["local_transcode_worker"];
+    assert_eq!(local_worker["available"], true);
+    assert_eq!(local_worker["service_installed"], true);
+    assert_eq!(local_worker["service_active"], true);
+    assert_eq!(local_worker["inbound_transcode_grant_active"], true);
+    assert_eq!(local_worker["transcode_mount_count"], 2);
+    assert_eq!(local_worker["transcode_env_readable_by_jellyfin"], true);
+
+    // Unreadable transcode.env fails check and prints WARNING:.
+    let mut env_broken = jellyfin_paths_fixture(Some("/usr/lib/jellyfin-ffmpeg/ffmpeg"));
+    env_broken.worker_unit_installed = true;
+    env_broken.worker_unit_active = true;
+    env_broken.transcode_env_path = Some("/etc/aetherflow/transcode.env".to_string());
+    env_broken.transcode_env_access_issue =
+        Some("The jellyfin user cannot enter /etc/aetherflow (mode 0750)".to_string());
+    env_broken.jellyfin_restart_required = true;
+    *transport.jellyfin_paths.lock().unwrap() = Some(env_broken);
+
+    let env2 = execute_invocation(&inv, &transport);
+    assert_eq!(env2.status, "ok", "{}", env2.message);
+    let data2 = env2.data.as_ref().unwrap();
+    assert_eq!(
+        data2["local_transcode_worker"]["transcode_env_readable_by_jellyfin"],
+        false
+    );
+    assert_eq!(data2["jellyfin_shim"]["jellyfin_restart_required"], true);
+    assert!(env2.message.contains("NOT readable by jellyfin"));
+    assert!(env2.message.contains("Restart Required:     yes"));
+    assert!(env2
+        .message
+        .contains("restart jellyfin.service when idle to activate the shim"));
+    assert!(!env2
+        .message
+        .contains("Turn distributed transcoding off and on again"));
 }

@@ -71,7 +71,9 @@ pub const DEFAULT_WORKER_RUNTIME_DIR: &str = "/run/aetherflow-transcode-worker";
 pub const DEFAULT_WORKER_CACHE_DIR: &str = "/var/cache/aetherflow-transcode-worker";
 pub const DEFAULT_MESA_SHADER_CACHE_DIR: &str = "/var/cache/aetherflow-transcode-worker/mesa-cache";
 pub const DEFAULT_MESA_SHADER_CACHE_MAX_SIZE: &str = "512M";
-pub const DEFAULT_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow/transcode.env";
+pub const DEFAULT_TRANSCODE_ENV_DIR: &str = "/etc/aetherflow-transcode";
+pub const DEFAULT_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow-transcode/transcode.env";
+pub const LEGACY_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow/transcode.env";
 pub const PEER_TRANSCODE_WORKER_UNIT: &str = "af-transcode-worker.service";
 pub const JELLYFIN_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
 /// Environment file loaded by the Jellyfin drop-in after the packaged `/etc/default/jellyfin`.
@@ -123,7 +125,9 @@ pub const TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT: Duration = Duration::from_se
 pub fn client_timeout_for_request(req: &PeerTranscodeRequest) -> Duration {
     match req {
         PeerTranscodeRequest::InspectJellyfinPaths => TRANSCODE_INSPECT_CLIENT_TIMEOUT,
-        PeerTranscodeRequest::EnableJellyfin => TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT,
+        PeerTranscodeRequest::EnableJellyfin | PeerTranscodeRequest::RestartJellyfinIfIdle => {
+            TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT
+        }
         PeerTranscodeRequest::MountTranscodeDirs { .. }
         | PeerTranscodeRequest::RemoveTranscodeMounts { .. }
         | PeerTranscodeRequest::BindMedia { .. }
@@ -172,6 +176,7 @@ pub enum PeerTranscodeRequest {
     InstallShim,
     EnableJellyfin,
     DisableJellyfin,
+    RestartJellyfinIfIdle,
     InstallWorkerUnit,
     RemoveWorkerUnit,
     ExportTranscodeDirs {
@@ -242,6 +247,16 @@ pub struct JellyfinTranscodePaths {
     /// Why the `jellyfin` user cannot execute the shim, or `None` when it can.
     #[serde(default)]
     pub shim_access_issue: Option<String>,
+    /// Logical path of the transcode environment file inspected for `jellyfin` readability.
+    #[serde(default)]
+    pub transcode_env_path: Option<String>,
+    /// Why the `jellyfin` user cannot read `transcode_env_path`, or `None` when it can.
+    #[serde(default)]
+    pub transcode_env_access_issue: Option<String>,
+    /// `true` when the managed Jellyfin drop-in and shim are ready on disk, but the running
+    /// Jellyfin process is still using another ffmpeg binary and needs a restart.
+    #[serde(default)]
+    pub jellyfin_restart_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1247,6 +1262,56 @@ fn mode_grants(mode: u32, owner: u32, group: u32, uid: u32, gid: u32, want: u32)
     class_bits & want == want
 }
 
+fn read_transcode_env_real_ffmpeg_from(path: &Path) -> Option<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_MANAGED_FILE_BYTES as u64)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("AF_TRANSCODE_REAL_FFMPEG="))
+        .next_back()
+        .map(|value| {
+            value
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string()
+        })
+        .filter(|value| value.starts_with('/') && !value.contains('\0'))
+}
+
+fn parse_managed_transcode_env_file_path(text: &str, ffmpeg_env_logical: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        let Some(rest) = trimmed.strip_prefix("EnvironmentFile=") else {
+            continue;
+        };
+        let raw_path = rest.trim().strip_prefix('-').unwrap_or(rest.trim()).trim();
+        let unescaped = unescape_systemd_specifiers(raw_path);
+        if unescaped.is_empty()
+            || !unescaped.starts_with('/')
+            || unescaped == ffmpeg_env_logical
+            || unescaped.ends_with(&format!("/{JELLYFIN_FFMPEG_ENV_NAME}"))
+            || unescaped.chars().any(|c| c.is_control() || c.is_whitespace())
+            || Path::new(&unescaped)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            continue;
+        }
+        return Some(unescaped);
+    }
+    None
+}
+
 fn render_worker_service_unit(
     binary_path: &Path,
     transcode_env_path: &str,
@@ -1768,6 +1833,7 @@ pub struct PeerTranscodePathsConfig {
     pub exports_dir: PathBuf,
     pub state_dir: PathBuf,
     pub transcode_env_file: PathBuf,
+    pub legacy_transcode_env_file: PathBuf,
     pub proc_dir: PathBuf,
     pub extra_bind_media_roots: Vec<PathBuf>,
     pub transcode_bin_override: Option<PathBuf>,
@@ -1798,6 +1864,7 @@ impl Default for PeerTranscodePathsConfig {
             exports_dir: PathBuf::from(DEFAULT_PEER_EXPORTS_DIR),
             state_dir: PathBuf::from(DEFAULT_PEER_STATE_DIR),
             transcode_env_file: PathBuf::from(DEFAULT_TRANSCODE_ENV_FILE),
+            legacy_transcode_env_file: PathBuf::from(LEGACY_TRANSCODE_ENV_FILE),
             proc_dir: PathBuf::from("/proc"),
             extra_bind_media_roots: Vec::new(),
             transcode_bin_override: None,
@@ -1846,6 +1913,7 @@ impl PeerTranscodePathsConfig {
             exports_dir: root.join(DEFAULT_PEER_EXPORTS_DIR.trim_start_matches('/')),
             state_dir: root.join(DEFAULT_PEER_STATE_DIR.trim_start_matches('/')),
             transcode_env_file: root.join(DEFAULT_TRANSCODE_ENV_FILE.trim_start_matches('/')),
+            legacy_transcode_env_file: root.join(LEGACY_TRANSCODE_ENV_FILE.trim_start_matches('/')),
             proc_dir: root.join("proc"),
             extra_bind_media_roots: Vec::new(),
             transcode_bin_override: None,
@@ -2717,24 +2785,118 @@ impl PeerTranscodeManager {
         }
     }
 
-    /// Reads `AF_TRANSCODE_REAL_FFMPEG` from `transcode.env`, which the `jellyfin` user cannot
-    /// read itself (systemd hands it to Jellyfin through `EnvironmentFile=`).
+    /// Reads `AF_TRANSCODE_REAL_FFMPEG` from `transcode.env` (checking the legacy location if
+    /// migration has not happened yet).
     fn transcode_env_real_ffmpeg(&self) -> Option<String> {
-        let file = File::open(&self.config.transcode_env_file).ok()?;
-        let mut text = String::new();
-        file.take(MAX_MANAGED_FILE_BYTES as u64)
-            .read_to_string(&mut text)
-            .ok()?;
-        text.lines()
-            .filter_map(|line| line.trim().strip_prefix("AF_TRANSCODE_REAL_FFMPEG="))
-            .next_back()
-            .map(|value| {
-                value
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .to_string()
-            })
-            .filter(|value| value.starts_with('/') && !value.contains('\0'))
+        read_transcode_env_real_ffmpeg_from(&self.config.transcode_env_file)
+            .or_else(|| read_transcode_env_real_ffmpeg_from(&self.config.legacy_transcode_env_file))
+    }
+
+    /// Checks, from directory and file modes alone, that the `jellyfin` user can reach and read
+    /// `env_path`. Returns a description of the first problem, or `None` when readable.
+    fn transcode_env_access_issue_for(&self, env_path: &Path) -> Option<String> {
+        let env_logical = self.logical_path(env_path);
+        let Some((jf_uid, jf_gid)) = self.resolve_jellyfin_identity() else {
+            return Some("System user 'jellyfin' does not exist".to_string());
+        };
+        let Some(parent) = env_path.parent() else {
+            return Some(format!(
+                "The transcode environment file {env_logical} has no parent directory"
+            ));
+        };
+        let Some(file_name) = env_path.file_name() else {
+            return Some(format!(
+                "The transcode environment file {env_logical} has no filename"
+            ));
+        };
+        let dir = match ReceiptDirectory::open_existing(parent) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                return Some(format!(
+                    "The transcode environment file {env_logical} does not exist"
+                ))
+            }
+            Err(err) => {
+                return Some(format!(
+                    "Cannot open the transcode environment directory {}: {err}",
+                    self.logical_path(parent)
+                ))
+            }
+        };
+        let skip = self.anchor_chain_len().saturating_sub(1);
+        let mut logical = PathBuf::from("/");
+        for (index, (name, file)) in dir.chain().enumerate() {
+            if index > skip {
+                logical.push(name);
+            }
+            if index < skip {
+                continue;
+            }
+            let Ok(meta) = file.metadata() else {
+                return Some(format!("Cannot stat {}", logical.display()));
+            };
+            if !mode_grants(meta.mode(), meta.uid(), meta.gid(), jf_uid, jf_gid, 0o1) {
+                return Some(format!(
+                    "The jellyfin user cannot enter {} (mode {:04o})",
+                    logical.display(),
+                    meta.mode() & 0o7777
+                ));
+            }
+        }
+        match entry_at(dir.file(), file_name) {
+            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {
+                let mode = st.st_mode;
+                if (mode & 0o002) != 0 {
+                    Some(format!(
+                        "{env_logical} is world-writable (mode {:04o})",
+                        mode & 0o7777
+                    ))
+                } else if mode_grants(mode, st.st_uid, st.st_gid, jf_uid, jf_gid, 0o4) {
+                    None
+                } else {
+                    Some(format!(
+                        "The jellyfin user cannot read {env_logical} (mode {:04o})",
+                        mode & 0o7777
+                    ))
+                }
+            }
+            Ok(_) => Some(format!("{env_logical} is not a regular file")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(format!(
+                "The transcode environment file {env_logical} does not exist"
+            )),
+            Err(err) => Some(format!(
+                "Cannot inspect transcode environment file {env_logical}: {err}"
+            )),
+        }
+    }
+
+    fn configured_transcode_env_file_for_inspection(&self) -> PathBuf {
+        let ffmpeg_env_logical = self.jellyfin_ffmpeg_env_logical_path();
+        let default_logical = self.transcode_env_logical_path().ok();
+
+        let extract_from_dir = |dir_path: &Path, file_name: &str| -> Option<String> {
+            let dir = ReceiptDirectory::open_existing(dir_path).ok()??;
+            let bytes = self
+                .read_managed_file_checked(&dir, file_name, true)
+                .ok()??;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            parse_managed_transcode_env_file_path(text, &ffmpeg_env_logical)
+        };
+
+        let found = extract_from_dir(&self.config.systemd_dir, PEER_TRANSCODE_WORKER_UNIT)
+            .or_else(|| {
+                extract_from_dir(
+                    &self.jellyfin_dropin_dir_path(),
+                    JELLYFIN_TRANSCODE_DROPIN_NAME,
+                )
+            });
+
+        if let Some(logical_env) = found {
+            if default_logical.as_deref() != Some(logical_env.as_str()) {
+                return self.resolve_host_path(&logical_env);
+            }
+        }
+        self.config.transcode_env_file.clone()
     }
 
     /// Runs `<shim> -version` as the `jellyfin` user, the same way Jellyfin validates its ffmpeg.
@@ -2788,6 +2950,69 @@ impl PeerTranscodeManager {
             .read_to_end(&mut bytes)
             .ok()?;
         Some(bytes)
+    }
+
+    /// Returns `true` when `jellyfin_pid` currently has a direct `ffmpeg` or `af-transcode` child
+    /// process in `/proc`, so idle auto-restart avoids interrupting a live playback transcode even
+    /// if Jellyfin API credentials are stale or unavailable.
+    fn jellyfin_has_active_ffmpeg_children(&self, jellyfin_pid: u32) -> bool {
+        let Ok(entries) = fs::read_dir(&self.config.proc_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == jellyfin_pid {
+                continue;
+            }
+            let Some(stat_bytes) = self.read_proc_file(pid, "stat") else {
+                continue;
+            };
+            let stat_str = String::from_utf8_lossy(&stat_bytes);
+            let Some(open_paren) = stat_str.find('(') else {
+                continue;
+            };
+            let Some(close_paren) = stat_str.rfind(')') else {
+                continue;
+            };
+            if close_paren <= open_paren {
+                continue;
+            }
+            let comm = &stat_str[open_paren + 1..close_paren];
+            let Some(ppid) = stat_str[close_paren + 1..]
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if ppid != jellyfin_pid {
+                continue;
+            }
+            let comm_lower = comm.to_ascii_lowercase();
+            if comm_lower.contains("ffmpeg") || comm_lower == "af-transcode" {
+                return true;
+            }
+            if let Some(cmdline_bytes) = self.read_proc_file(pid, "cmdline") {
+                if let Some(argv0) = cmdline_bytes.split(|b| *b == 0).next() {
+                    let argv0_str = String::from_utf8_lossy(argv0);
+                    let base = Path::new(argv0_str.as_ref())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(argv0_str.as_ref())
+                        .to_ascii_lowercase();
+                    if base.contains("ffmpeg") || base == "af-transcode" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Returns the main PID of `jellyfin.service`, or `None` when it is not running.
@@ -2871,6 +3096,52 @@ impl PeerTranscodeManager {
         };
         validate_transcode_binary_file(&candidate)?;
         Ok(candidate)
+    }
+
+    /// Rewrites a resolved release-epoch binary path (`.../releases/<epoch>/bin/af-transcode`)
+    /// to the stable `.../current/bin/af-transcode` symlink when `current` resolves to the same
+    /// verified executable, preventing `af-transcode-worker.service` from pinning to a pruned release.
+    fn stable_worker_exec_binary_path(&self, resolved: &Path) -> PathBuf {
+        if self.config.transcode_bin_override.is_some() {
+            return resolved.to_path_buf();
+        }
+        let rel_suffix: Option<&str> = if resolved.ends_with("bin/af-transcode") {
+            Some("bin/af-transcode")
+        } else if resolved.ends_with("af-transcode") {
+            Some("af-transcode")
+        } else {
+            None
+        };
+        let Some(rel_suffix) = rel_suffix else {
+            return resolved.to_path_buf();
+        };
+        let Some(parent) = resolved.parent() else {
+            return resolved.to_path_buf();
+        };
+        let release_dir = if rel_suffix == "bin/af-transcode" {
+            let Some(rd) = parent.parent() else {
+                return resolved.to_path_buf();
+            };
+            rd
+        } else {
+            parent
+        };
+        let Some(releases_dir) = release_dir.parent() else {
+            return resolved.to_path_buf();
+        };
+        if releases_dir.file_name().and_then(|n| n.to_str()) != Some("releases") {
+            return resolved.to_path_buf();
+        }
+        let Some(opt_root) = releases_dir.parent() else {
+            return resolved.to_path_buf();
+        };
+        let current_candidate = opt_root.join("current").join(rel_suffix);
+        if validate_transcode_binary_file(&current_candidate).is_ok()
+            && fs::canonicalize(&current_candidate).ok() == fs::canonicalize(resolved).ok()
+        {
+            return current_candidate;
+        }
+        resolved.to_path_buf()
     }
 
     fn resolve_validated_real_ffprobe(&self) -> Result<(PathBuf, PathBuf), PeerTranscodeError> {
@@ -2989,10 +3260,36 @@ impl PeerTranscodeManager {
         Ok(logical)
     }
 
+    fn read_legacy_transcode_env_bytes(&self) -> Option<Vec<u8>> {
+        let legacy_path = &self.config.legacy_transcode_env_file;
+        let parent = legacy_path.parent()?;
+        let file_name = legacy_path.file_name()?;
+        let dir = ReceiptDirectory::open_existing(parent).ok()??;
+        let st = entry_at(dir.file(), file_name).ok()?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink != 1 {
+            return None;
+        }
+        let mut file = dir.open_file(file_name, libc::O_RDONLY, 0).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_MANAGED_FILE_BYTES as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take((MAX_MANAGED_FILE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > MAX_MANAGED_FILE_BYTES {
+            return None;
+        }
+        Some(bytes)
+    }
+
     /// Idempotently creates the secret-free transcode environment file (default
-    /// `/etc/aetherflow/transcode.env`, `0640 root:jellyfin` when root and `jellyfin` group
-    /// exists, else `0640`) if it does not already exist. Never overwrites operator edits and
-    /// refuses symlinks or hard-linked targets.
+    /// `/etc/aetherflow-transcode/transcode.env` inside `0755 root:root` `/etc/aetherflow-transcode`,
+    /// `0640 root:jellyfin` when root and `jellyfin` group exists, else `0640`) if it does not
+    /// already exist, migrating any legacy `/etc/aetherflow/transcode.env` contents on first write.
+    /// Never overwrites operator edits and refuses symlinks or hard-linked targets.
     pub fn ensure_transcode_env_file(&self) -> Result<bool, PeerTranscodeError> {
         let env_path = &self.config.transcode_env_file;
         let _ = self.transcode_env_logical_path()?;
@@ -3010,6 +3307,34 @@ impl PeerTranscodeManager {
         };
 
         let parent_dir = self.ensure_system_dir(parent, 0o755, 0o6022)?;
+        if let Some((jf_uid, jf_gid)) = self.resolve_jellyfin_identity() {
+            let parent_meta = parent_dir.file().metadata().map_err(|err| {
+                PeerTranscodeError::Runtime(format!(
+                    "Cannot stat transcode env directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+            let parent_mode = parent_meta.mode();
+            if !mode_grants(
+                parent_mode,
+                parent_meta.uid(),
+                parent_meta.gid(),
+                jf_uid,
+                jf_gid,
+                0o1,
+            ) {
+                let new_mode = (parent_mode & 0o7777) | 0o011;
+                if unsafe { libc::fchmod(parent_dir.file().as_raw_fd(), new_mode as libc::mode_t) }
+                    != 0
+                {
+                    return Err(PeerTranscodeError::Runtime(format!(
+                        "Failed granting jellyfin search permission on transcode env directory '{}': {}",
+                        parent.display(),
+                        std::io::Error::last_os_error()
+                    )));
+                }
+            }
+        }
         match entry_at(parent_dir.file(), file_name) {
             Ok(st) => {
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink != 1 {
@@ -3017,6 +3342,50 @@ impl PeerTranscodeManager {
                         "Refusing symlink, non-regular, or hard-linked transcode env file '{}'",
                         env_path.display()
                     )));
+                }
+                if running_as_root() {
+                    let existing_file =
+                        parent_dir
+                            .open_file(file_name, libc::O_RDONLY, 0)
+                            .map_err(|err| {
+                                PeerTranscodeError::Runtime(format!(
+                                    "Failed opening existing transcode env file '{}': {err}",
+                                    env_path.display()
+                                ))
+                            })?;
+                    let meta = existing_file.metadata().map_err(|err| {
+                        PeerTranscodeError::Runtime(format!(
+                            "Cannot stat existing transcode env file '{}': {err}",
+                            env_path.display()
+                        ))
+                    })?;
+                    let target_gid = self.resolve_jellyfin_gid().unwrap_or(0);
+                    let mode = meta.mode() & 0o7777;
+                    if meta.uid() != 0 || meta.gid() != target_gid {
+                        if unsafe {
+                            libc::fchown(existing_file.as_raw_fd(), 0, target_gid)
+                        } != 0
+                        {
+                            return Err(PeerTranscodeError::Runtime(format!(
+                                "Failed updating ownership on transcode env file '{}': {}",
+                                env_path.display(),
+                                std::io::Error::last_os_error()
+                            )));
+                        }
+                    }
+                    if (mode & 0o040) == 0 || (mode & 0o002) != 0 {
+                        let new_mode = (mode & 0o7775) | 0o040;
+                        if unsafe {
+                            libc::fchmod(existing_file.as_raw_fd(), new_mode as libc::mode_t)
+                        } != 0
+                        {
+                            return Err(PeerTranscodeError::Runtime(format!(
+                                "Failed updating mode on transcode env file '{}': {}",
+                                env_path.display(),
+                                std::io::Error::last_os_error()
+                            )));
+                        }
+                    }
                 }
                 return Ok(false);
             }
@@ -3028,6 +3397,11 @@ impl PeerTranscodeManager {
                 )));
             }
         }
+
+        let legacy_bytes = self.read_legacy_transcode_env_bytes();
+        let initial_bytes = legacy_bytes
+            .as_deref()
+            .unwrap_or_else(|| render_default_transcode_env_file().as_bytes());
 
         let tmp_name = format!(".af-transcode-env.tmp.{}", uuid::Uuid::new_v4().simple());
         let tmp_os = OsStr::new(&tmp_name);
@@ -3044,7 +3418,7 @@ impl PeerTranscodeManager {
         let jellyfin_gid = self.resolve_jellyfin_gid();
         let mut appeared_concurrently = false;
         let write_res = (|| -> std::io::Result<()> {
-            tmp_file.write_all(render_default_transcode_env_file().as_bytes())?;
+            tmp_file.write_all(initial_bytes)?;
             if running_as_root() {
                 let target_gid = jellyfin_gid.unwrap_or(0);
                 if unsafe { libc::fchown(tmp_file.as_raw_fd(), 0, target_gid) } != 0 {
@@ -3412,10 +3786,13 @@ impl PeerTranscodeManager {
             shim_path,
             shim_installed,
             dropin_enabled,
+            dropin_has_ffmpeg_env,
             worker_unit_installed,
             jellyfin_uid,
             jellyfin_gid,
             shim_access_issue,
+            transcode_env_path,
+            transcode_env_access_issue,
         ) = {
             let (_mem_guard, _file_lock) = self.acquire_transcode_read_locks().await?;
 
@@ -3445,18 +3822,42 @@ impl PeerTranscodeManager {
             };
 
             let dropin_dir_path = self.jellyfin_dropin_dir_path();
-            let dropin_enabled = match ReceiptDirectory::open_existing(&dropin_dir_path) {
-                Ok(Some(dir)) => {
-                    match self.read_managed_file_checked(&dir, JELLYFIN_TRANSCODE_DROPIN_NAME, true)
-                    {
-                        Ok(Some(bytes)) => std::str::from_utf8(&bytes)
+            let ffmpeg_env_logical = self.jellyfin_ffmpeg_env_logical_path();
+            let expected_ffmpeg_env_line = format!(
+                "EnvironmentFile=-{}",
+                escape_systemd_specifiers(&ffmpeg_env_logical)
+            );
+            let expected_ffmpeg_opt_line = format!("JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}");
+            let (dropin_enabled, dropin_has_ffmpeg_env) =
+                match ReceiptDirectory::open_existing(&dropin_dir_path) {
+                    Ok(Some(dir)) => {
+                        let conf_text = self
+                            .read_managed_file_checked(&dir, JELLYFIN_TRANSCODE_DROPIN_NAME, true)
                             .ok()
-                            .is_some_and(|text| text.contains("Environment=JELLYFIN_FFMPEG=")),
-                        _ => false,
+                            .flatten()
+                            .and_then(|bytes| String::from_utf8(bytes).ok());
+                        let enabled = conf_text
+                            .as_deref()
+                            .is_some_and(|text| text.contains("Environment=JELLYFIN_FFMPEG="));
+                        let conf_has_env = conf_text.as_deref().is_some_and(|text| {
+                            text.lines()
+                                .any(|line| line.trim() == expected_ffmpeg_env_line)
+                        });
+                        let env_has_opt = enabled
+                            && conf_has_env
+                            && self
+                                .read_managed_file_checked(&dir, JELLYFIN_FFMPEG_ENV_NAME, true)
+                                .ok()
+                                .flatten()
+                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                                .is_some_and(|text| {
+                                    text.lines()
+                                        .any(|line| line.trim() == expected_ffmpeg_opt_line)
+                                });
+                        (enabled, env_has_opt)
                     }
-                }
-                _ => false,
-            };
+                    _ => (false, false),
+                };
 
             let worker_unit_installed = self.is_worker_unit_installed_locked();
             let (jellyfin_uid, jellyfin_gid) = match self.resolve_jellyfin_identity() {
@@ -3468,6 +3869,16 @@ impl PeerTranscodeManager {
             } else {
                 None
             };
+            let (transcode_env_path, transcode_env_access_issue) =
+                if dropin_enabled || shim_installed || worker_unit_installed {
+                    let effective_env_disk = self.configured_transcode_env_file_for_inspection();
+                    (
+                        Some(self.logical_path(&effective_env_disk)),
+                        self.transcode_env_access_issue_for(&effective_env_disk),
+                    )
+                } else {
+                    (None, None)
+                };
 
             (
                 transcoding_temp_path,
@@ -3476,10 +3887,13 @@ impl PeerTranscodeManager {
                 shim_path,
                 shim_installed,
                 dropin_enabled,
+                dropin_has_ffmpeg_env,
                 worker_unit_installed,
                 jellyfin_uid,
                 jellyfin_gid,
                 shim_access_issue,
+                transcode_env_path,
+                transcode_env_access_issue,
             )
         };
 
@@ -3488,6 +3902,14 @@ impl PeerTranscodeManager {
         } else {
             None
         };
+        let jellyfin_restart_required = dropin_enabled
+            && dropin_has_ffmpeg_env
+            && shim_installed
+            && shim_access_issue.is_none()
+            && jellyfin_running_ffmpeg
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|p| !p.is_empty() && p != shim_path.trim());
 
         let worker_unit_active = if worker_unit_installed {
             match self
@@ -3518,6 +3940,9 @@ impl PeerTranscodeManager {
             jellyfin_gid,
             jellyfin_running_ffmpeg,
             shim_access_issue,
+            transcode_env_path,
+            transcode_env_access_issue,
+            jellyfin_restart_required,
         })
     }
 
@@ -4278,6 +4703,149 @@ impl PeerTranscodeManager {
         })
     }
 
+    /// Restarts `jellyfin.service` only when its managed drop-in and shim are ready on disk, the
+    /// currently running Jellyfin process is still using a different ffmpeg binary, and Jellyfin
+    /// has no active `ffmpeg` / `af-transcode` child process in `/proc`.
+    pub async fn restart_jellyfin_if_idle(
+        &self,
+    ) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        let _unit_guard = self.acquire_unit_lock(JELLYFIN_SERVICE_UNIT).await?;
+        let shim_logical = self.logical_path(&self.config.shim_dir.join("ffmpeg"));
+
+        let (dropin_ready, shim_installed) = {
+            let (_mem_guard, _file_lock) = self.acquire_transcode_read_locks().await?;
+
+            let shim_installed = match ReceiptDirectory::open_existing(&self.config.shim_dir) {
+                Ok(Some(dir)) => {
+                    let ffmpeg_ok = match entry_at(dir.file(), OsStr::new("ffmpeg")) {
+                        Ok(st) => {
+                            (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                                && (st.st_mode & 0o111) != 0
+                                && (st.st_mode & 0o002) == 0
+                        }
+                        Err(_) => false,
+                    };
+                    let ffprobe_ok = match entry_at(dir.file(), OsStr::new("ffprobe")) {
+                        Ok(st) => (st.st_mode & libc::S_IFMT) == libc::S_IFLNK,
+                        Err(_) => false,
+                    };
+                    ffmpeg_ok && ffprobe_ok
+                }
+                _ => false,
+            };
+
+            let dropin_dir_path = self.jellyfin_dropin_dir_path();
+            let ffmpeg_env_logical = self.jellyfin_ffmpeg_env_logical_path();
+            let expected_ffmpeg_env_line = format!(
+                "EnvironmentFile=-{}",
+                escape_systemd_specifiers(&ffmpeg_env_logical)
+            );
+            let expected_ffmpeg_opt_line = format!("JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_logical}");
+            let dropin_ready = match ReceiptDirectory::open_existing(&dropin_dir_path) {
+                Ok(Some(dir)) => {
+                    let conf_text = self
+                        .read_managed_file_checked(&dir, JELLYFIN_TRANSCODE_DROPIN_NAME, true)
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| String::from_utf8(bytes).ok());
+                    let enabled = conf_text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("Environment=JELLYFIN_FFMPEG="));
+                    let conf_has_env = conf_text.as_deref().is_some_and(|text| {
+                        text.lines()
+                            .any(|line| line.trim() == expected_ffmpeg_env_line)
+                    });
+                    enabled
+                        && conf_has_env
+                        && self
+                            .read_managed_file_checked(&dir, JELLYFIN_FFMPEG_ENV_NAME, true)
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                            .is_some_and(|text| {
+                                text.lines()
+                                    .any(|line| line.trim() == expected_ffmpeg_opt_line)
+                            })
+                }
+                _ => false,
+            };
+            (dropin_ready, shim_installed)
+        };
+
+        if !dropin_ready || !shim_installed {
+            return Ok(TranscodeMutationReport {
+                changed: false,
+                detail: "Jellyfin transcode drop-in or shim is not ready on disk".to_string(),
+                units: Vec::new(),
+                paths: Vec::new(),
+                api_restart_required: false,
+            });
+        }
+        if let Some(issue) = self.shim_access_issue() {
+            return Err(PeerTranscodeError::Conflict(issue));
+        }
+
+        let Some(pid) = self.jellyfin_main_pid().await else {
+            return Ok(TranscodeMutationReport {
+                changed: false,
+                detail: format!("{JELLYFIN_SERVICE_UNIT} is not running"),
+                units: Vec::new(),
+                paths: Vec::new(),
+                api_restart_required: false,
+            });
+        };
+        let (running, running_ffmpeg) = self.jellyfin_running_ffmpeg().await;
+        if !running
+            || running_ffmpeg
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|p| p.is_empty() || p == shim_logical.trim())
+        {
+            return Ok(TranscodeMutationReport {
+                changed: false,
+                detail: "Jellyfin is already using the transcode shim".to_string(),
+                units: Vec::new(),
+                paths: Vec::new(),
+                api_restart_required: false,
+            });
+        }
+        if self.jellyfin_has_active_ffmpeg_children(pid) {
+            return Ok(TranscodeMutationReport {
+                changed: false,
+                detail: "Deferred jellyfin.service restart because an active ffmpeg child process is running".to_string(),
+                units: vec![JELLYFIN_SERVICE_UNIT.to_string()],
+                paths: Vec::new(),
+                api_restart_required: false,
+            });
+        }
+
+        self.verify_shim_runs_as_jellyfin().await?;
+        let _ = self
+            .run_checked_with_timeout(
+                "systemctl",
+                &strings(&["daemon-reload"]),
+                self.config.command_timeout,
+            )
+            .await?;
+        let _ = self
+            .run_checked_with_timeout(
+                "systemctl",
+                &strings(&["restart", JELLYFIN_SERVICE_UNIT]),
+                self.config.mount_command_timeout,
+            )
+            .await?;
+        self.verify_jellyfin_uses_shim().await?;
+
+        Ok(TranscodeMutationReport {
+            changed: true,
+            detail: "Restarted jellyfin.service to activate updated transcode shim drop-in"
+                .to_string(),
+            units: vec![JELLYFIN_SERVICE_UNIT.to_string()],
+            paths: vec![shim_logical],
+            api_restart_required: false,
+        })
+    }
+
     /// Removes managed `jellyfin.service.d/20-aetherflow-transcode.conf` and its
     /// `20-aetherflow-transcode.env` (refusing unmanaged files), runs `systemctl daemon-reload`, and
     /// restarts `jellyfin.service`, which then starts with the stock `--ffmpeg` path again.
@@ -4411,8 +4979,9 @@ impl PeerTranscodeManager {
     /// `daemon-reload` and `enable --now af-transcode-worker.service`.
     pub async fn install_worker_unit(&self) -> Result<TranscodeMutationReport, PeerTranscodeError> {
         let bin_path = self.resolve_verified_transcode_binary()?;
+        let worker_bin = self.stable_worker_exec_binary_path(&bin_path);
         let transcode_env_logical = self.transcode_env_logical_path()?;
-        let rendered_unit = render_worker_service_unit(&bin_path, &transcode_env_logical)?;
+        let rendered_unit = render_worker_service_unit(&worker_bin, &transcode_env_logical)?;
 
         let _unit_guard = self.acquire_unit_lock(PEER_TRANSCODE_WORKER_UNIT).await?;
 
@@ -5964,6 +6533,9 @@ impl PeerTranscodeManager {
             )),
             PeerTranscodeRequest::DisableJellyfin => Ok(PeerTranscodeResponse::Mutation(
                 self.disable_jellyfin().await?,
+            )),
+            PeerTranscodeRequest::RestartJellyfinIfIdle => Ok(PeerTranscodeResponse::Mutation(
+                self.restart_jellyfin_if_idle().await?,
             )),
             PeerTranscodeRequest::InstallWorkerUnit => Ok(PeerTranscodeResponse::Mutation(
                 self.install_worker_unit().await?,

@@ -14,8 +14,8 @@ use super::transcode::{
     ensure_dispatcher_started, evaluate_version_alignment, handle_remote_health_transcode_caps,
     parse_proc_stat_state_and_starttime, prune_old_transcode_jobs,
     reconcile_dispatcher_if_configured, score_worker_candidate, select_weighted_index,
-    stop_dispatcher, JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome, PeerTranscodeRunner,
-    TranscodeRuntimeState, WorkerLoadSnapshot, WsClientMessage, WsClientReader,
+    stop_dispatcher, JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome, JellyfinPlaybackStatus,
+    PeerTranscodeRunner, TranscodeRuntimeState, WorkerLoadSnapshot, WsClientMessage, WsClientReader,
     TRANSCODE_MOUNT_SYNC_TIMEOUT,
 };
 use super::transcode::{LocalJobCounts, LocalJobResource};
@@ -155,6 +155,10 @@ pub(super) struct FakeTranscodeRunnerState {
     pub(super) jellyfin_gid: Option<u32>,
     pub(super) jellyfin_running_ffmpeg: Option<String>,
     pub(super) shim_access_issue: Option<String>,
+    pub(super) transcode_env_path: Option<String>,
+    pub(super) transcode_env_access_issue: Option<String>,
+    pub(super) jellyfin_restart_required: bool,
+    pub(super) restart_if_idle_deferred_detail: Option<String>,
     pub(super) api_restart_required_on_ensure_dir: bool,
     pub(super) api_restart_required_on_install_worker: bool,
     pub(super) cleanup_parity_override: Option<ParityFileCleanupReport>,
@@ -182,6 +186,10 @@ impl FakePeerTranscodeRunner {
                 jellyfin_gid: Some(115),
                 jellyfin_running_ffmpeg: None,
                 shim_access_issue: None,
+                transcode_env_path: None,
+                transcode_env_access_issue: None,
+                jellyfin_restart_required: false,
+                restart_if_idle_deferred_detail: None,
                 api_restart_required_on_ensure_dir: false,
                 api_restart_required_on_install_worker: false,
                 cleanup_parity_override: None,
@@ -200,6 +208,7 @@ impl FakePeerTranscodeRunner {
             PeerTranscodeRequest::EnsureDispatcherDir => "ensure_dispatcher_dir",
             PeerTranscodeRequest::InstallShim => "install_shim",
             PeerTranscodeRequest::EnableJellyfin => "enable_jellyfin",
+            PeerTranscodeRequest::RestartJellyfinIfIdle => "restart_jellyfin_if_idle",
             PeerTranscodeRequest::DisableJellyfin => "disable_jellyfin",
             PeerTranscodeRequest::InstallWorkerUnit => "install_worker_unit",
             PeerTranscodeRequest::RemoveWorkerUnit => "remove_worker_unit",
@@ -256,6 +265,9 @@ impl PeerTranscodeRunner for FakePeerTranscodeRunner {
                         jellyfin_gid: st.jellyfin_gid,
                         jellyfin_running_ffmpeg: st.jellyfin_running_ffmpeg.clone(),
                         shim_access_issue: st.shim_access_issue.clone(),
+                        transcode_env_path: st.transcode_env_path.clone(),
+                        transcode_env_access_issue: st.transcode_env_access_issue.clone(),
+                        jellyfin_restart_required: st.jellyfin_restart_required,
                     }),
                 ),
                 PeerTranscodeRequest::EnsureDispatcherDir => {
@@ -286,6 +298,27 @@ impl PeerTranscodeRunner for FakePeerTranscodeRunner {
                         paths: Vec::new(),
                         api_restart_required: false,
                     }))
+                }
+                PeerTranscodeRequest::RestartJellyfinIfIdle => {
+                    if let Some(detail) = st.restart_if_idle_deferred_detail.clone() {
+                        Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                            changed: false,
+                            detail,
+                            units: vec!["jellyfin.service".to_string()],
+                            paths: Vec::new(),
+                            api_restart_required: false,
+                        }))
+                    } else {
+                        st.jellyfin_running_ffmpeg = Some(st.shim_path.clone());
+                        st.jellyfin_restart_required = false;
+                        Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                            changed: true,
+                            detail: "Restarted idle jellyfin.service".to_string(),
+                            units: vec!["jellyfin.service".to_string()],
+                            paths: Vec::new(),
+                            api_restart_required: false,
+                        }))
+                    }
                 }
                 PeerTranscodeRequest::DisableJellyfin => {
                     st.dropin_enabled = false;
@@ -400,17 +433,23 @@ impl PeerTranscodeRunner for FakePeerTranscodeRunner {
 
 struct FakeJellyfinProbe {
     outcome: StdMutex<JellyfinFfmpegProbeOutcome>,
+    playback_status: StdMutex<JellyfinPlaybackStatus>,
 }
 
 impl FakeJellyfinProbe {
     fn new(outcome: JellyfinFfmpegProbeOutcome) -> Arc<Self> {
         Arc::new(Self {
             outcome: StdMutex::new(outcome),
+            playback_status: StdMutex::new(JellyfinPlaybackStatus::Unknown),
         })
     }
 
     fn set(&self, outcome: JellyfinFfmpegProbeOutcome) {
         *self.outcome.lock().unwrap() = outcome;
+    }
+
+    fn set_playback_status(&self, status: JellyfinPlaybackStatus) {
+        *self.playback_status.lock().unwrap() = status;
     }
 }
 
@@ -421,6 +460,14 @@ impl JellyfinFfmpegProbe for FakeJellyfinProbe {
     ) -> BoxFuture<'a, JellyfinFfmpegProbeOutcome> {
         let out = self.outcome.lock().unwrap().clone();
         Box::pin(async move { out })
+    }
+
+    fn probe_playback_status<'a>(
+        &'a self,
+        _runtime: &'a PeerRuntime,
+    ) -> BoxFuture<'a, JellyfinPlaybackStatus> {
+        let status = *self.playback_status.lock().unwrap();
+        Box::pin(async move { status })
     }
 }
 
@@ -7428,4 +7475,153 @@ async fn admin_transcode_get_exposes_and_omits_vulkan_capabilities() {
 
     rt_a.shutdown_all().await;
     rt_b.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_when_idle() {
+    let ips = next_transcode_loopback_ips(2);
+    let (ip_a, ip_b) = (ips[0], ips[1]);
+    let clock = TestClock::new(1_801_060_000);
+    let tmp = ShortTempDir::new("jf-idle-reconcile");
+
+    let runner_a = FakePeerRunner::new(fixture_wg_pubkey(220), ip_a, 51821);
+    let runner_b = FakePeerRunner::new(fixture_wg_pubkey(221), ip_b, 51821);
+    let tc_runner_a = FakePeerTranscodeRunner::new_arc();
+    let (rt_b, _db_b) = build_transcode_runtime(
+        "gpu-worker",
+        Arc::clone(&runner_b) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_a, _db_a) = build_transcode_runtime(
+        "controller",
+        Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+        Arc::clone(&tc_runner_a),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_b),
+            client_ip: SocketAddr::from(([198, 51, 100, 34], 45034)),
+        }),
+        &clock,
+    );
+    let _ = pair_two_test_runtimes(&rt_a, &rt_b, ip_a, ip_b, "gpu-worker").await;
+
+    let jf_probe = FakeJellyfinProbe::new(JellyfinFfmpegProbeOutcome::Reported(
+        "/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string(),
+    ));
+    jf_probe.set_playback_status(JellyfinPlaybackStatus::Busy(1));
+    rt_a.transcode_state
+        .set_jellyfin_probe(Arc::clone(&jf_probe) as Arc<dyn JellyfinFfmpegProbe>);
+    rt_a.transcode_state
+        .set_dispatcher_socket_override(tmp.path.join("disp.sock"));
+    rt_a.transcode_state
+        .set_local_capabilities_override(Some(sample_caps(
+            Some("8.1.3-2-trixie"),
+            Some("8.1.3-Jellyfin"),
+            &["libx264"],
+            &[],
+        )));
+
+    {
+        let mut st = tc_runner_a.state.lock().unwrap();
+        st.shim_installed = true;
+        st.dropin_enabled = true;
+        st.jellyfin_running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string());
+        st.transcode_env_path = Some("/etc/aetherflow-transcode/transcode.env".to_string());
+        st.jellyfin_restart_required = true;
+    }
+
+    // 1. GET /transcode exposes the new diagnostic fields.
+    let (st, cfg_body) = call_admin(&rt_a, Method::GET, "/transcode", None).await;
+    assert_eq!(st, StatusCode::OK, "{cfg_body}");
+    assert_eq!(
+        cfg_body["transcode_env_path"],
+        "/etc/aetherflow-transcode/transcode.env"
+    );
+    assert!(cfg_body["transcode_env_access_issue"].is_null());
+    assert_eq!(cfg_body["jellyfin_restart_required"], true);
+
+    // 2. First reconcile starts dispatcher and sees Busy(1) -> defers restart without calling runner.
+    reconcile_dispatcher_if_configured(&rt_a).await;
+    assert!(rt_a.transcode_state.is_dispatcher_active().await);
+    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 0);
+
+    // 3. Even while active, if runner sees an active ffmpeg child it defers cleanly.
+    jf_probe.set_playback_status(JellyfinPlaybackStatus::Idle);
+    tc_runner_a.state.lock().unwrap().restart_if_idle_deferred_detail =
+        Some("Deferred jellyfin.service restart because an active ffmpeg child process is running".to_string());
+    reconcile_dispatcher_if_configured(&rt_a).await;
+    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 1);
+
+    // 4. Next tick with no child processes succeeds once, then further ticks are no-op fast paths.
+    tc_runner_a.state.lock().unwrap().restart_if_idle_deferred_detail = None;
+    let inspects_before = tc_runner_a.count_action("inspect_jellyfin_paths");
+    reconcile_dispatcher_if_configured(&rt_a).await;
+    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 2);
+    reconcile_dispatcher_if_configured(&rt_a).await;
+    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 2);
+    assert_eq!(
+        tc_runner_a.count_action("inspect_jellyfin_paths"),
+        inspects_before
+    );
+
+    stop_dispatcher(&rt_a).await;
+
+    // 5. Unknown playback status fails closed without triggering RestartJellyfinIfIdle or looping.
+    tc_runner_a.state.lock().unwrap().jellyfin_restart_required = true;
+    // Reset attempt flag via fresh runtime behavior check? Wait: use another runtime or reset via disable/enable mock?
+    // Build a clean runtime for Unknown test so initial state is fresh without calling internals.
+    rt_a.shutdown_all().await;
+    rt_b.shutdown_all().await;
+
+    let ips2 = next_transcode_loopback_ips(2);
+    let tc_runner_u = FakePeerTranscodeRunner::new_arc();
+    {
+        let mut st = tc_runner_u.state.lock().unwrap();
+        st.shim_installed = true;
+        st.dropin_enabled = true;
+        st.jellyfin_running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string());
+        st.jellyfin_restart_required = true;
+    }
+    let (rt_u_peer, _db_u_peer) = build_transcode_runtime(
+        "gpu-worker-2",
+        FakePeerRunner::new(fixture_wg_pubkey(222), ips2[1], 51821),
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_u, _db_u) = build_transcode_runtime(
+        "controller-2",
+        FakePeerRunner::new(fixture_wg_pubkey(223), ips2[0], 51821),
+        Arc::clone(&tc_runner_u),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_u_peer),
+            client_ip: SocketAddr::from(([198, 51, 100, 35], 45035)),
+        }),
+        &clock,
+    );
+    let _ = pair_two_test_runtimes(&rt_u, &rt_u_peer, ips2[0], ips2[1], "gpu-worker-2").await;
+    let unknown_probe = FakeJellyfinProbe::new(JellyfinFfmpegProbeOutcome::NotConfiguredOrUnreachable);
+    rt_u.transcode_state
+        .set_jellyfin_probe(unknown_probe as Arc<dyn JellyfinFfmpegProbe>);
+    rt_u.transcode_state
+        .set_dispatcher_socket_override(tmp.path.join("disp-u.sock"));
+    rt_u.transcode_state
+        .set_local_capabilities_override(Some(sample_caps(
+            Some("8.1.3-2-trixie"),
+            Some("8.1.3-Jellyfin"),
+            &["libx264"],
+            &[],
+        )));
+
+    reconcile_dispatcher_if_configured(&rt_u).await;
+    assert_eq!(tc_runner_u.count_action("restart_jellyfin_if_idle"), 0);
+    let inspects_u = tc_runner_u.count_action("inspect_jellyfin_paths");
+    reconcile_dispatcher_if_configured(&rt_u).await;
+    assert_eq!(tc_runner_u.count_action("restart_jellyfin_if_idle"), 0);
+    assert_eq!(tc_runner_u.count_action("inspect_jellyfin_paths"), inspects_u);
+
+    stop_dispatcher(&rt_u).await;
+    rt_u.shutdown_all().await;
+    rt_u_peer.shutdown_all().await;
 }

@@ -1238,3 +1238,174 @@ fn w1b_r2_helper_preflight_custom_cli_dir_af_heal_cleanup_and_artifact_precedenc
     let loaded = ReleaseConfig::load_for_root_with_env(Some(sb.path()), None, &env_map).unwrap();
     assert_eq!(loaded.artifact_name, "primary.tar.gz");
 }
+
+#[cfg(unix)]
+#[test]
+fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_standalone() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let sb = TempSandbox::new("reconcile-peer-transcode");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    let release_v1 = cfg.releases_dir.join("1700000100");
+    fs::create_dir_all(release_v1.join("bin")).unwrap();
+    fs::write(release_v1.join("bin/af-transcode"), b"transcode-v15-bin").unwrap();
+    fs::set_permissions(
+        release_v1.join("bin/af-transcode"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&release_v1, &cfg.current_link).unwrap();
+
+    // 1. Standalone host with no shim and no managed transcode units stays completely dormant.
+    let dormant = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(!dormant.any_changes());
+    assert!(!dormant.jellyfin_dropin_present);
+    assert!(!sb.path().join("etc/aetherflow-transcode").exists());
+
+    // 2. Shim refresh fixes 0700 parent dirs without touching /usr/lib.
+    let shim_path = crate::health::resolve_transcode_shim_path(&cfg);
+    let shim_dir = shim_path.parent().unwrap();
+    let af_lib_dir = shim_dir.parent().unwrap();
+    let usr_lib_dir = af_lib_dir.parent().unwrap();
+    fs::create_dir_all(shim_dir).unwrap();
+    fs::write(&shim_path, b"old-shim").unwrap();
+    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(usr_lib_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(af_lib_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(shim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(crate::health::refresh_installed_transcode_shim(&cfg).unwrap());
+    assert_eq!(
+        fs::metadata(usr_lib_dir).unwrap().permissions().mode() & 0o777,
+        0o750,
+        "refresh must never modify /usr/lib permissions"
+    );
+    assert_eq!(
+        fs::metadata(af_lib_dir).unwrap().permissions().mode() & 0o011,
+        0o011
+    );
+    assert_eq!(
+        fs::metadata(shim_dir).unwrap().permissions().mode() & 0o011,
+        0o011
+    );
+
+    // 3. Legacy controller + worker artifacts are migrated and reconciled atomically.
+    let legacy_env = sb.path().join("etc/aetherflow/transcode.env");
+    fs::create_dir_all(legacy_env.parent().unwrap()).unwrap();
+    let custom_env = "# Custom operator tuning\nAF_TRANSCODE_WORKER_MAX_JOBS=6\n";
+    fs::write(&legacy_env, custom_env).unwrap();
+
+    let header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
+    let jf_dir = cfg.systemd_units_dst.join("jellyfin.service.d");
+    fs::create_dir_all(&jf_dir).unwrap();
+    let jf_conf = jf_dir.join("20-aetherflow-transcode.conf");
+    fs::write(
+        &jf_conf,
+        format!(
+            "{header}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+             Environment=JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg\n\
+             Environment=TMPDIR=/var/cache/jellyfin/af-tmp\n"
+        ),
+    )
+    .unwrap();
+
+    let worker_unit = cfg.systemd_units_dst.join("af-transcode-worker.service");
+    fs::write(
+        &worker_unit,
+        format!(
+            "{header}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+             ExecStart=/opt/AetherFlow/releases/old-epoch/bin/af-transcode worker\n"
+        ),
+    )
+    .unwrap();
+
+    let api_conf = cfg
+        .systemd_units_dst
+        .join("aetherflow-api.service.d/20-aetherflow-transcode.conf");
+    fs::create_dir_all(api_conf.parent().unwrap()).unwrap();
+    fs::write(
+        &api_conf,
+        format!("{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"),
+    )
+    .unwrap();
+
+    let runner_conf = cfg
+        .systemd_units_dst
+        .join("aetherflow-runner.service.d/20-aetherflow-transcode.conf");
+    fs::create_dir_all(runner_conf.parent().unwrap()).unwrap();
+    fs::write(
+        &runner_conf,
+        format!("{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"),
+    )
+    .unwrap();
+
+    // Reset shim dirs to 0700 again to verify reconcile_peer_transcode_state also heals them.
+    fs::set_permissions(af_lib_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let rep = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(rep.shim_dirs_changed);
+    assert!(rep.transcode_env_migrated);
+    assert!(rep.jellyfin_dropin_present);
+    assert!(rep.jellyfin_dropin_changed);
+    assert!(rep.worker_unit_changed);
+    assert!(rep.api_dropin_changed);
+    assert!(rep.runner_dropin_changed);
+
+    let new_env = sb.path().join("etc/aetherflow-transcode/transcode.env");
+    assert_eq!(fs::read_to_string(&new_env).unwrap(), custom_env);
+    assert_eq!(fs::read_to_string(&legacy_env).unwrap(), custom_env);
+    assert_eq!(
+        fs::metadata(&new_env).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let jf_env = jf_dir.join("20-aetherflow-transcode.env");
+    let jf_env_text = fs::read_to_string(&jf_env).unwrap();
+    assert!(jf_env_text.starts_with(header));
+    assert!(jf_env_text.contains("JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n"));
+    let jf_conf_text = fs::read_to_string(&jf_conf).unwrap();
+    assert!(jf_conf_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(jf_conf_text.contains("20-aetherflow-transcode.env\n"));
+
+    let worker_text = fs::read_to_string(&worker_unit).unwrap();
+    assert!(worker_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(worker_text.contains("ExecStart=/opt/AetherFlow/current/bin/af-transcode worker\n"));
+    assert!(fs::read_to_string(&api_conf)
+        .unwrap()
+        .contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(fs::read_to_string(&runner_conf)
+        .unwrap()
+        .contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+
+    // Second pass is completely idempotent.
+    let rep2 = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(!rep2.any_changes());
+    assert!(rep2.jellyfin_dropin_present);
+
+    // 4. Unmanaged file without managed header is left untouched.
+    let custom_jf_conf = "[Service]\nEnvironment=CUSTOM_ONLY=1\n";
+    fs::write(&jf_conf, custom_jf_conf).unwrap();
+    let rep_unmanaged = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(!rep_unmanaged.jellyfin_dropin_changed);
+    assert_eq!(fs::read_to_string(&jf_conf).unwrap(), custom_jf_conf);
+
+    // 5. Symlinked drop-in / env file fails closed without modifying target.
+    let victim = sb.path().join("reconcile-victim");
+    fs::write(&victim, "UNTOUCHED").unwrap();
+    fs::remove_file(&jf_conf).unwrap();
+    symlink(&victim, &jf_conf).unwrap();
+    let sym_err = crate::health::reconcile_peer_transcode_state(&cfg).unwrap_err();
+    assert!(matches!(sym_err, ReleaseError::PathValidation { .. }));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+
+    fs::remove_file(&jf_conf).unwrap();
+    fs::remove_file(&new_env).unwrap();
+    symlink(&victim, &new_env).unwrap();
+    let env_sym_err = crate::health::reconcile_peer_transcode_state(&cfg).unwrap_err();
+    assert!(matches!(env_sym_err, ReleaseError::PathValidation { .. }));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+}

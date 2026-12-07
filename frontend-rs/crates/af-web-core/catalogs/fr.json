@@ -679,6 +679,8 @@
     "transcodeJellyfinReportedLabel": "Chemin ffmpeg Jellyfin",
     "transcodeShimNotRunnable": "Jellyfin ne peut pas exécuter le shim de transcodage : {reason}. Les transcodages échoueront tant que ce n’est pas corrigé.",
     "transcodeJellyfinFfmpegMismatch": "Jellyfin utilise ffmpeg depuis {path} au lieu du shim de transcodage, donc tous les transcodages restent sur ce serveur. Désactivez puis réactivez le transcodage distribué pour le réparer.",
+    "transcodeJellyfinRestartRequired": "Le drop-in de transcodage Jellyfin mis à jour est installé, mais Jellyfin exécute toujours {path}. Redémarrez jellyfin.service lorsqu'il est inactif pour activer le shim.",
+    "transcodeEnvNotReadable": "L'utilisateur jellyfin ne peut pas lire le fichier d'environnement de transcodage : {reason}. Les paramètres du worker et du shim dans transcode.env seront ignorés jusqu'à correction.",
     "transcodeLocalPathsLabel": "Chemins de transcodage / temporaires",
     "transcodeVersionHeading": "Alignement de version jellyfin-ffmpeg",
     "transcodeVersionDescription": "Les serveurs appairés doivent exécuter la même version du paquet jellyfin-ffmpeg pour le transcodage distant. Les nœuds divergents basculent en exécution locale jusqu'à leur alignement.",

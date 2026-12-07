@@ -679,6 +679,8 @@
     "transcodeJellyfinReportedLabel": "Ruta ffmpeg de Jellyfin",
     "transcodeShimNotRunnable": "Jellyfin no puede ejecutar el shim de transcodificación: {reason}. Las transcodificaciones fallarán hasta que se corrija.",
     "transcodeJellyfinFfmpegMismatch": "Jellyfin está usando ffmpeg desde {path} en lugar del shim de transcodificación, así que todas las transcodificaciones se quedan en este servidor. Desactiva y vuelve a activar la transcodificación distribuida para repararlo.",
+    "transcodeJellyfinRestartRequired": "El drop-in de transcodificación actualizado de Jellyfin está instalado, pero Jellyfin sigue ejecutando {path}. Reinicia jellyfin.service cuando esté inactivo para activar el shim.",
+    "transcodeEnvNotReadable": "El usuario jellyfin no puede leer el archivo de entorno de transcodificación: {reason}. Las anulaciones del worker y del shim en transcode.env se ignorarán hasta que se corrija.",
     "transcodeLocalPathsLabel": "Rutas de transcodificación / temporales",
     "transcodeVersionHeading": "Alineación de versión de jellyfin-ffmpeg",
     "transcodeVersionDescription": "Los servidores emparejados deben ejecutar la misma versión del paquete jellyfin-ffmpeg para la transcodificación remota. Los trabajadores con versiones distintas recurren a la ejecución local hasta alinearse.",

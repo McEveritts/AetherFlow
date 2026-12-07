@@ -20,7 +20,11 @@ pub const DEFAULT_REAL_FFMPEG_PATH: &str = "/usr/lib/jellyfin-ffmpeg/ffmpeg";
 /// Dedicated secret-free transcode environment file read as fallback by `af-transcode`.
 ///
 /// Transcode workers run as `User=jellyfin` and must NEVER read `/etc/aetherflow/aetherflow.env`.
-pub const DEFAULT_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow/transcode.env";
+pub const DEFAULT_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow-transcode/transcode.env";
+
+/// Legacy path where pre-issue-#15 installs placed `transcode.env` inside `/etc/aetherflow`
+/// (which `jellyfin` cannot traverse). Kept only as a read fallback before migration completes.
+pub const LEGACY_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow/transcode.env";
 
 /// Default Jellyfin cache root permitted as a worker child working-directory subtree.
 pub const DEFAULT_JELLYFIN_CACHE_DIR: &str = "/var/cache/jellyfin";
@@ -310,7 +314,7 @@ fn parse_transcode_env_contents(contents: &str) -> BTreeMap<String, String> {
     entries
 }
 
-/// Safely reads a dedicated transcode `KEY=VALUE` environment file (e.g. `/etc/aetherflow/transcode.env`).
+/// Safely reads a dedicated transcode `KEY=VALUE` environment file (e.g. `/etc/aetherflow-transcode/transcode.env`).
 ///
 /// Security invariants:
 /// - Explicitly refuses any file named `aetherflow.env` (workers must NEVER read main API secrets).
@@ -386,15 +390,39 @@ pub fn read_transcode_env_file(path: &Path) -> Result<BTreeMap<String, String>, 
 fn read_transcode_env_var_from_path(path: &Path, key: &str) -> Option<String> {
     match read_transcode_env_file(path) {
         Ok(entries) => entries.get(key).cloned(),
-        Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => None,
-        // `/etc/aetherflow` is not searchable by `jellyfin`; systemd's `EnvironmentFile=` already
-        // delivered the file's values, so this fallback has nothing to add.
-        Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied => {
-            tracing::debug!(
-                path = %path.display(),
-                "transcode env file is not readable by this user; relying on the process environment"
-            );
-            None
+        Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            if path == Path::new(DEFAULT_TRANSCODE_ENV_FILE) {
+                let legacy = Path::new(LEGACY_TRANSCODE_ENV_FILE);
+                match read_transcode_env_file(legacy) {
+                    Ok(entries) => entries.get(key).cloned(),
+                    Err(ConfigError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::NotFound =>
+                    {
+                        None
+                    }
+                    // `/etc/aetherflow` is not searchable by `jellyfin`; systemd's
+                    // `EnvironmentFile=` already delivered legacy values before migration.
+                    Err(ConfigError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        tracing::debug!(
+                            path = %legacy.display(),
+                            "legacy transcode env file is not readable by this user; relying on the process environment"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %legacy.display(),
+                            error = %err,
+                            "ignoring unreadable or unsafe transcode env file"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -427,7 +455,7 @@ pub fn configured_real_ffmpeg_path_with_env_file(env_file: &Path) -> PathBuf {
 }
 
 /// Resolves the configured real `ffmpeg` path from `AF_TRANSCODE_REAL_FFMPEG`, falling back
-/// to `/etc/aetherflow/transcode.env` and finally `DEFAULT_REAL_FFMPEG_PATH`.
+/// to `/etc/aetherflow-transcode/transcode.env` and finally `DEFAULT_REAL_FFMPEG_PATH`.
 pub fn configured_real_ffmpeg_path() -> PathBuf {
     configured_real_ffmpeg_path_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
@@ -486,7 +514,7 @@ pub fn configured_worker_max_jobs_with_env_file(env_file: &Path) -> usize {
 }
 
 /// Resolves the configured worker max concurrent jobs from `AF_TRANSCODE_WORKER_MAX_JOBS`,
-/// falling back to `/etc/aetherflow/transcode.env` and finally `DEFAULT_WORKER_MAX_JOBS`
+/// falling back to `/etc/aetherflow-transcode/transcode.env` and finally `DEFAULT_WORKER_MAX_JOBS`
 /// (clamped `1..=64`).
 pub fn configured_worker_max_jobs() -> usize {
     configured_worker_max_jobs_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
@@ -507,7 +535,7 @@ pub fn configured_worker_ffmpeg_threads_with_env_file(env_file: &Path) -> Option
 }
 
 /// Resolves the configured per-job worker `ffmpeg` thread cap from `AF_TRANSCODE_FFMPEG_THREADS`,
-/// falling back to `/etc/aetherflow/transcode.env` (clamped `1..=128`; `None` when unset/empty/0/invalid).
+/// falling back to `/etc/aetherflow-transcode/transcode.env` (clamped `1..=128`; `None` when unset/empty/0/invalid).
 pub fn configured_worker_ffmpeg_threads() -> Option<usize> {
     configured_worker_ffmpeg_threads_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
@@ -527,7 +555,7 @@ pub fn configured_worker_adapt_backend_with_env_file(env_file: &Path) -> Backend
 }
 
 /// Resolves the configured worker backend adaptation policy from `AF_TRANSCODE_ADAPT_BACKEND`,
-/// falling back to `/etc/aetherflow/transcode.env` and finally [`BackendAdaptMode::Off`].
+/// falling back to `/etc/aetherflow-transcode/transcode.env` and finally [`BackendAdaptMode::Off`].
 pub fn configured_worker_adapt_backend() -> BackendAdaptMode {
     configured_worker_adapt_backend_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
@@ -564,7 +592,7 @@ pub fn configured_worker_optimize_vulkan_tonemap_with_env_file(env_file: &Path) 
 }
 
 /// Resolves whether Vulkan `libplacebo` scale-before-tonemap optimization is enabled from
-/// `AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP`, falling back to `/etc/aetherflow/transcode.env`
+/// `AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP`, falling back to `/etc/aetherflow-transcode/transcode.env`
 /// (defaults to `true`; opt-out via `0`, `false`, `no`, or `off`).
 pub fn configured_worker_optimize_vulkan_tonemap() -> bool {
     configured_worker_optimize_vulkan_tonemap_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
@@ -584,7 +612,7 @@ pub fn configured_worker_vulkan_compute_with_env_file(env_file: &Path) -> bool {
 }
 
 /// Resolves whether Vulkan Compute (`libplacebo`, `*_vulkan` filters) is enabled from
-/// `AF_TRANSCODE_VULKAN_COMPUTE`, falling back to `/etc/aetherflow/transcode.env`
+/// `AF_TRANSCODE_VULKAN_COMPUTE`, falling back to `/etc/aetherflow-transcode/transcode.env`
 /// (defaults to `true`; opt-out via `0`, `false`, `no`, or `off`).
 pub fn configured_worker_vulkan_compute() -> bool {
     configured_worker_vulkan_compute_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
@@ -604,7 +632,7 @@ pub fn configured_worker_vulkan_video_with_env_file(env_file: &Path) -> bool {
 }
 
 /// Resolves whether Vulkan Video hardware decode/encode (`-hwaccel vulkan`, `*_vulkan` codecs) is
-/// enabled from `AF_TRANSCODE_VULKAN_VIDEO`, falling back to `/etc/aetherflow/transcode.env`
+/// enabled from `AF_TRANSCODE_VULKAN_VIDEO`, falling back to `/etc/aetherflow-transcode/transcode.env`
 /// (defaults to `false`; opt-in via `1`, `true`, `yes`, or `on`).
 pub fn configured_worker_vulkan_video() -> bool {
     configured_worker_vulkan_video_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
@@ -624,7 +652,7 @@ pub fn configured_dispatch_policy_raw_with_env_file(env_file: &Path) -> Option<S
 }
 
 /// Resolves the raw trimmed lowercase dispatch policy from `AF_TRANSCODE_DISPATCH_POLICY`,
-/// falling back to `/etc/aetherflow/transcode.env`.
+/// falling back to `/etc/aetherflow-transcode/transcode.env`.
 pub fn configured_dispatch_policy_raw() -> Option<String> {
     configured_dispatch_policy_raw_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
@@ -643,7 +671,7 @@ pub fn configured_local_max_jobs_with_env_file(env_file: &Path) -> Option<usize>
 }
 
 /// Resolves the configured local concurrent transcode job cap from `AF_TRANSCODE_LOCAL_MAX_JOBS`,
-/// falling back to `/etc/aetherflow/transcode.env` (clamped `1..=64`).
+/// falling back to `/etc/aetherflow-transcode/transcode.env` (clamped `1..=64`).
 pub fn configured_local_max_jobs() -> Option<usize> {
     configured_local_max_jobs_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
@@ -663,7 +691,7 @@ pub fn configured_local_max_cpu_jobs_with_env_file(env_file: &Path) -> Option<us
 }
 
 /// Resolves the configured local software (CPU) concurrent transcode job cap from
-/// `AF_TRANSCODE_LOCAL_MAX_CPU_JOBS`, falling back to `/etc/aetherflow/transcode.env`
+/// `AF_TRANSCODE_LOCAL_MAX_CPU_JOBS`, falling back to `/etc/aetherflow-transcode/transcode.env`
 /// (clamped `1..=64`).
 pub fn configured_local_max_cpu_jobs() -> Option<usize> {
     configured_local_max_cpu_jobs_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
@@ -1539,5 +1567,65 @@ AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP=0
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_and_legacy_transcode_env_paths_and_permission_warning() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        assert_eq!(
+            DEFAULT_TRANSCODE_ENV_FILE,
+            "/etc/aetherflow-transcode/transcode.env"
+        );
+        assert_eq!(LEGACY_TRANSCODE_ENV_FILE, "/etc/aetherflow/transcode.env");
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct Guard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Guard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = Guard;
+            fn make_writer(&'a self) -> Self::Writer {
+                Guard(self.0.clone())
+            }
+        }
+
+        if unsafe { libc::geteuid() } != 0 {
+            let dir = unique_temp_dir("envpermwarn");
+            let unreadable = dir.join("transcode.env");
+            fs::write(&unreadable, "AF_TRANSCODE_WORKER_MAX_JOBS=12\n").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let writer = BufWriter::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(writer.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert_eq!(
+                    read_transcode_env_var_from_path(&unreadable, ENV_WORKER_MAX_JOBS),
+                    None
+                );
+            });
+            let logs = String::from_utf8_lossy(&writer.0.lock().unwrap()).into_owned();
+            assert!(
+                logs.contains("WARN")
+                    && logs.contains("ignoring unreadable or unsafe transcode env file"),
+                "expected WARN log on unreadable explicit/new transcode env file, got: {logs}"
+            );
+
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o640)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

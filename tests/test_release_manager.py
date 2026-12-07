@@ -1492,6 +1492,80 @@ os.execvp(inner[0], inner)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
         self.assertIn("systemctl restart af-transcode-worker.service", self.commands.read_text())
 
+    def test_deploy_reconciles_legacy_transcode_state_and_stays_dormant_on_standalone(self):
+        self.prepare_live_units()
+        shim_path = self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg"
+        new_env = self.root / "etc" / "aetherflow-transcode" / "transcode.env"
+
+        # 1. Standalone host stays dormant and never creates etc/aetherflow-transcode.
+        standalone = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(standalone.returncode, 0, standalone.stdout + standalone.stderr)
+        self.assertFalse(new_env.exists())
+
+        # 2. Legacy controller + worker setup is migrated without clobbering unmanaged files.
+        header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+        shim_path.parent.mkdir(parents=True)
+        shim_path.write_bytes(b"old-shim")
+        shim_path.chmod(0o755)
+        (self.root / "usr" / "lib").chmod(0o750)
+        shim_path.parent.parent.chmod(0o700)
+        shim_path.parent.chmod(0o700)
+
+        legacy_env = self.env_dir / "transcode.env"
+        custom_env = "# Custom operator settings\nAF_TRANSCODE_WORKER_MAX_JOBS=10\n"
+        legacy_env.write_text(custom_env)
+
+        jf_dir = self.units / "jellyfin.service.d"
+        jf_dir.mkdir(parents=True, exist_ok=True)
+        jf_conf = jf_dir / "20-aetherflow-transcode.conf"
+        jf_conf.write_text(
+            f"{header}\n"
+            "[Service]\n"
+            "EnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            "Environment=JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg\n"
+            "Environment=TMPDIR=/var/cache/jellyfin/af-tmp\n"
+        )
+
+        worker_unit = self.units / "af-transcode-worker.service"
+        worker_unit.write_text(
+            f"{header}\n"
+            "[Service]\n"
+            "EnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            "ExecStart=/opt/AetherFlow/releases/old-epoch/bin/af-transcode worker\n"
+        )
+        api_conf = self.units / "aetherflow-api.service.d" / "20-aetherflow-transcode.conf"
+        api_conf.parent.mkdir(parents=True, exist_ok=True)
+        api_conf.write_text(f"{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n")
+        runner_conf = self.units / "aetherflow-runner.service.d" / "20-aetherflow-transcode.conf"
+        runner_conf.parent.mkdir(parents=True, exist_ok=True)
+        runner_conf.write_text(f"{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n")
+
+        # Put an unmanaged file that must be skipped.
+        unmanaged_override = jf_dir / "99-operator.conf"
+        unmanaged_override.write_text("[Service]\nEnvironment=OPERATOR=1\n")
+
+        migrated = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(migrated.returncode, 0, migrated.stdout + migrated.stderr)
+
+        self.assertEqual((self.root / "usr" / "lib").stat().st_mode & 0o777, 0o750)
+        self.assertEqual(shim_path.parent.parent.stat().st_mode & 0o011, 0o011)
+        self.assertEqual(shim_path.parent.stat().st_mode & 0o011, 0o011)
+
+        self.assertEqual(new_env.read_text(), custom_env)
+        self.assertEqual(legacy_env.read_text(), custom_env)
+        self.assertEqual(new_env.stat().st_mode & 0o777, 0o640)
+
+        jf_env = jf_dir / "20-aetherflow-transcode.env"
+        self.assertTrue(jf_env.exists())
+        self.assertIn(f"JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}", jf_env.read_text())
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env", jf_conf.read_text())
+        self.assertIn(f"EnvironmentFile=-{jf_env}", jf_conf.read_text())
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env", worker_unit.read_text())
+        self.assertIn(f"ExecStart={self.current}/bin/af-transcode worker", worker_unit.read_text())
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env", api_conf.read_text())
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env", runner_conf.read_text())
+        self.assertEqual(unmanaged_override.read_text(), "[Service]\nEnvironment=OPERATOR=1\n")
+
     def test_pipe15_archive_cap_512mib_and_dynamic_dry_run_version_fallback(self):
         self.prepare_live_units()
         res = self.run_manager("deploy", "--channel", "stable")

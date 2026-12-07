@@ -9,6 +9,7 @@ use crate::config::ReleaseConfig;
 use crate::error::{ReleaseError, ReleaseResult};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -38,6 +39,28 @@ pub fn is_healthy_status(status: &str) -> bool {
 }
 
 const TRANSCODE_SHIM_RELATIVE_PATH: &str = "usr/lib/aetherflow/transcode/ffmpeg";
+const TRANSCODE_ENV_DIR_RELATIVE: &str = "etc/aetherflow-transcode";
+const TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow-transcode/transcode.env";
+const LEGACY_TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow/transcode.env";
+const PEER_MANAGED_HEADER: &str = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
+const DEFAULT_TRANSCODE_ENV_LOGICAL: &str = "/etc/aetherflow-transcode/transcode.env";
+const DEFAULT_TRANSCODE_SHIM_LOGICAL: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
+const DEFAULT_JELLYFIN_TMP_LOGICAL: &str = "/var/cache/jellyfin/af-tmp";
+const DEFAULT_JELLYFIN_CACHE_DIR: &str = "/var/cache/jellyfin";
+const DEFAULT_DISPATCHER_RUNTIME_DIR: &str = "/run/aetherflow-transcode";
+const DEFAULT_WORKER_RUNTIME_DIR: &str = "/run/aetherflow-transcode-worker";
+const DEFAULT_MESA_SHADER_CACHE_DIR: &str = "/var/cache/aetherflow-transcode-worker/mesa-cache";
+const DEFAULT_MESA_SHADER_CACHE_MAX_SIZE: &str = "512M";
+const DEFAULT_WORKER_SOCKET_PATH: &str = "/run/aetherflow-transcode-worker/worker.sock";
+const DEFAULT_WORKER_SOCKET_MODE_STR: &str = "0660";
+const JELLYFIN_SERVICE_UNIT: &str = "jellyfin.service";
+const API_SERVICE_UNIT: &str = "aetherflow-api.service";
+const RUNNER_SERVICE_UNIT: &str = "aetherflow-runner.service";
+const JELLYFIN_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
+const JELLYFIN_FFMPEG_ENV_NAME: &str = "20-aetherflow-transcode.env";
+const API_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
+const RUNNER_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
+const MAX_TRANSCODE_MANAGED_FILE_BYTES: usize = 256 * 1024;
 pub const TRANSCODE_WORKER_UNIT: &str = "af-transcode-worker.service";
 
 fn active_release_directory(config: &ReleaseConfig) -> ReleaseResult<Option<PathBuf>> {
@@ -79,10 +102,578 @@ pub(crate) fn packaged_systemd_directory(config: &ReleaseConfig) -> ReleaseResul
 /// Resolves the installed transcode shim path (`/usr/lib/aetherflow/transcode/ffmpeg`),
 /// rebased under `config.isolated_root` when isolated so tests never touch host `/usr/lib`.
 pub fn resolve_transcode_shim_path(config: &ReleaseConfig) -> PathBuf {
+    resolve_root_relative(config, TRANSCODE_SHIM_RELATIVE_PATH)
+}
+
+fn resolve_root_relative(config: &ReleaseConfig, rel: &str) -> PathBuf {
     match config.isolated_root {
-        Some(ref root) => root.join(TRANSCODE_SHIM_RELATIVE_PATH),
-        None => PathBuf::from("/").join(TRANSCODE_SHIM_RELATIVE_PATH),
+        Some(ref root) => root.join(rel),
+        None => PathBuf::from("/").join(rel),
     }
+}
+
+fn logical_path_for(config: &ReleaseConfig, disk_path: &Path) -> String {
+    if let Some(ref root) = config.isolated_root {
+        if let Ok(rel) = disk_path.strip_prefix(root) {
+            return format!("/{}", rel.to_string_lossy());
+        }
+    }
+    disk_path.to_string_lossy().into_owned()
+}
+
+fn escape_systemd_specifiers(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+fn render_default_transcode_env_file() -> &'static str {
+    "# AetherFlow distributed transcoding configuration (secret-free).\n\
+     # Loaded by af-transcode-worker.service, jellyfin.service, aetherflow-api.service,\n\
+     # and aetherflow-runner.service. Never place API keys, tokens, or secrets in this file.\n\
+     #\n\
+     # Override the real ffmpeg binary executed by the shim and worker:\n\
+     # AF_TRANSCODE_REAL_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg\n\
+     #\n\
+     # Override the maximum concurrent transcode jobs allowed on this worker (1..=64):\n\
+     # AF_TRANSCODE_WORKER_MAX_JOBS=8\n\
+     #\n\
+     # Optional per-job software/filter thread cap (e.g. 4-8 on multi-NUMA hosts):\n\
+     # AF_TRANSCODE_FFMPEG_THREADS=\n\
+     #\n\
+     # Cross-vendor backend adaptation mode (off, gpu, prefer_qsv, or all for QSV<->VA-API or CPU overflow):\n\
+     # AF_TRANSCODE_ADAPT_BACKEND=off\n\
+     #\n\
+     # Enable hardware Vulkan Compute for libplacebo HDR tone-mapping and *_vulkan filters (true/false):\n\
+     # AF_TRANSCODE_VULKAN_COMPUTE=true\n\
+     #\n\
+     # Scale via scale_vaapi before Vulkan libplacebo HDR tone-mapping (default true; set false to disable):\n\
+     # AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP=true\n\
+     #\n\
+     # Enable experimental Vulkan Video hardware decode/encode (-hwaccel vulkan, *_vulkan codecs; off by default):\n\
+     # AF_TRANSCODE_VULKAN_VIDEO=false\n\
+     #\n\
+     # Enable Mesa Rusticl OpenCL for AMD HDR tone-mapping on workers:\n\
+     # RUSTICL_ENABLE=radeonsi\n\
+     #\n\
+     # Override host-local Mesa shader cache path or max size on workers:\n\
+     # MESA_SHADER_CACHE_DIR=/var/cache/aetherflow-transcode-worker/mesa-cache\n\
+     # MESA_SHADER_CACHE_MAX_SIZE=512M\n\
+     #\n\
+     # Worker handshake timeout in milliseconds (raise e.g. to 3000 on high-RTT WAN links):\n\
+     # AF_TRANSCODE_HANDSHAKE_TIMEOUT_MS=2000\n\
+     #\n\
+     # Controller dispatch policy (remote_first, local_first, or balanced):\n\
+     # AF_TRANSCODE_DISPATCH_POLICY=remote_first\n\
+     #\n\
+     # Local GPU (hardware) job cap for local_first / balanced dispatch:\n\
+     # AF_TRANSCODE_LOCAL_MAX_JOBS=2\n\
+     #\n\
+     # Local CPU (software and Live TV) job cap; defaults to AF_TRANSCODE_LOCAL_MAX_JOBS:\n\
+     # AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=2\n"
+}
+
+fn render_api_transcode_dropin(transcode_env_path: &str) -> String {
+    let escaped_env = escape_systemd_specifiers(transcode_env_path);
+    format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Service]\n\
+         EnvironmentFile=-{escaped_env}\n\
+         SupplementaryGroups=jellyfin\n\
+         ReadWritePaths=-{DEFAULT_DISPATCHER_RUNTIME_DIR} -{DEFAULT_WORKER_RUNTIME_DIR}\n"
+    )
+}
+
+fn render_runner_transcode_dropin(transcode_env_path: &str) -> String {
+    let escaped_env = escape_systemd_specifiers(transcode_env_path);
+    format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Service]\n\
+         EnvironmentFile=-{escaped_env}\n"
+    )
+}
+
+fn render_jellyfin_transcode_dropin(transcode_env_path: &str, ffmpeg_env_path: &str) -> String {
+    let escaped_env = escape_systemd_specifiers(transcode_env_path);
+    let escaped_ffmpeg_env = escape_systemd_specifiers(ffmpeg_env_path);
+    format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Service]\n\
+         EnvironmentFile=-{escaped_env}\n\
+         EnvironmentFile=-{escaped_ffmpeg_env}\n\
+         Environment=JELLYFIN_FFMPEG={DEFAULT_TRANSCODE_SHIM_LOGICAL}\n\
+         Environment=TMPDIR={DEFAULT_JELLYFIN_TMP_LOGICAL}\n"
+    )
+}
+
+fn render_jellyfin_ffmpeg_env_file(shim_path: &str) -> String {
+    format!(
+        "{PEER_MANAGED_HEADER}\n\
+         # Replaces the stock --ffmpeg option from /etc/default/jellyfin with the AetherFlow shim.\n\
+         JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}\n"
+    )
+}
+
+fn render_worker_service_unit(bin_str: &str, transcode_env_path: &str) -> String {
+    let escaped_bin = escape_systemd_specifiers(bin_str);
+    let escaped_env = escape_systemd_specifiers(transcode_env_path);
+    format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Unit]\n\
+         Description=AetherFlow Peer Transcode Worker\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         User=jellyfin\n\
+         Group=jellyfin\n\
+         SupplementaryGroups=render video\n\
+         RuntimeDirectory=aetherflow-transcode-worker\n\
+         RuntimeDirectoryMode=0750\n\
+         CacheDirectory=aetherflow-transcode-worker\n\
+         CacheDirectoryMode=0750\n\
+         WorkingDirectory={DEFAULT_WORKER_RUNTIME_DIR}\n\
+         Environment=MESA_SHADER_CACHE_DIR={DEFAULT_MESA_SHADER_CACHE_DIR}\n\
+         Environment=MESA_SHADER_CACHE_MAX_SIZE={DEFAULT_MESA_SHADER_CACHE_MAX_SIZE}\n\
+         EnvironmentFile=-{escaped_env}\n\
+         Environment=AF_TRANSCODE_WORKER_SOCK={DEFAULT_WORKER_SOCKET_PATH}\n\
+         Environment=AF_TRANSCODE_WORKER_SOCKET_MODE={DEFAULT_WORKER_SOCKET_MODE_STR}\n\
+         ExecStart={escaped_bin} worker\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         NoNewPrivileges=yes\n\
+         PrivateNetwork=yes\n\
+         RestrictAddressFamilies=AF_UNIX\n\
+         ProtectSystem=strict\n\
+         ProtectHome=read-only\n\
+         DevicePolicy=closed\n\
+         DeviceAllow=char-drm rw\n\
+         DeviceAllow=/dev/dri rw\n\
+         DeviceAllow=/dev/kfd rw\n\
+         DeviceAllow=char-nvidia-frontend rw\n\
+         DeviceAllow=char-nvidia-uvm rw\n\
+         DeviceAllow=char-nvidia-caps rw\n\
+         DeviceAllow=/dev/nvidiactl rw\n\
+         DeviceAllow=/dev/nvidia-modeset rw\n\
+         DeviceAllow=/dev/nvidia-uvm rw\n\
+         DeviceAllow=/dev/nvidia-uvm-tools rw\n\
+         ReadWritePaths=-{DEFAULT_WORKER_RUNTIME_DIR} -{DEFAULT_JELLYFIN_CACHE_DIR}\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManagedFileState {
+    Absent,
+    Managed(Vec<u8>),
+    Unmanaged,
+}
+
+fn read_regular_file_if_present_nofollow(path: &Path) -> ReleaseResult<Option<Vec<u8>>> {
+    crate::fs_security::ensure_no_symlink_ancestors(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ReleaseError::PathValidation {
+                    path: path.to_path_buf(),
+                    reason: "refusing symlinked managed transcode file".to_string(),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(ReleaseError::PathValidation {
+                    path: path.to_path_buf(),
+                    reason: "refusing non-regular managed transcode file".to_string(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ReleaseError::io(
+                format!("inspecting transcode file {}", path.display()),
+                err,
+            ));
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ReleaseError::io(
+                format!("opening transcode file {}", path.display()),
+                err,
+            ));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| ReleaseError::io(format!("stat transcode file {}", path.display()), err))?;
+    if !meta.is_file() {
+        return Err(ReleaseError::PathValidation {
+            path: path.to_path_buf(),
+            reason: "refusing non-regular transcode file".to_string(),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((MAX_TRANSCODE_MANAGED_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| ReleaseError::io(format!("reading transcode file {}", path.display()), err))?;
+    if bytes.len() > MAX_TRANSCODE_MANAGED_FILE_BYTES {
+        return Err(ReleaseError::PathValidation {
+            path: path.to_path_buf(),
+            reason: format!(
+                "managed transcode file exceeds {MAX_TRANSCODE_MANAGED_FILE_BYTES} byte limit"
+            ),
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn read_managed_regular_file(path: &Path) -> ReleaseResult<ManagedFileState> {
+    let Some(bytes) = read_regular_file_if_present_nofollow(path)? else {
+        return Ok(ManagedFileState::Absent);
+    };
+    let is_managed = std::str::from_utf8(&bytes)
+        .ok()
+        .is_some_and(|text| text.starts_with(PEER_MANAGED_HEADER));
+    if is_managed {
+        Ok(ManagedFileState::Managed(bytes))
+    } else {
+        Ok(ManagedFileState::Unmanaged)
+    }
+}
+
+fn parse_worker_exec_binary(unit_bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(unit_bytes).ok()?;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        let Some(rest) = trimmed.strip_prefix("ExecStart=") else {
+            continue;
+        };
+        let bin_escaped = rest.trim().strip_suffix(" worker")?.trim();
+        let bin = bin_escaped.replace("%%", "%");
+        if !bin.is_empty() && !bin.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn resolve_worker_binary_logical(
+    config: &ReleaseConfig,
+    prev_unit: &[u8],
+) -> ReleaseResult<Option<String>> {
+    if let Some(release_dir) = active_release_directory(config)? {
+        if release_dir.join("bin/af-transcode").is_file() {
+            return Ok(Some(logical_path_for(
+                config,
+                &config.current_link.join("bin/af-transcode"),
+            )));
+        }
+        if release_dir.join("af-transcode").is_file() {
+            return Ok(Some(logical_path_for(
+                config,
+                &config.current_link.join("af-transcode"),
+            )));
+        }
+    }
+    Ok(parse_worker_exec_binary(prev_unit))
+}
+
+/// Ensures the two AetherFlow-owned transcode shim directories (`.../usr/lib/aetherflow` and
+/// `.../usr/lib/aetherflow/transcode`) are searchable by `jellyfin` when an installed regular
+/// shim binary exists. Never modifies `/usr/lib` or higher ancestors.
+pub fn ensure_transcode_shim_dirs_traversable(config: &ReleaseConfig) -> ReleaseResult<bool> {
+    let shim_path = resolve_transcode_shim_path(config);
+    crate::fs_security::ensure_no_symlink_ancestors(&shim_path)?;
+
+    match fs::symlink_metadata(&shim_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ReleaseError::PathValidation {
+                    path: shim_path,
+                    reason: "refusing symlinked transcode shim path".to_string(),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(ReleaseError::PathValidation {
+                    path: shim_path,
+                    reason: "refusing non-regular transcode shim path".to_string(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(ReleaseError::io(
+                format!("inspecting transcode shim {}", shim_path.display()),
+                err,
+            ));
+        }
+    }
+
+    let shim_dir = shim_path
+        .parent()
+        .ok_or_else(|| ReleaseError::PathValidation {
+            path: shim_path.clone(),
+            reason: "transcode shim path has no parent directory".to_string(),
+        })?;
+    let aetherflow_lib_dir = shim_dir
+        .parent()
+        .ok_or_else(|| ReleaseError::PathValidation {
+            path: shim_dir.to_path_buf(),
+            reason: "transcode shim parent directory has no parent".to_string(),
+        })?;
+
+    let changed_parent = crate::fs_security::ensure_dir_searchable_nofollow(aetherflow_lib_dir)?;
+    let changed_dir = crate::fs_security::ensure_dir_searchable_nofollow(shim_dir)?;
+    Ok(changed_parent || changed_dir)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscodeReconcileReport {
+    pub shim_dirs_changed: bool,
+    pub transcode_env_migrated: bool,
+    pub transcode_env_mode_fixed: bool,
+    pub jellyfin_dropin_present: bool,
+    pub jellyfin_dropin_changed: bool,
+    pub worker_unit_changed: bool,
+    pub api_dropin_changed: bool,
+    pub runner_dropin_changed: bool,
+}
+
+impl TranscodeReconcileReport {
+    pub fn any_changes(&self) -> bool {
+        self.shim_dirs_changed
+            || self.transcode_env_migrated
+            || self.transcode_env_mode_fixed
+            || self.jellyfin_dropin_changed
+            || self.worker_unit_changed
+            || self.api_dropin_changed
+            || self.runner_dropin_changed
+    }
+}
+
+/// Reconciles already-installed peer transcode units, drop-ins, shim directory permissions, and
+/// `/etc/aetherflow-transcode/transcode.env` during self-update/rollback without enabling
+/// distributed transcoding on standalone hosts where none of those artifacts exist.
+pub fn reconcile_peer_transcode_state(
+    config: &ReleaseConfig,
+) -> ReleaseResult<TranscodeReconcileReport> {
+    let mut report = TranscodeReconcileReport::default();
+
+    let shim_path = resolve_transcode_shim_path(config);
+    crate::fs_security::ensure_no_symlink_ancestors(&shim_path)?;
+    let shim_present = match fs::symlink_metadata(&shim_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(ReleaseError::PathValidation {
+                    path: shim_path,
+                    reason: "refusing symlinked or non-regular transcode shim path".to_string(),
+                });
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(ReleaseError::io(
+                format!("inspecting transcode shim {}", shim_path.display()),
+                err,
+            ));
+        }
+    };
+
+    let jellyfin_dropin_dir = config
+        .systemd_units_dst
+        .join(format!("{JELLYFIN_SERVICE_UNIT}.d"));
+    let jellyfin_dropin_path = jellyfin_dropin_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME);
+    let jellyfin_ffmpeg_env_path = jellyfin_dropin_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    let worker_unit_path = config.systemd_units_dst.join(TRANSCODE_WORKER_UNIT);
+    let api_dropin_path = config
+        .systemd_units_dst
+        .join(format!("{API_SERVICE_UNIT}.d"))
+        .join(API_TRANSCODE_DROPIN_NAME);
+    let runner_dropin_path = config
+        .systemd_units_dst
+        .join(format!("{RUNNER_SERVICE_UNIT}.d"))
+        .join(RUNNER_TRANSCODE_DROPIN_NAME);
+
+    let jellyfin_conf_state = read_managed_regular_file(&jellyfin_dropin_path)?;
+    let worker_unit_state = read_managed_regular_file(&worker_unit_path)?;
+    let api_dropin_state = read_managed_regular_file(&api_dropin_path)?;
+    let runner_dropin_state = read_managed_regular_file(&runner_dropin_path)?;
+
+    let any_managed = matches!(jellyfin_conf_state, ManagedFileState::Managed(_))
+        || matches!(worker_unit_state, ManagedFileState::Managed(_))
+        || matches!(api_dropin_state, ManagedFileState::Managed(_))
+        || matches!(runner_dropin_state, ManagedFileState::Managed(_));
+    if !shim_present && !any_managed {
+        return Ok(report);
+    }
+
+    if shim_present {
+        report.shim_dirs_changed = ensure_transcode_shim_dirs_traversable(config)?;
+    }
+
+    let new_env_dir = resolve_root_relative(config, TRANSCODE_ENV_DIR_RELATIVE);
+    let new_env_path = resolve_root_relative(config, TRANSCODE_ENV_FILE_RELATIVE);
+    let legacy_env_path = resolve_root_relative(config, LEGACY_TRANSCODE_ENV_FILE_RELATIVE);
+
+    crate::fs_security::create_dir_all_no_symlinks(&new_env_dir, 0o755)?;
+    let _ = crate::fs_security::ensure_dir_searchable_nofollow(&new_env_dir)?;
+
+    crate::fs_security::ensure_no_symlink_ancestors(&new_env_path)?;
+    match fs::symlink_metadata(&new_env_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(ReleaseError::PathValidation {
+                    path: new_env_path,
+                    reason: "refusing symlinked or non-regular transcode env file".to_string(),
+                });
+            }
+            report.transcode_env_mode_fixed =
+                crate::fs_security::ensure_file_root_jellyfin_readable_nofollow(&new_env_path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let legacy_bytes = read_regular_file_if_present_nofollow(&legacy_env_path)?;
+            let contents = legacy_bytes
+                .as_deref()
+                .unwrap_or_else(|| render_default_transcode_env_file().as_bytes());
+            crate::fs_security::atomic_write_bytes_root_jellyfin(&new_env_path, contents, 0o640)?;
+            report.transcode_env_migrated = true;
+        }
+        Err(err) => {
+            return Err(ReleaseError::io(
+                format!("inspecting transcode env file {}", new_env_path.display()),
+                err,
+            ));
+        }
+    }
+
+    if let ManagedFileState::Managed(prev_conf) = jellyfin_conf_state {
+        match read_managed_regular_file(&jellyfin_ffmpeg_env_path)? {
+            ManagedFileState::Unmanaged => {
+                crate::engine::append_jsonl_log(
+                    &config.log_file,
+                    "WARN",
+                    &format!(
+                        "Skipping Jellyfin transcode drop-in reconciliation because {} is unmanaged",
+                        jellyfin_ffmpeg_env_path.display()
+                    ),
+                );
+            }
+            prev_env_state @ (ManagedFileState::Absent | ManagedFileState::Managed(_)) => {
+                let prev_env = match prev_env_state {
+                    ManagedFileState::Managed(bytes) => Some(bytes),
+                    ManagedFileState::Absent => None,
+                    ManagedFileState::Unmanaged => unreachable!(),
+                };
+                report.jellyfin_dropin_present = true;
+
+                let shim_logical = logical_path_for(config, &shim_path);
+                let ffmpeg_env_logical = logical_path_for(config, &jellyfin_ffmpeg_env_path);
+                let rendered_env = render_jellyfin_ffmpeg_env_file(&shim_logical);
+                let rendered_conf =
+                    render_jellyfin_transcode_dropin(DEFAULT_TRANSCODE_ENV_LOGICAL, &ffmpeg_env_logical);
+
+                let env_changed = prev_env.as_deref() != Some(rendered_env.as_bytes());
+                if env_changed {
+                    crate::fs_security::atomic_write_bytes_root_owned(
+                        &jellyfin_ffmpeg_env_path,
+                        rendered_env.as_bytes(),
+                        0o644,
+                    )?;
+                }
+                let conf_changed = prev_conf.as_slice() != rendered_conf.as_bytes();
+                if conf_changed {
+                    crate::fs_security::atomic_write_bytes_root_owned(
+                        &jellyfin_dropin_path,
+                        rendered_conf.as_bytes(),
+                        0o644,
+                    )?;
+                }
+                report.jellyfin_dropin_changed = env_changed || conf_changed;
+            }
+        }
+    }
+
+    if let ManagedFileState::Managed(prev_unit) = worker_unit_state {
+        if let Some(worker_bin_logical) = resolve_worker_binary_logical(config, &prev_unit)? {
+            let rendered_unit =
+                render_worker_service_unit(&worker_bin_logical, DEFAULT_TRANSCODE_ENV_LOGICAL);
+            if prev_unit.as_slice() != rendered_unit.as_bytes() {
+                crate::fs_security::atomic_write_bytes_root_owned(
+                    &worker_unit_path,
+                    rendered_unit.as_bytes(),
+                    0o644,
+                )?;
+                report.worker_unit_changed = true;
+            }
+        }
+    }
+
+    if let ManagedFileState::Managed(prev_api) = api_dropin_state {
+        let rendered_api = render_api_transcode_dropin(DEFAULT_TRANSCODE_ENV_LOGICAL);
+        if prev_api.as_slice() != rendered_api.as_bytes() {
+            crate::fs_security::atomic_write_bytes_root_owned(
+                &api_dropin_path,
+                rendered_api.as_bytes(),
+                0o644,
+            )?;
+            report.api_dropin_changed = true;
+        }
+    }
+
+    if let ManagedFileState::Managed(prev_runner) = runner_dropin_state {
+        let rendered_runner = render_runner_transcode_dropin(DEFAULT_TRANSCODE_ENV_LOGICAL);
+        if prev_runner.as_slice() != rendered_runner.as_bytes() {
+            crate::fs_security::atomic_write_bytes_root_owned(
+                &runner_dropin_path,
+                rendered_runner.as_bytes(),
+                0o644,
+            )?;
+            report.runner_dropin_changed = true;
+        }
+    }
+
+    if report.any_changes() {
+        let mut parts = Vec::new();
+        if report.shim_dirs_changed {
+            parts.push("shim directory search modes");
+        }
+        if report.transcode_env_migrated {
+            parts.push("migrated /etc/aetherflow-transcode/transcode.env");
+        } else if report.transcode_env_mode_fixed {
+            parts.push("fixed transcode.env permissions");
+        }
+        if report.jellyfin_dropin_changed {
+            parts.push("re-rendered Jellyfin transcode drop-in (aetherflow-api will restart jellyfin.service when idle or flag restart required)");
+        }
+        if report.worker_unit_changed {
+            parts.push("updated af-transcode-worker.service");
+        }
+        if report.api_dropin_changed {
+            parts.push("updated aetherflow-api transcode drop-in");
+        }
+        if report.runner_dropin_changed {
+            parts.push("updated aetherflow-runner transcode drop-in");
+        }
+        crate::engine::append_jsonl_log(
+            &config.log_file,
+            "INFO",
+            &format!("Reconciled peer transcode state: {}", parts.join(", ")),
+        );
+    }
+
+    Ok(report)
 }
 
 /// Atomically refreshes an already-installed transcode shim (`.../usr/lib/aetherflow/transcode/ffmpeg`)
@@ -121,6 +712,8 @@ pub fn refresh_installed_transcode_shim(config: &ReleaseConfig) -> ReleaseResult
             ));
         }
     }
+
+    let _ = ensure_transcode_shim_dirs_traversable(config)?;
 
     let Some(release_dir) = active_release_directory(config)? else {
         return Ok(false);
@@ -835,6 +1428,7 @@ impl LifecycleController for SystemdLifecycleController {
         }
 
         let _ = refresh_installed_transcode_shim(config)?;
+        let _ = reconcile_peer_transcode_state(config)?;
 
         run_systemctl(&config.log_file, &["daemon-reload"], true)?;
 
@@ -1253,6 +1847,7 @@ impl LifecycleController for NoopLifecycleController {
             install_systemd_hardening_dropins(&config.systemd_units_dst, has_log_retention)?;
         }
         let _ = refresh_installed_transcode_shim(config)?;
+        let _ = reconcile_peer_transcode_state(config)?;
         Ok(())
     }
 
