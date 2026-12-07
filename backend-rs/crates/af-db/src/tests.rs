@@ -212,7 +212,7 @@ fn test_round3_64hex_aes_key_schema24_and_revoked_lineage_epoch_mfa() {
     let max_ver: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(max_ver, 30, "MAX(schema_versions.version) must be 30");
+    assert_eq!(max_ver, 31, "MAX(schema_versions.version) must be 31");
 
     conn.execute(
         "INSERT INTO users (id, username, role) VALUES (777, 'r3_db_user', 'user')",
@@ -960,19 +960,19 @@ fn migration_v26_fresh_db_creates_peer_tables_and_omits_legacy_cluster_tables() 
     let db_file = dir.0.join("fresh.sqlite");
     env::set_var("DB_PATH", &db_file);
 
-    init_db().expect("fresh init_db must apply migrations through 30");
+    init_db().expect("fresh init_db must apply migrations through 31");
 
     {
         let conn = get_conn().unwrap();
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
 
         let version_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_count, 30, "versions 1..=30 must all be recorded");
+        assert_eq!(version_count, 31, "versions 1..=31 must all be recorded");
 
         let v25_desc: String = conn
             .query_row(
@@ -1013,7 +1013,7 @@ fn migration_v26_fresh_db_creates_peer_tables_and_omits_legacy_cluster_tables() 
             "Add distributed transcode dispatch policy settings"
         );
 
-        for expected_ver in [5, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] {
+        for expected_ver in [5, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM schema_versions WHERE version = ?1",
@@ -1088,7 +1088,7 @@ fn migration_v26_fresh_db_creates_peer_tables_and_omits_legacy_cluster_tables() 
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
         assert_no_legacy_cluster_objects(&conn);
         let account_type: String = conn
             .query_row(
@@ -1120,6 +1120,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
         let conn = get_conn().unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS google_oauth_config;
              DROP TABLE IF EXISTS transcode_dispatch_settings;
              DROP TABLE transcode_jobs;
              DROP TABLE transcode_workers;
@@ -1133,7 +1134,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
              DROP TABLE peer_grants;
              DROP TABLE peer_links;
              DROP TABLE peer_identity;
-             DELETE FROM schema_versions WHERE version IN (25, 26, 27, 28, 29, 30);
+             DELETE FROM schema_versions WHERE version IN (25, 26, 27, 28, 29, 30, 31);
              DROP TABLE users;
              CREATE TABLE users (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1255,7 +1256,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
 
         let v25_rows: i64 = conn
             .query_row(
@@ -1328,7 +1329,7 @@ fn migration_v25_preserves_legacy_v24_rows_and_v26_owns_legacy_deletion() {
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
         assert_no_legacy_cluster_objects(&conn);
         for (table, _) in expected_peer_table_columns() {
             assert!(
@@ -1492,11 +1493,12 @@ fn migration_v26_upgrades_real_v25_legacy_fixture_and_preserves_peer_auth_and_ap
     {
         let conn = get_conn().unwrap();
         conn.execute_batch(
-            "DROP TABLE IF EXISTS transcode_dispatch_settings;
+            "DROP TABLE IF EXISTS google_oauth_config;
+             DROP TABLE IF EXISTS transcode_dispatch_settings;
              DROP TABLE IF EXISTS peer_grant_epochs;
              DROP TABLE IF EXISTS peer_received_grant_cleanups;
              DROP TABLE IF EXISTS peer_received_grants;
-             DELETE FROM schema_versions WHERE version IN (26, 27, 28, 29, 30);",
+             DELETE FROM schema_versions WHERE version IN (26, 27, 28, 29, 30, 31);",
         )
         .unwrap();
         seed_legacy_master_worker_tables(&conn);
@@ -1605,14 +1607,14 @@ fn migration_v26_upgrades_real_v25_legacy_fixture_and_preserves_peer_auth_and_ap
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
 
         let total_versions: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            total_versions, 30,
-            "all prior migrations 1..=25 plus 26 through 30 must be preserved"
+            total_versions, 31,
+            "all prior migrations 1..=25 plus 26 through 31 must be preserved"
         );
         let v26_desc: String = conn
             .query_row(
@@ -2045,11 +2047,12 @@ fn migration_v27_upgrades_v26_fixture_preserving_existing_grants_and_separating_
     {
         let conn = get_conn().unwrap();
         conn.execute_batch(
-            "DROP TABLE IF EXISTS transcode_dispatch_settings;
+            "DROP TABLE IF EXISTS google_oauth_config;
+             DROP TABLE IF EXISTS transcode_dispatch_settings;
              DROP TABLE IF EXISTS peer_grant_epochs;
              DROP TABLE IF EXISTS peer_received_grant_cleanups;
              DROP TABLE IF EXISTS peer_received_grants;
-             DELETE FROM schema_versions WHERE version IN (27, 28, 29, 30);",
+             DELETE FROM schema_versions WHERE version IN (27, 28, 29, 30, 31);",
         )
         .unwrap();
         peers::insert_peer_link(&conn, &seeded_link).unwrap();
@@ -2066,7 +2069,7 @@ fn migration_v27_upgrades_v26_fixture_preserving_existing_grants_and_separating_
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
         assert!(sqlite_object_exists(&conn, "table", "peer_received_grants"));
         assert!(sqlite_object_exists(
             &conn,
@@ -2173,8 +2176,9 @@ fn migration_v28_upgrades_v27_fixture_and_persists_transcode_dispatch_settings()
     {
         let conn = get_conn().unwrap();
         conn.execute_batch(
-            "DROP TABLE IF EXISTS transcode_dispatch_settings;
-             DELETE FROM schema_versions WHERE version IN (28, 29, 30);",
+            "DROP TABLE IF EXISTS google_oauth_config;
+             DROP TABLE IF EXISTS transcode_dispatch_settings;
+             DELETE FROM schema_versions WHERE version IN (28, 29, 30, 31);",
         )
         .unwrap();
         let pre_max: i64 = conn
@@ -2200,7 +2204,7 @@ fn migration_v28_upgrades_v27_fixture_and_persists_transcode_dispatch_settings()
         let max_ver: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(max_ver, 30);
+        assert_eq!(max_ver, 31);
         assert!(sqlite_object_exists(
             &conn,
             "table",
@@ -2245,13 +2249,14 @@ fn migration_v29_adds_flowai_cli_settings_with_safe_defaults() {
     {
         let conn = get_conn().unwrap();
         conn.execute_batch(
-            "DROP TRIGGER settings_revision_bump;
+            "DROP TABLE IF EXISTS google_oauth_config;
+             DROP TRIGGER settings_revision_bump;
              ALTER TABLE settings DROP COLUMN ai_provider;
              ALTER TABLE settings DROP COLUMN claude_cli_enabled;
              ALTER TABLE settings DROP COLUMN codex_cli_enabled;
              ALTER TABLE settings DROP COLUMN gemini_acp_enabled;
              ALTER TABLE settings DROP COLUMN gemini_acp_agent;
-             DELETE FROM schema_versions WHERE version IN (29, 30);
+             DELETE FROM schema_versions WHERE version IN (29, 30, 31);
              UPDATE settings SET ai_model = 'gpt-6.1-sol' WHERE id = 1;",
         )
         .unwrap();
@@ -2375,9 +2380,10 @@ fn migration_v30_adds_a_settings_revision_that_tracks_api_visible_changes() {
     {
         let conn = get_conn().unwrap();
         conn.execute_batch(
-            "DROP TRIGGER settings_revision_bump;
+            "DROP TABLE IF EXISTS google_oauth_config;
+             DROP TRIGGER settings_revision_bump;
              ALTER TABLE settings DROP COLUMN revision;
-             DELETE FROM schema_versions WHERE version = 30;
+             DELETE FROM schema_versions WHERE version IN (30, 31);
              UPDATE settings SET language = 'fr' WHERE id = 1;",
         )
         .unwrap();
@@ -2417,4 +2423,145 @@ fn migration_v30_adds_a_settings_revision_that_tracks_api_visible_changes() {
 
     init_db().expect("re-init on a v30 database must succeed");
     assert_eq!(revision_after(""), 2);
+}
+
+#[test]
+fn migration_v31_adds_google_oauth_config_table_and_encrypts_secret() {
+    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _db_path_guard = TestDbPathGuard(env::var_os("DB_PATH"));
+
+    let dir = TempDirGuard(env::temp_dir().join(format!(
+        "af-google-oauth-v30-to-v31-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    )));
+    fs::create_dir_all(&dir.0).unwrap();
+    env::set_var("DB_PATH", dir.0.join("v30_fixture.sqlite"));
+    env::set_var("AES_MASTER_KEY", "a".repeat(64));
+    init_aes_key().unwrap();
+
+    init_db().unwrap();
+    {
+        let conn = get_conn().unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS google_oauth_config;
+             DELETE FROM schema_versions WHERE version = 31;",
+        )
+        .unwrap();
+        assert!(!sqlite_object_exists(&conn, "table", "google_oauth_config"));
+    }
+
+    init_db().expect("v30 -> v31 upgrade must succeed");
+    {
+        let conn = get_conn().unwrap();
+        assert!(sqlite_object_exists(&conn, "table", "google_oauth_config"));
+        let max_ver: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(max_ver, 31);
+        assert_eq!(
+            load_google_oauth_config_in_conn(&conn).unwrap(),
+            StoredGoogleOAuth::Unconfigured
+        );
+
+        let err = save_google_oauth_config_in_tx(
+            &conn,
+            "client-1.apps.googleusercontent.com",
+            None,
+            "https://panel.example/api/v1/public/auth/google/callback",
+            "",
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(err, SaveGoogleOAuthError::SecretRequired));
+
+        let replaced = save_google_oauth_config_in_tx(
+            &conn,
+            "client-1.apps.googleusercontent.com",
+            Some("super-secret-oauth-value"),
+            "https://panel.example/api/v1/public/auth/google/callback",
+            "alice@example.com",
+            "example.org",
+        )
+        .unwrap();
+        assert!(replaced);
+
+        let raw_secret: String = conn
+            .query_row(
+                "SELECT client_secret FROM google_oauth_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_secret.starts_with("enc:v1:"));
+        assert!(!raw_secret.contains("super-secret-oauth-value"));
+
+        let loaded = load_google_oauth_config_in_conn(&conn).unwrap();
+        let StoredGoogleOAuth::Configured(cfg) = loaded else {
+            panic!("expected Configured Google OAuth row, got {loaded:?}");
+        };
+        assert_eq!(cfg.client_id, "client-1.apps.googleusercontent.com");
+        assert_eq!(cfg.client_secret.expose_secret(), "super-secret-oauth-value");
+        assert!(!format!("{cfg:?}").contains("super-secret-oauth-value"));
+        assert!(format!("{cfg:?}").contains("[REDACTED]"));
+
+        // Keeping existing secret when new_client_secret is None works and preserves secret.
+        let kept = save_google_oauth_config_in_tx(
+            &conn,
+            "client-2.apps.googleusercontent.com",
+            None,
+            "https://panel2.example/api/v1/public/auth/google/callback",
+            "bob@example.com",
+            "",
+        )
+        .unwrap();
+        assert!(!kept);
+        let StoredGoogleOAuth::Configured(updated) = load_google_oauth_config_in_conn(&conn).unwrap()
+        else {
+            panic!("expected updated Configured row");
+        };
+        assert_eq!(updated.client_id, "client-2.apps.googleusercontent.com");
+        assert_eq!(
+            updated.client_secret.expose_secret(),
+            "super-secret-oauth-value"
+        );
+        assert_eq!(updated.allowed_emails, "bob@example.com");
+        assert_eq!(updated.allowed_domains, "");
+
+        // Legacy plaintext rows in google_oauth_config are encrypted by migrate_legacy_secrets.
+        conn.execute(
+            "UPDATE google_oauth_config SET client_secret = 'legacy-plain-google-secret' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    migrate_legacy_secrets().unwrap();
+    {
+        let conn = get_conn().unwrap();
+        let raw_secret: String = conn
+            .query_row(
+                "SELECT client_secret FROM google_oauth_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_secret.starts_with("enc:v1:"));
+        let StoredGoogleOAuth::Configured(migrated) =
+            load_google_oauth_config_in_conn(&conn).unwrap()
+        else {
+            panic!("expected migrated Configured row");
+        };
+        assert_eq!(
+            migrated.client_secret.expose_secret(),
+            "legacy-plain-google-secret"
+        );
+
+        assert!(clear_google_oauth_config_in_tx(&conn).unwrap());
+        assert!(!clear_google_oauth_config_in_tx(&conn).unwrap());
+        assert_eq!(
+            load_google_oauth_config_in_conn(&conn).unwrap(),
+            StoredGoogleOAuth::Unconfigured
+        );
+        assert_db_integrity(&conn);
+    }
 }

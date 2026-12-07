@@ -426,6 +426,17 @@ export function buildBackupsFixtures(state: SettingsBackupState = 'populated', n
   };
 }
 
+export interface OidcGoogleLoginFixture {
+  configured: boolean;
+  source: 'none' | 'env' | 'database';
+  redirectUri: string | null;
+  clientId: string;
+  hasClientSecret: boolean;
+  allowedEmails: string;
+  allowedDomains: string;
+  envConfigured: boolean;
+}
+
 export function buildOidcProviderPayload() {
   return {
     issuer: 'https://atlas.example.com',
@@ -444,8 +455,14 @@ export function buildOidcProviderPayload() {
     signingAlg: 'RS256',
     googleLogin: {
       configured: false,
-      redirectUri: 'https://atlas.example.com/api/v1/public/auth/google/callback',
-    },
+      source: 'none',
+      redirectUri: null,
+      clientId: '',
+      hasClientSecret: false,
+      allowedEmails: '',
+      allowedDomains: '',
+      envConfigured: false,
+    } as OidcGoogleLoginFixture,
   };
 }
 
@@ -831,6 +848,64 @@ export async function installSettingsRichRoutes(
   await page.route(/\/api\/v1\/admin\/oidc\/provider(?:\?.*)?$/, (route) =>
     fulfillJson(route, oidcProvider),
   );
+  await page.route(/\/api\/v1\/admin\/oidc\/google(?:\?.*)?$/, (route) => {
+    const method = route.request().method();
+    if (method === 'PUT') {
+      const body = (route.request().postDataJSON() ?? {}) as {
+        clientId?: string;
+        clientSecret?: string;
+        redirectUri?: string;
+        allowedEmails?: string;
+        allowedDomains?: string;
+      };
+      const hasReplacement = typeof body.clientSecret === 'string' && body.clientSecret.length > 0;
+      const keepExisting =
+        !hasReplacement &&
+        oidcProvider.googleLogin.source === 'database' &&
+        oidcProvider.googleLogin.hasClientSecret;
+      if (!hasReplacement && !keepExisting) {
+        return fulfillJson(
+          route,
+          {
+            code: 'GOOGLE_SECRET_REQUIRED',
+            message: 'Google client secret is required when none is saved',
+          },
+          400,
+        );
+      }
+      const normalizeList = (raw?: string) =>
+        (raw ?? '')
+          .split(/[\s,]+/)
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+          .join(', ');
+      oidcProvider.googleLogin = {
+        configured: true,
+        source: 'database',
+        redirectUri: typeof body.redirectUri === 'string' ? body.redirectUri : '',
+        clientId: typeof body.clientId === 'string' ? body.clientId.trim() : '',
+        hasClientSecret: true,
+        allowedEmails: normalizeList(body.allowedEmails),
+        allowedDomains: normalizeList(body.allowedDomains),
+        envConfigured: oidcProvider.googleLogin.envConfigured,
+      };
+      return fulfillJson(route, { googleLogin: oidcProvider.googleLogin });
+    }
+    if (method === 'DELETE') {
+      oidcProvider.googleLogin = {
+        configured: false,
+        source: 'none',
+        redirectUri: null,
+        clientId: '',
+        hasClientSecret: false,
+        allowedEmails: '',
+        allowedDomains: '',
+        envConfigured: false,
+      };
+      return fulfillJson(route, { googleLogin: oidcProvider.googleLogin });
+    }
+    return route.fallback();
+  });
   await page.route(/\/api\/v1\/admin\/oidc\/clients\/[^/]+\/rotate-secret(?:\?.*)?$/, (route) => {
     const id = new URL(route.request().url()).pathname.split('/').slice(-2)[0] || 'grafana-7d2c1f';
     return fulfillJson(route, buildOidcRotateSecretPayload(id));
@@ -998,6 +1073,18 @@ async function installSettingsPeerRoutes(
     if (path.endsWith('/auth/notifications')) return fulfillJson(route, []);
     if (path.endsWith('/admin/notifications/channels')) return fulfillJson(route, { channels: [] });
     if (path.endsWith('/admin/notifications/rules')) return fulfillJson(route, { rules: [] });
+    if (proxied === '/admin/oidc/google') {
+      return fulfillJson(
+        route,
+        {
+          code: 'PEER_FORBIDDEN',
+          message: 'Google sign-in configuration is local-only and cannot be changed through a peer link',
+        },
+        403,
+      );
+    }
+    if (proxied === '/admin/oidc/provider') return fulfillJson(route, buildOidcProviderPayload());
+    if (proxied === '/admin/oidc/clients') return fulfillJson(route, { clients: [] });
     return fulfillJson(route, {});
   });
 }

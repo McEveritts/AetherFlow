@@ -1,6 +1,7 @@
 mod audit;
 mod auth;
 mod crypto;
+mod google_oauth;
 mod ingress;
 mod notifications;
 pub mod peers;
@@ -46,6 +47,11 @@ pub use crypto::{
     encrypt_secret_if_configured, init_aes_key, is_encryption_enabled,
     mask_notification_channel_config_str, migrate_legacy_secrets, parse_aes_key_bytes,
     resolve_runtime_aes_key, SECRET_MASK,
+};
+pub use google_oauth::{
+    clear_google_oauth_config_in_tx, ensure_google_oauth_schema_invariants,
+    load_google_oauth_config, load_google_oauth_config_in_conn, save_google_oauth_config_in_tx,
+    GoogleOAuthStoredConfig, SaveGoogleOAuthError, StoredGoogleOAuth, GOOGLE_OAUTH_CONFIG_SCHEMA,
 };
 pub use ingress::{
     cached_base_domain, delete_app_ingress_config, get_all_app_ingress_configs,
@@ -925,6 +931,14 @@ pub fn init_db() -> anyhow::Result<()> {
     // Reconcile the column and its trigger independently of the version number.
     ensure_column(&conn, "settings", "revision", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute_batch(SETTINGS_REVISION_TRIGGER)?;
+
+    migrate(
+        &conn,
+        31,
+        "Add Google OAuth sign-in configuration table",
+        &[GOOGLE_OAUTH_CONFIG_SCHEMA],
+    )?;
+    ensure_google_oauth_schema_invariants(&conn)?;
 
     ensure_security_schema_invariants(&conn)?;
     ensure_notification_schema_invariants(&conn)?;

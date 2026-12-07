@@ -1300,6 +1300,226 @@ test('single sign-on adds an app from a preset, shows its secret once, then edit
   ]);
 });
 
+test('Single sign-on configures, validates, updates, and clears Google sign-in', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  let googleLogin = {
+    configured: false,
+    source: 'none' as 'none' | 'env' | 'database',
+    redirectUri: null as string | null,
+    clientId: '',
+    hasClientSecret: false,
+    allowedEmails: '',
+    allowedDomains: '',
+    envConfigured: false,
+  };
+  const writes: Array<{ method: string; csrf: string | undefined; body: Record<string, unknown> | null }> = [];
+  await page.route('**/api/v1/admin/oidc/provider', route => route.fulfill({
+    json: {
+      issuer: 'https://aetherflow.example.com',
+      issuerUnavailableReason: null,
+      discoveryUrl: 'https://aetherflow.example.com/.well-known/openid-configuration',
+      authorizationEndpoint: 'https://aetherflow.example.com/oauth/authorize',
+      tokenEndpoint: 'https://aetherflow.example.com/oauth/token',
+      userinfoEndpoint: 'https://aetherflow.example.com/oauth/userinfo',
+      jwksUri: 'https://aetherflow.example.com/oauth/jwks',
+      revocationEndpoint: 'https://aetherflow.example.com/oauth/revoke',
+      introspectionEndpoint: 'https://aetherflow.example.com/oauth/introspect',
+      deviceAuthorizationEndpoint: 'https://aetherflow.example.com/oauth/device/code',
+      scopes: ['openid', 'profile', 'email'],
+      grantTypes: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+      pkce: ['S256'],
+      signingAlg: 'RS256',
+      googleLogin,
+    },
+  }));
+  await page.route('**/api/v1/admin/oidc/google', route => {
+    const method = route.request().method();
+    const csrf = route.request().headers()['x-csrf-token'];
+    if (method === 'PUT') {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      writes.push({ method, csrf, body });
+      const normalize = (raw: unknown) =>
+        String(raw ?? '')
+          .split(/[\s,]+/)
+          .map(item => item.trim().toLowerCase())
+          .filter(Boolean)
+          .join(', ');
+      googleLogin = {
+        configured: true,
+        source: 'database',
+        redirectUri: String(body.redirectUri ?? ''),
+        clientId: String(body.clientId ?? '').trim(),
+        hasClientSecret: true,
+        allowedEmails: normalize(body.allowedEmails),
+        allowedDomains: normalize(body.allowedDomains),
+        envConfigured: false,
+      };
+      return route.fulfill({ json: { googleLogin } });
+    }
+    if (method === 'DELETE') {
+      writes.push({ method, csrf, body: null });
+      googleLogin = {
+        configured: false,
+        source: 'none',
+        redirectUri: null,
+        clientId: '',
+        hasClientSecret: false,
+        allowedEmails: '',
+        allowedDomains: '',
+        envConfigured: false,
+      };
+      return route.fulfill({ json: { googleLogin } });
+    }
+    return route.fallback();
+  });
+
+  await openSettings(page, 'Single sign-on');
+  const google = page.getByTestId('oidc-google');
+  await expect(google.getByTestId('oidc-google-status')).toContainText('Not configured');
+  const save = google.getByRole('button', { name: 'Save changes', exact: true });
+  const discard = google.getByRole('button', { name: 'Discard changes', exact: true });
+  await expect(save).toBeDisabled();
+  await expect(discard).toBeDisabled();
+  await expect(google.getByRole('button', { name: 'Clear', exact: true })).toHaveCount(0);
+
+  const clientId = google.getByLabel('Client ID', { exact: true });
+  const clientSecret = google.getByLabel('Client secret', { exact: true });
+  const redirectUri = google.getByLabel('Google redirect URI', { exact: true });
+  const allowedEmails = google.getByLabel('Allowed emails (optional)', { exact: true });
+  const allowedDomains = google.getByLabel('Allowed domains (optional)', { exact: true });
+
+  await clientId.fill('bad client id');
+  await expect(google.getByTestId('oidc-google-client-id-error')).toContainText('Client ID cannot contain spaces or control characters.');
+  await redirectUri.fill('http://example.com/cb');
+  await expect(google.getByTestId('oidc-google-redirect-error')).toContainText('Use https.');
+  await allowedEmails.fill('not-an-email');
+  await expect(google.getByTestId('oidc-google-emails-error')).toContainText('Enter valid email addresses separated by commas or spaces.');
+  await allowedDomains.fill('https://example.com');
+  await expect(google.getByTestId('oidc-google-domains-error')).toContainText('Enter valid domain names (for example example.com) without @, schemes, or paths.');
+  await expect(save).toBeDisabled();
+  await expect(discard).toBeEnabled();
+
+  await clientId.fill('client-123.apps.googleusercontent.com');
+  await expect(google.getByTestId('oidc-google-client-id-error')).toHaveCount(0);
+  await expect(clientSecret).toHaveAttribute('type', 'password');
+  await clientSecret.fill('gsec-initial-secret');
+  const toggleSecret = google.getByRole('button', { name: 'Show entered secret', exact: true });
+  await toggleSecret.click();
+  await expect(clientSecret).toHaveAttribute('type', 'text');
+  await expect(toggleSecret).toHaveAttribute('aria-pressed', 'true');
+  await toggleSecret.click();
+  await expect(clientSecret).toHaveAttribute('type', 'password');
+  await expect(toggleSecret).toHaveAttribute('aria-pressed', 'false');
+
+  const suggested = google.getByTestId('oidc-google-suggested-redirect');
+  await expect(suggested).toContainText('https://aetherflow.example.com/api/v1/public/auth/google/callback');
+  await suggested.getByRole('button', { name: 'Use suggested', exact: true }).click();
+  await expect(redirectUri).toHaveValue('https://aetherflow.example.com/api/v1/public/auth/google/callback');
+  await expect(google.getByTestId('oidc-google-redirect-error')).toHaveCount(0);
+
+  await allowedEmails.fill('');
+  await expect(google.getByTestId('oidc-google-emails-error')).toHaveCount(0);
+  await allowedDomains.fill('Example.COM, Media.Example.ORG');
+  await expect(google.getByTestId('oidc-google-domains-error')).toHaveCount(0);
+
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(google.getByTestId('oidc-google-status')).toContainText('Configured');
+  await expect(clientSecret).toHaveValue('');
+  await expect(google.getByTestId('oidc-google-secret-status')).toContainText('A client secret is saved on the server.');
+  await expect(google.getByRole('button', { name: 'Clear', exact: true })).toBeVisible();
+  await expect(save).toBeDisabled();
+  expect(writes[0]?.method).toBe('PUT');
+  expect(writes[0]?.csrf).toBeTruthy();
+  expect(writes[0]?.body).toEqual({
+    clientId: 'client-123.apps.googleusercontent.com',
+    clientSecret: 'gsec-initial-secret',
+    redirectUri: 'https://aetherflow.example.com/api/v1/public/auth/google/callback',
+    allowedEmails: '',
+    allowedDomains: 'Example.COM, Media.Example.ORG',
+  });
+
+  await allowedEmails.fill('Alice@Example.com');
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(writes[1]?.method).toBe('PUT');
+  expect(writes[1]?.csrf).toBeTruthy();
+  expect(writes[1]?.body).toEqual({
+    clientId: 'client-123.apps.googleusercontent.com',
+    redirectUri: 'https://aetherflow.example.com/api/v1/public/auth/google/callback',
+    allowedEmails: 'Alice@Example.com',
+    allowedDomains: 'example.com, media.example.org',
+  });
+  expect('clientSecret' in (writes[1]?.body ?? {})).toBe(false);
+
+  await google.getByRole('button', { name: 'Clear', exact: true }).click();
+  const clearDialog = page.getByRole('dialog', { name: 'Clear saved Google sign-in settings?' });
+  await expect(clearDialog).toBeVisible();
+  await clearDialog.getByRole('button', { name: 'Clear settings', exact: true }).click();
+  await expect(google.getByTestId('oidc-google-status')).toContainText('Not configured');
+  await expect(clientId).toHaveValue('');
+  await expect(redirectUri).toHaveValue('');
+  await expect(google.getByRole('button', { name: 'Clear', exact: true })).toHaveCount(0);
+  expect(writes[2]?.method).toBe('DELETE');
+  expect(writes[2]?.csrf).toBeTruthy();
+});
+
+test('Single sign-on shows environment Google fallback details', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/admin/oidc/provider', route => route.fulfill({
+    json: {
+      issuer: 'https://env.example.com',
+      issuerUnavailableReason: null,
+      discoveryUrl: 'https://env.example.com/.well-known/openid-configuration',
+      authorizationEndpoint: 'https://env.example.com/oauth/authorize',
+      tokenEndpoint: 'https://env.example.com/oauth/token',
+      userinfoEndpoint: 'https://env.example.com/oauth/userinfo',
+      jwksUri: 'https://env.example.com/oauth/jwks',
+      revocationEndpoint: 'https://env.example.com/oauth/revoke',
+      introspectionEndpoint: 'https://env.example.com/oauth/introspect',
+      deviceAuthorizationEndpoint: 'https://env.example.com/oauth/device/code',
+      scopes: ['openid', 'profile', 'email'],
+      grantTypes: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+      pkce: ['S256'],
+      signingAlg: 'RS256',
+      googleLogin: {
+        configured: true,
+        source: 'env',
+        redirectUri: 'https://env.example.com/api/v1/public/auth/google/callback',
+        clientId: '',
+        hasClientSecret: false,
+        allowedEmails: '',
+        allowedDomains: '',
+        envConfigured: true,
+      },
+    },
+  }));
+  await openSettings(page, 'Single sign-on');
+  const google = page.getByTestId('oidc-google');
+  await expect(google.getByTestId('oidc-google-status')).toContainText('Set via environment');
+  await expect(google.getByTestId('oidc-google-env-note')).toBeVisible();
+  await expect(google.getByTestId('oidc-google-env-redirect')).toContainText('https://env.example.com/api/v1/public/auth/google/callback');
+  await expect(google.getByLabel('Client ID', { exact: true })).toHaveValue('');
+});
+
+test('Single sign-on disables Google sign-in controls on a remote peer', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await installSettingsRichRoutes(page, { remotePeer: { settingsAccess: 'write' } });
+  await page.goto('/?tab=settings');
+  await page.getByTestId('server-switcher').selectOption(SETTINGS_PEER_ID, { force: true });
+  await selectSettingsSubtab(page, 'Single sign-on');
+  await expect(page.getByTestId('oidc-remote-readonly-note')).toBeVisible();
+  const google = page.getByTestId('oidc-google');
+  await expect(google.getByLabel('Client ID', { exact: true })).toBeDisabled();
+  await expect(google.getByLabel('Client secret', { exact: true })).toBeDisabled();
+  await expect(google.getByLabel('Google redirect URI', { exact: true })).toBeDisabled();
+  await expect(google.getByLabel('Allowed emails (optional)', { exact: true })).toBeDisabled();
+  await expect(google.getByLabel('Allowed domains (optional)', { exact: true })).toBeDisabled();
+  await expect(google.getByTestId('oidc-google-suggested-redirect').getByRole('button', { name: 'Use suggested', exact: true })).toBeDisabled();
+  await expect(google.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled();
+});
+
 test('a smart backup schedule lists its facts and keeps its two radios', async ({ page }) => {
   await installAetherFlowMocks(page);
   await installSettingsRichRoutes(page, { backupState: 'populated' });
@@ -1496,8 +1716,11 @@ test('on a phone single sign-on addresses are shown whole', async ({ page }) => 
   for (const value of await values.all()) {
     expect(await wrappedValueFaults(value), (await value.textContent()) ?? '').toEqual([]);
   }
-  // Pieces of one word stay joined: a flex wrapper would space them apart ("GOOGLE_ CLIENT_ ID").
-  const spaced = await page.getByTestId('oidc-google').locator('.af-set-env-vars').evaluate(line =>
+  // Pieces of one word stay joined: a flex wrapper would space them apart ("https:// atlas.").
+  const suggestText = page.getByTestId('oidc-google-suggested-redirect').locator('.af-set-google-suggest-text');
+  await expect(suggestText).toContainText('https://atlas.example.com/api/v1/public/auth/google/callback');
+  expect(await wrappedValueFaults(suggestText)).toEqual([]);
+  const spaced = await suggestText.evaluate(line =>
     Array.from(line.querySelectorAll('.af-set-seg')).filter(piece => {
       const next = piece.nextSibling;
       if (!(next instanceof Element)) return false;
@@ -1506,6 +1729,8 @@ test('on a phone single sign-on addresses are shown whole', async ({ page }) => 
       return Math.abs(a.top - b.top) < 2 && b.left - a.right > 1;
     }).map(piece => piece.textContent));
   expect(spaced).toEqual([]);
+  const googleOverflow = await page.getByTestId('oidc-google').evaluate(box => box.scrollWidth - box.clientWidth);
+  expect(googleOverflow).toBeLessThanOrEqual(1);
 });
 
 test('on a phone the metadata results stack instead of being cut off', async ({ page }) => {

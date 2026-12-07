@@ -1,16 +1,22 @@
 use crate::auth::{
-    api_error, blocking_response, decode_session_claims, secure_cookie_enabled, SubjectStatusError,
+    api_error, blocking_response, decode_session_claims, secure_cookie_enabled, AuthUser,
+    PeerPrincipal, SubjectStatusError,
 };
-use crate::ws::{build_set_cookie, extract_cookie};
-use axum::extract::{ConnectInfo, Query};
+use crate::ws::{build_set_cookie, extract_client_ip_for_peer, extract_cookie};
+use af_db::{SaveGoogleOAuthError, StoredGoogleOAuth};
+use af_models::secret_zeroize::SecretString;
+use axum::extract::{ConnectInfo, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 pub(super) fn safe_login_return_to(raw: &str) -> Option<String> {
@@ -60,22 +66,66 @@ fn google_login_error(headers: &HeaderMap, error: &str) -> Response {
 
 struct GoogleConfig {
     client_id: String,
-    client_secret: String,
+    client_secret: SecretString,
     redirect_uri: String,
 }
 
+impl fmt::Debug for GoogleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                if self.client_secret.is_empty() {
+                    &"<unset>"
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
+}
+
 impl GoogleConfig {
+    fn validate_and_build(
+        client_id: String,
+        client_secret: SecretString,
+        redirect_uri: String,
+    ) -> Option<Self> {
+        (!client_id.trim().is_empty()
+            && !client_secret.expose_secret().trim().is_empty()
+            && redirect_uri.trim() == redirect_uri
+            && super::authorize::is_safe_redirect_uri(&redirect_uri))
+        .then_some(Self {
+            client_id,
+            client_secret,
+            redirect_uri,
+        })
+    }
+
+    fn load_from_env() -> Option<Self> {
+        let client_id = env::var("GOOGLE_CLIENT_ID").ok()?;
+        let client_secret = SecretString::new(env::var("GOOGLE_CLIENT_SECRET").ok()?);
+        let redirect_uri = env::var("GOOGLE_REDIRECT_URI").ok()?;
+        Self::validate_and_build(client_id, client_secret, redirect_uri)
+    }
+
     fn load() -> Option<Self> {
-        let config = Self {
-            client_id: env::var("GOOGLE_CLIENT_ID").ok()?,
-            client_secret: env::var("GOOGLE_CLIENT_SECRET").ok()?,
-            redirect_uri: env::var("GOOGLE_REDIRECT_URI").ok()?,
-        };
-        (!config.client_id.trim().is_empty()
-            && !config.client_secret.trim().is_empty()
-            && config.redirect_uri.trim() == config.redirect_uri
-            && super::authorize::is_safe_redirect_uri(&config.redirect_uri))
-        .then_some(config)
+        match af_db::load_google_oauth_config() {
+            Ok(Some(StoredGoogleOAuth::Configured(cfg))) => {
+                Self::validate_and_build(cfg.client_id, cfg.client_secret, cfg.redirect_uri)
+            }
+            Ok(Some(StoredGoogleOAuth::SecretDecryptFailed { .. })) => None,
+            Ok(Some(StoredGoogleOAuth::Unconfigured)) | Ok(None) => Self::load_from_env(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to load Google OAuth configuration from SQLite; failing closed"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -83,9 +133,88 @@ pub(crate) fn google_login_available() -> bool {
     GoogleConfig::load().is_some()
 }
 
-/// The configured Google relying-party redirect URI, only when Google sign-in is usable.
-pub(super) fn google_login_redirect_uri() -> Option<String> {
-    GoogleConfig::load().map(|config| config.redirect_uri)
+/// Admin summary of Google sign-in configuration without ever revealing stored or environment
+/// client secrets (nor exposing environment client IDs or allowlists).
+pub(super) fn google_login_summary() -> serde_json::Value {
+    let env_cfg = GoogleConfig::load_from_env();
+    let env_configured = env_cfg.is_some();
+    match af_db::load_google_oauth_config() {
+        Ok(Some(StoredGoogleOAuth::Configured(cfg))) => {
+            let redirect = (!cfg.redirect_uri.trim().is_empty()).then(|| cfg.redirect_uri.clone());
+            let valid = GoogleConfig::validate_and_build(
+                cfg.client_id.clone(),
+                cfg.client_secret,
+                cfg.redirect_uri,
+            )
+            .is_some();
+            serde_json::json!({
+                "configured": valid,
+                "source": "database",
+                "redirectUri": redirect,
+                "clientId": cfg.client_id,
+                "hasClientSecret": true,
+                "allowedEmails": cfg.allowed_emails,
+                "allowedDomains": cfg.allowed_domains,
+                "envConfigured": env_configured,
+            })
+        }
+        Ok(Some(StoredGoogleOAuth::SecretDecryptFailed {
+            client_id,
+            redirect_uri,
+            allowed_emails,
+            allowed_domains,
+        })) => {
+            let redirect = (!redirect_uri.trim().is_empty()).then_some(redirect_uri);
+            serde_json::json!({
+                "configured": false,
+                "source": "database",
+                "redirectUri": redirect,
+                "clientId": client_id,
+                "hasClientSecret": false,
+                "allowedEmails": allowed_emails,
+                "allowedDomains": allowed_domains,
+                "envConfigured": env_configured,
+            })
+        }
+        Ok(Some(StoredGoogleOAuth::Unconfigured)) | Ok(None) => {
+            if let Some(env) = env_cfg {
+                serde_json::json!({
+                    "configured": true,
+                    "source": "env",
+                    "redirectUri": env.redirect_uri,
+                    "clientId": "",
+                    "hasClientSecret": false,
+                    "allowedEmails": "",
+                    "allowedDomains": "",
+                    "envConfigured": true,
+                })
+            } else {
+                serde_json::json!({
+                    "configured": false,
+                    "source": "none",
+                    "redirectUri": serde_json::Value::Null,
+                    "clientId": "",
+                    "hasClientSecret": false,
+                    "allowedEmails": "",
+                    "allowedDomains": "",
+                    "envConfigured": false,
+                })
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to summarize Google OAuth configuration");
+            serde_json::json!({
+                "configured": false,
+                "source": "none",
+                "redirectUri": serde_json::Value::Null,
+                "clientId": "",
+                "hasClientSecret": false,
+                "allowedEmails": "",
+                "allowedDomains": "",
+                "envConfigured": env_configured,
+            })
+        }
+    }
 }
 
 pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response {
@@ -93,7 +222,11 @@ pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response 
         .get("return_to")
         .and_then(|value| safe_login_return_to(value));
     let as_json = q.get("format").is_some_and(|value| value == "json");
-    let Some(config) = GoogleConfig::load() else {
+    let config = tokio::task::spawn_blocking(GoogleConfig::load)
+        .await
+        .ok()
+        .flatten();
+    let Some(config) = config else {
         if as_json {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -201,7 +334,11 @@ async fn complete_google_callback(
         return google_login_error(&headers, "invalid_state");
     }
 
-    let Some(config) = GoogleConfig::load() else {
+    let config = tokio::task::spawn_blocking(GoogleConfig::load)
+        .await
+        .ok()
+        .flatten();
+    let Some(config) = config else {
         return google_login_error(&headers, "google_unavailable");
     };
 
@@ -211,7 +348,7 @@ async fn complete_google_callback(
         .form(&[
             ("code", code.as_str()),
             ("client_id", config.client_id.as_str()),
-            ("client_secret", config.client_secret.as_str()),
+            ("client_secret", config.client_secret.expose_secret()),
             ("redirect_uri", config.redirect_uri.as_str()),
             ("grant_type", "authorization_code"),
         ])
@@ -390,6 +527,19 @@ pub(super) fn resolve_google_user(
     Ok(Some(user))
 }
 
+fn resolve_google_allowlists(conn: &rusqlite::Connection) -> anyhow::Result<(String, String)> {
+    match af_db::load_google_oauth_config_in_conn(conn)? {
+        StoredGoogleOAuth::Configured(cfg) => Ok((cfg.allowed_emails, cfg.allowed_domains)),
+        StoredGoogleOAuth::SecretDecryptFailed { .. } => {
+            anyhow::bail!("Stored Google OAuth configuration cannot be decrypted")
+        }
+        StoredGoogleOAuth::Unconfigured => Ok((
+            env::var("AETHERFLOW_GOOGLE_ALLOWED_EMAILS").unwrap_or_default(),
+            env::var("AETHERFLOW_GOOGLE_ALLOWED_DOMAINS").unwrap_or_default(),
+        )),
+    }
+}
+
 pub(super) fn complete_google_login(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -414,11 +564,12 @@ pub(super) fn complete_google_login(
 
     let outcome = (|| -> anyhow::Result<GoogleLoginDecision> {
         let mut conn = af_db::get_conn()?;
+        let (allowed_emails, allowed_domains) = resolve_google_allowlists(&conn)?;
         let Some((user_id, mfa_hint)) = resolve_google_user(
             &conn,
             info,
-            &env::var("AETHERFLOW_GOOGLE_ALLOWED_EMAILS").unwrap_or_default(),
-            &env::var("AETHERFLOW_GOOGLE_ALLOWED_DOMAINS").unwrap_or_default(),
+            &allowed_emails,
+            &allowed_domains,
             authenticated_user_id,
         )?
         else {
@@ -503,4 +654,409 @@ pub(super) fn complete_google_login(
         Err(e) if e.to_string() == "jwt_failed" => google_login_error(headers, "jwt_failed"),
         Err(_) => google_login_error(headers, "db_error"),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Admin Google OAuth Configuration Endpoints
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MAX_GOOGLE_CONFIG_BODY_BYTES: usize = 16 * 1024;
+const MAX_CLIENT_ID_BYTES: usize = 512;
+const MAX_CLIENT_SECRET_BYTES: usize = 2048;
+const MAX_REDIRECT_URI_BYTES: usize = 2048;
+const MAX_ALLOWLIST_BYTES: usize = 8192;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateGoogleOAuthRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<SecretString>,
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub allowed_emails: String,
+    #[serde(default)]
+    pub allowed_domains: String,
+}
+
+impl fmt::Debug for UpdateGoogleOAuthRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_state = match &self.client_secret {
+            Some(s) if !s.is_empty() => "[REDACTED]",
+            _ => "<unchanged>",
+        };
+        f.debug_struct("UpdateGoogleOAuthRequest")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &secret_state)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("allowed_emails", &self.allowed_emails)
+            .field("allowed_domains", &self.allowed_domains)
+            .finish()
+    }
+}
+
+fn validate_client_id(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Client ID is required");
+    }
+    if trimmed.len() > MAX_CLIENT_ID_BYTES {
+        return Err("Client ID must be 512 bytes or fewer");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Client ID must not contain whitespace or control characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_client_secret(raw: Option<&SecretString>) -> Result<Option<&str>, &'static str> {
+    let Some(secret) = raw else {
+        return Ok(None);
+    };
+    let value = secret.expose_secret();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.trim().is_empty() {
+        return Err("Client secret must not be whitespace-only");
+    }
+    if value.len() > MAX_CLIENT_SECRET_BYTES {
+        return Err("Client secret must be 2048 bytes or fewer");
+    }
+    if value.chars().any(char::is_control) {
+        return Err("Client secret must not contain control characters");
+    }
+    if value.starts_with("enc:v1:") {
+        return Err("Client secret must be a plaintext secret, not an encrypted token");
+    }
+    Ok(Some(value))
+}
+
+fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err("Redirect URI is required");
+    }
+    if raw.len() > MAX_REDIRECT_URI_BYTES {
+        return Err("Redirect URI must be 2048 bytes or fewer");
+    }
+    if raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err("Redirect URI must not start or end with whitespace or contain control characters");
+    }
+    if !super::authorize::is_safe_redirect_uri(raw) {
+        return Err("Redirect URI must use a valid https URL (or http only for localhost, 127.0.0.1, or [::1]) without credentials or fragments");
+    }
+    Ok(raw.to_string())
+}
+
+fn is_valid_rfc_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || !domain.contains('.')
+        || domain
+            .bytes()
+            .any(|b| matches!(b, b'@' | b':' | b'/' | b'\\' | b'?' | b'#' | b'*'))
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+fn has_disallowed_list_controls(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+fn normalize_allowed_emails(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_ALLOWLIST_BYTES {
+        return Err("Allowed emails list exceeds maximum length");
+    }
+    if has_disallowed_list_controls(raw) {
+        return Err("Allowed emails must not contain control characters");
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for item in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|item| !item.is_empty())
+    {
+        let lower = item.to_ascii_lowercase();
+        let Some((local, domain)) = lower.split_once('@') else {
+            return Err("Allowed emails must be valid email addresses");
+        };
+        if local.is_empty()
+            || local.len() > 64
+            || local.contains('@')
+            || local.chars().any(|c| c.is_control() || c.is_whitespace())
+            || domain.contains('@')
+            || !is_valid_rfc_domain(domain)
+        {
+            return Err("Allowed emails must be valid email addresses");
+        }
+        if seen.insert(lower.clone()) {
+            normalized.push(lower);
+        }
+    }
+    Ok(normalized.join(", "))
+}
+
+fn normalize_allowed_domains(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_ALLOWLIST_BYTES {
+        return Err("Allowed domains list exceeds maximum length");
+    }
+    if has_disallowed_list_controls(raw) {
+        return Err("Allowed domains must not contain control characters");
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for item in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|item| !item.is_empty())
+    {
+        let lower = item.to_ascii_lowercase();
+        if !is_valid_rfc_domain(&lower) {
+            return Err("Allowed domains must be valid domain names without schemes, paths, or @");
+        }
+        if seen.insert(lower.clone()) {
+            normalized.push(lower);
+        }
+    }
+    Ok(normalized.join(", "))
+}
+
+fn google_peer_forbidden() -> Response {
+    api_error(
+        StatusCode::FORBIDDEN,
+        "PEER_FORBIDDEN",
+        "Google sign-in configuration is local-only and cannot be changed through a peer link",
+    )
+}
+
+pub async fn update_google_oauth_config(req: Request) -> Response {
+    let Some(actor) = req.extensions().get::<AuthUser>().cloned() else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Authentication required",
+        );
+    };
+    if let Err(response) = crate::auth::require_admin(&actor) {
+        return *response;
+    }
+    if req.extensions().get::<PeerPrincipal>().is_some() {
+        return google_peer_forbidden();
+    }
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let ip = extract_client_ip_for_peer(req.headers(), peer_ip);
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_GOOGLE_CONFIG_BODY_BYTES).await
+    else {
+        return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid body");
+    };
+    let Ok(body) = serde_json::from_slice::<UpdateGoogleOAuthRequest>(&bytes) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "Invalid JSON payload or unsupported field",
+        );
+    };
+
+    blocking_response(move || update_google_oauth_config_blocking(actor, ip, ua, body)).await
+}
+
+fn update_google_oauth_config_blocking(
+    actor: AuthUser,
+    ip: String,
+    ua: String,
+    body: UpdateGoogleOAuthRequest,
+) -> Response {
+    let client_id = match validate_client_id(&body.client_id) {
+        Ok(id) => id,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+    };
+    let secret = match validate_client_secret(body.client_secret.as_ref()) {
+        Ok(secret) => secret,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+    };
+    let redirect_uri = match validate_redirect_uri(&body.redirect_uri) {
+        Ok(uri) => uri,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+    };
+    let allowed_emails = match normalize_allowed_emails(&body.allowed_emails) {
+        Ok(list) => list,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+    };
+    let allowed_domains = match normalize_allowed_domains(&body.allowed_domains) {
+        Ok(list) => list,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+    };
+
+    let Ok(mut conn) = af_db::get_conn() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Database unavailable",
+        );
+    };
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Failed to start Google sign-in update transaction",
+        );
+    };
+
+    let secret_updated = match af_db::save_google_oauth_config_in_tx(
+        &tx,
+        &client_id,
+        secret,
+        &redirect_uri,
+        &allowed_emails,
+        &allowed_domains,
+    ) {
+        Ok(replaced) => replaced,
+        Err(SaveGoogleOAuthError::SecretRequired) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "GOOGLE_SECRET_REQUIRED",
+                "Google client secret is required when none is saved",
+            );
+        }
+        Err(SaveGoogleOAuthError::Storage(err)) => {
+            tracing::warn!(error = %err, "Failed to save Google OAuth configuration");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Failed to save Google sign-in configuration",
+            );
+        }
+    };
+
+    if tx.commit().is_err() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Failed to commit Google sign-in configuration",
+        );
+    }
+    drop(conn);
+
+    // Record non-secret metadata only; never include `client_secret` in audit logs.
+    let mut detail_hasher = Sha256::new();
+    detail_hasher.update(allowed_emails.as_bytes());
+    detail_hasher.update(b"\n");
+    detail_hasher.update(allowed_domains.as_bytes());
+    let allowlist_digest = hex::encode(&detail_hasher.finalize()[..6]);
+    af_db::record_audit(
+        actor.user_id,
+        &actor.username,
+        "google_oauth_update",
+        "oidc_google",
+        "google",
+        &format!(
+            "client_id={client_id}, redirect_uri={redirect_uri}, secret_updated={secret_updated}, allowlist_sha256_prefix={allowlist_digest}"
+        ),
+        &ip,
+        &ua,
+    );
+
+    let summary = google_login_summary();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "googleLogin": summary })),
+    )
+        .into_response()
+}
+
+pub async fn delete_google_oauth_config(req: Request) -> Response {
+    let Some(actor) = req.extensions().get::<AuthUser>().cloned() else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Authentication required",
+        );
+    };
+    if let Err(response) = crate::auth::require_admin(&actor) {
+        return *response;
+    }
+    if req.extensions().get::<PeerPrincipal>().is_some() {
+        return google_peer_forbidden();
+    }
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let ip = extract_client_ip_for_peer(req.headers(), peer_ip);
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    blocking_response(move || delete_google_oauth_config_blocking(actor, ip, ua)).await
+}
+
+fn delete_google_oauth_config_blocking(actor: AuthUser, ip: String, ua: String) -> Response {
+    let Ok(mut conn) = af_db::get_conn() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Database unavailable",
+        );
+    };
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Failed to start Google sign-in delete transaction",
+        );
+    };
+
+    if af_db::clear_google_oauth_config_in_tx(&tx).is_err() || tx.commit().is_err() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Failed to clear Google sign-in configuration",
+        );
+    }
+    drop(conn);
+
+    af_db::record_audit(
+        actor.user_id,
+        &actor.username,
+        "google_oauth_delete",
+        "oidc_google",
+        "google",
+        "",
+        &ip,
+        &ua,
+    );
+
+    let summary = google_login_summary();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "googleLogin": summary })),
+    )
+        .into_response()
 }

@@ -435,6 +435,10 @@ const FORBIDDEN_RULES: &[ForbiddenRule] = &[
     },
     ForbiddenRule {
         method: None,
+        pattern: "/api/v1/admin/oidc/google",
+    },
+    ForbiddenRule {
+        method: None,
         pattern: "/api/v1/admin/plugins/:id/token",
     },
     ForbiddenRule {
@@ -2023,6 +2027,8 @@ mod tests {
                 Method::POST,
                 "/api/v1/admin/oidc/clients/client-1/rotate-secret",
             ),
+            (Method::PUT, "/api/v1/admin/oidc/google"),
+            (Method::DELETE, "/api/v1/admin/oidc/google"),
             (Method::POST, "/api/v1/admin/plugins/demo/token"),
             (Method::POST, "/api/v1/admin/apps/launch"),
             (Method::GET, "/api/v1/auth/plugins/demo/ui"),

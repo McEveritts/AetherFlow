@@ -2756,12 +2756,12 @@ mod tests {
     }
 
     /// D40: no row metric is left in the cap or anywhere in the page (no text measurement, no keyboard settle).
-    /// D50: every action the backend can record (107): 70 literal actions plus the values of 13 pinned dynamic
+    /// D50: every action the backend can record (109): 72 literal actions plus the values of 13 pinned dynamic
     /// sites (`AUDIT_DYNAMIC_SITES`). Source: the action argument of every production call in backend-rs that
     /// writes an audit row (`AUDIT_RECORD_CALLS`), reading each file in full and skipping only `#[cfg(test)]`
     /// items. `known_actions_match_the_backend` re-derives it, so a new or renamed action, or a new non-literal
     /// action, fails until it is listed here (and measured below).
-    const AUDIT_KNOWN_ACTIONS: [&str; 107] = [
+    const AUDIT_KNOWN_ACTIONS: [&str; 109] = [
         "2fa_recovery_regenerate",
         "account_storage_cleanup_mount_skipped",
         "action_approve",
@@ -2771,6 +2771,8 @@ mod tests {
         "backup_delete",
         "backup_download",
         "blueprint_sync",
+        "google_oauth_delete",
+        "google_oauth_update",
         "network_network_service",
         "network_tailscale_connect",
         "network_tailscale_disconnect",
@@ -2879,7 +2881,7 @@ mod tests {
     /// known actions render in any of the six locales (D48 / D50 short catalog labels included). Measured on the
     /// round-10 bundle with `target-b4/harness10/d46probe.mjs` (one warning-toned row per action, per locale and
     /// engine); D56's labels (round 11) with `target-b4/harness11/d46probe.mjs`, re-measured on the round-11 bundle.
-    const AUDIT_ACTION_TEXT_PX: [(&str, u32); 153] = [
+    const AUDIT_ACTION_TEXT_PX: [(&str, u32); 155] = [
         ("Festplattennutzung abgeglichen", 199),
         ("Transcode-Mounts abgeglichen", 198),
         ("Utilisation du disque réconciliée", 198),
@@ -2976,8 +2978,10 @@ mod tests {
         ("OIDC device approve", 132),
         ("Plugin revoke tokens", 131),
         ("Peer grant offer sent", 130),
+        ("Google oauth update", 130),
         ("Montajes eliminados", 127),
         ("Peer mount stopped", 127),
+        ("Google oauth delete", 126),
         ("Network wg keygen", 126),
         ("Peer listener denied", 126),
         ("Peer export created", 124),
@@ -4230,7 +4234,7 @@ mod tests {
     /// `target_type` of every production `record_audit` / `record_admin_audit` call (the argument after the action).
     /// `record_outline_audit` and the OIDC clients' `record` pass theirs as literals inside, so those inner calls
     /// count; the peer runtime's `record_audit` passes its caller's (`&target_type`), and its callers are scanned.
-    const AUDIT_KNOWN_CATEGORIES: [&str; 30] = [
+    const AUDIT_KNOWN_CATEGORIES: [&str; 31] = [
         "account_storage",
         "action_gate",
         "backup",
@@ -4238,6 +4242,7 @@ mod tests {
         "engine",
         "network",
         "oidc_client",
+        "oidc_google",
         "outline_key",
         "package",
         "peer_export",
@@ -4288,7 +4293,7 @@ mod tests {
     /// B4.9 (r11): rendered text width (px, 13px Inter, the wider of Chromium and Firefox, next whole px) of every label
     /// the known categories render in any of the six locales, and of the humanized keys the short labels replace.
     /// Measured with `target-b4/harness11/catprobe.mjs` (one row per category, per locale and engine).
-    const AUDIT_CATEGORY_TEXT_PX: [(&str, u32); 112] = [
+    const AUDIT_CATEGORY_TEXT_PX: [(&str, u32); 113] = [
         ("Streaming import checkpoints", 185),
         ("Streaming tracking policies", 167),
         ("Streaming scheduled task", 160),
@@ -4316,6 +4321,7 @@ mod tests {
         ("Comptes liés", 81),
         ("Transcodage", 81),
         ("Medieserver", 79),
+        ("OIDC google", 79),
         ("Peer listener", 79),
         ("Propuesta IA", 79),
         ("Tâche média", 79),
@@ -4785,7 +4791,7 @@ fn late() { af_db::record_audit(1, "u", "kept_late", "t", "i", "d", "", ""); }
         if let Some(action) = listed.difference(&known).next() {
             panic!("AUDIT_KNOWN_ACTIONS lists \"{action}\", which the backend no longer records");
         }
-        assert_eq!((literals.len(), AUDIT_KNOWN_ACTIONS.len()), (70, 107));
+        assert_eq!((literals.len(), AUDIT_KNOWN_ACTIONS.len()), (72, 109));
     }
 
     /// B123.3 (r9): each dashed tile keeps an invisible, aria-hidden copy of its loaded sub-line (same key).

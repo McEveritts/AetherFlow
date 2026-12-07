@@ -2977,13 +2977,64 @@ paths:
         - cookieAuth: []
       parameters:
         - $ref: '#/components/parameters/CsrfToken'
+  /admin/oidc/google:
+    put:
+      tags:
+        - OIDC
+        - Operator
+      summary: Configure Google sign-in OAuth relying-party credentials
+      description: Persists Google OAuth 2.0 relying-party configuration with AES-256-GCM encryption on `clientSecret`. Omitting `clientSecret` or sending an empty string preserves the existing saved secret. Local administrator only; not reachable through a peer grant.
+      responses:
+        '200':
+          description: Updated Google sign-in summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GoogleOAuthResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateGoogleOAuthRequest'
+    delete:
+      tags:
+        - OIDC
+        - Operator
+      summary: Clear saved Google sign-in configuration
+      description: Deletes the database-persisted Google OAuth configuration so Google sign-in reverts to environment-variable fallback or becomes unconfigured. Local administrator only; not reachable through a peer grant.
+      responses:
+        '200':
+          description: Cleared Google sign-in summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GoogleOAuthResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
   /admin/oidc/provider:
     get:
       tags:
         - OIDC
         - Operator
       summary: Get identity provider details
-      description: Issuer and endpoints matching `/.well-known/openid-configuration` for the current request, plus read-only Google sign-in state.
+      description: Issuer and endpoints matching `/.well-known/openid-configuration` for the current request, plus Google sign-in state (never revealing stored or environment client secrets).
       responses:
         '200':
           description: OK
@@ -8550,14 +8601,66 @@ components:
         signingAlg:
           type: string
         googleLogin:
-          type: object
-          properties:
-            configured:
-              type: boolean
-            redirectUri:
-              type:
-                - string
-                - 'null'
+          $ref: '#/components/schemas/GoogleLoginSummary'
+    GoogleLoginSummary:
+      type: object
+      required:
+        - configured
+        - source
+        - clientId
+        - hasClientSecret
+        - allowedEmails
+        - allowedDomains
+        - envConfigured
+      properties:
+        configured:
+          type: boolean
+        source:
+          type: string
+          enum:
+            - database
+            - env
+            - none
+        redirectUri:
+          type:
+            - string
+            - 'null'
+        clientId:
+          type: string
+        hasClientSecret:
+          type: boolean
+        allowedEmails:
+          type: string
+        allowedDomains:
+          type: string
+        envConfigured:
+          type: boolean
+    UpdateGoogleOAuthRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - clientId
+        - redirectUri
+      properties:
+        clientId:
+          type: string
+        clientSecret:
+          type:
+            - string
+            - 'null'
+        redirectUri:
+          type: string
+        allowedEmails:
+          type: string
+        allowedDomains:
+          type: string
+    GoogleOAuthResponse:
+      type: object
+      required:
+        - googleLogin
+      properties:
+        googleLogin:
+          $ref: '#/components/schemas/GoogleLoginSummary'
     GenericObject:
       type: object
       additionalProperties: true

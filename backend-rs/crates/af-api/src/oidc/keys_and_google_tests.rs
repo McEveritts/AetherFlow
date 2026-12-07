@@ -28,6 +28,10 @@ async fn google_login_advertises_only_complete_config_and_prepares_a_private_con
         return;
     }
     ensure_shared_test_db();
+    af_db::get_conn()
+        .unwrap()
+        .execute("DELETE FROM google_oauth_config WHERE id = 1", [])
+        .unwrap();
     env::set_var("GOOGLE_CLIENT_ID", "test-client");
     env::set_var("GOOGLE_REDIRECT_URI", "https://panel.example/callback");
     env::set_var("GOOGLE_CLIENT_SECRET", "fixture-secret");
@@ -319,6 +323,10 @@ async fn google_callback_mfa_has_no_session_until_factor_verification() {
         return;
     }
     ensure_shared_test_db();
+    af_db::get_conn()
+        .unwrap()
+        .execute("DELETE FROM google_oauth_config WHERE id = 1", [])
+        .unwrap();
     env::remove_var("AETHERFLOW_GOOGLE_ALLOWED_EMAILS");
     env::remove_var("AETHERFLOW_GOOGLE_ALLOWED_DOMAINS");
     let denied = complete_google_login(&HeaderMap::new(), None, &identity(true));
@@ -401,6 +409,75 @@ async fn google_callback_mfa_has_no_session_until_factor_verification() {
         )
         .unwrap();
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn complete_google_login_uses_database_allowlists_without_env_fallback() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    ensure_shared_test_db();
+    let conn = af_db::get_conn().unwrap();
+    conn.execute("DELETE FROM google_oauth_config WHERE id = 1", [])
+        .unwrap();
+    conn.execute(
+        "DELETE FROM users WHERE email IN ('envonly@example.com', 'dballowed@dbdomain.org')",
+        [],
+    )
+    .unwrap();
+
+    env::set_var("AETHERFLOW_GOOGLE_ALLOWED_EMAILS", "envonly@example.com");
+    env::set_var("AETHERFLOW_GOOGLE_ALLOWED_DOMAINS", "envdomain.org");
+    af_db::save_google_oauth_config_in_tx(
+        &conn,
+        "db-client",
+        Some("db-secret"),
+        "https://panel.example/api/v1/public/auth/google/callback",
+        "",
+        "dbdomain.org",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Env-only email must be denied because DB config owns the active bundle.
+    let env_identity = serde_json::json!({
+        "id": "google-env-only",
+        "email": "envonly@example.com",
+        "verified_email": true,
+        "picture": ""
+    });
+    let denied = complete_google_login(&HeaderMap::new(), None, &env_identity);
+    assert_eq!(
+        denied.headers()[header::LOCATION],
+        "/login?error=not_authorized"
+    );
+
+    // DB-allowed domain provisions a standard role='user' account and issues a session.
+    let db_identity = serde_json::json!({
+        "id": "google-db-allowed",
+        "email": "dballowed@dbdomain.org",
+        "verified_email": true,
+        "picture": ""
+    });
+    let allowed = complete_google_login(&HeaderMap::new(), None, &db_identity);
+    assert_eq!(allowed.headers()[header::LOCATION], "/");
+    let role: String = af_db::get_read_conn()
+        .unwrap()
+        .query_row(
+            "SELECT role FROM users WHERE google_id = 'google-db-allowed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(role, "user");
+
+    af_db::get_conn()
+        .unwrap()
+        .execute("DELETE FROM google_oauth_config WHERE id = 1", [])
+        .unwrap();
+    env::remove_var("AETHERFLOW_GOOGLE_ALLOWED_EMAILS");
+    env::remove_var("AETHERFLOW_GOOGLE_ALLOWED_DOMAINS");
 }
 
 #[test]

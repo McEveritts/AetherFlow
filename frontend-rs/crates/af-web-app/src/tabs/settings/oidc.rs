@@ -1,6 +1,8 @@
 use super::*;
 use af_web_ui::{ActionMenu, Icon, IconName};
 
+mod google;
+use google::*;
 mod presets;
 use presets::*;
 
@@ -89,6 +91,13 @@ fn joined_strings(value: &Value, separator: &str) -> String {
 fn client_error(context: crate::state::AppContext, code: Option<&str>, message: &str) -> String {
     match code {
         Some("PUBLIC_CLIENT") => tt(context, "SettingsOidc.errorPublicClient"),
+        _ => tt(context, message),
+    }
+}
+
+fn google_error(context: crate::state::AppContext, code: Option<&str>, message: &str) -> String {
+    match code {
+        Some("GOOGLE_SECRET_REQUIRED") => tt(context, "SettingsOidc.googleSecretRequired"),
         _ => tt(context, message),
     }
 }
@@ -380,73 +389,694 @@ fn IdentityProvider(provider: ApiResource) -> impl IntoView {
     }
 }
 
-/// Google sign-in on AetherFlow's own login page. It is configured on the host
-/// and shown here read-only.
+#[derive(Clone, Copy, Default)]
+struct GoogleFieldEdited {
+    client_id: bool,
+    client_secret: bool,
+    redirect_uri: bool,
+    allowed_emails: bool,
+    allowed_domains: bool,
+}
+
 #[component]
-fn GoogleSignIn(provider: ApiResource) -> impl IntoView {
+fn GoogleFieldError(message: Signal<Option<String>>, testid: &'static str) -> impl IntoView {
+    view! {
+        <Show when=move || message.get().is_some()>
+            <p role="status" class="af-v2-hint af-set-field-err" data-tone="bad" data-testid=testid>
+                <Icon name=IconName::CircleAlert class="af-set-inline-icon" />
+                <span>{move || message.get().unwrap_or_default()}</span>
+            </p>
+        </Show>
+    }
+}
+
+/// Google sign-in on AetherFlow's own login page: configurable by local administrators
+/// with encrypted storage and optional environment-variable fallback.
+#[component]
+fn GoogleSignIn(
+    provider: ApiResource,
+    #[prop(into)] blocked: Signal<bool>,
+    #[prop(into)] blocked_reason: Signal<String>,
+) -> impl IntoView {
     let context = app();
-    let known = Memo::new(move |_| {
-        provider
-            .data
-            .with(|value| value["googleLogin"]["configured"].as_bool())
+    let baseline = RwSignal::new(GoogleLoginSnapshot::empty());
+    let client_id = RwSignal::new(String::new());
+    let client_secret = RwSignal::new(String::new());
+    let redirect_uri = RwSignal::new(String::new());
+    let allowed_emails = RwSignal::new(String::new());
+    let allowed_domains = RwSignal::new(String::new());
+    let secret_visible = RwSignal::new(false);
+    let edited = RwSignal::new(GoogleFieldEdited::default());
+    let google_busy = RwSignal::new(false);
+    let clear_open = RwSignal::new(false);
+
+    let apply_snapshot = move |snapshot: GoogleLoginSnapshot| {
+        let (base_id, base_redirect, base_emails, base_domains) = snapshot.editable_defaults();
+        client_id.set(base_id.to_string());
+        redirect_uri.set(base_redirect.to_string());
+        allowed_emails.set(base_emails.to_string());
+        allowed_domains.set(base_domains.to_string());
+        client_secret.set(String::new());
+        secret_visible.set(false);
+        edited.set(GoogleFieldEdited::default());
+        baseline.set(snapshot);
+    };
+
+    Effect::new(move |_| {
+        context.session_epoch.track();
+        context.server_epoch.track();
+        context.area_revocation_epoch(PeerArea::Settings);
+        google_busy.set(false);
+        clear_open.set(false);
+        apply_snapshot(GoogleLoginSnapshot::empty());
     });
-    let redirect = Signal::derive(move || {
-        provider
-            .data
-            .with(|value| text(&value["googleLogin"], "redirectUri"))
+
+    let dirty = Memo::new(move |_| {
+        baseline.with(|snapshot| {
+            client_id.with(|id| {
+                client_secret.with(|secret| {
+                    redirect_uri.with(|redirect| {
+                        allowed_emails.with(|emails| {
+                            allowed_domains.with(|domains| {
+                                google_form_dirty(snapshot, id, secret, redirect, emails, domains)
+                            })
+                        })
+                    })
+                })
+            })
+        })
     });
+
+    Effect::new(move |_| {
+        let data = provider.data.get();
+        if !data.is_object() {
+            return;
+        }
+        let next = GoogleLoginSnapshot::from_provider(&data);
+        let was_dirty = dirty.get_untracked();
+        baseline.set(next.clone());
+        if !was_dirty && !google_busy.get_untracked() {
+            let (base_id, base_redirect, base_emails, base_domains) = next.editable_defaults();
+            client_id.set(base_id.to_string());
+            redirect_uri.set(base_redirect.to_string());
+            allowed_emails.set(base_emails.to_string());
+            allowed_domains.set(base_domains.to_string());
+            edited.set(GoogleFieldEdited::default());
+        }
+    });
+
+    let valid = Memo::new(move |_| {
+        baseline.with(|snapshot| {
+            client_id.with(|id| {
+                client_secret.with(|secret| {
+                    redirect_uri.with(|redirect| {
+                        allowed_emails.with(|emails| {
+                            allowed_domains.with(|domains| {
+                                google_form_valid(snapshot, id, secret, redirect, emails, domains)
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    });
+
+    let suggested_redirect =
+        Memo::new(move |_| provider.data.with(suggested_google_redirect_uri));
+
+    let client_id_error = Signal::derive(move || {
+        let show = edited.get().client_id || !client_id.with(String::is_empty);
+        show.then(|| {
+            client_id
+                .with(|v| google_client_id_problem(v))
+                .map(|key| tt(context, key))
+        })
+        .flatten()
+    });
+    let secret_error = Signal::derive(move || {
+        let show = edited.get().client_secret || !client_secret.with(String::is_empty);
+        let has_saved = baseline
+            .with(|s| s.source == GoogleLoginSource::Database && s.has_client_secret);
+        show.then(|| {
+            client_secret
+                .with(|v| google_secret_problem(v, has_saved))
+                .map(|key| tt(context, key))
+        })
+        .flatten()
+    });
+    let redirect_error = Signal::derive(move || {
+        let show = edited.get().redirect_uri || !redirect_uri.with(String::is_empty);
+        show.then(|| {
+            redirect_uri
+                .with(|v| google_redirect_problem(v))
+                .map(|key| tt(context, key))
+        })
+        .flatten()
+    });
+    let emails_error = Signal::derive(move || {
+        let show = edited.get().allowed_emails || !allowed_emails.with(String::is_empty);
+        show.then(|| {
+            allowed_emails
+                .with(|v| google_allowed_emails_problem(v))
+                .map(|key| tt(context, key))
+        })
+        .flatten()
+    });
+    let domains_error = Signal::derive(move || {
+        let show = edited.get().allowed_domains || !allowed_domains.with(String::is_empty);
+        show.then(|| {
+            allowed_domains
+                .with(|v| google_allowed_domains_problem(v))
+                .map(|key| tt(context, key))
+        })
+        .flatten()
+    });
+
+    let current = move |session: u64, server: u64, grant: u64| {
+        google_busy.try_get_untracked().is_some()
+            && context.session_epoch.try_get_untracked() == Some(session)
+            && context.server_epoch.try_get_untracked() == Some(server)
+            && context.area_revocation_epoch_untracked(PeerArea::Settings) == grant
+    };
+    let epochs = move || {
+        (
+            context.session_epoch.get_untracked(),
+            context.server_epoch.get_untracked(),
+            context.area_revocation_epoch_untracked(PeerArea::Settings),
+        )
+    };
+
+    let save_google = move || {
+        if google_busy.get_untracked()
+            || context.is_remote_untracked()
+            || !dirty.get_untracked()
+            || !valid.get_untracked()
+        {
+            return;
+        }
+        let sent_id = client_id.get_untracked();
+        let sent_secret = client_secret.get_untracked();
+        let sent_redirect = redirect_uri.get_untracked();
+        let sent_emails = allowed_emails.get_untracked();
+        let sent_domains = allowed_domains.get_untracked();
+        let mut payload = json!({
+            "clientId": sent_id.trim(),
+            "redirectUri": sent_redirect,
+            "allowedEmails": sent_emails,
+            "allowedDomains": sent_domains,
+        });
+        if !sent_secret.is_empty() {
+            payload["clientSecret"] = json!(sent_secret);
+        }
+        let (session, server, grant) = epochs();
+        google_busy.set(true);
+        let mut busy_guard = crate::tabs::busy::BusyGuard::new(google_busy);
+        spawn_local(async move {
+            let result = ApiClient
+                .put("/api/v1/admin/oidc/google", Some(&payload))
+                .await;
+            if !current(session, server, grant) {
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    let next = GoogleLoginSnapshot::from_google_login(&value["googleLogin"]);
+                    apply_snapshot(next);
+                    provider.refresh();
+                    context.toast(tt(context, "SettingsOidc.googleSaved"), false);
+                }
+                Err(error) => {
+                    context.toast(
+                        google_error(context, error.code.as_deref(), &error.message),
+                        true,
+                    );
+                }
+            }
+            busy_guard.release();
+        });
+    };
+
+    let clear_google = Callback::new(move |()| {
+        if google_busy.get_untracked() || context.is_remote_untracked() {
+            return;
+        }
+        let (session, server, grant) = epochs();
+        google_busy.set(true);
+        let mut busy_guard = crate::tabs::busy::BusyGuard::new(google_busy);
+        spawn_local(async move {
+            let result = ApiClient.delete("/api/v1/admin/oidc/google", None).await;
+            if !current(session, server, grant) {
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    clear_open.set(false);
+                    let next = GoogleLoginSnapshot::from_google_login(&value["googleLogin"]);
+                    apply_snapshot(next);
+                    provider.refresh();
+                    context.toast(tt(context, "SettingsOidc.googleCleared"), false);
+                }
+                Err(error) => {
+                    clear_open.set(false);
+                    context.toast(
+                        google_error(context, error.code.as_deref(), &error.message),
+                        true,
+                    );
+                }
+            }
+            busy_guard.release();
+        });
+    });
+
+    let has_provider_data = Memo::new(move |_| provider.data.with(Value::is_object));
+    let env_redirect = Signal::derive(move || {
+        baseline.with(|s| {
+            if s.source == GoogleLoginSource::Env {
+                s.redirect_uri.clone()
+            } else {
+                String::new()
+            }
+        })
+    });
+
     view! {
         <div data-testid="oidc-google">
             <SettingsGroup
                 title="SettingsOidc.googleTitle"
                 description="SettingsOidc.googleIntro"
                 panel=false
-            >
-                <div class="af-v2-panel af-set-list af-set-copyrows">
-                    <div class="af-set-row af-set-row--switch">
-                        <div class="af-set-row-text">
-                            <div class="af-set-row-title af-set-env-vars af-set-mono af-set-wrap">
-                                {wrapped_value(
-                                    "GOOGLE_CLIENT_ID · GOOGLE_CLIENT_SECRET · GOOGLE_REDIRECT_URI",
-                                )}
-                            </div>
-                        </div>
-                        <div class="af-set-row-control">
+                tools=move || {
+                    view! {
+                        <Show when=move || has_provider_data.get()>
                             {move || {
-                                known.get().map(|configured| {
-                                    view! {
-                                        <span
-                                            class="af-v2-chip af-v2-chip--sm"
-                                            data-tone=configured.then_some("ok")
-                                        >
-                                            {configured
-                                                .then(|| view! { <span class="af-v2-dot"></span> })}
-                                            <span>
+                                let snapshot = baseline.get();
+                                let (tone, dot, label_key) = match snapshot.source {
+                                    GoogleLoginSource::Database if snapshot.configured => (
+                                        Some("ok"),
+                                        true,
+                                        "SettingsOidc.googleConfigured",
+                                    ),
+                                    GoogleLoginSource::Database => (
+                                        Some("warn"),
+                                        true,
+                                        "SettingsOidc.googleSecretMissing",
+                                    ),
+                                    GoogleLoginSource::Env => (
+                                        Some("accent"),
+                                        true,
+                                        "SettingsOidc.googleSourceEnv",
+                                    ),
+                                    GoogleLoginSource::None => (
+                                        None,
+                                        false,
+                                        "SettingsOidc.googleNotConfigured",
+                                    ),
+                                };
+                                view! {
+                                    <span
+                                        class="af-v2-chip af-v2-chip--sm"
+                                        data-tone=tone
+                                        data-testid="oidc-google-status"
+                                    >
+                                        {dot.then(|| view! { <span class="af-v2-dot" aria-hidden="true"></span> })}
+                                        <span>{move || tt(context, label_key)}</span>
+                                    </span>
+                                }
+                            }}
+                        </Show>
+                    }
+                }
+            >
+                <Show when=move || baseline.with(|s| s.source == GoogleLoginSource::Env)>
+                    <SettingsCallout
+                        tone="accent"
+                        role="status"
+                        testid="oidc-google-env-note"
+                        class="af-notice af-notice-info"
+                    >
+                        {move || tt(context, "SettingsOidc.googleEnvNotice")}
+                    </SettingsCallout>
+                </Show>
+                <div class="af-v2-panel af-set-list af-set-copyrows">
+                    <Show when=move || !env_redirect.with(String::is_empty)>
+                        <div class="af-set-row af-set-idp-row">
+                            <CopyField
+                                icon_only=true
+                                label="SettingsOidc.googleActiveRedirect"
+                                value=env_redirect
+                                testid="oidc-google-env-redirect"
+                            />
+                        </div>
+                    </Show>
+                    <form
+                        class="af-set-google-form min-w-0"
+                        novalidate
+                        on:submit=move |event| {
+                            event.prevent_default();
+                            save_google();
+                        }
+                    >
+                        <fieldset
+                            class="min-w-0 af-set-fieldset"
+                            disabled=move || blocked.get() || google_busy.get()
+                        >
+                            <SettingRow
+                                title="SettingsOidc.googleClientId"
+                                hint="SettingsOidc.googleClientIdHint"
+                                title_id="oidc-google-client-id-label"
+                                hint_id="oidc-google-client-id-desc"
+                                class="af-set-row--wide"
+                            >
+                                <input
+                                    id="oidc-google-client-id"
+                                    type="text"
+                                    class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                    placeholder="1234567890-abc.apps.googleusercontent.com"
+                                    autocomplete="off"
+                                    spellcheck="false"
+                                    aria-labelledby="oidc-google-client-id-label"
+                                    aria-describedby="oidc-google-client-id-desc"
+                                    aria-invalid=move || client_id_error.get().is_some().to_string()
+                                    prop:value=move || client_id.get()
+                                    on:input=move |event| {
+                                        client_id.set(event_target_value(&event));
+                                        edited.update(|e| e.client_id = true);
+                                    }
+                                />
+                                <GoogleFieldError
+                                    message=client_id_error
+                                    testid="oidc-google-client-id-error"
+                                />
+                            </SettingRow>
+                            <SettingRow
+                                title="SettingsOidc.googleClientSecret"
+                                hint="SettingsOidc.googleClientSecretHint"
+                                title_id="oidc-google-client-secret-label"
+                                hint_id="oidc-google-client-secret-desc"
+                                class="af-set-row--wide af-set-google-secret"
+                            >
+                                <div class="af-set-copy">
+                                    <input
+                                        id="oidc-google-client-secret"
+                                        type=move || if secret_visible.get() { "text" } else { "password" }
+                                        class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                        autocomplete="new-password"
+                                        spellcheck="false"
+                                        aria-labelledby="oidc-google-client-secret-label"
+                                        aria-describedby="oidc-google-client-secret-desc"
+                                        aria-invalid=move || secret_error.get().is_some().to_string()
+                                        placeholder=move || {
+                                            let has_saved = baseline.with(|s| {
+                                                s.source == GoogleLoginSource::Database
+                                                    && s.has_client_secret
+                                            });
+                                            tt(
+                                                context,
+                                                if has_saved {
+                                                    "SettingsOidc.googleClientSecretKeepPlaceholder"
+                                                } else {
+                                                    "SettingsOidc.googleClientSecretPlaceholder"
+                                                },
+                                            )
+                                        }
+                                        prop:value=move || client_secret.get()
+                                        on:input=move |event| {
+                                            client_secret.set(event_target_value(&event));
+                                            edited.update(|e| e.client_secret = true);
+                                        }
+                                    />
+                                    <button
+                                        type="button"
+                                        class="af-v2-icon-btn"
+                                        aria-label=move || tt(context, "SettingsOidc.googleSecretToggle")
+                                        title=move || tt(context, "SettingsOidc.googleSecretToggle")
+                                        aria-pressed=move || secret_visible.get().to_string()
+                                        on:click=move |_| secret_visible.update(|v| *v = !*v)
+                                    >
+                                        {move || {
+                                            if secret_visible.get() {
+                                                view! { <Icon name=IconName::EyeOff /> }.into_any()
+                                            } else {
+                                                view! { <Icon name=IconName::Eye /> }.into_any()
+                                            }
+                                        }}
+                                    </button>
+                                </div>
+                                <Show when=move || {
+                                    baseline.with(|s| s.source == GoogleLoginSource::Database)
+                                        && client_secret.with(String::is_empty)
+                                }>
+                                    {move || {
+                                        let has_saved =
+                                            baseline.with(|s| s.has_client_secret);
+                                        view! {
+                                            <p
+                                                data-testid="oidc-google-secret-status"
+                                                class=if has_saved {
+                                                    "af-set-google-note"
+                                                } else {
+                                                    "af-set-google-note af-set-google-note--warn"
+                                                }
+                                            >
                                                 {move || {
                                                     tt(
                                                         context,
-                                                        if configured {
-                                                            "SettingsOidc.googleConfigured"
+                                                        if has_saved {
+                                                            "SettingsOidc.googleSecretSaved"
                                                         } else {
-                                                            "SettingsOidc.googleNotConfigured"
+                                                            "SettingsOidc.googleSecretMissingHint"
                                                         },
                                                     )
                                                 }}
-                                            </span>
-                                        </span>
+                                            </p>
+                                        }
+                                    }}
+                                </Show>
+                                <GoogleFieldError
+                                    message=secret_error
+                                    testid="oidc-google-secret-error"
+                                />
+                            </SettingRow>
+                            <SettingRow
+                                title="SettingsOidc.googleRedirect"
+                                hint="SettingsOidc.googleRedirectHint"
+                                title_id="oidc-google-redirect-uri-label"
+                                hint_id="oidc-google-redirect-uri-desc"
+                                class="af-set-row--wide"
+                            >
+                                <input
+                                    id="oidc-google-redirect-uri"
+                                    type="url"
+                                    class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                    placeholder="https://panel.example.com/api/v1/public/auth/google/callback"
+                                    autocomplete="off"
+                                    spellcheck="false"
+                                    aria-labelledby="oidc-google-redirect-uri-label"
+                                    aria-describedby="oidc-google-redirect-uri-desc"
+                                    aria-invalid=move || redirect_error.get().is_some().to_string()
+                                    prop:value=move || redirect_uri.get()
+                                    on:input=move |event| {
+                                        redirect_uri.set(event_target_value(&event));
+                                        edited.update(|e| e.redirect_uri = true);
                                     }
-                                })
-                            }}
+                                />
+                                <Show when=move || suggested_redirect.get().is_some()>
+                                    {move || {
+                                        suggested_redirect.get().map(|suggested| {
+                                            let use_url = suggested.clone();
+                                            let copy_url = suggested.clone();
+                                            let text_line = tt_with(
+                                                context,
+                                                "SettingsOidc.googleSuggestedRedirect",
+                                                &[("url", &suggested)],
+                                            );
+                                            view! {
+                                                <div
+                                                    class="af-set-google-suggest"
+                                                    data-testid="oidc-google-suggested-redirect"
+                                                >
+                                                    <span class="af-set-google-suggest-text af-set-mono af-set-wrap">
+                                                        {wrapped_value(&text_line)}
+                                                    </span>
+                                                    <div class="af-actions af-set-google-suggest-actions">
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn af-v2-btn--sm"
+                                                            disabled=move || blocked.get() || google_busy.get()
+                                                            on:click=move |_| {
+                                                                redirect_uri.set(use_url.clone());
+                                                                edited.update(|e| e.redirect_uri = true);
+                                                            }
+                                                        >
+                                                            {move || tt(context, "SettingsOidc.googleUseSuggested")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="af-btn af-v2-btn--sm"
+                                                            on:click=move |_| copy_to_clipboard(context, copy_url.clone())
+                                                        >
+                                                            <Icon name=IconName::Copy class="af-set-btn-icon" />
+                                                            <span>{move || tt(context, "SettingsUi.copy")}</span>
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            }
+                                        })
+                                    }}
+                                </Show>
+                                <GoogleFieldError
+                                    message=redirect_error
+                                    testid="oidc-google-redirect-error"
+                                />
+                            </SettingRow>
+                            <SettingRow
+                                title="SettingsOidc.googleAllowedEmails"
+                                hint="SettingsOidc.googleAllowedEmailsHint"
+                                title_id="oidc-google-allowed-emails-label"
+                                hint_id="oidc-google-allowed-emails-desc"
+                                class="af-set-row--wide"
+                            >
+                                <input
+                                    id="oidc-google-allowed-emails"
+                                    type="text"
+                                    class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                    placeholder="alice@example.com, bob@example.org"
+                                    autocomplete="off"
+                                    spellcheck="false"
+                                    aria-labelledby="oidc-google-allowed-emails-label"
+                                    aria-describedby="oidc-google-allowed-emails-desc"
+                                    aria-invalid=move || emails_error.get().is_some().to_string()
+                                    prop:value=move || allowed_emails.get()
+                                    on:input=move |event| {
+                                        allowed_emails.set(event_target_value(&event));
+                                        edited.update(|e| e.allowed_emails = true);
+                                    }
+                                />
+                                <GoogleFieldError
+                                    message=emails_error
+                                    testid="oidc-google-emails-error"
+                                />
+                            </SettingRow>
+                            <SettingRow
+                                title="SettingsOidc.googleAllowedDomains"
+                                hint="SettingsOidc.googleAllowedDomainsHint"
+                                title_id="oidc-google-allowed-domains-label"
+                                hint_id="oidc-google-allowed-domains-desc"
+                                class="af-set-row--wide"
+                            >
+                                <input
+                                    id="oidc-google-allowed-domains"
+                                    type="text"
+                                    class="af-input af-v2-input af-v2-input--mono w-full min-w-0"
+                                    placeholder="example.com, example.org"
+                                    autocomplete="off"
+                                    spellcheck="false"
+                                    aria-labelledby="oidc-google-allowed-domains-label"
+                                    aria-describedby="oidc-google-allowed-domains-desc"
+                                    aria-invalid=move || domains_error.get().is_some().to_string()
+                                    prop:value=move || allowed_domains.get()
+                                    on:input=move |event| {
+                                        allowed_domains.set(event_target_value(&event));
+                                        edited.update(|e| e.allowed_domains = true);
+                                    }
+                                />
+                                <GoogleFieldError
+                                    message=domains_error
+                                    testid="oidc-google-domains-error"
+                                />
+                            </SettingRow>
+                        </fieldset>
+                        <div
+                            class="af-actions af-set-foot"
+                            data-dirty=move || dirty.get().then_some("true")
+                        >
+                            <span
+                                role="status"
+                                class="af-set-foot-state"
+                                data-dirty=move || dirty.get().then_some("true")
+                            >
+                                <Show
+                                    when=move || dirty.get()
+                                    fallback=move || view! { <Icon name=IconName::Check /> }
+                                >
+                                    <span class="af-v2-dot" data-tone="warn" aria-hidden="true"></span>
+                                </Show>
+                                <span>
+                                    {move || {
+                                        if dirty.get() {
+                                            tt(context, "Common.unsavedChanges")
+                                        } else {
+                                            tt(context, "Common.upToDate")
+                                        }
+                                    }}
+                                </span>
+                            </span>
+                            <Show when=move || baseline.with(|s| s.source == GoogleLoginSource::Database)>
+                                <button
+                                    type="button"
+                                    class="af-btn"
+                                    data-variant="ghost"
+                                    data-tone="danger"
+                                    disabled=move || blocked.get() || google_busy.get()
+                                    title=move || blocked_reason.get()
+                                    on:click=move |_| clear_open.set(true)
+                                >
+                                    {move || tt(context, "SettingsOidc.googleClear")}
+                                </button>
+                            </Show>
+                            <button
+                                type="button"
+                                class="af-btn"
+                                data-variant="ghost"
+                                disabled=move || google_busy.get() || !dirty.get()
+                                on:click=move |_| {
+                                    apply_snapshot(baseline.get_untracked());
+                                }
+                            >
+                                {move || tt(context, "Common.discardChanges")}
+                            </button>
+                            <button
+                                type="submit"
+                                class="af-btn-primary"
+                                disabled=move || {
+                                    google_busy.get()
+                                        || blocked.get()
+                                        || !dirty.get()
+                                        || !valid.get()
+                                }
+                                title=move || blocked_reason.get()
+                            >
+                                {move || {
+                                    if google_busy.get() {
+                                        tt(context, "Common.saving")
+                                    } else {
+                                        tt(context, "Common.saveChanges")
+                                    }
+                                }}
+                            </button>
                         </div>
-                    </div>
-                    <Show when=move || !redirect.with(String::is_empty)>
-                        <div class="af-set-row af-set-idp-row">
-                            <CopyField icon_only=true label="SettingsOidc.googleRedirect" value=redirect />
-                        </div>
-                    </Show>
+                    </form>
                 </div>
             </SettingsGroup>
         </div>
+        <ConfirmDialog
+            open=clear_open
+            title="SettingsOidc.googleClearTitle"
+            danger=true
+            message=move || {
+                tt(
+                    context,
+                    if baseline.with(|s| s.env_configured) {
+                        "SettingsOidc.googleClearMessageEnv"
+                    } else {
+                        "SettingsOidc.googleClearMessageDisable"
+                    },
+                )
+            }
+            confirm_label="SettingsOidc.googleClearConfirm"
+            busy=google_busy
+            on_confirm=clear_google
+        />
     }
 }
 
@@ -857,7 +1487,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
                         </div>
                     </Show>
             </SettingsGroup>
-            <GoogleSignIn provider />
+            <GoogleSignIn provider blocked blocked_reason />
         </div>
         </Show>
         <Modal

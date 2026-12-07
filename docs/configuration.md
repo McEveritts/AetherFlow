@@ -57,11 +57,11 @@ Optional external OAuth2 login and built-in OIDC provider settings for downstrea
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `AETHERFLOW_GOOGLE_ALLOWED_EMAILS` | Comma-separated email allowlist permitted to auto-provision a standard `role = 'user'` account on first Google OAuth login (unknown emails are denied by default; Google OAuth never auto-bootstraps an `admin`). | `(Deny unknown)` |
-| `AETHERFLOW_GOOGLE_ALLOWED_DOMAINS` | Comma-separated email domain allowlist permitted to auto-provision a standard `role = 'user'` account on first Google OAuth login. | `(Deny unknown)` |
-| `GOOGLE_CLIENT_ID` | Google OAuth 2.0 Client ID. | `(Optional)` |
-| `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 Client Secret (environment variable only; not stored in SQLite). | `(Optional)` |
-| `GOOGLE_REDIRECT_URI` | Typically `https://<your-domain>/api/v1/public/auth/google/callback`. | `(Optional)` |
+| `AETHERFLOW_GOOGLE_ALLOWED_EMAILS` | Fallback comma-separated email allowlist permitted to auto-provision a standard `role = 'user'` account on first Google OAuth login when Google sign-in is not configured in Settings (unknown emails are denied by default; Google OAuth never auto-bootstraps an `admin`). | `(Deny unknown)` |
+| `AETHERFLOW_GOOGLE_ALLOWED_DOMAINS` | Fallback comma-separated email domain allowlist permitted to auto-provision a standard `role = 'user'` account on first Google OAuth login when Google sign-in is not configured in Settings. | `(Deny unknown)` |
+| `GOOGLE_CLIENT_ID` | Fallback Google OAuth 2.0 Client ID when not configured in **Settings → Single sign-on** (SQLite `google_oauth_config`). | `(Optional)` |
+| `GOOGLE_CLIENT_SECRET` | Fallback Google OAuth 2.0 Client Secret when not configured in **Settings → Single sign-on** (UI-saved secrets are stored encrypted in SQLite via `AES_MASTER_KEY`). | `(Optional)` |
+| `GOOGLE_REDIRECT_URI` | Fallback callback URL, typically `https://<your-domain>/api/v1/public/auth/google/callback`, when not configured in **Settings → Single sign-on**. | `(Optional)` |
 | `OIDC_ISSUER` | Issuer URL for the built-in AetherFlow OIDC provider. | `(Auto-detected)` |
 | `OIDC_KEY_PATH` | Path to the persisted RSA 2048-bit PEM key (`0600`) used for OIDC JWKS signing. | `/var/lib/aetherflow/oidc_rsa.pem` |
 

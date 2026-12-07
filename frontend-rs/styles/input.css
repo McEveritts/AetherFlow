@@ -28225,11 +28225,56 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-settings) .af-set-copy:has
     grid-column: 3;
   }
 
-  [data-ui="v2"]:where(.af-settings) .af-set-env-vars {
-    /* Beats the row title's flex row, which would space the wrapped pieces apart. */
+  [data-ui="v2"]:where(.af-settings) .af-set-google-form {
     display: block;
-    font-family: var(--obs-font-mono);
-    font-size: 12.5px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-row + .af-set-google-form {
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-form > .af-set-fieldset + .af-set-foot {
+    border-top: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-secret .af-set-copy > input.af-v2-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-note {
+    margin: 6px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-note--warn {
+    color: var(--af-v2-warn-fg);
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-suggest {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-suggest-text {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--af-v2-fg-faint);
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+
+  [data-ui="v2"]:where(.af-settings) .af-set-google-suggest-actions {
+    flex: none;
   }
 
   /* OIDC & Backups dialog internals */

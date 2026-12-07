@@ -22,7 +22,9 @@ pub use clients::{
 };
 pub use device::{oidc_device_authorize, oidc_device_consent, oidc_device_verify};
 pub(crate) use google::google_login_available;
-pub use google::{google_callback, google_login};
+pub use google::{
+    delete_google_oauth_config, google_callback, google_login, update_google_oauth_config,
+};
 pub use introspection::{oidc_introspect, oidc_revoke, oidc_userinfo};
 pub use keys::{
     get_base_url, get_base_url_for_peer, get_oidc_issuer_for_peer, get_oidc_provider,

@@ -576,7 +576,16 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
       grantTypes: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
       pkce: ['S256'],
       signingAlg: 'RS256',
-      googleLogin: { configured: false, redirectUri: null },
+      googleLogin: {
+        configured: false,
+        source: 'none',
+        redirectUri: null,
+        clientId: '',
+        hasClientSecret: false,
+        allowedEmails: '',
+        allowedDomains: '',
+        envConfigured: false,
+      },
     }],
   ];
   for (const [pattern, payload] of settingsReads) {

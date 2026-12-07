@@ -519,35 +519,38 @@ pub async fn get_oidc_provider(
         && configured_url("PUBLIC_URL").is_none();
     let issuer = get_oidc_issuer_for_peer(&headers, peer_ip);
     let document = discovery_document(&issuer);
-    let google_redirect_uri = super::google::google_login_redirect_uri();
-    let url = |value: serde_json::Value| {
-        if unavailable {
-            serde_json::Value::Null
-        } else {
-            value
-        }
-    };
-    Json(serde_json::json!({
-        "issuer": url(document["issuer"].clone()),
-        "issuerUnavailableReason": unavailable.then_some(ISSUER_UNAVAILABLE_PEER),
-        "discoveryUrl": url(format!("{issuer}/.well-known/openid-configuration").into()),
-        "authorizationEndpoint": url(document["authorization_endpoint"].clone()),
-        "tokenEndpoint": url(document["token_endpoint"].clone()),
-        "userinfoEndpoint": url(document["userinfo_endpoint"].clone()),
-        "jwksUri": url(document["jwks_uri"].clone()),
-        "revocationEndpoint": url(document["revocation_endpoint"].clone()),
-        "introspectionEndpoint": url(document["introspection_endpoint"].clone()),
-        "deviceAuthorizationEndpoint": url(document["device_authorization_endpoint"].clone()),
-        "scopes": document["scopes_supported"],
-        "grantTypes": document["grant_types_supported"],
-        "pkce": document["code_challenge_methods_supported"],
-        "signingAlg": document["id_token_signing_alg_values_supported"][0],
-        "googleLogin": {
-            "configured": google_redirect_uri.is_some(),
-            "redirectUri": google_redirect_uri,
-        },
-    }))
-    .into_response()
+    blocking_response(move || {
+        let google_login = super::google::google_login_summary();
+        let url = |value: serde_json::Value| {
+            if unavailable {
+                serde_json::Value::Null
+            } else {
+                value
+            }
+        };
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "issuer": url(document["issuer"].clone()),
+                "issuerUnavailableReason": unavailable.then_some(ISSUER_UNAVAILABLE_PEER),
+                "discoveryUrl": url(format!("{issuer}/.well-known/openid-configuration").into()),
+                "authorizationEndpoint": url(document["authorization_endpoint"].clone()),
+                "tokenEndpoint": url(document["token_endpoint"].clone()),
+                "userinfoEndpoint": url(document["userinfo_endpoint"].clone()),
+                "jwksUri": url(document["jwks_uri"].clone()),
+                "revocationEndpoint": url(document["revocation_endpoint"].clone()),
+                "introspectionEndpoint": url(document["introspection_endpoint"].clone()),
+                "deviceAuthorizationEndpoint": url(document["device_authorization_endpoint"].clone()),
+                "scopes": document["scopes_supported"],
+                "grantTypes": document["grant_types_supported"],
+                "pkce": document["code_challenge_methods_supported"],
+                "signingAlg": document["id_token_signing_alg_values_supported"][0],
+                "googleLogin": google_login,
+            })),
+        )
+            .into_response()
+    })
+    .await
 }
 
 pub async fn oidc_jwks() -> Response {

@@ -594,6 +594,26 @@ pub fn migrate_legacy_secrets() -> anyhow::Result<()> {
         }
     }
 
+    if has_table("google_oauth_config")? && has_column("google_oauth_config", "client_secret")? {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(client_secret, '') FROM google_oauth_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(val) = raw {
+            if !val.is_empty() && !val.starts_with(CIPHERTEXT_PREFIX) {
+                let enc = encrypt_key(&val)?;
+                tx.execute(
+                    "UPDATE google_oauth_config SET client_secret = ?1 WHERE id = 1",
+                    params![enc],
+                )?;
+                migrated += 1;
+            }
+        }
+    }
+
     if has_table("users")? && has_column("users", "totp_secret")? {
         let rows: Vec<(i64, String)> = {
             let mut stmt =
