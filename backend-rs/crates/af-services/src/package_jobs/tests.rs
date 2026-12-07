@@ -508,3 +508,45 @@ fn unknown_durable_state_cannot_be_replaced_by_new_admission() {
     drop(registry);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn retire_package_job_lease_unlinks_finished_lease_and_preserves_active_lease() {
+    let name =
+        "package_jobs::tests::retire_package_job_lease_unlinks_finished_lease_and_preserves_active_lease";
+    if isolated_recovery_test(name) {
+        return;
+    }
+    let (root, path) = recovery_fixture();
+    let setup_conn = Connection::open(&path).unwrap();
+    setup_conn
+        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        .unwrap();
+    initialize_package_jobs(setup_conn).unwrap();
+
+    let admission = af_runner::acquire_lifecycle_admission_lock(Some(&root)).unwrap();
+    assert!(try_start_package_job(job("active-job")));
+    drop(admission);
+    let active_lease = take_package_job_lease("fixture", "active-job").unwrap();
+    let active_owner_path = path
+        .with_extension("lifecycle-owners")
+        .join(&active_lease.id);
+    assert!(active_owner_path.exists());
+    // Active jobs must retain their owner lease file on disk even after detaching/retire attempt.
+    retire_package_job_lease(active_lease);
+    assert!(active_owner_path.exists());
+    assert!(finish_package_job("fixture", "update", true, "done", "active-job").is_some());
+
+    let admission = af_runner::acquire_lifecycle_admission_lock(Some(&root)).unwrap();
+    assert!(try_start_package_job(job("finished-job")));
+    drop(admission);
+    let finished_lease = take_package_job_lease("fixture", "finished-job").unwrap();
+    let finished_owner_path = path
+        .with_extension("lifecycle-owners")
+        .join(&finished_lease.id);
+    assert!(finished_owner_path.exists());
+    assert!(finish_package_job("fixture", "update", true, "done", "finished-job").is_some());
+    retire_package_job_lease(finished_lease);
+    assert!(!finished_owner_path.exists());
+
+    std::fs::remove_dir_all(root).unwrap();
+}

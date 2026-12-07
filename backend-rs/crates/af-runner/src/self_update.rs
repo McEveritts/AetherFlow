@@ -1048,7 +1048,7 @@ pub(crate) async fn acquire_package_maintenance_guard(
         .map_err(|(_, e)| anyhow::anyhow!(e))?;
     anyhow::ensure!(status.completed, LifecycleBusy);
     let database = af_release::config::try_resolve_db_path(&cfg, None)?.path;
-    if af_release::fs_security::validate_sqlite_file_and_sidecars_nofollow(&database)?.is_some() {
+    if af_release::fs_security::validate_sqlite_path_and_sidecars_nofollow(&database)? {
         let (conn, is_scratch) =
             af_release::fs_security::open_sqlite_isolated_for_reconcile(&database)?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -1111,7 +1111,7 @@ pub(crate) async fn acquire_owned_lifecycle_snapshot_guard(
     anyhow::ensure!(status.completed, LifecycleBusy);
     let database = af_release::config::try_resolve_db_path(&cfg, None)?.path;
     anyhow::ensure!(
-        af_release::fs_security::validate_sqlite_file_and_sidecars_nofollow(&database)?.is_some(),
+        af_release::fs_security::validate_sqlite_path_and_sidecars_nofollow(&database)?,
         "Lifecycle reservation database is missing"
     );
     let (conn, is_scratch) =

@@ -22,6 +22,7 @@ pub use checksums::{
 pub use dirfd::{
     open_existing_regular_file_nofollow, open_or_create_dir_nofollow,
     open_or_create_dir_nofollow_with_trusted_uid, open_or_create_provenance_dir_nofollow,
+    stat_existing_regular_file_nofollow, VerifiedRegularFileStat,
 };
 #[cfg(test)]
 pub(crate) use install::set_pre_rename_install_hook;

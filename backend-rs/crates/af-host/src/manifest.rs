@@ -280,7 +280,7 @@ impl BackupManifest {
         let (sha256, size_bytes) = compute_file_sha256(disk_path)?;
         #[cfg(unix)]
         let (unix_mode, unix_uid, unix_gid) = {
-            let (_, fd_mode, fd_uid, fd_gid) = crate::verify::open_existing_regular_file_nofollow(
+            let st = crate::verify::stat_existing_regular_file_nofollow(
                 attr_path,
                 trusted_metadata_uid,
                 "manifest metadata source file",
@@ -289,7 +289,7 @@ impl BackupManifest {
                 path: attr_path.to_path_buf(),
                 reason: "manifest metadata source file does not exist".to_string(),
             })?;
-            (Some(fd_mode & 0o7777), Some(fd_uid), Some(fd_gid))
+            (Some(st.mode & 0o7777), Some(st.uid), Some(st.gid))
         };
         #[cfg(not(unix))]
         let (unix_mode, unix_uid, unix_gid) = {

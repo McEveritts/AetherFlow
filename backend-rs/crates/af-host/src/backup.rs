@@ -1733,4 +1733,144 @@ mod p3_backup_tests {
             );
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn pid_holds_proc_posix_lock(pid: u32, dev: u64, ino: u64, byte_offset: u64) -> bool {
+        let Ok(locks_txt) = fs::read_to_string("/proc/locks") else {
+            return false;
+        };
+        let pid_str = pid.to_string();
+        let dev_ino = format!("{:02x}:{:02x}:{}", libc::major(dev), libc::minor(dev), ino);
+        let offset_str = byte_offset.to_string();
+        locks_txt.lines().any(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            cols.len() >= 8
+                && cols[1] == "POSIX"
+                && cols[2] == "ADVISORY"
+                && cols[4] == pid_str
+                && cols[5] == dev_ino
+                && cols[6] == offset_str
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sqlite_snapshot_backup_preserves_caller_wal_posix_locks() {
+        use crate::SnapshotMethod;
+        use std::os::unix::fs::MetadataExt;
+
+        if let Ok(child_db) = std::env::var("AF_HOST_TEST_CHILD_SQLITE_OPEN_CLOSE_PATH") {
+            let marker = std::env::var("AF_HOST_TEST_CHILD_MARKER")
+                .unwrap_or_else(|_| "child-default".to_string());
+            let child_conn = rusqlite::Connection::open(&child_db).unwrap();
+            child_conn
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let count: i64 = child_conn
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .unwrap();
+            assert!(count >= 1);
+            child_conn
+                .execute("INSERT INTO items (val) VALUES (?1)", [marker])
+                .unwrap();
+            return;
+        }
+
+        let tmp_root =
+            std::env::temp_dir().join(format!("af-host-wal-lock-{}", uuid::Uuid::new_v4()));
+        let host_root = tmp_root.join("host");
+        let var_lib = host_root.join("var/lib/aetherflow");
+        fs::create_dir_all(&var_lib).unwrap();
+
+        let db_path = var_lib.join("aetherflow.sqlite");
+        let wal_path = var_lib.join("aetherflow.sqlite-wal");
+        let shm_path = var_lib.join("aetherflow.sqlite-shm");
+
+        let live_conn = rusqlite::Connection::open(&db_path).unwrap();
+        live_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA user_version = 42;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO items (val) VALUES ('parent-init');",
+            )
+            .unwrap();
+
+        let shm_meta0 = fs::symlink_metadata(&shm_path).unwrap();
+        let wal_meta0 = fs::symlink_metadata(&wal_path).unwrap();
+        let pid = std::process::id();
+        assert!(
+            pid_holds_proc_posix_lock(pid, shm_meta0.dev(), shm_meta0.ino(), 128),
+            "expected active byte-128 POSIX SHM lock before create_sqlite_snapshot_backup"
+        );
+
+        let run_child = |marker: &str| {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "backup::p3_backup_tests::sqlite_snapshot_backup_preserves_caller_wal_posix_locks",
+                    "--nocapture",
+                ])
+                .env("AF_HOST_TEST_CHILD_SQLITE_OPEN_CLOSE_PATH", &db_path)
+                .env("AF_HOST_TEST_CHILD_MARKER", marker)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "child open/close process failed for {marker}"
+            );
+        };
+
+        let mut cfg = HostBackupConfig::for_isolated_root(&host_root, "v4.0.0");
+        cfg.snapshot_options.method = SnapshotMethod::VacuumInto;
+        create_sqlite_snapshot_backup(&cfg, Some("2026-12-07-vacuum")).unwrap();
+        assert!(
+            pid_holds_proc_posix_lock(pid, shm_meta0.dev(), shm_meta0.ino(), 128),
+            "byte-128 POSIX SHM lock was stripped by VacuumInto snapshot backup"
+        );
+        run_child("child-after-vacuum");
+        let shm_meta1 = fs::symlink_metadata(&shm_path).unwrap();
+        let wal_meta1 = fs::symlink_metadata(&wal_path).unwrap();
+        assert_eq!(
+            (shm_meta1.dev(), shm_meta1.ino()),
+            (shm_meta0.dev(), shm_meta0.ino())
+        );
+        assert_eq!(
+            (wal_meta1.dev(), wal_meta1.ino()),
+            (wal_meta0.dev(), wal_meta0.ino())
+        );
+        live_conn
+            .execute("INSERT INTO items (val) VALUES ('parent-after-vacuum')", [])
+            .unwrap();
+
+        cfg.snapshot_options.method = SnapshotMethod::OnlineBackupApi;
+        create_sqlite_snapshot_backup(&cfg, Some("2026-12-07-online")).unwrap();
+        assert!(
+            pid_holds_proc_posix_lock(pid, shm_meta0.dev(), shm_meta0.ino(), 128),
+            "byte-128 POSIX SHM lock was stripped by OnlineBackupApi snapshot backup"
+        );
+        run_child("child-after-online");
+        let shm_meta2 = fs::symlink_metadata(&shm_path).unwrap();
+        let wal_meta2 = fs::symlink_metadata(&wal_path).unwrap();
+        assert_eq!(
+            (shm_meta2.dev(), shm_meta2.ino()),
+            (shm_meta0.dev(), shm_meta0.ino())
+        );
+        assert_eq!(
+            (wal_meta2.dev(), wal_meta2.ino()),
+            (wal_meta0.dev(), wal_meta0.ino())
+        );
+        live_conn
+            .execute("INSERT INTO items (val) VALUES ('parent-after-online')", [])
+            .unwrap();
+
+        let count: i64 = live_conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 5);
+        drop(live_conn);
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
 }

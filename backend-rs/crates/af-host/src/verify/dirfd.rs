@@ -499,20 +499,26 @@ pub(crate) fn open_existing_dir_nofollow_optional_with_trusted_uid(
     Ok(Some(current_dir))
 }
 
-/// Opens an existing regular file at `path` without following symlinks on any ancestor or leaf
-/// (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW` via pinned parent directory descriptor on Unix),
-/// verifies via `fstat(fd)` that the opened descriptor is a regular file (`S_IFREG`),
-/// and returns `Ok(Some((file, mode, uid, gid)))`, or `Ok(None)` if the file or an ancestor
-/// directory does not exist (`ENOENT`).
-pub fn open_existing_regular_file_nofollow(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedRegularFileStat {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub nlink: u64,
+}
+
+fn resolve_existing_file_parent_and_leaf(
     path: &Path,
-    extra_trusted_uid: Option<u32>,
     context: &str,
-) -> HostBackupResult<Option<(File, u32, u32, u32)>> {
+) -> HostBackupResult<(PathBuf, PathBuf, String)> {
     validate_no_parent_traversal(path, context)?;
-    let resolved_path: PathBuf;
     let effective_path = if path.is_absolute() {
-        path
+        path.to_path_buf()
     } else {
         reject_if_symlink(path, context)?;
         let cwd = std::env::current_dir().map_err(|err| {
@@ -525,22 +531,194 @@ pub fn open_existing_regular_file_nofollow(
                 err,
             )
         })?;
-        resolved_path = cwd.join(path);
-        &resolved_path
+        cwd.join(path)
     };
     let parent = effective_path
         .parent()
         .ok_or_else(|| HostBackupError::PathValidation {
             path: path.to_path_buf(),
             reason: format!("{} has no parent directory", context),
-        })?;
+        })?
+        .to_path_buf();
     let leaf_name = effective_path
         .file_name()
         .and_then(|os_val| os_val.to_str())
         .ok_or_else(|| HostBackupError::PathValidation {
             path: path.to_path_buf(),
             reason: format!("{} has invalid file name", context),
+        })?
+        .to_string();
+    Ok((effective_path, parent, leaf_name))
+}
+
+#[cfg(unix)]
+fn verify_regular_file_owner_uid(
+    path: &Path,
+    effective_path: &Path,
+    extra_trusted_uid: Option<u32>,
+    file_uid: libc::uid_t,
+    context: &str,
+) -> HostBackupResult<()> {
+    let euid = unsafe { libc::geteuid() };
+    let service_uid = resolve_trusted_service_account_ids().map(|(uid_val, _)| uid_val);
+    let mut owner_trusted = file_uid == 0 || file_uid == euid;
+    if !owner_trusted && !is_top_level_system_root(effective_path) {
+        if let Some(extra_uid) = extra_trusted_uid {
+            if file_uid == extra_uid as libc::uid_t {
+                owner_trusted = true;
+            }
+        }
+        if !owner_trusted && is_service_owned_subtree_eligible(effective_path) {
+            if let Some(svc_uid) = service_uid {
+                if file_uid == svc_uid as libc::uid_t {
+                    owner_trusted = true;
+                }
+            }
+        }
+    }
+    if !owner_trusted {
+        return Err(HostBackupError::PathValidation {
+            path: path.to_path_buf(),
+            reason: format!(
+                "untrusted file owner uid={} on '{}' during {}",
+                file_uid,
+                path.display(),
+                context
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates every parent directory component with `O_NOFOLLOW | O_DIRECTORY`, `fstatat`s
+/// the leaf with `AT_SYMLINK_NOFOLLOW`, verifies it is a regular non-symlink file owned by a
+/// trusted UID, and returns `VerifiedRegularFileStat` without opening or closing a leaf FD.
+///
+/// Avoiding `open()`+`close()` on `.sqlite` and `-shm` files prevents Linux/POSIX from
+/// releasing `fcntl` byte-range advisory locks held by active connections in this process.
+pub fn stat_existing_regular_file_nofollow(
+    path: &Path,
+    extra_trusted_uid: Option<u32>,
+    context: &str,
+) -> HostBackupResult<Option<VerifiedRegularFileStat>> {
+    let (effective_path, parent, leaf_name) = resolve_existing_file_parent_and_leaf(path, context)?;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+
+        let Some(parent_dir) = open_existing_dir_nofollow_optional_with_trusted_uid(
+            &parent,
+            extra_trusted_uid,
+            true,
+            context,
+        )?
+        else {
+            return Ok(None);
+        };
+        let parent_dfd = parent_dir.as_raw_fd();
+        let leaf_c = CString::new(leaf_name).map_err(|_| HostBackupError::PathValidation {
+            path: path.to_path_buf(),
+            reason: "filename contains NUL byte".to_string(),
         })?;
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let st_rc = unsafe {
+            libc::fstatat(
+                parent_dfd,
+                leaf_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if st_rc != 0 {
+            let st_err = std::io::Error::last_os_error();
+            if st_err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(HostBackupError::io(
+                format!("fstatat {} ({})", path.display(), context),
+                st_err,
+            ));
+        }
+
+        let st_type = st.st_mode & libc::S_IFMT;
+        if st_type == libc::S_IFLNK {
+            return Err(HostBackupError::SymlinkRejected {
+                path: path.to_path_buf(),
+                reason: format!("{} is a symbolic link", context),
+            });
+        }
+        if st_type != libc::S_IFREG {
+            return Err(HostBackupError::UnsafeOverwriteRejected {
+                target: path.to_path_buf(),
+                reason: format!("{} exists and is not a regular file", context),
+            });
+        }
+
+        verify_regular_file_owner_uid(
+            path,
+            &effective_path,
+            extra_trusted_uid,
+            st.st_uid,
+            context,
+        )?;
+
+        Ok(Some(VerifiedRegularFileStat {
+            mode: (st.st_mode as u32) & 0o777,
+            uid: st.st_uid as u32,
+            gid: st.st_gid as u32,
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
+        }))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, leaf_name, extra_trusted_uid);
+        reject_if_symlink(&effective_path, context)?;
+        match fs::symlink_metadata(&effective_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(HostBackupError::SymlinkRejected {
+                        path: path.to_path_buf(),
+                        reason: format!("{} is a symbolic link", context),
+                    });
+                }
+                if !meta.is_file() {
+                    return Err(HostBackupError::UnsafeOverwriteRejected {
+                        target: path.to_path_buf(),
+                        reason: format!("{} exists and is not a regular file", context),
+                    });
+                }
+                Ok(Some(VerifiedRegularFileStat {
+                    mode: 0o600,
+                    uid: 0,
+                    gid: 0,
+                }))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(HostBackupError::io(
+                format!("stat {} ({})", path.display(), context),
+                err,
+            )),
+        }
+    }
+}
+
+/// Opens an existing regular file at `path` without following symlinks on any ancestor or leaf
+/// (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW` via pinned parent directory descriptor on Unix),
+/// verifies via `fstat(fd)` that the opened descriptor is a regular file (`S_IFREG`),
+/// and returns `Ok(Some((file, mode, uid, gid)))`, or `Ok(None)` if the file or an ancestor
+/// directory does not exist (`ENOENT`).
+pub fn open_existing_regular_file_nofollow(
+    path: &Path,
+    extra_trusted_uid: Option<u32>,
+    context: &str,
+) -> HostBackupResult<Option<(File, u32, u32, u32)>> {
+    let (effective_path, parent, leaf_name) = resolve_existing_file_parent_and_leaf(path, context)?;
 
     #[cfg(unix)]
     {
@@ -548,7 +726,7 @@ pub fn open_existing_regular_file_nofollow(
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
         let Some(parent_dir) = open_existing_dir_nofollow_optional_with_trusted_uid(
-            parent,
+            &parent,
             extra_trusted_uid,
             true,
             context,
@@ -641,34 +819,13 @@ pub fn open_existing_regular_file_nofollow(
             });
         }
 
-        let euid = unsafe { libc::geteuid() };
-        let service_uid = resolve_trusted_service_account_ids().map(|(uid_val, _)| uid_val);
-        let mut owner_trusted = opened_st.st_uid == 0 || opened_st.st_uid == euid;
-        if !owner_trusted && !is_top_level_system_root(effective_path) {
-            if let Some(extra_uid) = extra_trusted_uid {
-                if opened_st.st_uid == extra_uid as libc::uid_t {
-                    owner_trusted = true;
-                }
-            }
-            if !owner_trusted && is_service_owned_subtree_eligible(effective_path) {
-                if let Some(svc_uid) = service_uid {
-                    if opened_st.st_uid == svc_uid as libc::uid_t {
-                        owner_trusted = true;
-                    }
-                }
-            }
-        }
-        if !owner_trusted {
-            return Err(HostBackupError::PathValidation {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "untrusted file owner uid={} on '{}' during {}",
-                    opened_st.st_uid,
-                    path.display(),
-                    context
-                ),
-            });
-        }
+        verify_regular_file_owner_uid(
+            path,
+            &effective_path,
+            extra_trusted_uid,
+            opened_st.st_uid,
+            context,
+        )?;
 
         Ok(Some((
             file,
@@ -681,8 +838,8 @@ pub fn open_existing_regular_file_nofollow(
     #[cfg(not(unix))]
     {
         let _ = (parent, leaf_name, extra_trusted_uid);
-        reject_if_symlink(effective_path, context)?;
-        match fs::symlink_metadata(effective_path) {
+        reject_if_symlink(&effective_path, context)?;
+        match fs::symlink_metadata(&effective_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(HostBackupError::SymlinkRejected {
@@ -696,7 +853,7 @@ pub fn open_existing_regular_file_nofollow(
                         reason: format!("{} exists and is not a regular file", context),
                     });
                 }
-                let file = File::open(effective_path).map_err(|err| {
+                let file = File::open(&effective_path).map_err(|err| {
                     HostBackupError::io(format!("opening {} ({})", path.display(), context), err)
                 })?;
                 Ok(Some((file, 0o600, 0, 0)))

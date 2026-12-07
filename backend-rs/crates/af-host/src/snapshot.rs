@@ -18,19 +18,18 @@ use crate::error::{HostBackupError, HostBackupResult};
 use crate::manifest::SqliteSnapshotMetadata;
 use crate::verify::{
     create_unique_private_staging_dir, create_unique_private_temp_file, ensure_private_dir_all,
-    open_existing_regular_file_nofollow, open_verified_regular_file_for_read, reject_if_symlink,
-    reject_symlink_chain, set_private_file_permissions, sync_parent_directory,
-    validate_no_parent_traversal, validate_relative_backup_path, write_sha256_sidecar,
+    reject_if_symlink, reject_symlink_chain, set_private_file_permissions,
+    stat_existing_regular_file_nofollow, sync_parent_directory, validate_no_parent_traversal,
+    validate_relative_backup_path, write_sha256_sidecar,
 };
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Debug)]
-struct PinnedRegularFile {
-    file: File,
+#[derive(Debug, Clone, Copy)]
+struct VerifiedFileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -41,9 +40,9 @@ struct PinnedRegularFile {
 struct SqliteVerifiedSourceGuard {
     db_path: PathBuf,
     trusted_source_uid: Option<u32>,
-    db_pinned: Option<PinnedRegularFile>,
-    wal_pinned: Option<PinnedRegularFile>,
-    shm_pinned: Option<PinnedRegularFile>,
+    db_verified: Option<VerifiedFileIdentity>,
+    wal_verified: Option<VerifiedFileIdentity>,
+    shm_verified: Option<VerifiedFileIdentity>,
     #[cfg(target_os = "linux")]
     pre_open_fds: std::collections::BTreeSet<libc::c_int>,
     #[cfg(target_os = "linux")]
@@ -152,12 +151,12 @@ fn invoke_pre_sqlite_connect_hook(path: &Path) {
 }
 
 impl SqliteVerifiedSourceGuard {
-    fn open_single_pinned(
+    fn stat_single_verified(
         path: &Path,
         trusted_source_uid: Option<u32>,
         context: &str,
         for_integrity: bool,
-    ) -> HostBackupResult<Option<PinnedRegularFile>> {
+    ) -> HostBackupResult<Option<VerifiedFileIdentity>> {
         let map_snapshot_err = |err: HostBackupError| -> HostBackupError {
             match err {
                 HostBackupError::UnsafeOverwriteRejected { reason, .. } => {
@@ -177,62 +176,39 @@ impl SqliteVerifiedSourceGuard {
             }
         };
 
-        let opened_opt = if path.is_absolute() {
-            open_existing_regular_file_nofollow(path, trusted_source_uid, context)
-                .map_err(map_snapshot_err)?
-                .map(|(file_handle, _, _, _)| file_handle)
-        } else {
-            open_verified_regular_file_for_read(path, trusted_source_uid, context)
-                .map_err(map_snapshot_err)?
-                .map(|(file_handle, _)| file_handle)
-        };
-
-        let Some(file_handle) = opened_opt else {
+        let Some(st_buf) = stat_existing_regular_file_nofollow(path, trusted_source_uid, context)
+            .map_err(map_snapshot_err)?
+        else {
             return Ok(None);
         };
 
         #[cfg(unix)]
         {
-            use std::os::unix::io::AsRawFd;
-            let mut st_buf: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(file_handle.as_raw_fd(), &mut st_buf) } != 0 {
-                return Err(HostBackupError::io(
-                    format!("fstat {} ({})", path.display(), context),
-                    std::io::Error::last_os_error(),
-                ));
-            }
-            if (st_buf.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return Err(map_snapshot_err(HostBackupError::UnsafeOverwriteRejected {
-                    target: path.to_path_buf(),
-                    reason: format!("{} is not a regular file", context),
-                }));
-            }
-            if st_buf.st_nlink == 0 {
+            if st_buf.nlink == 0 {
                 return Err(HostBackupError::PathValidation {
                     path: path.to_path_buf(),
-                    reason: format!("{} was unlinked during open", context),
+                    reason: format!("{} was unlinked during stat", context),
                 });
             }
-            if st_buf.st_nlink > 1 {
+            if st_buf.nlink > 1 {
                 return Err(HostBackupError::PathValidation {
                     path: path.to_path_buf(),
                     reason: format!(
                         "{} has multiple hard links (nlink={})",
-                        context, st_buf.st_nlink
+                        context, st_buf.nlink
                     ),
                 });
             }
-            Ok(Some(PinnedRegularFile {
-                file: file_handle,
-                dev: st_buf.st_dev as u64,
-                ino: st_buf.st_ino as u64,
+            Ok(Some(VerifiedFileIdentity {
+                dev: st_buf.dev,
+                ino: st_buf.ino,
             }))
         }
 
         #[cfg(not(unix))]
         {
-            let _ = for_integrity;
-            Ok(Some(PinnedRegularFile { file: file_handle }))
+            let _ = (for_integrity, st_buf);
+            Ok(Some(VerifiedFileIdentity {}))
         }
     }
 
@@ -242,13 +218,13 @@ impl SqliteVerifiedSourceGuard {
         trusted_source_uid: Option<u32>,
         for_integrity: bool,
     ) -> HostBackupResult<Self> {
-        let db_pinned = Self::open_single_pinned(
+        let db_verified = Self::stat_single_verified(
             source_db_path,
             trusted_source_uid,
             "source SQLite database",
             for_integrity,
         )?;
-        if require_db_exists && db_pinned.is_none() {
+        if require_db_exists && db_verified.is_none() {
             if for_integrity {
                 return Err(HostBackupError::SqliteIntegrity {
                     db_path: source_db_path.to_path_buf(),
@@ -263,13 +239,13 @@ impl SqliteVerifiedSourceGuard {
 
         let wal_path = PathBuf::from(format!("{}-wal", source_db_path.display()));
         let shm_path = PathBuf::from(format!("{}-shm", source_db_path.display()));
-        let wal_pinned = Self::open_single_pinned(
+        let wal_verified = Self::stat_single_verified(
             &wal_path,
             trusted_source_uid,
             "source SQLite WAL sidecar",
             for_integrity,
         )?;
-        let shm_pinned = Self::open_single_pinned(
+        let shm_verified = Self::stat_single_verified(
             &shm_path,
             trusted_source_uid,
             "source SQLite SHM sidecar",
@@ -282,9 +258,9 @@ impl SqliteVerifiedSourceGuard {
         Ok(Self {
             db_path: source_db_path.to_path_buf(),
             trusted_source_uid,
-            db_pinned,
-            wal_pinned,
-            shm_pinned,
+            db_verified,
+            wal_verified,
+            shm_verified,
             #[cfg(target_os = "linux")]
             pre_open_fds,
             #[cfg(target_os = "linux")]
@@ -324,11 +300,7 @@ impl SqliteVerifiedSourceGuard {
 
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::io::AsRawFd;
-            if let Some(ref pinned_db) = self.db_pinned {
-                let guard_db_fd = pinned_db.file.as_raw_fd();
-                let guard_wal_fd = self.wal_pinned.as_ref().map(|pin| pin.file.as_raw_fd());
-                let guard_shm_fd = self.shm_pinned.as_ref().map(|pin| pin.file.as_raw_fd());
+            if let Some(pinned_db) = self.db_verified {
                 let wal_str = format!("{}-wal", self.db_path.display());
                 let shm_str = format!("{}-shm", self.db_path.display());
                 let db_str = self.db_path.to_string_lossy().into_owned();
@@ -349,12 +321,6 @@ impl SqliteVerifiedSourceGuard {
                         else {
                             continue;
                         };
-                        if fd_num == guard_db_fd
-                            || Some(fd_num) == guard_wal_fd
-                            || Some(fd_num) == guard_shm_fd
-                        {
-                            continue;
-                        }
                         let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
                         if unsafe { libc::fstat(fd_num, &mut fd_st) } != 0 {
                             continue;
@@ -377,7 +343,7 @@ impl SqliteVerifiedSourceGuard {
                                 });
                             }
                             if clean_target == wal_str {
-                                if let Some(ref pinned_wal) = self.wal_pinned {
+                                if let Some(pinned_wal) = self.wal_verified {
                                     if fd_st.st_dev as u64 != pinned_wal.dev
                                         || fd_st.st_ino as u64 != pinned_wal.ino
                                     {
@@ -388,7 +354,7 @@ impl SqliteVerifiedSourceGuard {
                                     }
                                 }
                             } else if clean_target == shm_str {
-                                if let Some(ref pinned_shm) = self.shm_pinned {
+                                if let Some(pinned_shm) = self.shm_verified {
                                     if fd_st.st_dev as u64 != pinned_shm.dev
                                         || fd_st.st_ino as u64 != pinned_shm.ino
                                     {
@@ -434,13 +400,13 @@ impl SqliteVerifiedSourceGuard {
         require_process_conn_fd: bool,
         for_integrity: bool,
     ) -> HostBackupResult<()> {
-        let current_db = Self::open_single_pinned(
+        let current_db = Self::stat_single_verified(
             &self.db_path,
             self.trusted_source_uid,
             "source SQLite database",
             for_integrity,
         )?;
-        match (&self.db_pinned, current_db) {
+        match (self.db_verified, current_db) {
             (Some(prev_db), Some(curr_db)) => {
                 #[cfg(unix)]
                 if prev_db.dev != curr_db.dev || prev_db.ino != curr_db.ino {
@@ -462,7 +428,7 @@ impl SqliteVerifiedSourceGuard {
                 });
             }
             (None, Some(curr_db)) => {
-                self.db_pinned = Some(curr_db);
+                self.db_verified = Some(curr_db);
             }
             (None, None) => {
                 if require_db_exists {
@@ -475,13 +441,13 @@ impl SqliteVerifiedSourceGuard {
         }
 
         let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
-        let current_wal = Self::open_single_pinned(
+        let current_wal = Self::stat_single_verified(
             &wal_path,
             self.trusted_source_uid,
             "source SQLite WAL sidecar",
             for_integrity,
         )?;
-        match (&self.wal_pinned, current_wal) {
+        match (self.wal_verified, current_wal) {
             (Some(prev_wal), Some(curr_wal)) => {
                 #[cfg(unix)]
                 if prev_wal.dev != curr_wal.dev || prev_wal.ino != curr_wal.ino {
@@ -496,19 +462,19 @@ impl SqliteVerifiedSourceGuard {
                 let _ = (prev_wal, curr_wal);
             }
             (None, Some(curr_wal)) => {
-                self.wal_pinned = Some(curr_wal);
+                self.wal_verified = Some(curr_wal);
             }
             (_, None) => {}
         }
 
         let shm_path = PathBuf::from(format!("{}-shm", self.db_path.display()));
-        let current_shm = Self::open_single_pinned(
+        let current_shm = Self::stat_single_verified(
             &shm_path,
             self.trusted_source_uid,
             "source SQLite SHM sidecar",
             for_integrity,
         )?;
-        match (&self.shm_pinned, current_shm) {
+        match (self.shm_verified, current_shm) {
             (Some(prev_shm), Some(curr_shm)) => {
                 #[cfg(unix)]
                 if prev_shm.dev != curr_shm.dev || prev_shm.ino != curr_shm.ino {
@@ -523,15 +489,14 @@ impl SqliteVerifiedSourceGuard {
                 let _ = (prev_shm, curr_shm);
             }
             (None, Some(curr_shm)) => {
-                self.shm_pinned = Some(curr_shm);
+                self.shm_verified = Some(curr_shm);
             }
             (_, None) => {}
         }
 
         #[cfg(target_os = "linux")]
         if require_process_conn_fd {
-            use std::os::unix::io::AsRawFd;
-            if let Some(ref pinned_db) = self.db_pinned {
+            if let Some(pinned_db) = self.db_verified {
                 if let Some(bound_fd) = self.bound_conn_fd {
                     let mut bound_st: libc::stat = unsafe { std::mem::zeroed() };
                     if unsafe { libc::fstat(bound_fd, &mut bound_st) } != 0
@@ -545,9 +510,6 @@ impl SqliteVerifiedSourceGuard {
                         });
                     }
                 }
-                let guard_db_fd = pinned_db.file.as_raw_fd();
-                let guard_wal_fd = self.wal_pinned.as_ref().map(|pin| pin.file.as_raw_fd());
-                let guard_shm_fd = self.shm_pinned.as_ref().map(|pin| pin.file.as_raw_fd());
                 let wal_str = format!("{}-wal", self.db_path.display());
                 let shm_str = format!("{}-shm", self.db_path.display());
                 let mut found_conn_db_fd = self.bound_conn_fd.is_some();
@@ -560,12 +522,6 @@ impl SqliteVerifiedSourceGuard {
                         else {
                             continue;
                         };
-                        if fd_num == guard_db_fd
-                            || Some(fd_num) == guard_wal_fd
-                            || Some(fd_num) == guard_shm_fd
-                        {
-                            continue;
-                        }
                         let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
                         if unsafe { libc::fstat(fd_num, &mut fd_st) } == 0 {
                             if self.bound_conn_fd.is_none()
@@ -579,7 +535,7 @@ impl SqliteVerifiedSourceGuard {
                                 let clean_target =
                                     target_str.strip_suffix(" (deleted)").unwrap_or(&target_str);
                                 if clean_target == wal_str {
-                                    if let Some(ref pinned_wal) = self.wal_pinned {
+                                    if let Some(pinned_wal) = self.wal_verified {
                                         if fd_st.st_dev as u64 != pinned_wal.dev
                                             || fd_st.st_ino as u64 != pinned_wal.ino
                                         {
@@ -590,7 +546,7 @@ impl SqliteVerifiedSourceGuard {
                                         }
                                     }
                                 } else if clean_target == shm_str {
-                                    if let Some(ref pinned_shm) = self.shm_pinned {
+                                    if let Some(pinned_shm) = self.shm_verified {
                                         if fd_st.st_dev as u64 != pinned_shm.dev
                                             || fd_st.st_ino as u64 != pinned_shm.ino
                                         {
@@ -731,7 +687,7 @@ pub fn snapshot_sqlite_with_conn_and_trusted_uid(
             trusted_source_uid,
             false,
         )?;
-        let has_on_disk_db = conn_has_disk_path || guard.db_pinned.is_some();
+        let has_on_disk_db = conn_has_disk_path || guard.db_verified.is_some();
         if has_on_disk_db {
             let _: i64 = source_conn
                 .query_row("PRAGMA schema_version;", [], |row| row.get(0))
@@ -789,7 +745,7 @@ pub fn snapshot_sqlite_with_conn_and_trusted_uid(
             if conn_has_disk_path {
                 verify_sqlite_connection_identity(source_conn, source_label_path)?;
             }
-            let has_on_disk_db = conn_has_disk_path || guard.db_pinned.is_some();
+            let has_on_disk_db = conn_has_disk_path || guard.db_verified.is_some();
             guard.verify_unchanged_and_consistent(conn_has_disk_path, has_on_disk_db, false)?;
         }
 
@@ -990,7 +946,7 @@ pub fn verify_sqlite_snapshot_integrity_with_trusted_uid(
 
     let mut snapshot_guard =
         SqliteVerifiedSourceGuard::open_and_pin(snapshot_path, true, trusted_source_uid, true)?;
-    if snapshot_guard.wal_pinned.is_some() || snapshot_guard.shm_pinned.is_some() {
+    if snapshot_guard.wal_verified.is_some() || snapshot_guard.shm_verified.is_some() {
         return Err(HostBackupError::SqliteIntegrity {
             db_path: snapshot_path.to_path_buf(),
             detail: "standalone SQLite snapshot must not have active WAL or SHM sidecar files"
@@ -1016,7 +972,7 @@ pub fn verify_sqlite_snapshot_integrity_with_trusted_uid(
     snapshot_guard.bind_opened_connection(&conn, true)?;
     verify_sqlite_connection_identity(&conn, snapshot_path)?;
     snapshot_guard.verify_unchanged_and_consistent(true, true, true)?;
-    if snapshot_guard.wal_pinned.is_some() || snapshot_guard.shm_pinned.is_some() {
+    if snapshot_guard.wal_verified.is_some() || snapshot_guard.shm_verified.is_some() {
         return Err(HostBackupError::SqliteIntegrity {
             db_path: snapshot_path.to_path_buf(),
             detail:
@@ -1061,7 +1017,7 @@ pub fn verify_sqlite_snapshot_integrity_with_trusted_uid(
         .unwrap_or_else(|_| "delete".to_string());
 
     snapshot_guard.verify_unchanged_and_consistent(true, true, true)?;
-    if snapshot_guard.wal_pinned.is_some() || snapshot_guard.shm_pinned.is_some() {
+    if snapshot_guard.wal_verified.is_some() || snapshot_guard.shm_verified.is_some() {
         return Err(HostBackupError::SqliteIntegrity {
             db_path: snapshot_path.to_path_buf(),
             detail:

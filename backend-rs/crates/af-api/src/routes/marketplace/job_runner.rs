@@ -39,6 +39,16 @@ pub(in crate::routes) fn spawn_package_lifecycle_job(ctx: PackageLifecycleJobCon
     tokio::spawn(af_runner::PACKAGE_JOB_ID.scope(scope_job_id, run_package_lifecycle_job(ctx)));
 }
 
+struct PackageJobLeaseGuard(Option<af_runner::af_release::lifecycle::OwnerLease>);
+
+impl Drop for PackageJobLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.take() {
+            af_services::retire_package_job_lease(lease);
+        }
+    }
+}
+
 async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
     let PackageLifecycleJobContext {
         job_lease,
@@ -54,7 +64,7 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
         pkg_default_port,
         pkg_lock_file,
     } = ctx;
-    let _job_lease = job_lease;
+    let _job_lease = PackageJobLeaseGuard(job_lease);
     let _lifecycle_guard = match af_services::PACKAGE_LIFECYCLE_MUTEX.try_lock() {
         Ok(guard) => guard,
         Err(_) => {

@@ -2006,10 +2006,165 @@ pub(crate) fn reject_sqlite_super_journal_trailer_fd(
     Ok(())
 }
 
+#[cfg(unix)]
+fn validate_sqlite_sidecars_nofollow(
+    parent_dir: &File,
+    leaf: &std::ffi::OsStr,
+    db_path: &Path,
+) -> ReleaseResult<()> {
+    use std::os::unix::ffi::OsStrExt;
+    for suffix in [
+        b"-wal".as_slice(),
+        b"-shm".as_slice(),
+        b"-journal".as_slice(),
+    ] {
+        let mut sc_bytes = leaf.as_bytes().to_vec();
+        sc_bytes.extend_from_slice(suffix);
+        let sc_c = CString::new(sc_bytes).map_err(|_| ReleaseError::PathValidation {
+            path: db_path.to_path_buf(),
+            reason: "SQLite sidecar filename contains NUL byte".to_string(),
+        })?;
+        // Stat sidecars without opening/closing FDs: in Linux/POSIX, closing any
+        // duplicate FD on the `.sqlite` or `-shm` inode strips all fcntl advisory
+        // locks held on that inode by active SQLite connections in this process.
+        // Only open non-empty `-journal` files to check super-journal trailers;
+        // `-wal` and `-shm` are never opened here.
+        let sc_st = match fstatat_nofollow(parent_dir.as_raw_fd(), &sc_c) {
+            Ok(st) => st,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(err) => {
+                return Err(ReleaseError::io(
+                    format!("inspecting SQLite sidecar for {}", db_path.display()),
+                    err,
+                ));
+            }
+        };
+        if (sc_st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(ReleaseError::PathValidation {
+                path: db_path.to_path_buf(),
+                reason: "refusing symlinked SQLite sidecar file".to_string(),
+            });
+        }
+        if (sc_st.st_mode & libc::S_IFMT) != libc::S_IFREG || sc_st.st_nlink != 1 {
+            return Err(ReleaseError::PathValidation {
+                path: db_path.to_path_buf(),
+                reason: "SQLite sidecar must be an exclusive regular non-symlink file".to_string(),
+            });
+        }
+        if suffix == b"-journal" && sc_st.st_size > 0 {
+            let sc_fd = unsafe {
+                libc::openat(
+                    parent_dir.as_raw_fd(),
+                    sc_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if sc_fd >= 0 {
+                let mut sc_file = unsafe { File::from_raw_fd(sc_fd) };
+                let opened_st = fstat_fd(sc_file.as_raw_fd(), db_path, "fstat SQLite journal")?;
+                if (opened_st.st_mode & libc::S_IFMT) != libc::S_IFREG || opened_st.st_nlink != 1 {
+                    return Err(ReleaseError::PathValidation {
+                        path: db_path.to_path_buf(),
+                        reason: "SQLite sidecar must be an exclusive regular non-symlink file"
+                            .to_string(),
+                    });
+                }
+                reject_sqlite_super_journal_trailer_fd(&mut sc_file, db_path)?;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(ReleaseError::PathValidation {
+                        path: db_path.to_path_buf(),
+                        reason: "refusing symlinked SQLite sidecar file".to_string(),
+                    });
+                }
+                return Err(ReleaseError::io(
+                    format!("inspecting SQLite sidecar for {}", db_path.display()),
+                    err,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a SQLite database file and its sidecars without opening or closing
+/// raw `.sqlite` or `-shm` file descriptors.
+///
+/// Linux/POSIX `fcntl` advisory byte-range locks are scoped to `(pid, inode)`:
+/// closing any duplicate FD referencing an already-open `.sqlite` or `-shm`
+/// inode inside the same process releases all `fcntl` locks held by SQLite
+/// connections in this process on that inode, risking silent WAL reset or
+/// `SQLITE_IOERR`. Prefer this helper whenever the caller does not need a
+/// pinned `File` handle for byte-for-byte staging.
+pub fn validate_sqlite_path_and_sidecars_nofollow(db_path: &Path) -> ReleaseResult<bool> {
+    #[cfg(unix)]
+    {
+        let (parent, leaf) = split_parent_and_leaf(db_path)?;
+        let parent_dir = match open_dir_nofollow(parent) {
+            Ok(dir) => dir,
+            Err(ReleaseError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let leaf_c = path_cstr(leaf, db_path)?;
+        let st = match fstatat_nofollow(parent_dir.as_raw_fd(), &leaf_c) {
+            Ok(st) => st,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(false),
+            Err(err) => {
+                return Err(ReleaseError::io(
+                    format!("inspecting SQLite database {}", db_path.display()),
+                    err,
+                ));
+            }
+        };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(ReleaseError::PathValidation {
+                path: db_path.to_path_buf(),
+                reason: "refusing symlinked SQLite database file".to_string(),
+            });
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink != 1 {
+            return Err(ReleaseError::PathValidation {
+                path: db_path.to_path_buf(),
+                reason: "SQLite database must be an exclusive regular non-symlink file".to_string(),
+            });
+        }
+        validate_sqlite_sidecars_nofollow(&parent_dir, leaf, db_path)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        ensure_no_symlink_ancestors(db_path)?;
+        match std::fs::symlink_metadata(db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ReleaseError::PathValidation {
+                        path: db_path.to_path_buf(),
+                        reason: "SQLite database must be an exclusive regular non-symlink file"
+                            .to_string(),
+                    });
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ReleaseError::io(
+                format!("inspecting SQLite database {}", db_path.display()),
+                err,
+            )),
+        }
+    }
+}
+
 pub fn validate_sqlite_file_and_sidecars_nofollow(db_path: &Path) -> ReleaseResult<Option<File>> {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
         let (parent, leaf) = split_parent_and_leaf(db_path)?;
         let parent_dir = match open_dir_nofollow(parent) {
             Ok(dir) => dir,
@@ -2052,54 +2207,7 @@ pub fn validate_sqlite_file_and_sidecars_nofollow(db_path: &Path) -> ReleaseResu
                 reason: "SQLite database must be an exclusive regular non-symlink file".to_string(),
             });
         }
-        for suffix in [
-            b"-wal".as_slice(),
-            b"-shm".as_slice(),
-            b"-journal".as_slice(),
-        ] {
-            let mut sc_bytes = leaf.as_bytes().to_vec();
-            sc_bytes.extend_from_slice(suffix);
-            let sc_c = CString::new(sc_bytes).map_err(|_| ReleaseError::PathValidation {
-                path: db_path.to_path_buf(),
-                reason: "SQLite sidecar filename contains NUL byte".to_string(),
-            })?;
-            let sc_fd = unsafe {
-                libc::openat(
-                    parent_dir.as_raw_fd(),
-                    sc_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if sc_fd >= 0 {
-                let mut sc_file = unsafe { File::from_raw_fd(sc_fd) };
-                let sc_st = fstat_fd(sc_file.as_raw_fd(), db_path, "fstat SQLite sidecar")?;
-                if (sc_st.st_mode & libc::S_IFMT) != libc::S_IFREG || sc_st.st_nlink != 1 {
-                    return Err(ReleaseError::PathValidation {
-                        path: db_path.to_path_buf(),
-                        reason: "SQLite sidecar must be an exclusive regular non-symlink file"
-                            .to_string(),
-                    });
-                }
-                if suffix == b"-journal" {
-                    reject_sqlite_super_journal_trailer_fd(&mut sc_file, db_path)?;
-                }
-            } else {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) {
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    return Err(ReleaseError::PathValidation {
-                        path: db_path.to_path_buf(),
-                        reason: "refusing symlinked SQLite sidecar file".to_string(),
-                    });
-                }
-                return Err(ReleaseError::io(
-                    format!("inspecting SQLite sidecar for {}", db_path.display()),
-                    err,
-                ));
-            }
-        }
+        validate_sqlite_sidecars_nofollow(&parent_dir, leaf, db_path)?;
         Ok(Some(db_file))
     }
     #[cfg(not(unix))]
@@ -2496,7 +2604,30 @@ fn open_sqlite_in_root_scratch(db_path: &Path) -> ReleaseResult<IsolatedSqliteRe
             };
 
         let mut wal_opt = open_opt_sidecar(&wal_c, "WAL")?;
-        let _shm_check = open_opt_sidecar(&shm_c, "SHM")?;
+        match fstatat_nofollow(parent_dir.as_raw_fd(), &shm_c) {
+            Ok(st) => {
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return Err(ReleaseError::PathValidation {
+                        path: db_path.to_path_buf(),
+                        reason: "refusing symlinked SQLite SHM sidecar".to_string(),
+                    });
+                }
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink != 1 {
+                    return Err(ReleaseError::PathValidation {
+                        path: db_path.to_path_buf(),
+                        reason: "SQLite SHM sidecar must be an exclusive regular non-symlink file"
+                            .to_string(),
+                    });
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(err) => {
+                return Err(ReleaseError::io(
+                    format!("inspecting SQLite SHM sidecar for {}", db_path.display()),
+                    err,
+                ));
+            }
+        }
         let mut journal_opt = open_opt_sidecar(&journal_c, "journal")?;
 
         let db_size = u64::try_from(db_st.st_size).unwrap_or(0);
@@ -2974,7 +3105,7 @@ pub fn open_sqlite_nofollow_hardened(
     db_path: &Path,
     read_write: bool,
 ) -> ReleaseResult<rusqlite::Connection> {
-    let Some(_pinned_db) = validate_sqlite_file_and_sidecars_nofollow(db_path)? else {
+    if !validate_sqlite_path_and_sidecars_nofollow(db_path)? {
         return Err(ReleaseError::io(
             format!("opening SQLite database {}", db_path.display()),
             std::io::Error::new(
@@ -2982,7 +3113,7 @@ pub fn open_sqlite_nofollow_hardened(
                 "SQLite database file does not exist",
             ),
         ));
-    };
+    }
     let flags = if read_write {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -3696,5 +3827,175 @@ mod crate02_tests {
         assert!(validate_root_dry_run_dir_stat(0, 0o040777, true).is_err());
         assert!(validate_root_dry_run_dir_stat(0, 0o041777, true).is_err());
         assert!(validate_root_dry_run_dir_stat(0, 0o100600, false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_holds_proc_posix_lock(pid: u32, dev: u64, ino: u64, byte_offset: u64) -> bool {
+        let Ok(locks_txt) = fs::read_to_string("/proc/locks") else {
+            return false;
+        };
+        let pid_str = pid.to_string();
+        let dev_ino = format!("{:02x}:{:02x}:{}", libc::major(dev), libc::minor(dev), ino);
+        let offset_str = byte_offset.to_string();
+        locks_txt.lines().any(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            cols.len() >= 8
+                && cols[1] == "POSIX"
+                && cols[2] == "ADVISORY"
+                && cols[4] == pid_str
+                && cols[5] == dev_ino
+                && cols[6] == offset_str
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wal_posix_locks_survive_hardened_validation_open_and_backup() {
+        if let Ok(child_db) = std::env::var("AF_TEST_CHILD_SQLITE_OPEN_CLOSE_PATH") {
+            let marker = std::env::var("AF_TEST_CHILD_SQLITE_MARKER")
+                .unwrap_or_else(|_| "from-child".to_string());
+            let child_conn = rusqlite::Connection::open(&child_db).unwrap();
+            child_conn
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let count: i64 = child_conn
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .unwrap();
+            assert!(count >= 1);
+            child_conn
+                .execute("INSERT INTO items (val) VALUES (?1)", [marker])
+                .unwrap();
+            return;
+        }
+
+        let root = test_sandbox("wal-posix-locks");
+        let db_path = root.join("live.sqlite");
+        let wal_path = root.join("live.sqlite-wal");
+        let shm_path = root.join("live.sqlite-shm");
+        let backup_path = root.join("backup.sqlite");
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+             INSERT INTO items (val) VALUES ('v1');",
+        )
+        .unwrap();
+        crate::lifecycle::initialize_schema(&conn).unwrap();
+
+        let shm_meta0 = fs::symlink_metadata(&shm_path).unwrap();
+        let wal_meta0 = fs::symlink_metadata(&wal_path).unwrap();
+        let pid = std::process::id();
+        assert!(
+            pid_holds_proc_posix_lock(pid, shm_meta0.dev(), shm_meta0.ino(), 128),
+            "expected active byte-128 POSIX SHM lock before validation/backup"
+        );
+
+        let run_child = |marker: &str| {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "fs_security::crate02_tests::wal_posix_locks_survive_hardened_validation_open_and_backup",
+                    "--nocapture",
+                ])
+                .env("AF_TEST_CHILD_SQLITE_OPEN_CLOSE_PATH", &db_path)
+                .env("AF_TEST_CHILD_SQLITE_MARKER", marker)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "child open/close process failed for {marker}"
+            );
+        };
+
+        assert!(validate_sqlite_path_and_sidecars_nofollow(&db_path).unwrap());
+        {
+            let ro_conn = open_sqlite_nofollow_hardened(&db_path, false).unwrap();
+            let val: String = ro_conn
+                .query_row("SELECT val FROM items WHERE id = 1", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(val, "v1");
+        }
+        crate::snapshot::sqlite_online_backup(&db_path, &backup_path).unwrap();
+        {
+            let lease = crate::lifecycle::OwnerLease::create(&db_path).unwrap();
+            drop(lease);
+        }
+
+        assert!(
+            pid_holds_proc_posix_lock(pid, shm_meta0.dev(), shm_meta0.ino(), 128),
+            "byte-128 POSIX SHM lock was stripped by validation/open/backup/lease drop"
+        );
+        run_child("from-child-1");
+
+        let shm_meta1 = fs::symlink_metadata(&shm_path).unwrap();
+        let wal_meta1 = fs::symlink_metadata(&wal_path).unwrap();
+        assert_eq!(
+            (shm_meta1.dev(), shm_meta1.ino()),
+            (shm_meta0.dev(), shm_meta0.ino())
+        );
+        assert_eq!(
+            (wal_meta1.dev(), wal_meta1.ino()),
+            (wal_meta0.dev(), wal_meta0.ino())
+        );
+        assert!(pid_holds_proc_posix_lock(
+            pid,
+            shm_meta0.dev(),
+            shm_meta0.ino(),
+            128
+        ));
+        conn.execute("INSERT INTO items (val) VALUES ('v2')", [])
+            .unwrap();
+
+        let pinned_db = validate_sqlite_file_and_sidecars_nofollow(&db_path)
+            .unwrap()
+            .unwrap();
+        drop(pinned_db);
+        assert!(
+            pid_holds_proc_posix_lock(pid, shm_meta0.dev(), shm_meta0.ino(), 128),
+            "byte-128 POSIX SHM lock must survive validate_sqlite_file_and_sidecars_nofollow"
+        );
+        run_child("from-child-2");
+
+        let shm_meta2 = fs::symlink_metadata(&shm_path).unwrap();
+        let wal_meta2 = fs::symlink_metadata(&wal_path).unwrap();
+        assert_eq!(
+            (shm_meta2.dev(), shm_meta2.ino()),
+            (shm_meta0.dev(), shm_meta0.ino())
+        );
+        assert_eq!(
+            (wal_meta2.dev(), wal_meta2.ino()),
+            (wal_meta0.dev(), wal_meta0.ino())
+        );
+        conn.execute("INSERT INTO items (val) VALUES ('v3')", [])
+            .unwrap();
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 5);
+        drop(conn);
+
+        // Sidecar symlink and hardlink validation remain enforced via fstatat_nofollow.
+        let sidecar_db = root.join("sidecar-check.sqlite");
+        fs::write(&sidecar_db, b"dummy").unwrap();
+        let decoy = root.join("decoy");
+        fs::write(&decoy, b"decoy").unwrap();
+        let sidecar_shm = root.join("sidecar-check.sqlite-shm");
+        symlink(&decoy, &sidecar_shm).unwrap();
+        assert!(matches!(
+            validate_sqlite_path_and_sidecars_nofollow(&sidecar_db),
+            Err(ReleaseError::PathValidation { .. })
+        ));
+        fs::remove_file(&sidecar_shm).unwrap();
+        fs::hard_link(&decoy, &sidecar_shm).unwrap();
+        assert!(matches!(
+            validate_sqlite_path_and_sidecars_nofollow(&sidecar_db),
+            Err(ReleaseError::PathValidation { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

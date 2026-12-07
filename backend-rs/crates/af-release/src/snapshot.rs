@@ -104,7 +104,7 @@ fn sqlite_online_backup_inner(
         min_scratch_free_bytes,
         |staged_path| {
             if src_parent_trusted {
-                crate::fs_security::validate_sqlite_file_and_sidecars_nofollow(src)?;
+                crate::fs_security::validate_sqlite_path_and_sidecars_nofollow(src)?;
                 run_direct_sqlite_backup(src, staged_path, dest)
             } else {
                 #[cfg(unix)]
@@ -293,7 +293,37 @@ pub(crate) fn run_fd_isolated_sqlite_backup(
             };
 
         let mut wal_file = open_opt_sidecar(&wal_leaf_c, "WAL")?;
-        let _shm_check = open_opt_sidecar(&shm_leaf_c, "SHM")?;
+        // Stat `-shm` without opening/closing an FD so active SQLite connections
+        // in this process do not lose their POSIX fcntl advisory locks.
+        let mut shm_st: libc::stat = unsafe { std::mem::zeroed() };
+        let shm_rc = unsafe {
+            libc::fstatat(
+                src_parent_dir.as_raw_fd(),
+                shm_leaf_c.as_ptr(),
+                &mut shm_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if shm_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(ReleaseError::io(
+                    format!("inspecting source SHM for {}", src.display()),
+                    err,
+                ));
+            }
+        } else if (shm_st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(ReleaseError::Snapshot {
+                db_path: src.to_path_buf(),
+                reason: "refusing symlinked source SHM sidecar".to_string(),
+            });
+        } else if (shm_st.st_mode & libc::S_IFMT) != libc::S_IFREG || shm_st.st_nlink != 1 {
+            return Err(ReleaseError::Snapshot {
+                db_path: src.to_path_buf(),
+                reason: "source SHM sidecar is not an exclusive regular non-symlink file"
+                    .to_string(),
+            });
+        }
         let mut journal_file = open_opt_sidecar(&journal_leaf_c, "journal")?;
 
         let total_declared = src_meta
@@ -719,8 +749,7 @@ pub fn create_state_snapshot(
 
         ensure_no_symlink_ancestors(&resolved.path)?;
         let resolved_exists =
-            crate::fs_security::validate_sqlite_file_and_sidecars_nofollow(&resolved.path)?
-                .is_some();
+            crate::fs_security::validate_sqlite_path_and_sidecars_nofollow(&resolved.path)?;
         if resolved_exists && resolved.path != copy {
             if let Err(err) = sqlite_online_backup(&resolved.path, &copy) {
                 let _ = fs::remove_file(&copy);
@@ -742,7 +771,7 @@ pub fn create_state_snapshot(
 
     ensure_no_symlink_ancestors(&snapshot_db)?;
     let snapshot_db_exists =
-        crate::fs_security::validate_sqlite_file_and_sidecars_nofollow(&snapshot_db)?.is_some();
+        crate::fs_security::validate_sqlite_path_and_sidecars_nofollow(&snapshot_db)?;
     if !snapshot_db_exists {
         if dry_run {
             create_dry_run_placeholder_db(&snapshot_db)?;

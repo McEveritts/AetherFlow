@@ -266,7 +266,7 @@ impl JobRegistry {
                     continue;
                 }
                 self.active.remove(&row.package_id);
-                self.leases.remove(&row.package_id);
+                self.retire_lease(&row.package_id);
                 if self.outcomes.get(&row.package_id).is_none_or(|old| {
                     old.job_id != row.job_id
                         || old.status != row.status
@@ -456,8 +456,17 @@ impl JobRegistry {
         }
         self.outcomes.insert(pkg.clone(), outcome.clone());
         self.active.remove(&pkg);
-        self.leases.remove(&pkg);
+        self.retire_lease(&pkg);
         Ok(Some(outcome))
+    }
+
+    fn retire_lease(&mut self, pkg: &str) {
+        let Some(mut lease) = self.leases.remove(pkg) else {
+            return;
+        };
+        if let Some(conn) = &self.db {
+            let _ = lease.retire_with_conn(conn);
+        }
     }
 }
 
@@ -677,6 +686,22 @@ pub fn take_package_job_lease(
         return None;
     }
     jobs.leases.remove(&pkg)
+}
+
+/// Retires a detached `OwnerLease` using an already-open registry or read pool
+/// SQLite connection so dropping it in `aetherflow-api` does not open+close a
+/// fresh raw `.sqlite` FD and strip active WAL POSIX locks.
+pub fn retire_package_job_lease(mut lease: af_release::lifecycle::OwnerLease) {
+    if let Ok(jobs) = JOBS.lock() {
+        if let Some(conn) = &jobs.db {
+            if lease.retire_with_conn(conn).is_ok() {
+                return;
+            }
+        }
+    }
+    if let Ok(conn) = af_db::get_read_conn() {
+        let _ = lease.retire_with_conn(&conn);
+    }
 }
 
 pub fn has_active_package_jobs() -> bool {
