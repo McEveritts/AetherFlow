@@ -87,6 +87,20 @@ id = "generic-api-key"
   regexes = ['''^0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''']
 
   [[rules.allowlists]]
+  description = "Synthetic dash-leading token in Settings value-wrapping unit test"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^frontend-rs/crates/af-web-app/src/tabs/settings/forms\.rs$''']
+  regexes = ['''^-Zx9k2LmQ4rT7vB1nH6pS3dF8gJ0aW5cY-Zx9k2LmQ4rT7vB1nH6$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic af_synth_ Sonarr credential fixture in one-surface Playwright audit"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^e2e/tests/e2e/wasm\.one-surface\.spec\.ts$''']
+  regexes = ['''^af_synth_sonarr_key_9f8e7d6c5b4a3f2e1d0c$''']
+
+  [[rules.allowlists]]
   description = "Historical serde deserialize_with attribute false positive after isOauth alias in v4 contracts.rs commit"
   condition = "AND"
   regexTarget = "secret"

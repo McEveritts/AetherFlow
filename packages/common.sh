@@ -58,6 +58,7 @@ for _af_lib_module in \
     versions_apt.sh \
     state_downloads.sh \
     config_database.sh \
+    vpn_dns.sh \
     apache_dns_locks.sh \
     redaction_receipts.sh \
     systemd_credentials.sh; do

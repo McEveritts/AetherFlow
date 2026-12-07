@@ -49,7 +49,7 @@ The v4 Rust control plane compiles twelve workspace crates into `aetherflow-api`
 ### 3.2 Shared Asset Paths
 
 - The canonical `config/` directory holds the package catalog (`packages.json`), automation metadata (`package_automation.json`), and OpenAPI 3.1 contract (`openapi-v1.yaml`). Release archives copy `config/` while excluding `openapi-v1.yaml` (`scripts/build_gold.sh`) because `af-api` embeds the OpenAPI spec at compile time.
-- Shared Bash marketplace lifecycle helpers load through `packages/common.sh`, which sources the modular library files under `packages/lib/*.sh` (`logging_archives.sh`, `versions_apt.sh`, `state_downloads.sh`, `config_database.sh`, `apache_dns_locks.sh`, `redaction_receipts.sh`, `systemd_credentials.sh`).
+- Shared Bash marketplace lifecycle helpers load through `packages/common.sh`, which sources the modular library files under `packages/lib/*.sh` (`logging_archives.sh`, `versions_apt.sh`, `state_downloads.sh`, `config_database.sh`, `vpn_dns.sh`, `apache_dns_locks.sh`, `redaction_receipts.sh`, `systemd_credentials.sh`).
 - `frontend-rs/dist/` holds the generated WASM bundle. Releases stage `web/dist/` beside `aetherflow-api`. `STATIC_DIR` selects an explicit alternate bundle; frontend assets are never compiled into the API binary.
 - `tests/test_zero_go_cutover.py` enforces the removal of the legacy Go backend and legacy Go plugin template, alongside CI release workflow and installer contracts.
 

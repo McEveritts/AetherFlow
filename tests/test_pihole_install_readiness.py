@@ -221,7 +221,7 @@ touch "$AF_FIXTURE_ROOT/active-pihole-FTL.service"
             probe_order = (fixture.root / "probe-order.log").read_text().splitlines()
             self.assertEqual(probe_order[:3], ["http:1", "http:2", "http:3"], probe_order)
             dns_entries = [entry for entry in probe_order if entry.startswith("dns:")]
-            self.assertEqual(dns_entries, ["dns:53,30,1,2.0"], probe_order)
+            self.assertEqual(dns_entries, ["dns:53,30,1,2.0,127.0.0.1"], probe_order)
             self.assertGreater(probe_order.index(dns_entries[0]), probe_order.index("http:3"))
 
             self.assertEqual((fixture.root / "etc/pihole/.af-version").read_text().strip(), "6.9")

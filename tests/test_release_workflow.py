@@ -972,6 +972,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "AetherFlow/packages/lib/versions_apt.sh",
             "AetherFlow/packages/lib/state_downloads.sh",
             "AetherFlow/packages/lib/config_database.sh",
+            "AetherFlow/packages/lib/vpn_dns.sh",
             "AetherFlow/packages/lib/apache_dns_locks.sh",
             "AetherFlow/packages/lib/redaction_receipts.sh",
             "AetherFlow/packages/lib/systemd_credentials.sh",

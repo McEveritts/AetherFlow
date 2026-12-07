@@ -2005,6 +2005,196 @@ paths:
           $ref: '#/components/responses/Error'
       security:
         - cookieAuth: []
+  /admin/network/outline/keys:
+    get:
+      tags:
+        - Network
+        - Operator
+      summary: List Outline access keys
+      description: >-
+        Lists sanitized Outline access keys without passwords or access URLs.
+        Local administrators only; never delegated to peers; responses are not cacheable.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+    post:
+      tags:
+        - Network
+        - Operator
+      summary: Create an Outline access key
+      description: >-
+        Creates an Outline access key and returns its access URL once.
+        Local administrators only; never delegated to peers; responses are not cacheable and every attempt is audited.
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenericObject'
+  /admin/network/outline/keys/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+    delete:
+      tags:
+        - Network
+        - Operator
+      summary: Revoke an Outline access key
+      description: >-
+        Revokes an Outline access key.
+        Local administrators only; never delegated to peers; responses are not cacheable and every attempt is audited.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+    put:
+      tags:
+        - Network
+        - Operator
+      summary: Update an Outline access key
+      description: >-
+        Updates an Outline access key's name and/or data limit.
+        Local administrators only; never delegated to peers; responses are not cacheable and every change is audited.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenericObject'
+  /admin/network/outline/keys/{id}/access-url:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - Network
+        - Operator
+      summary: Reveal an Outline access key URL
+      description: >-
+        Returns the ss:// access URL for one key on explicit request.
+        Local administrators only; never delegated to peers; responses are not cacheable and each reveal is audited.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+  /admin/network/outline/status:
+    get:
+      tags:
+        - Network
+        - Operator
+      summary: Get Outline VPN status
+      description: >-
+        Returns Outline install, service, server metadata, key count and 30-day transfer totals.
+        Local administrators only; never delegated to peers; responses are not cacheable.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
   /admin/network/status:
     get:
       tags:
@@ -3776,6 +3966,38 @@ paths:
       tags:
         - Streaming
       summary: Execute streaming sessions command
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericObject'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenericObject'
+  /admin/streaming/tasks/{taskId}/command:
+    parameters:
+      - in: path
+        name: taskId
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - Streaming
+      summary: Execute streaming scheduled task command
       responses:
         '200':
           description: OK
